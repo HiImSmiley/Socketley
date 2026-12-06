@@ -16,27 +16,27 @@ db_error serialization_failure(const std::string& reason)
     return e;
 }
 
-// Whether `x` has reached its commit (Postgres' SxactIsPrepared, which a committed one is as well).
-bool prepared(const ssi_xact& x)
+// Whether `x` is past the point where it can still be cancelled: about to commit, or committed.
+bool at_commit(const ssi_txn& x)
 {
-    return x.prepared || x.committed;
+    return x.ready || x.committed;
 }
 
 }   // namespace
 
-ssi::sxact* ssi::begin(uint64_t snapshot_ts, bool read_only)
+ssi::member* ssi::begin(uint64_t snapshot_ts, bool read_only)
 {
-    auto x = std::make_unique<sxact>();
+    auto x = std::make_unique<member>();
     x->id = m_next_id++;
     x->snapshot_ts = snapshot_ts;
-    x->last_commit_before_snapshot = m_seq;
+    x->seen_seq = m_clock;
     x->read_only = read_only;
-    sxact* p = x.get();
+    member* p = x.get();
     m_all.emplace(p->id, std::move(x));
     return p;
 }
 
-bool ssi::overlaps_read(const sxact& r, tree_id t, std::string_view key) const
+bool ssi::has_read(const member& r, tree_id t, std::string_view key) const
 {
     const auto tr = r.reads.find(t);
     if (tr == r.reads.end())
@@ -49,9 +49,9 @@ bool ssi::overlaps_read(const sxact& r, tree_id t, std::string_view key) const
     return it->second.hi_end || key <= it->second.hi;
 }
 
-db_error ssi::read(sxact& r, tree_id t, std::string_view lo, std::string_view hi, bool hi_end)
+db_error ssi::read(member& r, tree_id t, std::string_view lo, std::string_view hi, bool hi_end)
 {
-    if (r.doomed)
+    if (r.cancel)
         return serialization_failure("Canceled on identification as a pivot, during conflict out checking.");
     // The range joins those it touches, so a scan read row by row stays one entry.
     auto& ranges = r.reads[t];
@@ -74,12 +74,12 @@ db_error ssi::read(sxact& r, tree_id t, std::string_view lo, std::string_view hi
             nhi = it->second.hi;
         it = ranges.erase(it);
     }
-    ranges.emplace(nlo, sxact::range{nend ? std::string() : nhi, nend});
+    ranges.emplace(nlo, member::range{nend ? std::string() : nhi, nend});
     // A row in it that a concurrent transaction wrote, which this snapshot does not see: a conflict out to it.
     for (auto& [id, wp] : m_all)
     {
-        sxact& w = *wp;
-        if (&w == &r || w.doomed)
+        member& w = *wp;
+        if (&w == &r || w.cancel)
             continue;
         const auto wt = w.writes.find(t);
         if (wt == w.writes.end())
@@ -92,30 +92,29 @@ db_error ssi::read(sxact& r, tree_id t, std::string_view lo, std::string_view hi
             continue;
         if (r.out.count(&w))
             continue;
-        // CheckForSerializableConflictOut: a writer whose own conflict out went to one already freed, which
-        // committed first at a time this one cannot place.
-        if (w.summary_out)
+        // A writer whose own edge out went to one already forgotten, which committed first at a time no longer known.
+        if (w.lost_out)
         {
-            if (!prepared(w))
+            if (!at_commit(w))
             {
-                w.doomed = true;
+                w.cancel = true;
                 continue;
             }
             return serialization_failure("Canceled on conflict out to old pivot.");
         }
         // A read-only transaction appears to run before a committed writer with no conflict out to an older one.
-        if (r.read_only && w.committed && !w.summary_out &&
-            (!w.conflict_out || r.last_commit_before_snapshot < w.earliest_out_conflict_commit))
+        if (r.read_only && w.committed && !w.lost_out &&
+            (!w.out_to_done || r.seen_seq < w.first_out_seq))
             continue;
-        if (db_error e = flag(r, w, r, "during conflict out checking"))
+        if (db_error e = edge(r, w, r, "during conflict out checking"))
             return e;
     }
     return {};
 }
 
-db_error ssi::write(sxact& w, tree_id t, std::string_view key, bool record)
+db_error ssi::write(member& w, tree_id t, std::string_view key, bool record)
 {
-    if (w.doomed)
+    if (w.cancel)
         return serialization_failure("Canceled on identification as a pivot, during conflict in checking.");
     if (record)
     {
@@ -126,49 +125,49 @@ db_error ssi::write(sxact& w, tree_id t, std::string_view key, bool record)
     }
     for (auto& [id, rp] : m_all)
     {
-        sxact& r = *rp;
-        if (&r == &w || r.doomed || w.in.count(&r))
+        member& r = *rp;
+        if (&r == &w || r.cancel || w.in.count(&r))
             continue;
         // A reader that committed before this one's snapshot ran before it.
         if (r.committed && r.commit_ts <= w.snapshot_ts)
             continue;
-        if (!overlaps_read(r, t, key))
+        if (!has_read(r, t, key))
             continue;
-        if (db_error e = flag(r, w, w, "during write"))
+        if (db_error e = edge(r, w, w, "during write"))
             return e;
     }
     return {};
 }
 
-db_error ssi::flag(sxact& reader, sxact& writer, sxact& me, const char* during)
+db_error ssi::edge(member& reader, member& writer, member& me, const char* during)
 {
     reader.out.insert(&writer);
     writer.in.insert(&reader);
     bool failure = false;
     // R -> W -> T2 with W committed and T2 committed before it.
-    if (writer.committed && (writer.conflict_out || writer.summary_out))
+    if (writer.committed && (writer.out_to_done || writer.lost_out))
         failure = true;
     // W a pivot whose conflict out went to a T2 that reached its commit first.
-    if (!failure && writer.summary_out)
+    if (!failure && writer.lost_out)
         failure = true;
     else if (!failure)
-        for (const sxact* t2 : writer.out)
-            if (prepared(*t2) && (!reader.committed || t2->prepare_seq <= reader.commit_seq) &&
-                (!writer.committed || t2->prepare_seq <= writer.commit_seq) &&
-                (!reader.read_only || t2->prepare_seq <= reader.last_commit_before_snapshot))
+        for (const member* t2 : writer.out)
+            if (at_commit(*t2) && (!reader.committed || t2->ready_seq <= reader.done_seq) &&
+                (!writer.committed || t2->ready_seq <= writer.done_seq) &&
+                (!reader.read_only || t2->ready_seq <= reader.seen_seq))
             {
                 failure = true;
                 break;
             }
     // T0 -> R -> W with W at its commit already.
-    if (!failure && prepared(writer) && !reader.read_only)
+    if (!failure && at_commit(writer) && !reader.read_only)
     {
-        if (reader.summary_in)
+        if (reader.lost_in)
             failure = true;
         else
-            for (const sxact* t0 : reader.in)
-                if (!t0->doomed && (!t0->committed || t0->commit_seq >= writer.prepare_seq) &&
-                    (!t0->read_only || t0->last_commit_before_snapshot >= writer.prepare_seq))
+            for (const member* t0 : reader.in)
+                if (!t0->cancel && (!t0->committed || t0->done_seq >= writer.ready_seq) &&
+                    (!t0->read_only || t0->seen_seq >= writer.ready_seq))
                 {
                     failure = true;
                     break;
@@ -179,57 +178,57 @@ db_error ssi::flag(sxact& reader, sxact& writer, sxact& me, const char* during)
     // The writer goes; one at its commit already cannot, so the reader goes in its place.
     if (&me == &writer)
         return serialization_failure(std::string("Canceled on identification as a pivot, ") + during + ".");
-    if (prepared(writer))
+    if (at_commit(writer))
         return serialization_failure("Canceled on conflict out to pivot " + std::to_string(writer.id) + ", " + during +
                                      ".");
-    writer.doomed = true;
+    writer.cancel = true;
     return {};
 }
 
-db_error ssi::precommit(sxact& x)
+db_error ssi::precommit(member& x)
 {
-    if (x.doomed)
+    if (x.cancel)
         return serialization_failure("Canceled on identification as a pivot, during commit attempt.");
     // A reader of ours (near) that has a reader of its own (far) not committed: near would be the pivot.
-    for (sxact* near : x.in)
+    for (member* near : x.in)
     {
-        if (near->committed || near->doomed)
+        if (near->committed || near->cancel)
             continue;
-        for (const sxact* far : near->in)
-            if (far == &x || (!far->committed && !far->read_only && !far->doomed))
+        for (const member* far : near->in)
+            if (far == &x || (!far->committed && !far->read_only && !far->cancel))
             {
-                if (prepared(*near))
+                if (at_commit(*near))
                     return serialization_failure("Canceled on commit attempt with conflict in from prepared pivot.");
-                near->doomed = true;
+                near->cancel = true;
                 break;
             }
     }
-    x.prepare_seq = ++m_seq;
-    x.prepared = true;
+    x.ready_seq = ++m_clock;
+    x.ready = true;
     return {};
 }
 
-void ssi::committed(sxact& x, uint64_t commit_ts)
+void ssi::committed(member& x, uint64_t commit_ts)
 {
     x.committed = true;
-    x.commit_seq = ++m_seq;
+    x.done_seq = ++m_clock;
     x.commit_ts = commit_ts;
     // A commit that wrote nothing was read-only all along.
     if (!x.wrote)
         x.read_only = true;
     if (!x.read_only)
-        for (const sxact* w : x.out)
+        for (const member* w : x.out)
             if (w->committed)
             {
-                if (!x.conflict_out || w->prepare_seq < x.earliest_out_conflict_commit)
-                    x.earliest_out_conflict_commit = w->prepare_seq;
-                x.conflict_out = true;
+                if (!x.out_to_done || w->ready_seq < x.first_out_seq)
+                    x.first_out_seq = w->ready_seq;
+                x.out_to_done = true;
             }
     // A conflict out to one freed already was to one committed before anything still running.
-    if (!x.read_only && x.summary_out)
+    if (!x.read_only && x.lost_out)
     {
-        x.earliest_out_conflict_commit = 1;
-        x.conflict_out = true;
+        x.first_out_seq = 1;
+        x.out_to_done = true;
     }
     // What it wrote no later reader can miss once it is committed and freed; its reads still count until then.
     for (const auto& a : settle(x, true))
@@ -245,7 +244,7 @@ uint64_t ssi::await_safe(std::function<void(bool)> done)
     if (w.pending.empty())
         return 0;
     w.id = m_next_wait++;
-    w.last_commit_before_snapshot = m_seq;
+    w.seen_seq = m_clock;
     w.done = std::move(done);
     m_waiters.push_back(std::move(w));
     return m_waiters.back().id;
@@ -256,7 +255,7 @@ void ssi::cancel_wait(uint64_t id)
     std::erase_if(m_waiters, [&](const waiter& w) { return w.id == id; });
 }
 
-std::vector<std::function<void()>> ssi::settle(const sxact& x, bool commit)
+std::vector<std::function<void()>> ssi::settle(const member& x, bool commit)
 {
     std::vector<std::function<void()>> answers;
     for (auto it = m_waiters.begin(); it != m_waiters.end();)
@@ -266,8 +265,8 @@ std::vector<std::function<void()>> ssi::settle(const sxact& x, bool commit)
             ++it;
             continue;
         }
-        // ReleasePredicateLocks: a writer that committed with a conflict out to one committed before the snapshot.
-        if (commit && x.conflict_out && x.earliest_out_conflict_commit <= it->last_commit_before_snapshot)
+        // Unsafe: a writer that committed with an edge out to one committed before the waiting snapshot.
+        if (commit && x.out_to_done && x.first_out_seq <= it->seen_seq)
             it->unsafe = true;
         if (!it->unsafe && !it->pending.empty())
         {
@@ -280,11 +279,11 @@ std::vector<std::function<void()>> ssi::settle(const sxact& x, bool commit)
     return answers;
 }
 
-void ssi::aborted(sxact& x)
+void ssi::aborted(member& x)
 {
-    for (sxact* o : x.out)
+    for (member* o : x.out)
         o->in.erase(&x);
-    for (sxact* i : x.in)
+    for (member* i : x.in)
         i->out.erase(&x);
     const auto answers = settle(x, false);
     m_all.erase(x.id);
@@ -292,20 +291,20 @@ void ssi::aborted(sxact& x)
         a();
 }
 
-void ssi::free(sxact& x)
+void ssi::forget(member& x)
 {
-    // Those it conflicted with keep the fact, as Postgres' summarized conflicts.
-    for (sxact* w : x.out)
+    // Those it had edges with keep the fact that they had one, and how early the edge out committed.
+    for (member* w : x.out)
     {
         w->in.erase(&x);
-        w->summary_in = true;
+        w->lost_in = true;
     }
-    for (sxact* r : x.in)
+    for (member* r : x.in)
     {
         r->out.erase(&x);
-        r->summary_out = true;
-        if (!r->earliest_out_conflict_commit || x.prepare_seq < r->earliest_out_conflict_commit)
-            r->earliest_out_conflict_commit = x.prepare_seq;
+        r->lost_out = true;
+        if (!r->first_out_seq || x.ready_seq < r->first_out_seq)
+            r->first_out_seq = x.ready_seq;
     }
     m_all.erase(x.id);
 }
@@ -313,12 +312,12 @@ void ssi::free(sxact& x)
 void ssi::release(uint64_t oldest_snapshot_ts)
 {
     // A committed one every running transaction began after overlaps none of them.
-    std::vector<sxact*> gone;
+    std::vector<member*> gone;
     for (auto& [id, x] : m_all)
         if (x->committed && x->commit_ts <= oldest_snapshot_ts)
             gone.push_back(x.get());
-    for (sxact* x : gone)
-        free(*x);
+    for (member* x : gone)
+        forget(*x);
 }
 
 }   // namespace socketley::sql::db

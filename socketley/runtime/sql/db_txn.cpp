@@ -764,7 +764,7 @@ void txn::serial_end(bool committed, uint64_t commit_ts)
 {
     if (!m_sx)
         return;
-    ssi_xact* x = std::exchange(m_sx, nullptr);
+    ssi_txn* x = std::exchange(m_sx, nullptr);
     if (committed)
         m_mgr.m_ssi->committed(*x, commit_ts);
     else
@@ -835,18 +835,18 @@ db_error txn::writable()
     return {};
 }
 
-void txn::take_snapshot(bool sxact)
+void txn::take_snapshot(bool ranges)
 {
     m_snap = m_mgr.m_store.latest();
     m_snap_ms = m_mgr.now();
     m_snap_gone = std::make_shared<bool>(false);
-    if (sxact && m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
+    if (ranges && m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
         m_sx = m_mgr.m_ssi->begin(m_snap.at().commit_ts, m_opt.read_only);
 }
 
 void txn::safe_snapshot(std::function<void(db_error)> ready)
 {
-    // Safe at once or after the wait, it runs without SIREAD: no anomaly can reach it.
+    // Safe at once or after the wait, it keeps no read ranges: no anomaly can reach it.
     take_snapshot(false);
     m_safe_wait = m_mgr.m_ssi->await_safe([this](bool safe) {
         m_safe_wait = 0;
@@ -2270,7 +2270,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     std::vector<db::commit> one;
     one.push_back(std::move(c));
     auto early = std::make_shared<bool>(false);
-    ssi_xact* sx = std::exchange(m_sx, nullptr);
+    ssi_txn* sx = std::exchange(m_sx, nullptr);
     m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early, kept, sx](bool ok, std::vector<uint64_t> ts) {
         // A load its commit carries keeps its pages; one whose commit failed gives them back.
         if (ok)

@@ -27,7 +27,7 @@ namespace socketley::sql::db
 enum class isolation : uint8_t { read_committed, repeatable_read, serializable };
 
 class ssi;
-struct ssi_xact;
+struct ssi_txn;
 
 // An error as the client sees it: a SQLSTATE and its message; empty for none.
 // The hint of a write refused on a node that follows: where the leader is, for target_session_attrs=read-write.
@@ -313,7 +313,7 @@ public:
                m_state == state::active;
     }
     // Takes the snapshot and calls `ready` once it is safe: at once where no transaction that may write runs beside
-    // it, else when they have ended, taking it again while one of them made it unsafe. It then runs without SIREAD.
+    // it, else when they have ended, taking it again while one of them made it unsafe. It then keeps no read ranges.
     void safe_snapshot(std::function<void(db_error)> ready);
     // A cancel or the session's end: the wait ends with `e` (none: without an answer).
     void stop_waiting(db_error e);
@@ -593,21 +593,21 @@ private:
     // `e` as fail() gives it, its detail and hint kept.
     db_error fail_with(db_error e);
     // SERIALIZABLE: the transaction's record of reads and conflicts, from its first snapshot to its end.
-    ssi_xact* m_sx{nullptr};
+    ssi_txn* m_sx{nullptr};
     uint64_t m_safe_wait{0};
     std::function<void(db_error)> m_safe_ready;
     db_error serial_read(tree_id t, std::string_view lo, std::string_view hi, bool hi_end);
     db_error serial_write(tree_id t, std::string_view key, bool record = true);
     // 23505 for a committed or pending row under `key`; SERIALIZABLE first checks the conflict the write would have
-    // made, as _bt_check_unique does, so a rw-conflict the violation would mask still ends with 40001.
+    // made, so an edge the violation would mask still ends with 40001.
     db_error unique_violation(tree_id t, std::string_view key, bool soft);
     void serial_end(bool committed, uint64_t commit_ts);
     void abort_level();
     // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
     db_error usable();
     db_error writable();
-    // `sxact`: a SERIALIZABLE one starts its record of reads with it (not while DEFERRABLE waits for a safe one).
-    void take_snapshot(bool sxact = true);
+    // `ranges`: a SERIALIZABLE one starts its record of reads with it (not while DEFERRABLE waits for a safe one).
+    void take_snapshot(bool ranges = true);
     void drop_snapshot();
     uint32_t depth() const { return static_cast<uint32_t>(m_layers.size() - 1); }
     bool dropped(tree_id t) const;
