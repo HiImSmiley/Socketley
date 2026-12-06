@@ -2146,6 +2146,21 @@ void txn::commit(std::function<void(db_error, uint64_t)> done)
     });
 }
 
+void txn::commit_empty(std::function<void(db_error, uint64_t)> done)
+{
+    m_state = state::committed;
+    serial_end(true, m_mgr.m_store.latest().at().commit_ts);
+    m_mgr.m_locks.release_transaction(m_session);
+    // What it read under a lock given up at the log is answered for once it is on the disk.
+    if (m_depends_lsn)
+        return m_mgr.m_store.when_durable(m_depends_lsn, [done](bool ok) {
+            if (ok)
+                return done({}, 0);
+            done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
+        });
+    done({}, 0);
+}
+
 void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
@@ -2171,6 +2186,17 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     if ((!m_loads.empty() || (m_spilled && !runs_read)) && !m_loads_ready)
         return seal_loads(std::move(done));
     m_loads_ready = false;
+    // A transaction that wrote nothing ends here, without building the commit it does not have.
+    if (m_layers.size() == 1 && !m_spilled && m_loads.empty() && m_run_rows.empty() && m_feed.empty() &&
+        m_captured.empty())
+        if (const layer& l = m_layers.front();
+            l.rows.empty() && l.created.empty() && l.dropped.empty() && l.spilled.empty() && l.deferred.empty())
+        {
+            set_bytes(0);
+            m_mgr.m_spilling.erase(this);
+            drop_snapshot();
+            return commit_empty(std::move(done));
+        }
     db::commit c;
     c.txid = m_id;
     c.statistics_only = !m_schema_written;
@@ -2293,19 +2319,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     lock_manager& locks = m_mgr.m_locks;
     const uint64_t session = m_session;
     if (c.changes.empty() && c.created.empty() && c.dropped.empty() && c.loaded.empty() && c.deltas.empty())
-    {
-        m_state = state::committed;
-        serial_end(true, m_mgr.m_store.latest().at().commit_ts);
-        locks.release_transaction(session);
-        // What it read under a lock given up at the log is answered for once it is on the disk.
-        if (m_depends_lsn)
-            return m_mgr.m_store.when_durable(m_depends_lsn, [done](bool ok) {
-                if (ok)
-                    return done({}, 0);
-                done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
-            });
-        return done({}, 0);
-    }
+        return commit_empty(std::move(done));
     m_state = state::committing;
     std::weak_ptr<txn> self = weak_from_this();
     txn_manager& mgr = m_mgr;

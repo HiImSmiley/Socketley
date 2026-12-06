@@ -628,6 +628,8 @@ private:
     // made, so an edge the violation would mask still ends with 40001.
     db_error unique_violation(tree_id t, std::string_view key, bool soft);
     void serial_end(bool committed, uint64_t commit_ts);
+    // The end of a commit that changed nothing: the locks given up, and done once what it depends on is durable.
+    void commit_empty(std::function<void(db_error, uint64_t)> done);
     void abort_level();
     // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
     db_error usable();
