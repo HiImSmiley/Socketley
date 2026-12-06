@@ -24,6 +24,8 @@
 #     unique key or an attached table in another one, a key's collation dropped under it
 #   * a row written into a partition by name (INSERT, UPDATE, COPY), moved inside a partitioned partition or changed
 #     by a BEFORE trigger after routing that leaves the partition's bound or one above it, taken instead of refused
+#   * a row COPY refuses on its way into a table (CHECK, NOT NULL, unique, a partition's bound or none to route to,
+#     a routed one in its leaf) without the CONTEXT line naming its line and text, or naming another row's
 #   * psql's \d+ of them, a pg_dump that differs from Postgres' or does not restore with the rows where they were
 
 set -uo pipefail
@@ -376,6 +378,31 @@ CREATE FUNCTION ptb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 'x';
 CREATE TRIGGER ptb BEFORE INSERT ON pt1y FOR EACH ROW EXECUTE FUNCTION ptb();
 INSERT INTO pt VALUES (3, 'y');
 SELECT tableoid::regclass, * FROM pt ORDER BY a;
+COPY pt1x FROM STDIN;
+7	z
+\.
+COPY pt FROM STDIN;
+3	x
+70	x
+\.
+COPY pt FROM STDIN;
+3	x
+4	y
+\.
+CREATE TABLE cc (a int CHECK (a > 0), b text NOT NULL, c int UNIQUE);
+COPY cc FROM STDIN;
+1	x	1
+2	y	2
+-3	z	3
+\.
+COPY cc FROM STDIN;
+1	x	1
+2	\N	2
+\.
+COPY cc FROM STDIN;
+1	x	1
+2	y	1
+\.
 -- keys in a collation: the column's, one of the key's own, a nondeterministic one for list and hash
 CREATE TABLE cr (a text COLLATE "en-x-icu", b int) PARTITION BY RANGE (a);
 CREATE TABLE cr1 PARTITION OF cr FOR VALUES FROM ('a') TO ('m');
@@ -475,14 +502,6 @@ for q in "SELECT * FROM pk WHERE a = \$1|11|3" "SELECT * FROM pk WHERE a < \$1|5
     if [ "$got" = "$want" ]; then echo "  PASS: $sql with $arg reads only its leaves ($got of 4 never run)"
     else echo "$out" | sed 's/^/    /'; echo "  FAIL: $sql with $arg: $got leaves never run, want $want"; red=1; fi
 done
-
-# COPY into a partition refuses a row outside its bound; socketley names no line in a constraint's CONTEXT yet, so
-# this one is read for its message alone.
-got=$(printf '7\tz\n' | PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X "host=127.0.0.1 port=$P user=postgres dbname=postgres" \
-          -c 'COPY pt1x FROM STDIN' 2>&1 | grep '^ERROR')
-if [ "$got" = 'ERROR:  new row for relation "pt1x" violates partition constraint' ]; then
-    echo "  PASS: COPY into a partition refuses a row outside its bound"
-else echo "  FAIL: COPY into a partition took a row outside its bound: $got"; red=1; fi
 
 # pg_dump writes what Postgres' pg_dump writes of the same tables (its version lines and \restrict key aside), and
 # what it writes restores into a new database with every row in the partition Postgres has it in.

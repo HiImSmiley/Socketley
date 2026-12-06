@@ -2156,6 +2156,8 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
     std::unique_ptr<bool[]> nulls(new bool[keyed]);
     std::vector<evaluator> kev(n.key_exprs.size());
     evaluator bev;
+    // COPY's: the row of the reader's batch each leaf's row is, for a refusal's CONTEXT.
+    std::vector<std::vector<uint16_t>> part_rows;
     for (;;)
     {
         const batch* in = co_await child.next();
@@ -2174,8 +2176,14 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
             SQL_TRY_EVAL(run_program(n.key_exprs[k], in, in->rows, outer, e, kev[k]));
         if (n.bound)
             SQL_TRY_EVAL(run_program(*n.bound, in, in->rows, outer, e, bev));
+        if (!e.copy.lines.empty())
+            part_rows.resize(n.leaves.size());
+        for (auto& p : part_rows)
+            p.clear();
         for (uint16_t r = 0; r < in->rows; ++r)
         {
+            if (!e.copy.lines.empty())
+                e.copy.row = r;
             for (size_t c = 0; c < width; ++c)
             {
                 nulls[c] = in->cols[c].null(r);
@@ -2211,6 +2219,8 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
                 SQL_FAIL();
             }
             batch& b = parts[static_cast<size_t>(leaf)];
+            if (!part_rows.empty())
+                part_rows[static_cast<size_t>(leaf)].push_back(r);
             const std::vector<int16_t>& map = n.leaf_maps[static_cast<size_t>(leaf)];
             for (size_t c = 0; c < b.cols.size(); ++c)
                 b.cols[c].set_null(b.rows, true);
@@ -2228,6 +2238,7 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
             if (!parts[i].rows)
                 continue;
             stream leaf = modify_over(*n.leaves[i], e, outer, one_batch(&parts[i]));
+            e.copy.of = part_rows.empty() ? nullptr : &part_rows[i];
             for (;;)
             {
                 const batch* got = co_await leaf.next();
@@ -2237,6 +2248,7 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
                     break;
                 co_yield got;
             }
+            e.copy.of = nullptr;
         }
     }
     co_yield nullptr;

@@ -279,10 +279,11 @@ struct env
         if (!err.sqlstate.empty())
             return;
         err = std::move(e);
-        if (err.context.empty() && copy.reader && copy.row < copy.lines.size())
-            err.context = copy_context();
+        if (copy.reader && copy.row < (copy.of ? copy.of->size() : copy.lines.size()))
+            copy_context(err);
     }
-    std::string copy_context() const;
+    // The COPY line of the row failing, after the context the error has (a trigger's): Postgres' context stack.
+    void copy_context(db_error& x) const;
     void fail(std::string state, std::string msg) { fail(db_error{std::move(state), std::move(msg)}); }
 
     // Where a resume continues, and the driver's way back into the loop after a wait.
@@ -359,6 +360,8 @@ struct env
         const copy_reader* reader{nullptr};
         std::vector<std::pair<uint64_t, std::pair<size_t, uint32_t>>> lines;
         uint16_t row{UINT16_MAX};
+        // A routed batch's leaf rows: each one's row in the source's batch, as `row` counts the leaf's.
+        const std::vector<uint16_t>* of{nullptr};
     } copy;
     // WITH RECURSIVE: each recursive union's worktable, the rows its last round gave, by its id.
     std::map<uint32_t, std::shared_ptr<void>> ctes_work;

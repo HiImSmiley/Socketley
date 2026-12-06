@@ -7044,11 +7044,17 @@ stream instrumented(const node& n, stream s)
 
 }   // namespace
 
-std::string env::copy_context() const
+void env::copy_context(db_error& x) const
 {
-    const auto& [line, at] = copy.lines[copy.row];
-    return "COPY " + copy.relation + ", line " + std::to_string(line) + ": \"" +
-           copy_printout(copy.reader->kept(at.first, at.second)) + "\"";
+    const size_t r = copy.of ? (*copy.of)[copy.row] : copy.row;
+    if (r >= copy.lines.size())
+        return;
+    const auto& [line, at] = copy.lines[r];
+    // A key's refusal comes from Postgres' buffered inserts, whose line text is gone by then: the line alone.
+    const bool keyed = x.sqlstate == "23505" || x.sqlstate == "23P01";
+    std::string where = "COPY " + copy.relation + ", line " + std::to_string(line) +
+                        (keyed ? std::string() : ": \"" + copy_printout(copy.reader->kept(at.first, at.second)) + "\"");
+    x.context = x.context.empty() ? std::move(where) : x.context + "\n" + where;
 }
 
 namespace
