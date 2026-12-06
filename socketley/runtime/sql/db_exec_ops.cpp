@@ -10,6 +10,9 @@
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 #include "../../shared/util/nh_hash.h"
 #include "../../shared/util/small_vector.h"
@@ -3185,6 +3188,35 @@ constexpr uint64_t flat_skip(size_t a) { return uint64_t{1} << (40 + a); }
     }
 }
 
+// A partition's next line of spilled rows, gathered where the cache keeps it and written out whole.
+struct alignas(64) flat_line
+{
+    uint64_t w[8];
+};
+
+// A full line to its chunk past the caches: the partition's next row comes a fanout of rows later, its line gone by then.
+[[gnu::always_inline]] inline void flat_stream(void* to, const flat_line& l)
+{
+#if defined(__x86_64__)
+    const auto* s = reinterpret_cast<const __m128i*>(l.w);
+    auto* d = static_cast<__m128i*>(to);
+    _mm_stream_si128(d, _mm_load_si128(s));
+    _mm_stream_si128(d + 1, _mm_load_si128(s + 1));
+    _mm_stream_si128(d + 2, _mm_load_si128(s + 2));
+    _mm_stream_si128(d + 3, _mm_load_si128(s + 3));
+#else
+    std::memcpy(to, l.w, 64);
+#endif
+}
+
+// The streamed lines seen by whoever reads the chunk next, the kernel's copy on another core too.
+inline void flat_fence()
+{
+#if defined(__x86_64__)
+    _mm_sfence();
+#endif
+}
+
 // Call a's step of one argument word into group g's state; false on a sum past bigint.
 [[gnu::always_inline]] inline bool flat_step(agg_fast f, uint64_t* g, size_t nk, size_t a, uint64_t w, bool null)
 {
@@ -3455,8 +3487,9 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
         struct partition
         {
             std::unique_ptr<spill_file> file;
-            std::unique_ptr<uint64_t[]> chunk;   // made once and never zeroed, its first `used` bytes written
+            std::shared_ptr<flat_line[]> chunk;   // made once and never zeroed, its first `used` bytes written; shared with a write in flight
             size_t used{0}, cap{0};
+            size_t fill{0};   // the words of its line not in the chunk yet
             int depth{0};
         };
         std::deque<partition> todo;
@@ -3558,27 +3591,61 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             // A row of a group not held to its partition, by its hash mixed anew at each depth; the partitions are a power
             // of two, so no division picks one.
             const uint64_t part_mask = parts.size() - 1;
-            const size_t rec_bytes = w * 8;
             // A partition's chunk made at its bound, or twice as big when one step sent it more rows than that.
             const auto grow = [&](partition& pt) {
-                const size_t cap = std::max(pt.cap * 2, (chunk_max / rec_bytes + 1) * rec_bytes);
-                auto c = std::unique_ptr<uint64_t[]>(new uint64_t[cap / 8]);
+                const size_t cap = std::max(pt.cap * 2, (chunk_max / 64 + 2) * 64);
+                auto c = std::shared_ptr<flat_line[]>(new flat_line[cap / 64]);
                 if (pt.used)
-                    std::memcpy(c.get(), pt.chunk.get(), pt.used);
+                    std::memcpy(static_cast<void*>(c.get()), pt.chunk.get(), pt.used);
                 pt.chunk = std::move(c);
                 pt.cap = cap;
             };
+            std::unique_ptr<flat_line[]> lines(new flat_line[parts.size()]);
+            // Lines streamed past the caches only where nearly every row spills; a smaller spill stays in L2/L3 for its write.
+            const bool streamed = straight;
+            const size_t rec_bytes = w * 8;
             const auto spill = [&](const uint64_t* r, uint64_t h) __attribute__((always_inline)) {
-                partition& pt =
-                    parts[nh_detail::fmix(h ^ (0x9E3779B97F4A7C15ull * static_cast<uint64_t>(depth + 1))) & part_mask];
-                if (pt.used + rec_bytes > pt.cap) [[unlikely]]
-                    grow(pt);
-                flat_copy(reinterpret_cast<char*>(pt.chunk.get()) + pt.used, r, w);
-                pt.used += rec_bytes;
+                const size_t pi =
+                    nh_detail::fmix(h ^ (0x9E3779B97F4A7C15ull * static_cast<uint64_t>(depth + 1))) & part_mask;
+                partition& pt = parts[pi];
+                if (!streamed)
+                {
+                    if (pt.used + rec_bytes > pt.cap) [[unlikely]]
+                        grow(pt);
+                    flat_copy(reinterpret_cast<char*>(pt.chunk.get()) + pt.used, r, w);
+                    pt.used += rec_bytes;
+                    return;
+                }
+                flat_line& ln = lines[pi];
+                size_t f = pt.fill;
+                for (size_t j = 0; j < w;)
+                {
+                    const size_t take = std::min(w - j, 8 - f);
+                    flat_copy(ln.w + f, r + j, take);
+                    j += take;
+                    f += take;
+                    if (f == 8)
+                    {
+                        if (pt.used + 64 > pt.cap) [[unlikely]]
+                            grow(pt);
+                        flat_stream(reinterpret_cast<char*>(pt.chunk.get()) + pt.used, ln);
+                        pt.used += 64;
+                        f = 0;
+                    }
+                }
+                pt.fill = f;
             };
-            // A partition's written bytes, which its file copies.
-            const auto chunk_out = [](const partition& pt) {
-                return std::string_view(reinterpret_cast<const char*>(pt.chunk.get()), pt.used);
+            // A partition's written bytes with its line's rest, which its file copies; the partition starts empty after.
+            const auto chunk_out = [&](partition& pt) {
+                if (pt.used + 64 > pt.cap)
+                    grow(pt);
+                char* const b = reinterpret_cast<char*>(pt.chunk.get());
+                std::memcpy(b + pt.used, lines[static_cast<size_t>(&pt - parts.data())].w, pt.fill * 8);
+                flat_fence();
+                const std::string_view v(b, pt.used + pt.fill * 8);
+                pt.used = 0;
+                pt.fill = 0;
+                return v;
             };
             const auto fail_sum = [&] { e.fail("22003", "bigint out of range"); };
             if (from_child)
@@ -3687,9 +3754,9 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                             if (!pt.file)
                                 pt.file = std::make_unique<spill_file>(e);
                             uint64_t off = 0;
-                            if (!co_await pt.file->append(chunk_out(pt), off))
+                            const std::string_view bytes = chunk_out(pt);
+                            if (!co_await pt.file->append(pt.chunk, bytes, off))
                                 SQL_FAIL();
-                            pt.used = 0;
                         }
                 }
             }
@@ -3732,9 +3799,9 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                             if (!pt.file)
                                 pt.file = std::make_unique<spill_file>(e);
                             uint64_t o = 0;
-                            if (!co_await pt.file->append(chunk_out(pt), o))
+                            const std::string_view bytes = chunk_out(pt);
+                            if (!co_await pt.file->append(pt.chunk, bytes, o))
                                 SQL_FAIL();
-                            pt.used = 0;
                         }
                 }
                 src.file.reset();
@@ -3742,16 +3809,16 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             // The partitions' rest written, each a pass of its own after this one.
             for (partition& pt : parts)
             {
-                if (!pt.used && !pt.file)
+                if (!pt.used && !pt.fill && !pt.file)
                     continue;
                 if (!pt.file)
                     pt.file = std::make_unique<spill_file>(e);
-                if (pt.used)
+                if (pt.used || pt.fill)
                 {
                     uint64_t off = 0;
-                    if (!co_await pt.file->append(chunk_out(pt), off))
+                    const std::string_view bytes = chunk_out(pt);
+                    if (!co_await pt.file->append(pt.chunk, bytes, off))
                         SQL_FAIL();
-                    pt.used = 0;
                 }
                 pt.chunk.reset();
                 pt.cap = 0;

@@ -22,7 +22,7 @@ struct io_reply
     std::shared_ptr<std::optional<int64_t>> v = std::make_shared<std::optional<int64_t>>();
     std::shared_ptr<std::function<void()>> ready = std::make_shared<std::function<void()>>();
     // `keep` holds the buffer the kernel reads or fills until it answered, even when the statement went first.
-    file_io::done cb(std::shared_ptr<std::string> keep = nullptr) const
+    file_io::done cb(std::shared_ptr<const void> keep = nullptr) const
     {
         return [v = v, ready = ready, keep = std::move(keep)](int64_t r) {
             *v = r;
@@ -92,58 +92,66 @@ task<bool> spill_file::open()
 
 task<bool> spill_file::append(std::string bytes, uint64_t& at)
 {
-    co_return co_await write(std::make_shared<std::string>(std::move(bytes)), at);
+    auto buf = std::make_shared<std::string>(std::move(bytes));
+    const std::string_view v(*buf);
+    co_return co_await write(std::move(buf), v, at);
 }
 
 task<bool> spill_file::append(std::string_view bytes, uint64_t& at)
 {
-    co_return co_await write(std::make_shared<std::string>(bytes), at);
+    auto buf = std::make_shared<std::string>(bytes);
+    const std::string_view v(*buf);
+    co_return co_await write(std::move(buf), v, at);
 }
 
-// The buffer is shared with the ring's callback: a statement ended while the write runs leaves it to the kernel.
-task<bool> spill_file::write(std::shared_ptr<std::string> buf, uint64_t& at)
+task<bool> spill_file::append(std::shared_ptr<const void> owner, std::string_view bytes, uint64_t& at)
+{
+    co_return co_await write(std::move(owner), bytes, at);
+}
+
+// The bytes' owner is shared with the ring's callback: a statement ended while the write runs leaves them to the kernel.
+task<bool> spill_file::write(std::shared_ptr<const void> keep, std::string_view bytes, uint64_t& at)
 {
     if (m_fd < 0 && !co_await open())
         co_return false;
     at = m_size;
     int64_t r = 0;
-    if (m_e.opt.io)
+    size_t done = 0;
+    while (done < bytes.size())
     {
-        io_reply rp;
-        if (!m_e.opt.io->pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), at, rp.cb(buf)))
-            r = -EAGAIN;
+        if (m_e.opt.io)
+        {
+            io_reply rp;
+            if (!m_e.opt.io->pwrite(m_fd, bytes.data() + done, static_cast<uint32_t>(bytes.size() - done), at + done,
+                                    rp.cb(keep)))
+                r = -EAGAIN;
+            else
+            {
+                if (!*rp.v)
+                    co_await wait_awaiter{m_e, rp.arm()};
+                r = **rp.v;
+            }
+        }
         else
         {
-            if (!*rp.v)
-                co_await wait_awaiter{m_e, rp.arm()};
-            r = **rp.v;
-        }
-    }
-    else
-    {
-        size_t done = 0;
-        while (done < buf->size())
-        {
-            const ssize_t w = ::pwrite(m_fd, buf->data() + done, buf->size() - done, static_cast<off_t>(at + done));
-            if (w < 0)
-            {
-                if (errno == EINTR)
-                    continue;
-                r = -errno;
-                break;
-            }
-            done += static_cast<size_t>(w);
+            const ssize_t w = ::pwrite(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(at + done));
+            r = w < 0 ? -errno : w;
+            if (r == -EINTR)
+                continue;
         }
         if (r == 0)
-            r = static_cast<int64_t>(done);
+            r = -ENOSPC;   // a write that takes nothing would loop forever: the disk is full
+        if (r < 0)
+            break;
+        done += static_cast<size_t>(r);
     }
     if (r < 0)
     {
         m_e.fail(io_error("write", r));
         co_return false;
     }
-    m_size += buf->size();
-    g_spilled += buf->size();
+    m_size += bytes.size();
+    g_spilled += bytes.size();
     co_return true;
 }
 

@@ -225,12 +225,14 @@ public:
     task<bool> append(std::string bytes, uint64_t& at);
     // The bytes copied once, for a caller that keeps its buffer to fill again.
     task<bool> append(std::string_view bytes, uint64_t& at);
+    // The bytes written where they are, `owner` kept alive until the kernel took them.
+    task<bool> append(std::shared_ptr<const void> owner, std::string_view bytes, uint64_t& at);
     task<bool> read(uint64_t off, uint32_t len, std::string& out);
     uint64_t size() const { return m_size; }
 
 private:
     task<bool> open();
-    task<bool> write(std::shared_ptr<std::string> buf, uint64_t& at);
+    task<bool> write(std::shared_ptr<const void> keep, std::string_view bytes, uint64_t& at);
     env& m_e;
     int m_fd{-1};
     uint64_t m_size{0};
