@@ -65,6 +65,10 @@ public:
     // Granted, busy or deadlock at once, or waiting: then `done` runs once, later, with granted, timeout, deadlock or
     // canceled.  A session waits for one lock at a time.
     lock_status acquire(const lock_request& r, done_fn done);
+    // A weak table lock (access share, row share, row exclusive) of a table no session holds or waits for in a mode
+    // that conflicts with one, taken as Postgres' fast path does: in the owner's own list, with no target. False when
+    // it must go through acquire.
+    bool acquire_fast(uint64_t owner, uint32_t tree, uint8_t mode, uint32_t level);
 
     // Whether `owner` holds the lock in a mode at least as strong as `mode` (row and table modes are ordered).
     bool holds(uint64_t owner, lock_kind kind, uint32_t tree, std::string_view key, uint8_t mode) const;
@@ -156,7 +160,20 @@ private:
         std::vector<waiter> waiters;      // not a deque, whose empty one holds 576 bytes: a target per inserted row
     };
 
+    struct fast_lock
+    {
+        uint32_t tree;
+        uint8_t mode;
+        uint32_t level;
+    };
+
     static std::string name_of(lock_kind kind, uint32_t tree, std::string_view key);
+    lock_status acquire_target(const lock_request& r, done_fn done);
+    // A strong table request moves every owner's fast locks of its table into the target, where it can see them.
+    void to_target(uint32_t tree);
+    // The table's strong holders and waiters counted again after its target changed.
+    void recount(uint32_t tree);
+    void recount_named(const std::string& name);
     bool grantable(const target& t, uint64_t owner, uint8_t mode, size_t ahead) const;
     void grant(target& t, uint64_t owner, uint8_t mode, bool session, uint32_t level);
     // Whether `from` waits, directly or through others, for `to`.
@@ -175,6 +192,13 @@ private:
     long_waits m_long[3];
     int64_t m_since{wall_us()};
     std::unordered_map<uint64_t, std::string> m_waiting;              // the target an owner waits for
+    // Each owner's fast table locks; an owner left with none gives its node to the spares, which the next one reuses.
+    using fast_map = std::unordered_map<uint64_t, std::vector<fast_lock>>;
+    fast_map m_fast;
+    std::vector<fast_map::node_type> m_fast_spare;
+    void fast_done(fast_map::iterator f);
+    // Per table, how many holders and waiters of its target conflict with a weak mode: none lets the fast path in.
+    std::unordered_map<uint32_t, uint32_t> m_strong;
     spilled_fn m_spilled;
 };
 

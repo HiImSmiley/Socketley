@@ -39,6 +39,11 @@ bool covers(lock_kind kind, uint8_t held, uint8_t want)
     return held == want || (conflict_mask(kind, held) & w) == w;
 }
 
+constexpr uint8_t weak_table_modes = 0x07;   // access share, row share, row exclusive
+
+// A table mode that conflicts with a weak one: share and stronger.
+bool strong_table_mode(uint8_t mode) { return (conflict_mask(lock_kind::table, mode) & weak_table_modes) != 0; }
+
 }   // namespace
 
 int64_t lock_manager::wall_us()
@@ -137,7 +142,107 @@ void lock_manager::grant(target& t, uint64_t owner, uint8_t mode, bool session, 
         m_owned[owner].push_back(name_of(t.kind, t.tree, t.key));
 }
 
+bool lock_manager::acquire_fast(uint64_t owner, uint32_t tree, uint8_t mode, uint32_t level)
+{
+    if (((weak_table_modes >> mode) & 1) == 0 || m_strong.contains(tree))
+        return false;
+    auto it = m_fast.find(owner);
+    if (it == m_fast.end())
+    {
+        if (m_fast_spare.empty())
+            it = m_fast.try_emplace(owner).first;
+        else
+        {
+            fast_map::node_type n = std::move(m_fast_spare.back());
+            m_fast_spare.pop_back();
+            n.key() = owner;
+            it = m_fast.insert(std::move(n)).position;
+        }
+    }
+    std::vector<fast_lock>& mine = it->second;
+    for (fast_lock& f : mine)
+        if (f.tree == tree && covers(lock_kind::table, f.mode, mode))
+        {
+            f.level = std::min(f.level, level);
+            return true;
+        }
+    mine.push_back({tree, mode, level});
+    return true;
+}
+
+void lock_manager::fast_done(fast_map::iterator f)
+{
+    if (!f->second.empty())
+        return;
+    constexpr size_t spares = 256;
+    if (m_fast_spare.size() < spares)
+        m_fast_spare.push_back(m_fast.extract(f));
+    else
+        m_fast.erase(f);
+}
+
+void lock_manager::to_target(uint32_t tree)
+{
+    target* t = nullptr;
+    for (auto& [owner, mine] : m_fast)
+        for (size_t i = 0; i < mine.size();)
+        {
+            if (mine[i].tree != tree)
+            {
+                ++i;
+                continue;
+            }
+            if (!t)
+            {
+                auto [it, fresh] = m_targets.try_emplace(name_of(lock_kind::table, tree, {}));
+                t = &it->second;
+                if (fresh)
+                {
+                    t->kind = lock_kind::table;
+                    t->tree = tree;
+                }
+            }
+            grant(*t, owner, mine[i].mode, false, mine[i].level);
+            mine[i] = mine.back();
+            mine.pop_back();
+        }
+}
+
+void lock_manager::recount(uint32_t tree)
+{
+    uint32_t n = 0;
+    if (const auto it = m_targets.find(name_of(lock_kind::table, tree, {})); it != m_targets.end())
+    {
+        for (const holder& h : it->second.holders)
+            n += strong_table_mode(h.mode);
+        for (const waiter& w : it->second.waiters)
+            n += strong_table_mode(w.mode);
+    }
+    if (n)
+        m_strong[tree] = n;
+    else
+        m_strong.erase(tree);
+}
+
+void lock_manager::recount_named(const std::string& name)
+{
+    if (name.size() == 5 && name[0] == static_cast<char>(lock_kind::table))
+        recount((uint32_t{static_cast<uint8_t>(name[1])} << 24) | (uint32_t{static_cast<uint8_t>(name[2])} << 16) |
+                (uint32_t{static_cast<uint8_t>(name[3])} << 8) | uint32_t{static_cast<uint8_t>(name[4])});
+}
+
 lock_status lock_manager::acquire(const lock_request& r, done_fn done)
+{
+    if (r.kind != lock_kind::table)
+        return acquire_target(r, std::move(done));
+    if (strong_table_mode(r.mode))
+        to_target(r.tree);
+    const lock_status st = acquire_target(r, std::move(done));
+    recount(r.tree);
+    return st;
+}
+
+lock_status lock_manager::acquire_target(const lock_request& r, done_fn done)
 {
     const std::string name = name_of(r.kind, r.tree, r.key);
     auto [it, fresh] = m_targets.try_emplace(name);
@@ -216,6 +321,11 @@ void lock_manager::take_rows(uint64_t owner, uint32_t tree, uint32_t level,
 
 bool lock_manager::holds(uint64_t owner, lock_kind kind, uint32_t tree, std::string_view key, uint8_t mode) const
 {
+    if (kind == lock_kind::table)
+        if (const auto f = m_fast.find(owner); f != m_fast.end())
+            for (const fast_lock& x : f->second)
+                if (x.tree == tree && covers(kind, x.mode, mode))
+                    return true;
     const auto it = m_targets.find(name_of(kind, tree, key));
     if (it == m_targets.end())
         return false;
@@ -264,6 +374,11 @@ void lock_manager::drop_if_empty(const std::string& name)
 template <class Keep>
 void lock_manager::release_where(uint64_t owner, Keep keep)
 {
+    if (const auto f = m_fast.find(owner); f != m_fast.end())
+    {
+        std::erase_if(f->second, [&](const fast_lock& x) { return !keep(holder{owner, x.mode, false, x.level, 1}); });
+        fast_done(f);
+    }
     const auto o = m_owned.find(owner);
     if (o == m_owned.end())
         return;
@@ -288,6 +403,7 @@ void lock_manager::release_where(uint64_t owner, Keep keep)
     {
         advance(n, wake);
         drop_if_empty(n);
+        recount_named(n);
     }
     for (auto& [fn, st] : wake)
         if (fn)
@@ -306,6 +422,10 @@ void lock_manager::release_from_level(uint64_t owner, uint32_t level)
 
 void lock_manager::relevel(uint64_t owner, uint32_t level, uint32_t to)
 {
+    if (const auto f = m_fast.find(owner); f != m_fast.end())
+        for (fast_lock& x : f->second)
+            if (x.level >= level)
+                x.level = to;
     const auto o = m_owned.find(owner);
     if (o == m_owned.end())
         return;
@@ -389,6 +509,7 @@ void lock_manager::cancel(uint64_t owner, lock_status status)
     // Those queued behind it may go now.
     advance(name, wake);
     drop_if_empty(name);
+    recount_named(name);
     for (auto& [f, st] : wake)
         if (f)
             f(st);
@@ -418,6 +539,9 @@ uint64_t lock_manager::next_deadline() const
 std::vector<lock_manager::held_lock> lock_manager::list() const
 {
     std::vector<held_lock> out;
+    for (const auto& [owner, mine] : m_fast)
+        for (const fast_lock& x : mine)
+            out.push_back({lock_kind::table, x.tree, {}, x.mode, owner, true, false});
     for (const auto& [name, t] : m_targets)
     {
         for (const holder& h : t.holders)

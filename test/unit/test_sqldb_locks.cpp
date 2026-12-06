@@ -123,6 +123,48 @@ TEST_CASE("a weaker request queues behind a waiting stronger one; the holder's o
     CHECK(s.log[1].first == 3);
 }
 
+TEST_CASE("a weak table lock taken on the fast path is seen by a strong request, which then holds the path shut")
+{
+    lock_manager m;
+    seen s;
+    const auto weak = [](table_mode t) { return static_cast<uint8_t>(t); };
+    const auto got = [&](int who) {
+        for (const auto& [w, st] : s.log)
+            if (w == who)
+                return static_cast<int>(st);
+        return -1;
+    };
+    const int granted = static_cast<int>(lock_status::granted);
+    REQUIRE(m.acquire_fast(1, 7, weak(table_mode::row_exclusive), 0));
+    REQUIRE(m.acquire_fast(2, 7, weak(table_mode::access_share), 0));
+    CHECK(m.targets() == 0);
+    CHECK(m.holds(1, lock_kind::table, 7, {}, weak(table_mode::access_share)));
+    CHECK_FALSE(m.holds(2, lock_kind::table, 7, {}, weak(table_mode::row_exclusive)));
+    // SHARE UPDATE EXCLUSIVE conflicts with no weak mode: granted beside them, and the path stays open.
+    CHECK(m.acquire(table(3, table_mode::share_update_exclusive), s.as(3)) == lock_status::granted);
+    CHECK(m.acquire_fast(4, 7, weak(table_mode::row_share), 0));
+    // ACCESS EXCLUSIVE sees the fast holders and waits; while it waits, a weak request takes the slow path and queues.
+    CHECK(m.acquire(table(5, table_mode::access_exclusive), s.as(5)) == lock_status::waiting);
+    CHECK_FALSE(m.acquire_fast(6, 7, weak(table_mode::access_share), 0));
+    CHECK(m.acquire(table(6, table_mode::access_share), s.as(6)) == lock_status::waiting);
+    // A session already holding the table is let in past the queue, as before.
+    CHECK_FALSE(m.acquire_fast(1, 7, weak(table_mode::access_share), 0));
+    CHECK(m.acquire(table(1, table_mode::access_share), s.as(1)) == lock_status::granted);
+    for (const uint64_t o : {1u, 2u, 3u, 4u})
+        m.release_transaction(o);
+    CHECK(got(5) == granted);
+    CHECK(got(6) == -1);
+    m.release_transaction(5);
+    CHECK(got(6) == granted);
+    m.release_transaction(6);
+    // Nothing strong left: the fast path is open again, and another table is never held back.
+    CHECK(m.acquire_fast(5, 7, weak(table_mode::row_exclusive), 0));
+    CHECK(m.acquire_fast(5, 8, weak(table_mode::row_exclusive), 0));
+    m.release_session(5);
+    CHECK(m.targets() == 0);
+    CHECK(m.list().empty());
+}
+
 TEST_CASE("NOWAIT and SKIP LOCKED do not wait")
 {
     lock_manager m;
@@ -311,9 +353,16 @@ TEST_CASE("random requests, releases, timeouts and cancels keep the table consis
                 r.level = rng() % 3;
                 r.wait = static_cast<lock_wait>(rng() % 3);
                 r.deadline_ms = rng() % 2 ? now + 1 + rng() % 50 : 0;
-                const lock_status st = m.acquire(r, [&](lock_status s) { s == lock_status::granted ? ++granted : ++ended; });
-                if (st == lock_status::granted)
+                // A table lock as txn::lock_table takes it: the fast path first, half of the time.
+                if (r.kind == lock_kind::table && rng() % 2 && m.acquire_fast(r.owner, r.tree, r.mode, r.level))
                     ++granted;
+                else
+                {
+                    const lock_status st =
+                        m.acquire(r, [&](lock_status s) { s == lock_status::granted ? ++granted : ++ended; });
+                    if (st == lock_status::granted)
+                        ++granted;
+                }
             }
             else if (what == 6)
                 m.release_transaction(owner);
@@ -324,14 +373,17 @@ TEST_CASE("random requests, releases, timeouts and cancels keep the table consis
                 now += rng() % 30;
                 m.expire(now);
             }
-            else
+            else if (rng() % 2)
                 m.cancel(owner);
+            else
+                m.relevel(owner, 1 + rng() % 2, rng() % 2);
             check_invariants(m);
         }
         for (uint64_t o = 1; o <= 5; ++o)
             m.release_session(o);
         CHECK(m.targets() == 0);
         CHECK(m.waiters() == 0);
+        CHECK(m.list().empty());
         CHECK(granted > 0);
     }
 }

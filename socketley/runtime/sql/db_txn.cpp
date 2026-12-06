@@ -1455,6 +1455,8 @@ void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<v
 {
     if (db_error e = usable())
         return done(std::move(e));
+    if (m_mgr.m_locks.acquire_fast(m_session, t, static_cast<uint8_t>(mode), depth()))
+        return done({});
     std::weak_ptr<txn> self = weak_from_this();
     auto shared = std::make_shared<std::function<void(db_error)>>(std::move(done));
     const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::table, t, {}, static_cast<uint8_t>(mode), wait),
