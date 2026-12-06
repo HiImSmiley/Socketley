@@ -125,6 +125,14 @@ CREATE INDEX cd_bad2 ON cd (x COLLATE "nope");
 SQL
 )" 'ERROR:  42804 ERROR:  42704' "an index part's COLLATE on an integer, or of a collation that does not exist: refused"
 
+ok "$(s <<'SQL'
+SELECT upper('i' COLLATE "tr-x-icu"), lower('I' COLLATE "tr-x-icu"), upper('i' COLLATE "de-x-icu"), lower('ÄI' COLLATE "de-x-icu");
+CREATE TABLE up (x text COLLATE "tr-x-icu");
+INSERT INTO up VALUES ('istanbul');
+SELECT upper(x) FROM up;
+SQL
+)" 'İ|ı|I|äi İSTANBUL' "upper() and lower() by the collation's language: Turkish dotted and dotless i"
+
 ok "$(V=sqlstate s <<'SQL'
 CREATE COLLATION c1 (provider = icu, locale = 'de-u-ks-level2', deterministic = false);
 CREATE COLLATION c1 (provider = icu, locale = 'de');

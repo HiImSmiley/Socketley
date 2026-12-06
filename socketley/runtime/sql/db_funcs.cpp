@@ -355,10 +355,21 @@ ROW_FN(my_double_fn)
     return true;
 }
 
+// upper() and lower() by an ICU collation's locale (tr: i to İ); false where the collation is the bytes'.
+bool case_by_collation(eval_context& cx, std::string_view v, int how, std::string& out)
+{
+    if (!cx.coll || bytewise_collation(cx.coll))
+        return false;
+    const collator* c = collator_of(cx.coll);
+    return c && icu_case_map(*c, v, how, out);
+}
+
 ROW_FN(lower_fn)
 {
     UNUSED_ROW;
     std::string s;
+    if (case_by_collation(cx, sv(a[0]), 0, s))
+        return o = bytes_out(cx, std::move(s)), true;
     if (!unicode::fold(sv(a[0]), s))
         s.assign(sv(a[0]));
     o = bytes_out(cx, std::move(s));
@@ -369,6 +380,8 @@ ROW_FN(upper_fn)
 {
     UNUSED_ROW;
     std::string s;
+    if (case_by_collation(cx, sv(a[0]), 1, s))
+        return o = bytes_out(cx, std::move(s)), true;
     if (!unicode::upcase(sv(a[0]), s))
         s.assign(sv(a[0]));
     o = bytes_out(cx, std::move(s));

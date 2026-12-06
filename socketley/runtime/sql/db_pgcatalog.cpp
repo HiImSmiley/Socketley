@@ -1748,7 +1748,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 for (size_t k = 0; k < key.size(); ++k)
                 {
                     const column_desc* c = key[k] > 0 ? &r->columns[static_cast<size_t>(key[k] - 1)] : nullptr;
-                    coll.push_back(c && texty(c->type.oid) ? 100 : 0);
+                    // The part's own COLLATE, else its column's collation.
+                    const std::string& pc = k < x.collation.size() ? x.collation[k] : std::string();
+                    int64_t own = c && texty(c->type.oid) ? (c->collation ? c->collation : 100) : 0;
+                    if (const predefined_collation* p = pc.empty() ? nullptr : predefined_collation_named(pc))
+                        own = p->id;
+                    else if (!pc.empty())
+                        for (const collation_desc& u : cat.collations())
+                            if (u.name == pc)
+                                own = u.id;
+                    coll.push_back(own);
                     const std::string named = k < x.opclass.size() ? x.opclass[k] : std::string();
                     std::optional<type_oid> et;
                     if (!c && k < x.columns.size() && k < x.exprs.size() && cx.expr_type)
