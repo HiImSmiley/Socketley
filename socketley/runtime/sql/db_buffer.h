@@ -74,6 +74,8 @@ public:
     void write(page_no p, std::function<void(bool ok)> done);
     // The file synced: `done(ok)`.
     void sync(std::function<void(bool ok)> done);
+    // The writeback of pages `first` to `last` begun on the ring, so the sync after them finds them on their way.
+    void write_out(page_no first, page_no last);
     // The free pages and the file's length in pages, as the checkpoint records them.
     std::vector<page_no> free_pages() const { return m_free; }
     // The free pages at the file's end given up: the file holds the pages up to the last one in use from here on,

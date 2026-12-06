@@ -211,6 +211,15 @@ public:
         return b;
     }
 
+    // Any read asked to end, a single one too, whose bytes the completion still brings; false where the ring had no
+    // room for the cancel, to be asked again at the next completion.
+    bool cancel(ring_read& r)
+    {
+        if (r.pending && !r.cancel && m_loop.submit_cancel_request(&r.req))
+            r.cancel = true;
+        return r.cancel;
+    }
+
     // A standing multishot recv asked to end; a single read ends by itself.  Asked again at the next completion
     // when the ring has no room for the withdrawal.
     bool withdraw(ring_read& r)

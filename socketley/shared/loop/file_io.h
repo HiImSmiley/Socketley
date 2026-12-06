@@ -50,6 +50,9 @@ public:
     // fallocate(2) on the ring: space for `len` bytes at `off`, or with FALLOC_FL_PUNCH_HOLE | KEEP_SIZE a hole there
     // and with FALLOC_FL_ZERO_RANGE zeros; 0 or a negative errno (EOPNOTSUPP on a file system without the mode).
     bool fallocate(int fd, int mode, uint64_t off, uint64_t len, done cb);
+    // sync_file_range(2) on the ring: with SYNC_FILE_RANGE_WRITE the writeback of `len` bytes at `off` begun, so a later
+    // sync finds them on their way; 0 or a negative errno.
+    bool sync_range(int fd, uint64_t off, uint32_t len, unsigned flags, done cb);
     bool relaxed() const { return m_relaxed; }
     // The syncs that ran and succeeded, and those set_relaxed() skipped.
     uint64_t syncs() const { return m_syncs; }
@@ -84,7 +87,8 @@ public:
         return type == op_file_read || type == op_file_write || type == op_fsync ||
                type == op_rename || type == op_unlink || type == op_openat ||
                type == op_mkdir || type == op_link || type == op_connect || type == op_io_splice ||
-               type == op_file_timer || type == op_file_poll || type == op_file_fallocate;
+               type == op_file_timer || type == op_file_poll || type == op_file_fallocate ||
+               type == op_file_sync_range;
     }
 
     // Runs the callback of the operation `cqe` completes.

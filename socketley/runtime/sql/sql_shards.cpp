@@ -4,6 +4,7 @@
 #include "sql_run.h"
 #include "sql_nodes.h"
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -729,6 +730,9 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     const uint32_t to = static_cast<uint32_t>(c->hand_to);
     if (!m_box)
         return false;
+    // A moving client pipelines on: what a read the ring still holds brings goes with the descriptor, not lost here.
+    if (c->moving && m_front.stop_reading(c))
+        return true;
     const bool tls = (c->ssl && c->handshaken) || (c->moving && c->relayed_tls);
     writer w(c->moving ? moved_marker : handed_marker);
     w.flag(tls);
@@ -753,16 +757,17 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     backlog.append(c->in.view());
     if (backlog.size() > socketley::net::handover_box::max_backlog)
     {
-        // A session with many prepared statements: its state goes to the owner over the shards' link first.
-        if (!c->moving || c->parked || c->parking || !m_peers ||
-            backlog.size() - startup.size() - c->move_state.size() > socketley::net::handover_box::max_backlog)
+        // A session with many prepared statements, or a long pipeline read: its state and what it read go to the
+        // owner over the shards' link first, ahead of the descriptor (nothing more is read here meanwhile).
+        if (!c->moving || c->parked || c->parking || !m_peers)
             return false;
         c->parking = true;
         writer p(frame(op_park));
         p.u32(c->number);
         p.bytes(c->key_secret);
         p.bytes(startup);
-        p.bytes(c->move_state);
+        p.bytes(c->move_state + std::string(c->in.view()));
+        c->in.consume(c->in.size());
         m_peers->call(to, p.take(), [this, alive = m_alive, wc = std::weak_ptr<client_link>(c)](bool ok, std::string_view reply) {
             const auto l = wc.lock();
             if (!*alive || !l || l->dead)
@@ -810,8 +815,10 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
             return true;
         }
         // The descriptor itself: nothing of this shard stands between the client and its database.
-        if (c->unsent() != 0 || c->in_held || !m_box->give(box_path(to), c->fd, backlog))
+        if (c->unsent() != 0 || c->in_held)
             return false;
+        if (int room = -1; !m_box->give(box_path(to), c->fd, backlog, c->moving ? &room : nullptr))
+            return room >= 0 && wait_for_room(c, room);
         m_c.moved_out += c->moving;
         ++m_c.handed_out;
         m_c.handed_tls += kernel;
@@ -823,12 +830,13 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     int sv[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0)
         return false;
-    const bool given = m_box->give(box_path(to), sv[0], backlog);
+    int room = -1;
+    const bool given = m_box->give(box_path(to), sv[0], backlog, c->moving ? &room : nullptr);
     ::close(sv[0]);
     if (!given)
     {
         ::close(sv[1]);
-        return false;
+        return room >= 0 && wait_for_room(c, room);
     }
     if (!m_pumps)
         m_pumps = std::make_unique<http::conn_server>(m_loop, this, m_owner, m_pump_hooks,
@@ -1377,6 +1385,18 @@ void sql_run::move(const std::shared_ptr<client_link>& c)
         move_failed(*c);
 }
 
+bool sql_run::wait_for_room(const std::shared_ptr<client_link>& c, int room)
+{
+    // A move that found the owner's mailbox full (64 sessions moving at once) hands over once it has room.
+    return m_fio.poll(room, POLLOUT, [this, alive = m_alive, wc = std::weak_ptr<client_link>(c)](int64_t res) {
+        const auto l = wc.lock();
+        if (!*alive || !l || l->dead || !l->moving)
+            return;
+        if (res < 0 || !hand(l))
+            move_failed(*l);
+    });
+}
+
 void sql_run::move_failed(client_link& c)
 {
     // The client's pipeline was not answered here, and cannot be: its connection ends with the reason.
@@ -1439,6 +1459,13 @@ void sql_run::relay(client_link& c)
     }
     if (p->unsent() > relay_window)
         c.waiting = true;
+}
+
+void sql_run::front_hooks::reads_stopped(const std::shared_ptr<http::server_conn>& c)
+{
+    auto* l = static_cast<client_link*>(c.get());
+    if (l->moving && !l->dead && !run.hand(std::static_pointer_cast<client_link>(c)))
+        run.move_failed(*l);
 }
 
 bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)

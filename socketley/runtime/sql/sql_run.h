@@ -296,6 +296,7 @@ private:
         void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
         bool exchange_of(const socketley::http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
         bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+        void reads_stopped(const std::shared_ptr<socketley::http::server_conn>& c) override;
     };
     // The shard's end of a TLS connection's socket pair to the database's shard: what comes back goes to the client.
     struct pump_hooks final : socketley::http::conn_hooks
@@ -386,6 +387,7 @@ private:
     void give_pages(const std::string& name, uint32_t to, uint64_t ticket);
     // A mirror session's connection to the owner with its state, once what it answered before is out.
     void move(const std::shared_ptr<client_link>& c);
+    bool wait_for_room(const std::shared_ptr<client_link>& c, int room);
     void move_failed(client_link& c);
     // Mirrors of `name` closed on the other shards, their sessions ended with `force`; `done(sessions left)`.
     void unmirror_peers(const std::string& name, bool force, std::function<void(size_t)> done);

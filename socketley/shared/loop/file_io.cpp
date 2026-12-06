@@ -112,6 +112,9 @@ bool file_io::submit(op* o)
         case op_file_fallocate:
             queued = m_loop->submit_fallocate(o->fd, o->flags, o->off, o->len64, &o->req);
             break;
+        case op_file_sync_range:
+            queued = m_loop->submit_sync_file_range(o->fd, o->off, o->len, static_cast<unsigned>(o->flags), &o->req);
+            break;
         default:
             break;
     }
@@ -231,6 +234,24 @@ bool file_io::fallocate(int fd, int mode, uint64_t off, uint64_t len, done cb)
     o->flags = mode;
     o->off = off;
     o->len64 = len;
+    o->cb = std::move(cb);
+    if (!submit(o))
+    {
+        delete o;
+        return false;
+    }
+    m_live.insert(o);
+    return true;
+}
+
+bool file_io::sync_range(int fd, uint64_t off, uint32_t len, unsigned flags, done cb)
+{
+    auto* o = new op;
+    o->kind = op_file_sync_range;
+    o->fd = fd;
+    o->flags = static_cast<int>(flags);
+    o->off = off;
+    o->len = len;
     o->cb = std::move(cb);
     if (!submit(o))
     {

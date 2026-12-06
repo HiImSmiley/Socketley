@@ -2535,6 +2535,16 @@ std::string sql_run::stats() const
     }
     line(o, "feed_resets", resets);
     line(o, "feed_kept_bytes", kept);
+    size_t gn = 0, gd = 0, gr = 0;
+    for (const auto& [name, e] : m_dbs)
+    {
+        gn += e->vectors().nodes();
+        gd += e->vectors().dead();
+        gr += e->vectors().rebuilds();
+    }
+    line(o, "graph_nodes", gn);
+    line(o, "graph_dead", gd);
+    line(o, "graph_rebuilds", gr);
     line(o, "cancels", m_c.cancels);
     line(o, "kills", m_c.kills);
     line(o, "slow", m_c.slow);

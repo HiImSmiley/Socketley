@@ -199,8 +199,10 @@ void handover_box::read_conn(int fd)
     arm_conn(fd);
 }
 
-bool handover_box::give(const std::string& path, int fd, std::string_view backlog)
+bool handover_box::give(const std::string& path, int fd, std::string_view backlog, int* room)
 {
+    if (room)
+        *room = -1;
     if (backlog.size() > max_backlog)
         return false;
     auto it = m_out.find(path);
@@ -245,6 +247,8 @@ bool handover_box::give(const std::string& path, int fd, std::string_view backlo
         ::close(it->second);
         m_out.erase(it);
     }
+    else if (room)
+        *room = it->second;
     return false;
 }
 

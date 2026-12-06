@@ -30,8 +30,9 @@ public:
     // another shard hands over, with the bytes it had read. false with `why` when it cannot be had.
     bool open(const std::string& path, std::function<void(int fd, std::string backlog)> take, std::string& why);
     // `fd` and `backlog` handed to the mailbox at `path`, `fd` still the caller's after: false, nothing sent, when the
-    // mailbox cannot be reached or would not take it at once.
-    bool give(const std::string& path, int fd, std::string_view backlog);
+    // mailbox cannot be reached or would not take it at once; then `room`, if given, is the socket that is writable
+    // once the mailbox has room again, or -1.
+    bool give(const std::string& path, int fd, std::string_view backlog, int* room = nullptr);
     void close();
 
     // The most bytes a handover carries with its descriptor (a NEGOTIATE and what came behind it).

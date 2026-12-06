@@ -570,6 +570,13 @@ void disk_store::show_published()
         m_shared->publish(m_versions->current(), m_versions->current_version(), m_catalog_gen, m_schema_gen);
 }
 
+bool disk_store::all_read_from(uint64_t version) const
+{
+    const uint64_t mine = m_versions ? m_versions->oldest_pinned_version() : 0;
+    const uint64_t theirs = m_shared ? m_shared->oldest_pin() : 0;
+    return (mine == 0 || mine >= version) && (theirs == 0 || theirs >= version);
+}
+
 void disk_store::collect()
 {
     if (!m_versions)
@@ -1792,13 +1799,20 @@ void disk_store::tick()
         if (m_wal.is_open() || m_wal.open(m_opts.dir + "/wal", m_wal.end(), m_io, why))
             m_full.clear();
     }
+    // By the log, as Postgres' max_wal_size: dirty pages past the bound are written early above, so memory needs none.
     if (!m_ckpt_running && !m_ckpt_holds && m_broken.empty() && m_full.empty() &&
         (log_since_checkpoint() > m_opts.checkpoint_bytes ||
-         (m_opts.checkpoint_dirty_share &&
-          m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share) ||
          // Copy-on-write makes pages for small commits too, and only a checkpoint frees the ones they replaced.
-         (m_opts.checkpoint_dirty_share && m_born.size() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share)))
-        checkpoint([](bool) {});
+         (m_opts.checkpoint_born_share && m_born.size() > std::max<size_t>(m_pool->file_pages(), 1024) / m_opts.checkpoint_born_share)))
+        checkpoint([](bool) {}, true);
+    pace_checkpoint(false);
+}
+
+void disk_store::pace_checkpoint(bool hurry)
+{
+    // A copy runs: the last page's answer can end this checkpoint and begin the next, which sets a pace of its own.
+    if (const auto f = m_ckpt_pace; f && !(*f)(hurry) && m_ckpt_pace == f)
+        m_ckpt_pace = nullptr;
 }
 
 void disk_store::checkpoint_after(std::function<void(bool)> done)
@@ -1806,6 +1820,8 @@ void disk_store::checkpoint_after(std::function<void(bool)> done)
     if (!m_ckpt_running)
         return checkpoint(std::move(done));
     m_ckpt_next.push_back(std::move(done));
+    // Someone waits for the next one: the running one sends the rest of its pages now.
+    pace_checkpoint(true);
 }
 
 void disk_store::shrink(std::function<void(bool)> done)
@@ -2001,7 +2017,7 @@ void disk_store::release_checkpoints()
             checkpoint_after(std::move(f));
 }
 
-void disk_store::checkpoint(std::function<void(bool)> done)
+void disk_store::checkpoint(std::function<void(bool)> done, bool paced)
 {
     // A base backup reads the pages of the last checkpoint: none of them is freed for reuse until it is done.
     if (m_ckpt_holds)
@@ -2117,9 +2133,56 @@ void disk_store::checkpoint(std::function<void(bool)> done)
         if (--*left == 0)
             finish();
     };
-    for (const page_no p : *pages)
-        m_pool->write(p, one_done);
-    one_done(true);
+    // As PostgreSQL's checkpoint_completion_target and checkpoint_flush_after, a paced checkpoint's pages go out as fast
+    // as the next one comes due, each slice's writeback begun once it is written, so no sync meets them all at once.
+    struct pace
+    {
+        size_t next{0};
+        bool hurry{false};
+        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+        uint64_t log0{0};
+        size_t born0{0};
+    };
+    auto ps = std::make_shared<pace>();
+    ps->hurry = !paced;
+    ps->log0 = log_since_checkpoint();
+    ps->born0 = m_born.size();
+    m_ckpt_pace = std::make_shared<std::function<bool(bool)>>([this, pages, ps, one_done](bool hurry) {
+        constexpr size_t slice = 64;   // 512 KiB, PostgreSQL's checkpoint_flush_after is 256 kB
+        constexpr double finish_at = 0.6;   // of the way to the next checkpoint
+        constexpr double longest_s = 30;    // an idle store's checkpoint still ends
+        ps->hurry = ps->hurry || hurry;
+        size_t want = pages->size();
+        if (!ps->hurry)
+        {
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - ps->t0).count();
+            double due = std::max(secs / longest_s, double(log_since_checkpoint() - ps->log0) / double(m_opts.checkpoint_bytes));
+            if (m_opts.checkpoint_born_share)
+            {
+                const size_t share = std::max<size_t>(m_pool->file_pages(), 1024) / m_opts.checkpoint_born_share;
+                due = std::max(due, double(m_born.size() - std::min(m_born.size(), ps->born0)) / double(share));
+            }
+            want = std::min(want, std::max(ps->next + slice, static_cast<size_t>(double(pages->size()) * due / finish_at)));
+        }
+        while (ps->next < want)
+        {
+            const size_t a = ps->next, b = std::min(pages->size(), a + slice);
+            ps->next = b;
+            auto slice_left = std::make_shared<size_t>(b - a);
+            const page_no first = (*pages)[a], last = (*pages)[b - 1];
+            for (size_t i = a; i < b; ++i)
+                m_pool->write((*pages)[i], [this, slice_left, first, last, one_done](bool written) {
+                    if (--*slice_left == 0)
+                        m_pool->write_out(first, last);
+                    one_done(written);
+                });
+        }
+        if (ps->next < pages->size())
+            return true;
+        one_done(true);
+        return false;
+    });
+    pace_checkpoint(false);
 }
 
 bool read_bundle(std::string_view bundle, std::vector<db::commit>& out, uint64_t* wall_us)

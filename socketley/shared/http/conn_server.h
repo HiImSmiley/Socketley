@@ -57,6 +57,8 @@ struct server_conn
     bool keep_alive{true};
     // `in` is read by a write in flight (conn_server::hold_in), so what arrives meanwhile goes to `in_side`.
     bool in_held{false};
+    // Its read asked to end by stop_reading(), the hooks' reads_stopped() called once it has, and none armed again.
+    bool stopping_reads{false};
     // A request is taken off it with consume(), which moves nothing, so pipelined requests are parsed where they lie.
     socketley::in_buffer in;
     std::string in_side;
@@ -172,6 +174,8 @@ public:
     virtual size_t waiting_read_total() const { return 0; }
     // Called as a connection is let go, before its descriptor closes.
     virtual void closing(const std::shared_ptr<server_conn>&) {}
+    // The read stop_reading() asked to end has, its bytes in `in` (or `in_side`); nothing is read until it is armed.
+    virtual void reads_stopped(const std::shared_ptr<server_conn>&) {}
     // The far side wrote its last; true keeps the connection open for what is still to be written, which the runtime
     // then closes itself.
     virtual bool read_ended(const std::shared_ptr<server_conn>&) { return false; }
@@ -340,6 +344,9 @@ public:
     // nothing more of it is read, sent, shut down or closed here; the descriptor is withdrawn from the ring and let go
     // of once the ring holds it no more.
     void give_away(const std::shared_ptr<server_conn>& c);
+    // Its read ended before it is given away, so no byte the kernel hands a read the ring still holds is lost with
+    // it: false where none is pending, else the hooks' reads_stopped() once that read has completed, its bytes kept.
+    bool stop_reading(const std::shared_ptr<server_conn>& c);
     // Those with nothing to do for longer than `idle_secs` closed, and the rest trimmed.
     void sweep(int64_t now, int64_t idle_secs);
     // What a burst left in each connection quiet for `quiet_secs`, given back: the capacity its strings kept, and a

@@ -486,6 +486,13 @@ void buffer_pool::release_held()
         f();
 }
 
+void buffer_pool::write_out(page_no first, page_no last)
+{
+    if (m_io && last >= first)
+        m_io->sync_range(m_fd, uint64_t(first) * page_size, static_cast<uint32_t>((uint64_t(last) - first + 1) * page_size),
+                         SYNC_FILE_RANGE_WRITE, [](int64_t) {});
+}
+
 void buffer_pool::sync(std::function<void(bool)> done)
 {
     if (!m_io)

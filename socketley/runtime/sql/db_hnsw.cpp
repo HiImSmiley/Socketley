@@ -112,11 +112,16 @@ sparse_view sparse_at(const char* p)
 
 uint64_t key_hash(std::string_view k) { return std::hash<std::string_view>{}(k); }
 
-// What one graph's memfd holds at most: arrays at fixed places, reserved whole and sparse, so nothing moves as it grows.
-constexpr uint64_t most_nodes = uint64_t{1} << 26;
-constexpr uint64_t most_key_bytes = uint64_t{32} << 30;
-constexpr uint64_t most_data_bytes = uint64_t{256} << 30;
-constexpr uint64_t graph_magic = 0x31485753484c4b53ull;   // "SKLHSWH1"
+// What one graph's memfd holds at most: arrays at fixed places in a sparse file larger than any index, each mapped only
+// as far as it is used, so nothing moves or is copied as it grows and nothing is reserved (4 G nodes, 16 TiB of keys,
+// 64 TiB of values; the file's size costs nothing).
+constexpr uint64_t most_nodes = (uint64_t{1} << 32) - 1;
+constexpr uint64_t most_key_bytes = uint64_t{1} << 44;
+constexpr uint64_t most_data_bytes = uint64_t{1} << 46;
+constexpr uint64_t graph_magic = 0x32485753484c4b53ull;   // "SKLHSWH2"
+// A new graph's first windows, each grown fourfold as it fills: a small index maps a few hundred KiB.
+constexpr uint64_t first_nodes = 1024, first_key_bytes = 64 << 10, first_data_bytes = 1 << 20, first_upper_ids = 4096;
+constexpr uint64_t page_bytes = 4096;
 
 struct layout
 {
@@ -160,10 +165,13 @@ struct hnsw_graph::scratch : walk
 struct hnsw_graph::head
 {
     uint64_t magic;
-    std::atomic<uint64_t> snap;      // the nodes a view may read, the entry and its level, in one word: see pack_snap
+    std::atomic<uint64_t> ep;        // the entry + 1 and its level + 1 << 32, stored after the count it is below
+    std::atomic<uint32_t> count;     // the nodes a view may read
     std::atomic<uint32_t> state;     // 0 building, 1 ready, 2 gone
     std::atomic<uint32_t> dim;
     uint32_t type, metric, m, efc;
+    // How far the owner has mapped each array, stored before a count that needs it: a view maps as far.
+    std::atomic<uint64_t> nodes, key_bytes, data_bytes, upper_ids;
 };
 static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_always_lock_free);
 
@@ -171,11 +179,7 @@ namespace
 {
 thread_local hnsw_graph::scratch t_walk;
 
-// count in the high 32 bits, top + 1 in 5 bits, entry + 1 in 27 bits (most_nodes is 2^26, max_level 15).
-uint64_t pack_snap(uint32_t count, int64_t entry, int top)
-{
-    return uint64_t{count} << 32 | static_cast<uint64_t>(top + 1) << 27 | static_cast<uint64_t>(entry + 1);
-}
+uint64_t pack_ep(int64_t entry, int top) { return static_cast<uint64_t>(entry + 1) | static_cast<uint64_t>(top + 1) << 32; }
 }
 
 bool opclass_for(std::string_view method, std::string_view name, type_oid t, const std::string& type_name, opclass& out,
@@ -309,7 +313,7 @@ hnsw_graph::hnsw_graph(opclass c, uint32_t m, uint32_t ef_construction)
 {
     const layout l = layout_for(m);
     const int fd = static_cast<int>(::syscall(SYS_memfd_create, "socketley-hnsw", MFD_CLOEXEC));
-    if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(l.total)) < 0 || !map(fd, true))
+    if (fd < 0 || ::ftruncate(fd, static_cast<off_t>(l.total)) < 0 || !map_head(fd, true))
     {
         if (fd >= 0)
             ::close(fd);
@@ -321,7 +325,9 @@ hnsw_graph::hnsw_graph(opclass c, uint32_t m, uint32_t ef_construction)
     h->metric = static_cast<uint32_t>(c.m);
     h->m = m;
     h->efc = ef_construction;
-    h->snap.store(pack_snap(0, -1, -1), std::memory_order_relaxed);
+    h->ep.store(pack_ep(-1, -1), std::memory_order_relaxed);
+    if (!map_windows(first_nodes, first_key_bytes, first_data_bytes, first_upper_ids))
+        m_full = true;
 }
 
 hnsw_graph::~hnsw_graph()
@@ -330,48 +336,129 @@ hnsw_graph::~hnsw_graph()
         return;
     if (!m_view)
         m_head->state.store(2, std::memory_order_release);
-    ::munmap(m_base, m_len);
+    for (const auto& [p, len] : m_maps)
+        ::munmap(p, len);
+    ::munmap(m_base, page_bytes);
     ::close(m_fd);
 }
 
-bool hnsw_graph::map(int fd, bool writable)
+bool hnsw_graph::map_head(int fd, bool writable)
 {
     const size_t len = memfd_region::size_of(fd);
-    if (len < sizeof(head))
+    if (len < page_bytes)
         return false;
-    void* p = ::mmap(nullptr, len, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED | MAP_NORESERVE, fd, 0);
+    void* p = ::mmap(nullptr, page_bytes, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
     if (p == MAP_FAILED)
         return false;
-    char* b = static_cast<char*>(p);
-    head* h = reinterpret_cast<head*>(b);
+    head* h = static_cast<head*>(p);
     if (!writable && (h->magic != graph_magic || h->m < 2 || h->m > 100 || len != layout_for(h->m).total))
     {
-        ::munmap(p, len);
+        ::munmap(p, page_bytes);
         return false;
     }
-    const layout l = layout_for(writable ? m_m : h->m);
     m_fd = fd;
-    m_base = b;
-    m_len = len;
+    m_base = static_cast<char*>(p);
     m_head = h;
-    m_data_off = reinterpret_cast<uint64_t*>(b + l.data_off);
-    m_keys_off = reinterpret_cast<uint64_t*>(b + l.keys_off);
-    m_keys_len = reinterpret_cast<uint32_t*>(b + l.keys_len);
-    m_level = reinterpret_cast<uint8_t*>(b + l.level);
-    m_dead = reinterpret_cast<uint64_t*>(b + l.dead);
-    m_born = reinterpret_cast<uint64_t*>(b + l.born);
-    m_upper_off = reinterpret_cast<uint64_t*>(b + l.upper_off);
-    m_l0 = reinterpret_cast<uint32_t*>(b + l.l0);
-    m_upper = reinterpret_cast<uint32_t*>(b + l.upper);
-    m_keys = b + l.keys;
-    m_data = b + l.data;
     return true;
+}
+
+bool hnsw_graph::map_windows(uint64_t nodes, uint64_t key_bytes, uint64_t data_bytes, uint64_t upper_ids) const
+{
+    const windows* now = m_win.load(std::memory_order_relaxed);
+    auto w = std::make_unique<windows>(now ? *now : windows{});
+    const layout l = layout_for(m_m);
+    const int prot = PROT_READ | (m_view ? 0 : PROT_WRITE);
+    bool ok = true;
+    // A window of `bytes` at the array's place, or null.
+    const auto window = [&](uint64_t off, uint64_t bytes) -> char* {
+        const size_t len = static_cast<size_t>((std::max<uint64_t>(bytes, 1) + page_bytes - 1) / page_bytes * page_bytes);
+        void* p = ::mmap(nullptr, len, prot, MAP_SHARED | MAP_NORESERVE, m_fd, static_cast<off_t>(off));
+        if (p == MAP_FAILED)
+            return ok = false, nullptr;
+        m_maps.emplace_back(p, len);
+        return static_cast<char*>(p);
+    };
+    if (nodes > w->nodes)
+    {
+        w->nodes = nodes;
+        w->data_off = reinterpret_cast<uint64_t*>(window(l.data_off, nodes * 8));
+        w->keys_off = reinterpret_cast<uint64_t*>(window(l.keys_off, nodes * 8));
+        w->keys_len = reinterpret_cast<uint32_t*>(window(l.keys_len, nodes * 4));
+        w->level = reinterpret_cast<uint8_t*>(window(l.level, nodes));
+        w->dead = reinterpret_cast<uint64_t*>(window(l.dead, nodes * 8));
+        w->born = reinterpret_cast<uint64_t*>(window(l.born, nodes * 8));
+        w->upper_off = reinterpret_cast<uint64_t*>(window(l.upper_off, nodes * 8));
+        w->l0 = reinterpret_cast<uint32_t*>(window(l.l0, nodes * (2 * uint64_t{m_m} + 1) * 4));
+    }
+    if (key_bytes > w->key_bytes)
+    {
+        w->key_bytes = key_bytes;
+        w->keys = window(l.keys, key_bytes);
+    }
+    if (data_bytes > w->data_bytes)
+    {
+        w->data_bytes = data_bytes;
+        w->data = window(l.data, data_bytes);
+    }
+    if (upper_ids > w->upper_ids)
+    {
+        w->upper_ids = upper_ids;
+        w->upper = reinterpret_cast<uint32_t*>(window(l.upper, upper_ids * 4));
+    }
+    if (!ok)
+        return false;
+    if (!m_view)
+    {
+        m_head->nodes.store(w->nodes, std::memory_order_relaxed);
+        m_head->key_bytes.store(w->key_bytes, std::memory_order_relaxed);
+        m_head->data_bytes.store(w->data_bytes, std::memory_order_relaxed);
+        m_head->upper_ids.store(w->upper_ids, std::memory_order_relaxed);
+    }
+    m_win.store(w.get(), std::memory_order_release);
+    m_wins.push_back(std::move(w));
+    return true;
+}
+
+const hnsw_graph::windows& hnsw_graph::reach() const
+{
+    const windows& w = win();
+    if (!m_view)
+        return w;
+    // Loaded after the count the walk reads below, so at least as far as that count needs.
+    const uint64_t nodes = m_head->nodes.load(std::memory_order_relaxed), keys = m_head->key_bytes.load(std::memory_order_relaxed),
+                   data = m_head->data_bytes.load(std::memory_order_relaxed), upper = m_head->upper_ids.load(std::memory_order_relaxed);
+    if (nodes <= w.nodes && keys <= w.key_bytes && data <= w.data_bytes && upper <= w.upper_ids)
+        return w;
+    std::lock_guard<std::mutex> g(m_map_lock);
+    map_windows(nodes, keys, data, upper);
+    return win();
+}
+
+// The windows grown fourfold past what node m_n needs; false, the graph full, past what the file holds.
+bool hnsw_graph::grow_for(uint64_t key_size, uint64_t data_size, uint64_t up)
+{
+    const windows& w = win();
+    const uint64_t need_nodes = uint64_t{m_n} + 1, need_keys = m_keys_used + key_size, need_data = m_data_used + data_size,
+                   need_upper = m_upper_used + up;
+    if (need_nodes <= w.nodes && need_keys <= w.key_bytes && need_data <= w.data_bytes && need_upper <= w.upper_ids)
+        return true;
+    const layout l = layout_for(m_m);
+    if (need_nodes > most_nodes || need_keys > most_key_bytes || need_data > most_data_bytes || need_upper > l.upper_cap)
+        return false;
+    const auto past = [](uint64_t have, uint64_t need, uint64_t most) {
+        while (have < need)
+            have *= 4;
+        return std::min(have, most);
+    };
+    std::lock_guard<std::mutex> g(m_map_lock);
+    return map_windows(past(w.nodes, need_nodes, most_nodes), past(w.key_bytes, need_keys, most_key_bytes),
+                       past(w.data_bytes, need_data, most_data_bytes), past(w.upper_ids, need_upper, l.upper_cap));
 }
 
 std::shared_ptr<hnsw_graph> hnsw_graph::open_view(int fd)
 {
     std::shared_ptr<hnsw_graph> g(new hnsw_graph());
-    if (!g->map(fd, false))
+    if (!g->map_head(fd, false))
     {
         ::close(fd);
         return nullptr;
@@ -384,6 +471,9 @@ std::shared_ptr<hnsw_graph> hnsw_graph::open_view(int fd)
     g->m_efc = h->efc;
     g->m_dim = h->dim.load(std::memory_order_acquire);
     g->st = state::ready;
+    if (!g->map_windows(h->nodes.load(std::memory_order_acquire), h->key_bytes.load(std::memory_order_acquire),
+                        h->data_bytes.load(std::memory_order_acquire), h->upper_ids.load(std::memory_order_acquire)))
+        return nullptr;
     return g;
 }
 
@@ -403,8 +493,10 @@ void hnsw_graph::publish(bool ready)
         return;
     head* h = m_head;
     h->dim.store(static_cast<uint32_t>(m_dim), std::memory_order_relaxed);
-    // Released after the new nodes' vectors, keys, levels and stamps, which a view reads only below this count.
-    h->snap.store(pack_snap(m_n, m_entry, m_top), std::memory_order_release);
+    // Released after the new nodes' vectors, keys, levels and stamps (and the windows they need), which a view reads
+    // only below this count; the entry after it, so an entry a view reads is below the count it reads next.
+    h->count.store(m_n, std::memory_order_release);
+    h->ep.store(pack_ep(m_entry, m_top), std::memory_order_release);
     if (ready && h->state.load(std::memory_order_relaxed) == 0)
         h->state.store(1, std::memory_order_release);
 }
@@ -527,11 +619,11 @@ float hnsw_graph::dist(const char* a, const char* b) const
     }
 }
 
-uint32_t* hnsw_graph::links(uint32_t n, int level)
+uint32_t* hnsw_graph::links(const windows& w, uint32_t n, int level) const
 {
     if (level == 0)
-        return m_l0 + static_cast<size_t>(n) * (m_m0 + 1);
-    return m_upper + m_upper_off[n] + static_cast<size_t>(level - 1) * (m_m + 1);
+        return w.l0 + static_cast<size_t>(n) * (m_m0 + 1);
+    return w.upper + w.upper_off[n] + static_cast<size_t>(level - 1) * (m_m + 1);
 }
 
 int hnsw_graph::draw_level()
@@ -551,24 +643,27 @@ bool hnsw_graph::append(std::string_view key, std::string_view prepared)
     const uint32_t n = m_n;
     const int level = draw_level();
     const uint64_t up = static_cast<uint64_t>(level) * (m_m + 1);
-    if (!m_base || m_full || n >= most_nodes || prepared.size() > most_data_bytes - m_data_used ||
-        key.size() > most_key_bytes - m_keys_used || up > layout_for(m_m).upper_cap - m_upper_used)
+    if (!m_base || m_full || !grow_for(key.size(), prepared.size(), up))
     {
+        // Past what the file holds: the index answers by exact scan from here on, never with a row missing.
+        if (m_base && !m_full)
+            retire();
         m_full = true;
         return false;
     }
     if (n == 0)
         m_dim = dims_of(prepared);
+    const windows& w = win();
     // A fresh node's links and stamps are the region's zeros: nothing is ever written to a slot before it is taken.
-    m_data_off[n] = m_data_used;
-    std::memcpy(m_data + m_data_used, prepared.data(), prepared.size());
+    w.data_off[n] = m_data_used;
+    std::memcpy(w.data + m_data_used, prepared.data(), prepared.size());
     m_data_used += prepared.size();
-    m_keys_off[n] = m_keys_used;
-    m_keys_len[n] = static_cast<uint32_t>(key.size());
-    std::memcpy(m_keys + m_keys_used, key.data(), key.size());
+    w.keys_off[n] = m_keys_used;
+    w.keys_len[n] = static_cast<uint32_t>(key.size());
+    std::memcpy(w.keys + m_keys_used, key.data(), key.size());
     m_keys_used += key.size();
-    m_level[n] = static_cast<uint8_t>(level);
-    m_upper_off[n] = m_upper_used;
+    w.level[n] = static_cast<uint8_t>(level);
+    w.upper_off[n] = m_upper_used;
     m_upper_used += up;
     m_n = n + 1;
     m_by_key.emplace(key_hash(key), n);
@@ -577,21 +672,22 @@ bool hnsw_graph::append(std::string_view key, std::string_view prepared)
 }
 
 template <bool Locked>
-void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t ef, int level, uint32_t limit,
-                       scratch& s, std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest, bool filtered) const
+void hnsw_graph::layer(const windows& w, const char* q, const std::vector<uint32_t>& entry, size_t ef, int level,
+                       uint32_t limit, scratch& s, std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest,
+                       bool filtered) const
 {
     using item = walk::item;
     const auto nearer = [](const item& a, const item& b) { return a.first > b.first; };   // min-heap
     const auto farther = [](const item& a, const item& b) { return a.first < b.first; };  // max-heap
     const auto allowed = [&](uint32_t n) {
-        return !filtered || ((m_dead[n] == 0 || m_dead[n] > oldest) && m_born[n] <= oldest);
+        return !filtered || ((w.dead[n] == 0 || w.dead[n] > oldest) && w.born[n] <= oldest);
     };
     s.begin(limit);
     for (const uint32_t e : entry)
     {
         if (!s.mark(e))
             continue;
-        const float d = dist(q, at(e));
+        const float d = dist(q, at(w, e));
         s.near.push_back({d, e});
         std::push_heap(s.near.begin(), s.near.end(), nearer);
         if (allowed(e))
@@ -600,7 +696,7 @@ void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t
             std::push_heap(s.far.begin(), s.far.end(), farther);
         }
     }
-    const size_t w = width(level);
+    const size_t wide = width(level);
     while (!s.near.empty())
     {
         const item c = s.near.front();
@@ -613,10 +709,10 @@ void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t
             std::unique_lock<std::mutex> g;
             if constexpr (Locked)
                 g = std::unique_lock<std::mutex>(lock_of(c.second));
-            if (level <= m_level[c.second])
+            if (level <= w.level[c.second])
             {
-                const uint32_t* l = links(c.second, level);
-                s.nb.assign(l + 1, l + 1 + std::min<size_t>(l[0], w));
+                const uint32_t* l = links(w, c.second, level);
+                s.nb.assign(l + 1, l + 1 + std::min<size_t>(l[0], wide));
             }
         }
         for (const uint32_t nb : s.nb)
@@ -624,7 +720,7 @@ void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t
             // A link the owner wrote after a view's snapshot can name a node past the count it may read.
             if (nb >= limit || !s.mark(nb))
                 continue;
-            const float d = dist(q, at(nb));
+            const float d = dist(q, at(w, nb));
             if (s.far.size() < ef || d < s.far.front().first)
             {
                 s.near.push_back({d, nb});
@@ -675,7 +771,7 @@ void hnsw_graph::select(std::vector<std::pair<float, uint32_t>>& cand, size_t lm
 void hnsw_graph::connect(uint32_t from, uint32_t to, float d, int level)
 {
     std::lock_guard<std::mutex> g(lock_of(from));
-    uint32_t* l = links(from, level);
+    uint32_t* l = links(win(), from, level);
     const size_t w = width(level);
     for (uint32_t i = 1; i <= l[0]; ++i)
         if (l[i] == to)
@@ -699,7 +795,9 @@ void hnsw_graph::connect(uint32_t from, uint32_t to, float d, int level)
 
 void hnsw_graph::link(uint32_t n)
 {
-    const int level = m_level[n];
+    // Every node below m_n is in this set: link runs on the owner, or on build threads after the appends.
+    const windows& ws = win();
+    const int level = ws.level[n];
     int64_t entry;
     int top;
     {
@@ -714,18 +812,18 @@ void hnsw_graph::link(uint32_t n)
         top = m_top;
     }
     scratch& s = t_walk;
-    const char* q = at(n);
+    const char* q = at(ws, n);
     std::vector<uint32_t> eps{static_cast<uint32_t>(entry)};
     std::vector<std::pair<float, uint32_t>> w;
     for (int l = top; l > level; --l)
     {
-        layer<true>(q, eps, 1, l, m_n, s, w);
+        layer<true>(ws, q, eps, 1, l, m_n, s, w);
         if (!w.empty())
             eps.assign(1, w.front().second);
     }
     for (int l = std::min(level, top); l >= 0; --l)
     {
-        layer<true>(q, eps, m_efc, l, m_n, s, w);
+        layer<true>(ws, q, eps, m_efc, l, m_n, s, w);
         eps.clear();
         for (const auto& x : w)
             eps.push_back(x.second);
@@ -733,7 +831,7 @@ void hnsw_graph::link(uint32_t n)
         select(w, width(l));
         {
             std::lock_guard<std::mutex> g(lock_of(n));
-            uint32_t* lk = links(n, l);
+            uint32_t* lk = links(ws, n, l);
             lk[0] = static_cast<uint32_t>(w.size());
             for (size_t i = 0; i < w.size(); ++i)
                 lk[1 + i] = w[i].second;
@@ -827,10 +925,11 @@ void hnsw_graph::apply(std::string_view key, const std::optional<std::string>* e
     if (old >= 0)
     {
         const uint32_t o = static_cast<uint32_t>(old);
-        const size_t len = (o + 1 < m_n ? m_data_off[o + 1] : m_data_used) - m_data_off[o];
-        if (has && len == p.size() && std::memcmp(at(o), p.data(), len) == 0)
+        const windows& w = win();
+        const size_t len = (o + 1 < m_n ? w.data_off[o + 1] : m_data_used) - w.data_off[o];
+        if (has && len == p.size() && std::memcmp(at(w, o), p.data(), len) == 0)
             return;
-        m_dead[o] = ts;
+        w.dead[o] = ts;
         --m_live;
         for (auto it = b; it != e; ++it)
             if (it->second == o)
@@ -840,11 +939,11 @@ void hnsw_graph::apply(std::string_view key, const std::optional<std::string>* e
             }
     }
     if (const int64_t n = has ? add_one(key, p) : -1; n >= 0)
-        m_born[n] = ts;
+        win().born[n] = ts;
 }
 
-void hnsw_graph::walk_down(const char* q, size_t ef, uint64_t oldest, int64_t entry, int top, uint32_t limit,
-                           std::vector<std::pair<float, uint32_t>>& out) const
+void hnsw_graph::walk_down(const windows& ws, const char* q, size_t ef, uint64_t oldest, int64_t entry, int top,
+                           uint32_t limit, std::vector<std::pair<float, uint32_t>>& out) const
 {
     out.clear();
     if (entry < 0 || static_cast<uint64_t>(entry) >= limit || top > max_level)
@@ -854,11 +953,11 @@ void hnsw_graph::walk_down(const char* q, size_t ef, uint64_t oldest, int64_t en
     std::vector<std::pair<float, uint32_t>> w;
     for (int l = top; l > 0; --l)
     {
-        layer<false>(q, eps, 1, l, limit, s, w);
+        layer<false>(ws, q, eps, 1, l, limit, s, w);
         if (!w.empty())
             eps.assign(1, w.front().second);
     }
-    layer<false>(q, eps, ef, 0, limit, s, out, oldest, true);
+    layer<false>(ws, q, eps, ef, 0, limit, s, out, oldest, true);
 }
 
 void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
@@ -868,7 +967,7 @@ void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
     if (m_base && search_view(q, ef, oldest, out))
         return;
     std::shared_lock hold(rw);
-    walk_down(q.data(), ef, oldest, m_entry, m_top, m_n, out);
+    walk_down(win(), q.data(), ef, oldest, m_entry, m_top, m_n, out);
 }
 
 bool hnsw_graph::search_view(std::string_view q, size_t ef, uint64_t oldest,
@@ -878,9 +977,11 @@ bool hnsw_graph::search_view(std::string_view q, size_t ef, uint64_t oldest,
         return false;
     // Nodes are only appended and stamped, so a walk beside the owner's writes reads every node below its count whole;
     // a link list it reads mid-rewrite names nodes still, and those past the count are skipped.
-    const uint64_t s = m_head->snap.load(std::memory_order_acquire);
-    walk_down(q.data(), ef, oldest, static_cast<int64_t>(s & ((uint64_t{1} << 27) - 1)) - 1,
-              static_cast<int>((s >> 27) & 31) - 1, static_cast<uint32_t>(s >> 32), out);
+    // The entry first, then the count it is below, then the reach that covers the count.
+    const uint64_t ep = m_head->ep.load(std::memory_order_acquire);
+    const uint32_t count = m_head->count.load(std::memory_order_acquire);
+    walk_down(reach(), q.data(), ef, oldest, static_cast<int64_t>(ep & 0xffffffffu) - 1, static_cast<int>(ep >> 32) - 1,
+              count, out);
     return true;
 }
 
@@ -907,14 +1008,26 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
             {
                 it->second->st = hnsw_graph::state::stale;
                 it->second->retire();
+                m_next.erase(l.tree);
             }
     tree_id last = 0;
     hnsw_graph* g = nullptr;
+    hnsw_graph* next = nullptr;
     std::unique_lock<socketley::writer_first_lock> hold;
     // Each graph's changes are published to its views once they are all in.
     const auto done_with = [&] {
         if (g && hold.owns_lock())
+        {
             g->publish(false);
+            // Mostly dead nodes: a successor is built from the tree once this commit is in the versions it reads.
+            if (!next && m_store && m_later && !g->view() && g->dead() > std::max<size_t>(g->live(), 4096))
+                m_later([this, alive = std::weak_ptr<bool>(m_alive), t = last] {
+                    if (!alive.expired())
+                        rebuild(t);
+                });
+        }
+        if (next && next->st == hnsw_graph::state::ready)
+            next->publish(false);
     };
     for (const change& x : c.changes)
     {
@@ -924,6 +1037,8 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
             last = x.tree;
             const auto it = m_graphs.find(x.tree);
             g = it == m_graphs.end() ? nullptr : it->second.get();
+            const auto nt = m_next.find(x.tree);
+            next = nt == m_next.end() ? nullptr : nt->second.get();
             hold = g && g->st == hnsw_graph::state::ready ? std::unique_lock(g->rw)
                                                            : std::unique_lock<socketley::writer_first_lock>();
         }
@@ -933,11 +1048,50 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
             g->backlog.push_back({x.key, x.row, ts});
         else if (g->st == hnsw_graph::state::ready)
             g->apply(x.key, &x.row, ts);
+        // A successor nobody searches yet follows the same commits, held back while its build reads.
+        if (next && next->st == hnsw_graph::state::building)
+            next->backlog.push_back({x.key, x.row, ts});
+        else if (next && next->st == hnsw_graph::state::ready)
+            next->apply(x.key, &x.row, ts);
     }
     done_with();
     for (auto& [t, gr] : m_graphs)
         if (gr->built_by == c.txid)
             gr->built_by = 0;
+    take_successors();
+}
+
+void hnsw_registry::rebuild(tree_id tree)
+{
+    const auto it = m_graphs.find(tree);
+    if (it == m_graphs.end() || m_next.count(tree) || it->second->st != hnsw_graph::state::ready)
+        return;
+    auto n = it->second->fresh();
+    m_next[tree] = n;
+    n->waiters.push_back([this, alive = std::weak_ptr<bool>(m_alive)] {
+        if (!alive.expired())
+            take_successors();
+    });
+    build(tree, n);
+}
+
+void hnsw_registry::take_successors()
+{
+    for (auto it = m_next.begin(); it != m_next.end();)
+    {
+        const auto& n = it->second;
+        if (n->st == hnsw_graph::state::stale || !n->usable())
+            it = m_next.erase(it);
+        else if (n->st == hnsw_graph::state::ready && m_store->all_read_from(n->base_version))
+        {
+            // The old graph retired: the views map the successor, searches under way finish on the old one.
+            put(it->first, n);
+            ++m_rebuilds;
+            it = m_next.erase(it);
+        }
+        else
+            ++it;
+    }
 }
 
 unsigned build_threads() { return std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2)); }
@@ -956,6 +1110,7 @@ void hnsw_registry::search(std::shared_ptr<hnsw_graph> g, std::string q, size_t 
 
 void hnsw_registry::drop(tree_id t)
 {
+    m_next.erase(t);
     if (const auto it = m_graphs.find(t); it != m_graphs.end())
     {
         it->second->retire();
@@ -1008,6 +1163,7 @@ void hnsw_registry::build(tree_id tree, std::shared_ptr<hnsw_graph> g)
     };
     auto r = std::make_shared<run>();
     r->snap = m_store->latest();
+    g->base_version = r->snap.version();
     r->cur = m_store->scan(r->snap, tree, {}, false);
     const std::weak_ptr<bool> alive = m_alive;
     auto go = std::make_shared<std::function<void()>>();
@@ -1061,6 +1217,22 @@ void hnsw_registry::build(tree_id tree, std::shared_ptr<hnsw_graph> g)
         });
     };
     (*go)();
+}
+
+size_t hnsw_registry::nodes() const
+{
+    size_t n = 0;
+    for (const auto& [t, g] : m_graphs)
+        n += g->view() ? 0 : g->size();
+    return n;
+}
+
+size_t hnsw_registry::dead() const
+{
+    size_t n = 0;
+    for (const auto& [t, g] : m_graphs)
+        n += g->view() ? 0 : g->dead();
+    return n;
 }
 
 size_t hnsw_registry::memory() const

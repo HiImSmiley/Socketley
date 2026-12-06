@@ -66,7 +66,7 @@ public:
         size_t cache_bytes{256u << 20};
         bool sync_each_commit{true};            // --fsync always; else the answers do not wait for the disk
         uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
-        size_t checkpoint_dirty_share{2};       // or dirty or newly made pages over 1/share of the frames; 0: the log alone
+        size_t checkpoint_born_share{1};        // or pages made since it over 1/share of the file's; 0: the log alone
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
         bool archived{false};                   // --archive: every row in the log, no load's pages instead
         replicated_log* replicated{nullptr};    // --nodes: bundles to the database's Raft group, not db::wal
@@ -133,6 +133,7 @@ public:
     uint64_t retained_bytes() const override { return m_versions ? m_versions->snapshot_pages() * page_size : 0; }
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
     uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }
+    bool all_read_from(uint64_t version) const override;
     bool failure(std::string& sqlstate, std::string& message) override;
     bool commit_refusal(std::string& sqlstate, std::string& message) const override;
 
@@ -155,10 +156,11 @@ public:
     uint64_t checkpoint_index() const { return m_ckpt_lsn; }
 
     // ── upkeep, on the owner's loop turns ────────────────────────────────────
-    // Frames trimmed, freed pages taken back, a checkpoint begun when the log or the dirty pages ask for one.
+    // Frames trimmed, freed pages taken back, a checkpoint begun when the log or the pages made since ask for one.
     void tick();
-    // A checkpoint now; `done(ok)` once `control` holds it.  One at a time.
-    void checkpoint(std::function<void(bool ok)> done);
+    // A checkpoint now; `done(ok)` once `control` holds it.  One at a time.  A paced one spreads its writes until the
+    // next is due, and goes at once when another is asked for.
+    void checkpoint(std::function<void(bool ok)> done, bool paced = false);
     bool checkpointing() const { return m_ckpt_running; }
     // A checkpoint begun after the running one, if any, so it holds every commit answered before the call.
     void checkpoint_after(std::function<void(bool ok)> done);
@@ -314,6 +316,8 @@ private:
     uint64_t m_ckpt_lsn{0};
     uint64_t m_answer_lsn{0};
     bool m_ckpt_running{false};
+    std::shared_ptr<std::function<bool(bool hurry)>> m_ckpt_pace;   // the running checkpoint's next writes; false once all are sent
+    void pace_checkpoint(bool hurry);
     uint64_t m_ckpt_version{0};   // the version the running checkpoint writes
     std::string m_broken;
     std::string m_full;

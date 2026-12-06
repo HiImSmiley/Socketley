@@ -361,6 +361,8 @@ public:
     bool submit_fsync(int fd, bool datasync, io_request* req, bool link);
     // fallocate(2) of `len` bytes at `offset` with `mode` (0, FALLOC_FL_KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE).
     bool submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req);
+    // sync_file_range(2) of `len` bytes at `offset` with `flags` (SYNC_FILE_RANGE_WRITE and the waits).
+    bool submit_sync_file_range(int fd, uint64_t offset, uint32_t len, unsigned flags, io_request* req);
     // `flags` as renameat2(2)'s (RENAME_EXCHANGE, RENAME_NOREPLACE).
     bool submit_renameat(int olddir, const char* oldpath, int newdir, const char* newpath,
                          io_request* req, bool link, unsigned flags = 0);

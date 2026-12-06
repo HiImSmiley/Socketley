@@ -2,7 +2,8 @@
 # suite: isolated -- its own daemon, socket and port window, so it runs beside the others
 # hnsw reads on every shard (sqldb_P61 item 5): the owner keeps an index's graph in a memfd, each other shard maps it
 # and searches it on its own threads, without a move and without asking the owner; the owner's changes are published
-# under a seqlock the mirrors check, and a graph replaced (DROP/CREATE INDEX) is mapped again.
+# after the nodes they publish, the arrays map further as they grow, a graph of mostly dead nodes is built again beside
+# the old one and replaces it, and a graph replaced (DROP/CREATE INDEX, a rebuild) is mapped again.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -14,6 +15,9 @@
 #   * a torn read under a writer returned as an answer: rows out of distance order or missing
 #   * a mirror's search that has to begin again whenever the owner writes, so under a steady writer it gives up on its
 #     view and asks the owner for nearly every search
+#   * a graph that cannot grow past the arrays mapped at its start, or a view that reads past what it mapped
+#   * a graph that only appends, so deletes and updates grow it without bound; a successor that loses commits made
+#     while it was built, or that a mirror never maps
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -156,6 +160,56 @@ elif phase == "torn":
     for t in ts: t.join()
     say("torn_bad", bad[0])
     say("torn_reads", "many" if bad[1] > 100 else bad[1])
+elif phase == "grow":
+    # 20000 rows past the graph's first windows while every shard searches; then a row exactly at each of five probes.
+    by = spread()
+    stop = [False]
+    bad = [0, 0]
+    def reader(c):
+        n = 0
+        while not stop[0]:
+            q = QS[n % len(QS)]
+            got = c.execute(SQL, (lit(q),), prepare=True).fetchall()
+            ds = [dist([float(x) for x in v.strip("[]").split(",")], q) for _, v in got]
+            if len(got) != 10 or any(ds[i] > ds[i + 1] + 1e-5 for i in range(len(ds) - 1)):
+                bad[0] += 1
+            bad[1] += 1
+            n += 1
+    ts = [threading.Thread(target=reader, args=(c,)) for c in by.values()]
+    for t in ts: t.start()
+    w = connect()
+    with w.cursor() as cur:
+        for b in range(10001, 30001, 1000):
+            cur.executemany("INSERT INTO vt VALUES (%s, %s)", [(i, lit(vec(i))) for i in range(b, b + 1000)])
+    stop[0] = True
+    for t in ts: t.join()
+    for k, q in enumerate(QS[10:15]):
+        w.execute("INSERT INTO vt VALUES (%s, %s)", (40000 + k, lit(q)))
+    seen = sum(1 for c in by.values() for k, q in enumerate(QS[10:15]) if nearest(c, q)[0] == 40000 + k)
+    say("grow_bad", bad[0])
+    say("grow_reads", "many" if bad[1] > 100 else bad[1])
+    say("grow_seen", seen)
+elif phase == "churn":
+    # The grown rows deleted and every other row's value replaced eight times: the graph's dead nodes go back by a
+    # rebuild, the reads stay exact.
+    by = spread()
+    w = connect()
+    w.execute("DELETE FROM vt WHERE id > 10000")
+    ids = [r[0] for r in w.execute("SELECT id FROM vt")]
+    with w.cursor() as cur:
+        for r in range(8):
+            cur.executemany("UPDATE vt SET v = %s WHERE id = %s", [(lit(vec(i * 13 + r * 50000 + 100000)), i) for i in ids])
+    rows = {i: vec(i * 13 + 7 * 50000 + 100000) for i in ids}
+    say("rows", len(rows))
+    # The successor replaces the graph on a commit once it is ready.
+    for k in range(8):
+        time.sleep(0.5)
+        w.execute("UPDATE vt SET v = v WHERE id = %s", (ids[0],))
+    for c in by.values():
+        nearest(c, QS[0])
+    time.sleep(1.5)
+    wrong = sum(1 for c in by.values() for q in QS if nearest(c, q) != exact(rows, q))
+    say("churn_wrong", wrong)
 PY
 
 run() { "$PY" "$T/drive.py" "$P" "$1" 2>&1; }
@@ -186,6 +240,26 @@ ok "$(get torn_bad "$out")" "0" "searches beside a writer answer ten rows in dis
 ok "$(get torn_reads "$out")" "many" "the readers ran beside the writer"
 ok "$([ "$asks" -le 6 ] && [ "$views" -ge 100 ] && echo yes || echo "no (asks $asks, views $views)")" "yes" \
     "beside the writer the mirrors keep searching their views without asking the owner"
+asks0=$(stat_sum graph_asks)
+views0=$(stat_sum graph_views)
+out=$(run grow)
+asks=$(( $(stat_sum graph_asks) - asks0 ))
+views=$(( $(stat_sum graph_views) - views0 ))
+ok "$(get grow_bad "$out")" "0" "searches while 20000 rows grow the graph past its first windows answer ten rows in order"
+ok "$(get grow_reads "$out")" "many" "the readers ran while the graph grew"
+ok "$(get grow_seen "$out")" "20" "rows past the grown windows are in every shard's next search"
+ok "$([ "$asks" -le 6 ] && [ "$views" -ge 100 ] && echo yes || echo "no (asks $asks, views $views)")" "yes" \
+    "the mirrors map the grown windows of their view without asking the owner again"
+nodes=$(stat_sum graph_nodes)
+ok "$([ "$nodes" -ge 23005 ] && echo yes || echo "no ($nodes)")" "yes" "the owner's graph holds every row grown in"
+out=$(run churn)
+rb=$(stat_sum graph_rebuilds)
+nodes=$(stat_sum graph_nodes)
+rows=$(get rows "$out")
+ok "$([ "$rb" -ge 1 ] && echo yes || echo "no ($rb)")" "yes" "a graph of mostly dead nodes is built again beside the old one"
+ok "$([ -n "$rows" ] && [ "$nodes" -le $((rows * 3)) ] && echo yes || echo "no ($nodes nodes for $rows rows)")" "yes" \
+    "20000 rows deleted and eight updates of every other row leave the graph at most three nodes per row"
+ok "$(get churn_wrong "$out")" "0" "after the rebuild every shard's nearest rows are the exact ones"
 ok "$("$BIN" stats vs 2>/dev/null | awk -F: '$1=="move_refused" {s+=$2} END {print s+0}')" "0" "no move refused"
 
 echo ""

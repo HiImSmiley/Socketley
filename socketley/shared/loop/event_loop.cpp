@@ -2425,6 +2425,18 @@ bool event_loop::submit_fsync(int fd, bool datasync, io_request* req, bool link)
     return true;
 }
 
+bool event_loop::submit_sync_file_range(int fd, uint64_t offset, uint32_t len, unsigned flags, io_request* req)
+{
+    struct io_uring_sqe* sqe = get_sqe();
+    if (!sqe) return false;
+
+    io_uring_prep_sync_file_range(sqe, fd, len, offset, static_cast<int>(flags));
+    io_uring_sqe_set_data(sqe, req);
+    req->type = op_file_sync_range;
+    arm(req, raw_target(fd));
+    return true;
+}
+
 bool event_loop::submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req)
 {
     struct io_uring_sqe* sqe = get_sqe();

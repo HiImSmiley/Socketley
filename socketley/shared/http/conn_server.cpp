@@ -553,6 +553,15 @@ void conn_server::ended(const std::shared_ptr<server_conn>& c)
         close_conn(c);
 }
 
+bool conn_server::stop_reading(const std::shared_ptr<server_conn>& c)
+{
+    if (c->dead || !c->rd.pending)
+        return false;
+    c->stopping_reads = true;
+    if (!m_reads.cancel(c->rd)) {}
+    return true;
+}
+
 void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uring_cqe* cqe)
 {
     using kind = socketley::ring_bytes::kind;
@@ -568,6 +577,37 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
         got.give_back();
         forget_if_idle(c);
         return;
+    }
+    if (c->stopping_reads)
+    {
+        // Its bytes kept and nothing armed again: the runtime takes it up once the read has ended.
+        if (got.what == kind::data && !c->ssl)
+        {
+            runtime_instance::stat_add(m_rt.m_stat_bytes_in, got.size());
+            if (c->in_held)
+                c->in_side.append(got.data(), got.size());
+            else
+                c->in.append(got.data(), got.size());
+            c->rbuf.took(got.size());
+        }
+        else if (got.what == kind::data && !tls_in(c, got.data(), got.size()))
+        {
+            got.give_back();
+            close_conn(c);
+            return;
+        }
+        else if (got.what == kind::eof)
+            c->eof_seen = true;
+        got.give_back();
+        if (got.what == kind::failed)
+            return close_conn(c);
+        if (c->rd.pending)
+        {
+            if (!m_reads.cancel(c->rd)) {}
+            return;
+        }
+        c->stopping_reads = false;
+        return m_hooks.reads_stopped(c);
     }
     switch (got.what)
     {

@@ -254,6 +254,8 @@ public:
     virtual size_t oldest_snapshot_pins() const { return 0; }
     virtual uint64_t retained_bound() const = 0;
     virtual uint64_t oldest_snapshot_ts() const = 0;
+    // Whether every reader, this shard's and the other shards', reads `version` or a later one.
+    virtual bool all_read_from(uint64_t /*version*/) const { return true; }
     // Why the last read answered error, where the store says more than "a read failed".
     virtual bool failure(std::string& /*sqlstate*/, std::string& /*message*/) { return false; }
     // Another shard's store: the catalog generation of the state latest() took last (0 on the owner).

@@ -60,8 +60,9 @@ const char* operator_of(metric m);
 // pgvector's limits on what an index keeps: dimensions of a dense or bit value, non-zero elements of a sparse one.
 bool index_dims_ok(std::string_view method, type_oid t, int32_t typmod, db_error& e);
 
-// The graph's arrays live in one memfd reserved whole and sparse, so the database's other shards map it once and search
-// it themselves (a view); the owner only appends and stamps nodes and publishes their count after them.
+// The graph's arrays live in one sparse memfd, each at a fixed place and mapped only as far as it is used, so the
+// database's other shards map it too and search it themselves (a view); the owner only appends and stamps nodes and
+// publishes their count after them.
 class hnsw_graph : public std::enable_shared_from_this<hnsw_graph>
 {
 public:
@@ -106,12 +107,18 @@ public:
     bool search_view(std::string_view q, size_t ef, uint64_t oldest, std::vector<std::pair<float, uint32_t>>& out) const;
     // Whether a view's graph is still the owner's one for its index.
     bool current() const;
-    std::string_view key(uint32_t n) const { return std::string_view(m_keys + m_keys_off[n], m_keys_len[n]); }
+    std::string_view key(uint32_t n) const { return key(win(), n); }
     size_t live() const { return m_live; }
+    // Nodes whose rows were replaced or deleted: the graph only appends, so these are given back by a rebuild alone.
+    size_t dead() const { return m_n - m_live; }
+    // An empty graph of the same class and options.
+    std::shared_ptr<hnsw_graph> fresh() const { return std::make_shared<hnsw_graph>(m_cls, m_m, m_efc); }
     size_t memory() const;
 
     // The transaction whose view the graph was built from where that is not the committed state (CREATE INDEX's).
     uint64_t built_by{0};
+    // The store's version its build read: a successor replaces its graph once every reader reads this one or a later.
+    uint64_t base_version{0};
     // While it is built: the commits published meanwhile, applied once it is done.
     struct pending
     {
@@ -136,19 +143,45 @@ public:
 
 private:
     struct head;
+    // One set of mappings of the arrays, as far as each reaches; never unmapped before the graph, so a walk that took a
+    // set reads it to its end while a larger one replaces it.
+    struct windows
+    {
+        uint64_t nodes{0}, key_bytes{0}, data_bytes{0}, upper_ids{0};
+        uint64_t* data_off{nullptr};
+        uint64_t* keys_off{nullptr};
+        uint32_t* keys_len{nullptr};
+        uint8_t* level{nullptr};
+        uint64_t* dead{nullptr};   // the commit that ended the node's row, 0 while it is live
+        uint64_t* born{nullptr};   // the commit that made it, 0 for one the graph was built with; a snapshot before it
+                                   // reads the row's older value at that value's node
+        uint64_t* upper_off{nullptr};
+        uint32_t* l0{nullptr};
+        uint32_t* upper{nullptr};
+        char* keys{nullptr};
+        char* data{nullptr};
+    };
     hnsw_graph() = default;
-    bool map(int fd, bool writable);
+    bool map_head(int fd, bool writable);
+    // The arrays mapped as far as the counts given (each at least as far as now); false where a mapping failed.
+    bool map_windows(uint64_t nodes, uint64_t key_bytes, uint64_t data_bytes, uint64_t upper_ids) const;
+    // The owner's current set; a view's mapped as far as the owner's reach.
+    const windows& win() const { return *m_win.load(std::memory_order_acquire); }
+    const windows& reach() const;
+    bool grow_for(uint64_t key_size, uint64_t data_size, uint64_t up);
     float dist(const char* a, const char* b) const;
     size_t dims_of(std::string_view prepared) const;
-    const char* at(uint32_t n) const { return m_data + m_data_off[n]; }
-    uint32_t* links(uint32_t n, int level);
-    const uint32_t* links(uint32_t n, int level) const { return const_cast<hnsw_graph*>(this)->links(n, level); }
+    static const char* at(const windows& w, uint32_t n) { return w.data + w.data_off[n]; }
+    const char* at(uint32_t n) const { return at(win(), n); }
+    static std::string_view key(const windows& w, uint32_t n) { return std::string_view(w.keys + w.keys_off[n], w.keys_len[n]); }
+    uint32_t* links(const windows& w, uint32_t n, int level) const;
     size_t width(int level) const { return level == 0 ? m_m0 : m_m; }
     int draw_level();
     template <bool Locked>
-    void layer(const char* q, const std::vector<uint32_t>& entry, size_t ef, int level, uint32_t limit, scratch& s,
-               std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest = 0, bool filtered = false) const;
-    void walk_down(const char* q, size_t ef, uint64_t oldest, int64_t entry, int top, uint32_t limit,
+    void layer(const windows& w, const char* q, const std::vector<uint32_t>& entry, size_t ef, int level,
+               uint32_t limit, scratch& s, std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest = 0,
+               bool filtered = false) const;
+    void walk_down(const windows& w, const char* q, size_t ef, uint64_t oldest, int64_t entry, int top, uint32_t limit,
                    std::vector<std::pair<float, uint32_t>>& out) const;
     void select(std::vector<std::pair<float, uint32_t>>& cand, size_t lm) const;
     void connect(uint32_t from, uint32_t to, float d, int level);
@@ -160,25 +193,16 @@ private:
     double m_ml{0};
     uint64_t m_rng{0};
     size_t m_dim{0};   // a dense value's elements, a bit value's bytes
-    // The memfd and its mapping: the head, then each node's value, key, level and links (layer 0 in one array of
-    // (count, 2m ids), upper layers at an offset per node into one array).
+    // The memfd: the head, then each node's value, key, level and links (layer 0 in one array of (count, 2m ids), upper
+    // layers at an offset per node into one array), mapped in windows that only grow.
     int m_fd{-1};
-    char* m_base{nullptr};
-    size_t m_len{0};
+    char* m_base{nullptr};   // the head's mapping
     bool m_view{false}, m_full{false};
     head* m_head{nullptr};
-    uint64_t* m_data_off{nullptr};
-    uint64_t* m_keys_off{nullptr};
-    uint32_t* m_keys_len{nullptr};
-    uint8_t* m_level{nullptr};
-    uint64_t* m_dead{nullptr};   // the commit that ended the node's row, 0 while it is live
-    uint64_t* m_born{nullptr};   // the commit that made it, 0 for one the graph was built with; a snapshot before it
-                                 // reads the row's older value at that value's node
-    uint64_t* m_upper_off{nullptr};
-    uint32_t* m_l0{nullptr};
-    uint32_t* m_upper{nullptr};
-    char* m_keys{nullptr};
-    char* m_data{nullptr};
+    mutable std::atomic<const windows*> m_win{nullptr};
+    mutable std::vector<std::unique_ptr<windows>> m_wins;
+    mutable std::vector<std::pair<void*, size_t>> m_maps;
+    mutable std::mutex m_map_lock;   // a view's searches map further from helper threads
     uint32_t m_n{0};
     uint64_t m_data_used{0}, m_keys_used{0}, m_upper_used{0};
     std::unordered_multimap<uint64_t, uint32_t> m_by_key;   // live nodes by their key's hash
@@ -234,15 +258,25 @@ public:
     // The store's hook: a commit as it is published.
     void published(const commit& c, uint64_t ts);
     size_t memory() const;
+    // The owner's graphs' nodes, those of them dead, and the successors that replaced a graph.
+    size_t nodes() const;
+    size_t dead() const;
+    size_t rebuilds() const { return m_rebuilds; }
 
 private:
     void build(tree_id tree, std::shared_ptr<hnsw_graph> g);
+    // A graph mostly dead nodes gets a successor built beside it from the tree, while it still answers.
+    void rebuild(tree_id tree);
+    // Successors that are ready replace their graphs, once no reader holds a version before theirs.
+    void take_successors();
     std::unordered_map<tree_id, std::shared_ptr<hnsw_graph>> m_graphs;
+    std::unordered_map<tree_id, std::shared_ptr<hnsw_graph>> m_next;
     store* m_store{nullptr};
     socketley::file_io* m_io{nullptr};
     std::function<void(std::function<void()>)> m_later;
     socketley::hash_pool* m_searches{nullptr};
     uint32_t m_lane{0};
+    size_t m_rebuilds{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

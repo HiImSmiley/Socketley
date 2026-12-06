@@ -20,6 +20,8 @@
 #   * a session ended on a mirror closed without its FATAL 57P01, which waited with its pipeline's answers
 #   * a session whose state is past 64 KiB (400 prepared statements) ended by its first write on a mirror
 #   * a savepoint made in a block on a mirror missing on the owner, so ROLLBACK TO it fails there
+#   * many sessions moving to the owner at the same moment ended with 57P03 once the owner's mailbox was full (it holds
+#     ten), instead of waiting for room
 #   * a connection in the first moment after a start refused with 57P03 by its database's shard, which another shard
 #     handed it to before that shard had opened its databases
 set -uo pipefail
@@ -347,6 +349,88 @@ OWN1=$(grep -o 'd1:[0-9]*' "$T/owners" | tail -1 | cut -d: -f2)
 "$PY" "$T/big.py" "$P" "${OWN1:-0}" > "$T/big.out" 2>&1
 ok "$(sed -n 1p "$T/big.out")" "moved 1" "a session of 400 prepared statements moves to the owner"
 ok "$(sed -n 2p "$T/big.out")" "ok 0" "ROLLBACK TO a savepoint made on the mirror, after the block's write moved it"
+
+# 120 sessions read on mirrors, each with 140 prepared statements (about 35 KiB of state its move carries), then all
+# write at the same moment: a mirror's moves fill its link to the owner's mailbox, and every one waits for room.
+cat > "$T/herd.py" <<'PY'
+import os, signal, sys, threading, time, psycopg
+port, own, own_pid = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+if own_pid <= 1:
+    sys.exit("no owner pid")
+conns = []
+for i in range(600):
+    c = psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable", autocommit=True)
+    if c.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own:
+        conns.append(c)
+    else:
+        c.close()
+    if len(conns) == 120:
+        break
+pad = "p" * 200
+for c in conns:
+    c.prepare_threshold = 0
+    c.prepared_max = 1000
+    for i in range(140):
+        c.execute(f"SELECT count(*) FROM t WHERE v <> '{pad}{i}' AND length(%s) > 0", ("x",)).fetchone()
+go = threading.Barrier(len(conns))
+res = []
+def write(c):
+    go.wait()
+    try:
+        c.execute("INSERT INTO t VALUES ('herd')")
+        res.append("moved")
+    except psycopg.Error as e:
+        res.append(e.diag.sqlstate or "error")
+# The owner stopped for a moment, as a loop busy under load: its mailbox is not read meanwhile.
+os.kill(own_pid, signal.SIGSTOP)
+ts = [threading.Thread(target=write, args=(c,)) for c in conns]
+for t in ts: t.start()
+time.sleep(1.5)
+os.kill(own_pid, signal.SIGCONT)
+for t in ts: t.join()
+print(" ".join(f"{k}:{res.count(k)}" for k in sorted(set(res))))
+PY
+refused0=$("$BIN" stats sh 2>/dev/null | awk -F: '$1=="move_refused"{s+=$2} END{print s+0}')
+moved0=$("$BIN" stats sh 2>/dev/null | awk -F: '$1=="moved_in"{s+=$2} END{print s+0}')
+own_pid=$("$BIN" stats sh 2>/dev/null | awk -F: -v i="${OWN1:-0}" '$1=="shard_pids" {split($2, p, ","); print p[i + 1]; exit}')
+ok "$("$PY" "$T/herd.py" "$P" "${OWN1:-0}" "${own_pid:-0}" 2>&1 | tail -1)" "moved:120" "120 sessions on mirrors writing at once all move to the owner"
+ok "$(( $("$BIN" stats sh 2>/dev/null | awk -F: '$1=="move_refused"{s+=$2} END{print s+0}') - refused0 ))/$(( \
+    $("$BIN" stats sh 2>/dev/null | awk -F: '$1=="moved_in"{s+=$2} END{print s+0}') - moved0 ))" "0/120" \
+    "no move refused while the owner's mailbox was full, and all 120 moved in"
+
+# Sessions on mirrors each send 1000 UPDATEs of 1 KB in one pipeline, whose first write moves them: the bytes a read
+# still in the ring brings after the move began go with the descriptor, and every statement is answered.
+cat > "$T/pipe.py" <<'PY'
+import sys, threading, psycopg
+port, own = int(sys.argv[1]), int(sys.argv[2])
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable"
+c = psycopg.connect(dsn, autocommit=True)
+c.execute("CREATE TABLE pm (id int PRIMARY KEY, v text)")
+c.execute("INSERT INTO pm SELECT g, 'x' FROM generate_series(1, 8000) g")
+answered = 0
+for rnd in range(3):
+    conns = []
+    for _ in range(400):
+        s = psycopg.connect(dsn, autocommit=True)
+        if s.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own:
+            conns.append(s)
+        else:
+            s.close()
+        if len(conns) == 8:
+            break
+    ok = []
+    def w(k, s):
+        with s.cursor() as cur:
+            cur.executemany("UPDATE pm SET v = %s WHERE id = %s", [(("r%d-%d-" % (rnd, i)) * 100, k * 1000 + i + 1) for i in range(1000)])
+        ok.append(k)
+    ts = [threading.Thread(target=w, args=(k, s), daemon=True) for k, s in enumerate(conns)]
+    for t in ts: t.start()
+    for t in ts: t.join(30)
+    answered += len(ok)
+print(answered, c.execute("SELECT count(*) FROM pm WHERE v LIKE 'r2-%'").fetchone()[0])
+PY
+ok "$("$PY" "$T/pipe.py" "$P" "${OWN1:-0}" 2>&1 | tail -1)" "24 8000" \
+    "24 sessions each moved by the first write of a 1000-statement pipeline get every answer"
 
 
 echo ""

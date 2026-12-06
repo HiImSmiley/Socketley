@@ -53,7 +53,7 @@ std::unique_ptr<db::disk_store> open_store(const std::string& dir, uint64_t ckpt
     // A test of lost bundles syncs; one of the trees' and the pages' recovery need not wait for the disk, since a
     // process that dies keeps what it wrote in the page cache.
     o.sync_each_commit = !lazy;
-    o.checkpoint_dirty_share = lazy ? 0 : 2;
+    o.checkpoint_born_share = lazy ? 0 : 2;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, nullptr, why), why);
     return s;
@@ -309,7 +309,7 @@ TEST_CASE("a checkpoint of thousands of dirty pages on the ring keeps at most ma
     o.dir = d.path;
     o.cache_bytes = 256u << 20;
     o.checkpoint_bytes = 1ull << 40;
-    o.checkpoint_dirty_share = 0;
+    o.checkpoint_born_share = 0;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
     const auto until = [&](const bool& flag) {
@@ -615,7 +615,7 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     o.dir = d.path;
     o.cache_bytes = 256u << 20;
     o.checkpoint_bytes = 1ull << 40;
-    o.checkpoint_dirty_share = 0;
+    o.checkpoint_born_share = 0;
     // Answers without the disk; the checkpoint's writes are held back while the rewrites below are applied.
     o.sync_each_commit = false;
     std::string why;
@@ -722,7 +722,7 @@ TEST_CASE("commits made durable while an apply reads its pages are applied and a
     o.dir = d.path;
     o.cache_bytes = 1u << 20;
     o.checkpoint_bytes = 1ull << 40;
-    o.checkpoint_dirty_share = 0;
+    o.checkpoint_born_share = 0;
     o.sync_each_commit = true;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
@@ -846,7 +846,7 @@ TEST_CASE("the rows of a large commit on their way are found by key and by prefi
     o.dir = d.path;
     o.cache_bytes = 64u << 20;
     o.checkpoint_bytes = 1ull << 40;
-    o.checkpoint_dirty_share = 0;
+    o.checkpoint_born_share = 0;
     // Each commit waits for its sync on the ring, so both below are on their way together.
     o.sync_each_commit = true;
     std::string why;
