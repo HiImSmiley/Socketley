@@ -153,7 +153,7 @@ ok "$(q "SELECT * FROM nums(2) WHERE nums(1) = 10")" "ERROR: set-returning funct
 ok "$(q "SELECT * FROM add_l(40, 2)")" "42" "a scalar function in FROM: one row of its value"
 q "CREATE FUNCTION vsum(VARIADIC xs int[]) RETURNS int LANGUAGE lua AS \$\$ local s = 0 for _, x in ipairs(xs) do s = s + x end return s \$\$" >/dev/null
 ok "$(q "SELECT vsum(1, 2, 3), vsum(VARIADIC ARRAY[4, 5]), vsum(7)")" "6|9|7" "VARIADIC: spread values and an array alike"
-ok "$(q "SELECT vsum()")" "ERROR: function vsum() does not exist" "VARIADIC takes at least one value"
+ok "$(q "SELECT vsum()")" "ERROR: function vsum() does not exist DETAIL:  No function of that name accepts the given number of arguments." "VARIADIC takes at least one value"
 q "CREATE FUNCTION vcat(sep text, VARIADIC xs text[]) RETURNS text LANGUAGE lua AS 'return table.concat(xs, sep)'" >/dev/null
 ok "$(q "SELECT vcat('-', 'a', 'b', 'c')")" "a-b-c" "VARIADIC after a plain argument"
 ok "$(q "DO LANGUAGE lua \$\$ local x = 1 + 1 \$\$")" "" "DO LANGUAGE lua runs a block"
