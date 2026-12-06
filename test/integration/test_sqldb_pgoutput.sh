@@ -121,7 +121,8 @@ for _ in $(seq 1 50); do [ "$(on_pg "SELECT count(*) FROM pg_locks WHERE relatio
 for i in $(seq 8001 9500); do echo "INSERT INTO t VALUES ($i, repeat('k$i', 4000), $i, $i);"; done > "$T/stream.sql"
 ( PGPASSWORD=postgres "$(psql_bin)" -Xq "host=127.0.0.1 port=$P user=postgres dbname=postgres sslmode=disable" -f "$T/stream.sql" >"$T/stream.out" 2>&1 ) &
 loader=$!
-for _ in $(seq 1 100); do [ "$(on_skl "SELECT count(*) FROM t WHERE id > 8000")" -ge 300 ] 2>/dev/null && break; sleep 0.1; done
+# Under load the loader takes its 300 rows in far more than the 10 s it takes alone (250 after 10 s, 12 files beside it).
+for _ in $(seq 1 600); do [ "$(on_skl "SELECT count(*) FROM t WHERE id > 8000")" -gt 300 ] 2>/dev/null && break; sleep 0.1; done
 w=$(ss -Hltnp "sport = :$P" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
 [ -n "$w" ] && kill -9 "$w"
 wait "$loader"
