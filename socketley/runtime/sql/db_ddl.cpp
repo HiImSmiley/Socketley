@@ -2068,9 +2068,10 @@ bool ddl::unique_covers_key(const relation_desc& r)
                 for (const column_desc& y : r.columns)
                     if (y.attnum == a)
                         c = &y;
-                const bool pk = x.primary;
-                fail("0A000", "unique constraint on partitioned table must include all partitioning columns");
-                m_err.detail = std::string(pk ? "PRIMARY KEY" : "UNIQUE") + " constraint on table \"" + r.name +
+                // Postgres 19 names the constraint's kind in the message as in its detail.
+                const std::string kind = x.primary ? "PRIMARY KEY" : "UNIQUE";
+                fail("0A000", kind + " constraint on partitioned table must include all partitioning columns");
+                m_err.detail = kind + " constraint on table \"" + r.name +
                                "\" lacks column \"" + (c ? c->name : std::string()) +
                                "\" which is part of the partition key.";
                 return false;
