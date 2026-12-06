@@ -222,7 +222,59 @@ void ssi::committed(sxact& x, uint64_t commit_ts)
                     x.earliest_out_conflict_commit = w->prepare_seq;
                 x.conflict_out = true;
             }
+    // A conflict out to one freed already was to one committed before anything still running.
+    if (!x.read_only && x.summary_out)
+    {
+        x.earliest_out_conflict_commit = 1;
+        x.conflict_out = true;
+    }
     // What it wrote no later reader can miss once it is committed and freed; its reads still count until then.
+    for (const auto& a : settle(x, true))
+        a();
+}
+
+uint64_t ssi::await_safe(std::function<void(bool)> done)
+{
+    waiter w;
+    for (const auto& [id, x] : m_all)
+        if (!x->committed && !x->read_only)
+            w.pending.insert(x.get());
+    if (w.pending.empty())
+        return 0;
+    w.id = m_next_wait++;
+    w.last_commit_before_snapshot = m_seq;
+    w.done = std::move(done);
+    m_waiters.push_back(std::move(w));
+    return m_waiters.back().id;
+}
+
+void ssi::cancel_wait(uint64_t id)
+{
+    std::erase_if(m_waiters, [&](const waiter& w) { return w.id == id; });
+}
+
+std::vector<std::function<void()>> ssi::settle(const sxact& x, bool commit)
+{
+    std::vector<std::function<void()>> answers;
+    for (auto it = m_waiters.begin(); it != m_waiters.end();)
+    {
+        if (!it->pending.erase(&x))
+        {
+            ++it;
+            continue;
+        }
+        // ReleasePredicateLocks: a writer that committed with a conflict out to one committed before the snapshot.
+        if (commit && x.conflict_out && x.earliest_out_conflict_commit <= it->last_commit_before_snapshot)
+            it->unsafe = true;
+        if (!it->unsafe && !it->pending.empty())
+        {
+            ++it;
+            continue;
+        }
+        answers.push_back([d = std::move(it->done), safe = !it->unsafe] { d(safe); });
+        it = m_waiters.erase(it);
+    }
+    return answers;
 }
 
 void ssi::aborted(sxact& x)
@@ -231,7 +283,10 @@ void ssi::aborted(sxact& x)
         o->in.erase(&x);
     for (sxact* i : x.in)
         i->out.erase(&x);
+    const auto answers = settle(x, false);
     m_all.erase(x.id);
+    for (const auto& a : answers)
+        a();
 }
 
 void ssi::free(sxact& x)

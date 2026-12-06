@@ -4,6 +4,7 @@
 // transaction wrote, or write of a row a concurrent one read, is a rw-conflict from the reader to the writer.  A
 // transaction is cancelled with 40001 where two of them meet in a pivot (T1 -> T2 -> T3) whose T3 committed first.
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -59,6 +60,11 @@ public:
     void aborted(sxact& x);
     // Frees what no running transaction overlaps any more; `oldest` is the oldest snapshot still open.
     void release(uint64_t oldest_snapshot_ts);
+    // READ ONLY DEFERRABLE's safe snapshot (GetSafeSnapshot): 0 where no transaction that may write runs beside a
+    // snapshot taken now, else a wait whose `done` says, once each of those has ended, whether none committed with a
+    // conflict out to one committed before the snapshot (safe), or the snapshot must be taken again.
+    uint64_t await_safe(std::function<void(bool safe)> done);
+    void cancel_wait(uint64_t id);
     bool any() const { return !m_all.empty(); }
     size_t size() const { return m_all.size(); }
 
@@ -67,6 +73,19 @@ private:
     db_error flag(sxact& reader, sxact& writer, sxact& me, const char* during);
     bool overlaps_read(const sxact& r, tree_id t, std::string_view key) const;
     void free(sxact& x);
+    // A writer beside waiting snapshots has ended: the answers of the waits it closes, to call once the graph is settled.
+    std::vector<std::function<void()>> settle(const sxact& x, bool commit);
+
+    struct waiter
+    {
+        uint64_t id{0};
+        uint64_t last_commit_before_snapshot{0};
+        std::set<const sxact*> pending;
+        bool unsafe{false};
+        std::function<void(bool)> done;
+    };
+    std::vector<waiter> m_waiters;
+    uint64_t m_next_wait{1};
 
     std::map<uint64_t, std::unique_ptr<sxact>> m_all;
     uint64_t m_next_id{1};

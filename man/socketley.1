@@ -37010,7 +37010,8 @@ in its DETAIL; the client retries it.
 What a transaction read is noted per key range, where Postgres notes index pages,
 so a write next to a range read but outside it conflicts with nothing here and
 may in Postgres.
-READ ONLY DEFERRABLE runs as READ ONLY.
+SERIALIZABLE READ ONLY DEFERRABLE waits, as in Postgres, until no transaction
+that may write runs beside its snapshot, then runs without a chance of 40001.
 A session on a mirror moves to the owner for a SERIALIZABLE transaction, and a
 follower refuses one with 0A000 as a hot standby does.
 Over

@@ -719,6 +719,7 @@ void txn::cut_captured(size_t n)
 
 txn::~txn()
 {
+    stop_waiting({});
     if (m_state == state::active || m_state == state::aborted)
         rollback();
     serial_end(false, 0);
@@ -826,13 +827,41 @@ db_error txn::writable()
     return {};
 }
 
-void txn::take_snapshot()
+void txn::take_snapshot(bool sxact)
 {
     m_snap = m_mgr.m_store.latest();
     m_snap_ms = m_mgr.now();
     m_snap_gone = std::make_shared<bool>(false);
-    if (m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
+    if (sxact && m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
         m_sx = m_mgr.m_ssi->begin(m_snap.at().commit_ts, m_opt.read_only);
+}
+
+void txn::safe_snapshot(std::function<void(db_error)> ready)
+{
+    // Safe at once or after the wait, it runs without SIREAD: no anomaly can reach it.
+    take_snapshot(false);
+    m_safe_wait = m_mgr.m_ssi->await_safe([this](bool safe) {
+        m_safe_wait = 0;
+        auto r = std::move(m_safe_ready);
+        if (safe)
+            return r({});
+        drop_snapshot();
+        safe_snapshot(std::move(r));
+    });
+    if (!m_safe_wait)
+        return ready({});
+    m_safe_ready = std::move(ready);
+}
+
+void txn::stop_waiting(db_error e)
+{
+    if (!m_safe_wait)
+        return;
+    m_mgr.m_ssi->cancel_wait(std::exchange(m_safe_wait, 0));
+    drop_snapshot();
+    auto r = std::move(m_safe_ready);
+    if (r && !e.sqlstate.empty())
+        r(std::move(e));
 }
 
 void txn::drop_snapshot()

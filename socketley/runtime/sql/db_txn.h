@@ -65,6 +65,7 @@ struct txn_options
     // A node of a cluster that follows: read-only as a hot standby, its refusals hinting at the leader.
     bool standby{false};
     std::string leader;
+    bool deferrable{false};   // SERIALIZABLE READ ONLY DEFERRABLE waits for a snapshot no anomaly can reach
 };
 
 class txn;
@@ -298,11 +299,24 @@ public:
             take_snapshot();
         m_began = true;
     }
-    void set_access(isolation level, bool read_only)
+    void set_access(isolation level, bool read_only, bool deferrable)
     {
         m_opt.level = level;
         m_opt.read_only = read_only;
+        m_opt.deferrable = deferrable;
     }
+    bool deferrable() const { return m_opt.deferrable; }
+    // Whether its first statement must wait for a safe snapshot (DEFERRABLE) before it runs.
+    bool awaits_safe_snapshot() const
+    {
+        return m_opt.deferrable && m_opt.read_only && m_opt.level == isolation::serializable && !m_snap.valid() &&
+               m_state == state::active;
+    }
+    // Takes the snapshot and calls `ready` once it is safe: at once where no transaction that may write runs beside
+    // it, else when they have ended, taking it again while one of them made it unsafe. It then runs without SIREAD.
+    void safe_snapshot(std::function<void(db_error)> ready);
+    // A cancel or the session's end: the wait ends with `e` (none: without an answer).
+    void stop_waiting(db_error e);
 
     // A statement begins: READ COMMITTED takes a new snapshot, the first statement of REPEATABLE READ its only one.
     db_error statement_begin();
@@ -580,6 +594,8 @@ private:
     db_error fail_with(db_error e);
     // SERIALIZABLE: the transaction's record of reads and conflicts, from its first snapshot to its end.
     ssi_xact* m_sx{nullptr};
+    uint64_t m_safe_wait{0};
+    std::function<void(db_error)> m_safe_ready;
     db_error serial_read(tree_id t, std::string_view lo, std::string_view hi, bool hi_end);
     db_error serial_write(tree_id t, std::string_view key);
     void serial_end(bool committed, uint64_t commit_ts);
@@ -587,7 +603,8 @@ private:
     // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
     db_error usable();
     db_error writable();
-    void take_snapshot();
+    // `sxact`: a SERIALIZABLE one starts its record of reads with it (not while DEFERRABLE waits for a safe one).
+    void take_snapshot(bool sxact = true);
     void drop_snapshot();
     uint32_t depth() const { return static_cast<uint32_t>(m_layers.size() - 1); }
     bool dropped(tree_id t) const;

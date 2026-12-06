@@ -173,6 +173,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"datestyle", "ISO, MDY"},
         {"default_toast_compression", "lz4"},   // what rows past 2 KiB are packed with; Postgres' default is pglz
         {"default_transaction_isolation", "read committed"},
+        {"default_transaction_deferrable", "off"},
         {"default_transaction_read_only", "off"},
         {"extra_float_digits", "1"},
         {"idle_in_transaction_session_timeout", "0"},
@@ -197,6 +198,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"escape_string_warning", "on"},
         {"statement_timeout", "0"},
         {"timezone", "UTC"},
+        {"transaction_deferrable", "off"},
         {"transaction_isolation", "read committed"},
         {"transaction_read_only", "off"},
         {"work_mem", "4MB"},
@@ -1744,6 +1746,7 @@ void db_session::sync_access()
                 : level == isolation::repeatable_read ? "repeatable read"
                                                       : "read committed";
     m_gucs["transaction_read_only"] = read_only ? "on" : "off";
+    m_gucs["transaction_deferrable"] = (m_txn ? m_txn->deferrable() : m_next_txn.deferrable) ? "on" : "off";
 }
 
 bool db_session::setting(std::string_view name, std::string& out)
@@ -1788,6 +1791,12 @@ bool db_session::pin_snapshot(db_error& e)
         return true;
     }
     return false;
+}
+
+// SERIALIZABLE READ ONLY DEFERRABLE: the options under which a transaction's first read waits for a safe snapshot.
+static bool deferred(const txn_options& o)
+{
+    return o.deferrable && o.read_only && o.level == isolation::serializable;
 }
 
 db_error db_session::ensure_txn()
@@ -2445,6 +2454,19 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
                     {});
     if (m_engine.mirror() && !runs_on_mirror(s))
         return done(owner_needed("a statement that writes"), {});
+    // READ ONLY DEFERRABLE: the first statement that reads waits for its safe snapshot, as Postgres' GetSafeSnapshot.
+    const bool reads = s.kind != K::transaction && s.kind != K::set && s.kind != K::reset && s.kind != K::show;
+    if (reads && !m_txn && deferred(m_next_txn))
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+    if (reads && m_txn && m_txn->awaits_safe_snapshot())
+        return m_txn->safe_snapshot([this, alive = std::weak_ptr<bool>(m_alive), &s, done = std::move(done)](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            run_statement(s, std::move(done));
+        });
     switch (s.kind)
     {
     case K::select:
@@ -2841,6 +2863,8 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
             o.read_only = true;
         else if (s.access == ast::transaction_statement::rw::read_write)
             o.read_only = false;
+        if (s.deferrable != ast::transaction_statement::deferrable_::none)
+            o.deferrable = s.deferrable == ast::transaction_statement::deferrable_::yes;
         return {};
     };
     switch (s.t)
@@ -2968,6 +2992,9 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         {
             isolation level = m_txn->level();
             bool read_only = m_txn->read_only();
+            bool deferrable = m_txn->deferrable();
+            if (t.deferrable != ast::transaction_statement::deferrable_::none)
+                deferrable = t.deferrable == ast::transaction_statement::deferrable_::yes;
             if (t.isolation == "serializable")
                 level = isolation::serializable;
             else if (t.isolation == "repeatable read")
@@ -2982,7 +3009,9 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
                 return done(db_error{"25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"}, {});
             if (m_txn->began() && !read_only && m_txn->read_only())
                 return done(db_error{"25001", "transaction read-write mode must be set before any query"}, {});
-            m_txn->set_access(level, read_only);
+            if (m_txn->began() && deferrable != m_txn->deferrable())
+                return done(db_error{"25001", "SET TRANSACTION [NOT] DEFERRABLE must be called before any query"}, {});
+            m_txn->set_access(level, read_only, deferrable);
             return done({}, "SET");
         }
         if (t.isolation == "serializable")
@@ -2997,12 +3026,15 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             o.read_only = true;
         else if (t.access == ast::transaction_statement::rw::read_write)
             o.read_only = false;
+        if (t.deferrable != ast::transaction_statement::deferrable_::none)
+            o.deferrable = t.deferrable == ast::transaction_statement::deferrable_::yes;
         if (s.characteristics)
         {
             if (!in_string())
                 m_next_txn = m_default_txn;
             m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
             m_gucs["default_transaction_read_only"] = m_default_txn.read_only ? "on" : "off";
+            m_gucs["default_transaction_deferrable"] = m_default_txn.deferrable ? "on" : "off";
             m_report_dirty = true;
         }
         if (!m_txn)
@@ -3236,6 +3268,15 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             m_next_txn.level_name = v;
             m_gucs["transaction_isolation"] = v;
         }
+    }
+    else if (name == "default_transaction_deferrable")
+    {
+        bool on = false;
+        if (db_error e = bool_setting("default_transaction_deferrable", value, on); e)
+            return e;
+        m_default_txn.deferrable = on;
+        if (!m_txn && !in_string())
+            m_next_txn.deferrable = on;
     }
     else if (name == "default_transaction_read_only")
     {
@@ -5706,6 +5747,23 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         return;
     }
     auto ps = it->second;
+    if (!m_txn && deferred(m_next_txn))
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        {
+            out.error(to_pg(e));
+            out.finished();
+            return;
+        }
+    if (m_txn && m_txn->awaits_safe_snapshot())
+        return m_txn->safe_snapshot([this, alive = std::weak_ptr<bool>(m_alive), n = std::string(name), max_rows,
+                                     &out](db_error e) {
+            if (alive.expired())
+                return;
+            if (e.sqlstate.empty())
+                return execute(n, max_rows, out);
+            out.error(to_pg(e));
+            out.finished();
+        });
     // A portal's first Execute reads through the leader; one a row limit stopped goes on at its snapshot.
     const auto resume = [this, alive = std::weak_ptr<bool>(m_alive), n = std::string(name), max_rows, &out](db_error e) {
         if (alive.expired())
@@ -5890,6 +5948,8 @@ void db_session::cancel(bool deadline)
     m_cancel_deadline = m_cancel_deadline || deadline;
     if (m_work && m_work->run)
         m_work->run->cancel(deadline);
+    if (m_txn)
+        m_txn->stop_waiting(cancelled());
 }
 
 db_error db_session::cancelled() const
