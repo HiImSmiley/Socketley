@@ -20,6 +20,7 @@
 #include "db_pgcatalog.h"
 #include "db_plan.h"
 #include "../../shared/sql/pg_server.h"
+#include "../../shared/sql/sql_lex.h"
 
 namespace socketley::bytes
 {
@@ -119,8 +120,9 @@ public:
     db_session(const db_session&) = delete;
     db_session& operator=(const db_session&) = delete;
 
-    // pg::executor's calls, the rules already judged by sql_session.
-    void run(std::string_view sql, pg::result_sink& out);
+    // pg::executor's calls, the rules already judged by sql_session.  `lifted`: the simple query's plan key, with its
+    // values lifted out (sql_lex.h), which finds the plan of a statement that differs from one before in them alone.
+    void run(std::string_view sql, pg::result_sink& out, const plan_text* lifted = nullptr);
     bool prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
                  pg::statement_shape& out, pg::sql_error& err);
     bool statement(std::string_view name, pg::statement_shape& out);
@@ -374,6 +376,18 @@ private:
                            pg::statement_shape& out, pg::sql_error& err);
     bool bind_portal(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
                      pg::sql_error& err);
+    // A portal of a planned statement from its first Execute on: the point paths or the executor; `columns`: its
+    // RowDescription goes first, as a simple query's does.
+    template <class Finish, class Parked>
+    void run_plan_portal(std::shared_ptr<portal_state> ps, uint32_t max_rows, pg::result_sink& out,
+                         const std::weak_ptr<bool>& alive, Finish finish, Parked parked, bool columns);
+    // A simple query run by its lifted plan (run's `lifted`): true when it was, false when it goes the usual way --
+    // its key seen for the first time, its plan not made yet or refused, a value that does not read as its type.
+    bool run_lifted(const plan_text& pt);
+    void lifted_go();
+    // The second sighting's plan with parameters, kept for the key when it is the plan `literal` (the same text with
+    // its values) got: the same nodes over the same trees and indexes, the same columns.  Refused for good otherwise.
+    void lift_compare(const prepared& literal);
     // A prepared point read run without the executor, once its table lock answered `e`.
     void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
                       std::function<void(db_error, std::string)> finish, std::function<void()> parked);
@@ -428,8 +442,9 @@ private:
     void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
     // 53100 when the database's files are past --max-bytes, for a statement that would add to them.
     db_error room_to_write() const;
-    // The plan cache's key of the query string being run (db_engine::cached_plan).
-    std::string plan_key(const bind_context& cx) const;
+    // The plan cache's key of the query string being run (db_engine::cached_plan), or of `text`.
+    std::string plan_key(const bind_context& cx) const { return plan_key(cx, m_query_text); }
+    std::string plan_key(const bind_context& cx, std::string_view text) const;
 
     // The transaction a statement runs in: the open one, or one begun for it (implicit).
     db_error ensure_txn();
@@ -586,6 +601,16 @@ private:
     // The simple query running.
     std::vector<ast::statement_ptr> m_stmts;
     std::string m_query_text;                 // the simple query's text, the plan cache's key
+    struct lifted_plan;
+    std::shared_ptr<lifted_plan> m_lift_seen;            // the key seen once before, its plan made beside this one's
+    const plan_text* m_lift_text{nullptr};
+    bool m_lift_keeps_text{true};                        // the plan by the full text is kept too (no lifted key)
+    std::shared_ptr<portal_state> m_lift_portal;         // the unnamed portal a lifted plan runs in
+    std::vector<pg::text_value> m_lift_values;
+    // A point read's row, kept across statements so its strings and vectors are allocated once per session.
+    std::vector<std::string> m_point_text;
+    std::vector<bool> m_point_null;
+    std::vector<pg::text_value> m_point_row;
     std::shared_ptr<portal_state> m_stmt_portal;   // the portal a command runs from, whose Bind values DECLARE takes
     size_t m_at{0};
     pg::result_sink* m_out{nullptr};

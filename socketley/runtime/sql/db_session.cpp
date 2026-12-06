@@ -320,6 +320,15 @@ uint64_t mono_ns()
 // A time setting's milliseconds as Postgres' parse_int reads them ("5s", "200", "1.5min"), unrounded and unchecked.
 bool duration_value(std::string_view v, double& out)
 {
+    // Bare milliseconds, the default "0" of every timeout, read without a copy or strtod.
+    if (!v.empty() && v.size() <= 9 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    {
+        uint32_t n = 0;
+        for (const char c : v)
+            n = n * 10 + static_cast<uint32_t>(c - '0');
+        out = n;
+        return true;
+    }
     std::string s = lower(v);
     while (!s.empty() && s.back() == ' ')
         s.pop_back();
@@ -796,6 +805,14 @@ struct db_session::portal_state
     std::vector<std::pair<datum, bool>> params;
     std::unique_ptr<work> running;     // a run an Execute's row limit stopped
     bool done{false};
+};
+
+// A simple query's key with its values lifted out: noted at its first sighting, made with parameters at its second,
+// and from then on either the plan its statements run by or refused for good.
+struct db_session::lifted_plan
+{
+    std::shared_ptr<prepared> generic;
+    bool refused{false};
 };
 
 struct db_session::work
@@ -2203,7 +2220,7 @@ db_error db_session::ensure_txn()
         return {};
     txn_options o = m_next_txn;
     uint64_t lt = 0;
-    if (duration_ms(setting("lock_timeout"), lt))
+    if (duration_ms(guc("lock_timeout"), lt))
         o.lock_timeout_ms = lt;
     // A node that follows serves reads alone, as a hot standby does; the hint names where writes go.
     if (const replicated_log* r = m_engine.options().replicated; r && !r->leads())
@@ -2774,7 +2791,7 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
 
 // ── a simple query ──────────────────────────────────────────────────────────
 
-void db_session::run(std::string_view sql, pg::result_sink& out)
+void db_session::run(std::string_view sql, pg::result_sink& out, const plan_text* lifted)
 {
     m_out = &out;
     m_cancel = m_cancel_deadline = false;
@@ -2802,6 +2819,11 @@ void db_session::run(std::string_view sql, pg::result_sink& out)
     }
     m_stmts.clear();
     m_query_text.assign(sql);
+    m_lift_seen.reset();
+    m_lift_text = lifted;
+    m_lift_keeps_text = true;
+    if (lifted && run_lifted(*lifted))
+        return;
     pg::sql_error err;
     if (!parse_one(sql, m_stmts, err))
     {
@@ -2868,6 +2890,271 @@ void db_session::next()
             return;
         statement_done(e, std::move(tag));
     });
+}
+
+namespace
+{
+
+bool same_range(const key_range& a, const key_range& b)
+{
+    const auto bound = [](const std::optional<key_bound>& x, const std::optional<key_bound>& y) {
+        return x.has_value() == y.has_value() &&
+               (!x || (x->columns.size() == y->columns.size() && x->inclusive == y->inclusive));
+    };
+    if (!bound(a.lower, b.lower) || !bound(a.upper, b.upper) || a.desc != b.desc || a.prefix != b.prefix ||
+        a.lists.size() != b.lists.size())
+        return false;
+    for (size_t i = 0; i < a.lists.size(); ++i)
+        if (a.lists[i].at != b.lists[i].at || a.lists[i].rows.size() != b.lists[i].rows.size() ||
+            a.lists[i].array.has_value() != b.lists[i].array.has_value())
+            return false;
+    return true;
+}
+
+bool reads_param(const program& p)
+{
+    for (const instruction& i : p.code)
+        if (i.op == opcode::param)
+            return true;
+    return false;
+}
+
+// Sort, group, DISTINCT ON and window keys hold no lifted value (sql_lex keeps those places' literals): one that reads
+// a parameter is a value lifted from a place that was no value's.
+bool same_keys(const std::vector<sort_key>& a, const std::vector<sort_key>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].desc != b[i].desc || a[i].nulls_first != b[i].nulls_first || reads_param(b[i].expr))
+            return false;
+    return true;
+}
+
+// Whether two plans of one statement are the same plan but for their values: the nodes, the trees and indexes they
+// read, the ranges' shapes, the columns, the keys.
+bool same_nodes(const node& a, const node& b)
+{
+    if (a.kind != b.kind || a.label != b.label || a.children.size() != b.children.size() ||
+        a.details.size() != b.details.size() || a.out != b.out)
+        return false;
+    switch (a.kind)
+    {
+    case node_kind::scan:
+    {
+        const auto& x = static_cast<const scan_node&>(a);
+        const auto& y = static_cast<const scan_node&>(b);
+        if (x.tree != y.tree || x.point != y.point || x.reverse != y.reverse || x.columns != y.columns ||
+            x.filter.has_value() != y.filter.has_value() || x.yield_at != y.yield_at || !same_range(x.range, y.range))
+            return false;
+        break;
+    }
+    case node_kind::index_scan:
+    {
+        const auto& x = static_cast<const index_scan_node&>(a);
+        const auto& y = static_cast<const index_scan_node&>(b);
+        if (x.index != y.index || x.table != y.table || x.index_only != y.index_only || x.key_only != y.key_only ||
+            x.reverse != y.reverse || x.columns != y.columns || x.filter.has_value() != y.filter.has_value() ||
+            x.yield_at != y.yield_at || !same_range(x.range, y.range))
+            return false;
+        break;
+    }
+    case node_kind::gin_scan:
+    {
+        const auto& x = static_cast<const gin_scan_node&>(a);
+        const auto& y = static_cast<const gin_scan_node&>(b);
+        if (x.table != y.table || x.conds.size() != y.conds.size() || x.arm_end != y.arm_end ||
+            x.arm_trees.size() != y.arm_trees.size() || x.columns != y.columns)
+            return false;
+        for (size_t i = 0; i < x.conds.size(); ++i)
+            if (x.conds[i].index != y.conds[i].index || x.conds[i].part != y.conds[i].part ||
+                x.conds[i].op != y.conds[i].op || x.conds[i].type != y.conds[i].type)
+                return false;
+        for (size_t i = 0; i < x.arm_trees.size(); ++i)
+            if (x.arm_trees[i].has_value() != y.arm_trees[i].has_value() ||
+                (x.arm_trees[i] && (x.arm_trees[i]->tree != y.arm_trees[i]->tree ||
+                                    !same_range(x.arm_trees[i]->range, y.arm_trees[i]->range))))
+                return false;
+        break;
+    }
+    case node_kind::vector_scan:
+    {
+        const auto& x = static_cast<const vector_scan_node&>(a);
+        const auto& y = static_cast<const vector_scan_node&>(b);
+        if (x.index != y.index || x.table != y.table || x.columns != y.columns)
+            return false;
+        break;
+    }
+    case node_kind::values:
+        if (static_cast<const values_node&>(a).rows.size() != static_cast<const values_node&>(b).rows.size())
+            return false;
+        break;
+    case node_kind::sort:
+    case node_kind::top_n:
+        if (!same_keys(static_cast<const sort_node&>(a).keys, static_cast<const sort_node&>(b).keys))
+            return false;
+        break;
+    case node_kind::unique:
+        if (!same_keys(static_cast<const unique_node&>(a).on, static_cast<const unique_node&>(b).on))
+            return false;
+        break;
+    case node_kind::hash_agg:
+    case node_kind::sort_agg:
+    {
+        const auto& x = static_cast<const aggregate_node&>(a);
+        const auto& y = static_cast<const aggregate_node&>(b);
+        if (x.keys.size() != y.keys.size() || x.grouping_sets != y.grouping_sets)
+            return false;
+        for (const program& k : y.keys)
+            if (reads_param(k))
+                return false;
+        break;
+    }
+    case node_kind::window:
+    {
+        const auto& x = static_cast<const window_node&>(a);
+        const auto& y = static_cast<const window_node&>(b);
+        if (x.windows.size() != y.windows.size() || x.calls.size() != y.calls.size())
+            return false;
+        for (size_t i = 0; i < x.windows.size(); ++i)
+        {
+            const window_spec& u = x.windows[i];
+            const window_spec& v = y.windows[i];
+            if (u.partition.size() != v.partition.size() || !same_keys(u.order, v.order) ||
+                u.frame_mode != v.frame_mode || u.start.k != v.start.k || u.end.k != v.end.k || u.excl != v.excl)
+                return false;
+            for (const program& k : v.partition)
+                if (reads_param(k))
+                    return false;
+        }
+        break;
+    }
+    default: break;
+    }
+    for (size_t i = 0; i < a.children.size(); ++i)
+        if (!same_nodes(*a.children[i], *b.children[i]))
+            return false;
+    return true;
+}
+
+bool same_plan(const plan& a, const plan& b)
+{
+    if (a.tag != b.tag || a.names != b.names || a.types != b.types || a.writes != b.writes ||
+        a.writes_temp != b.writes_temp || a.unpopulated != b.unpopulated || a.subplans.size() != b.subplans.size() ||
+        a.first != b.first || a.after != b.after || a.before_statement.size() != b.before_statement.size() ||
+        a.after_statement.size() != b.after_statement.size() || !a.root || !b.root || !same_nodes(*a.root, *b.root))
+        return false;
+    for (size_t i = 0; i < a.subplans.size(); ++i)
+        if (!same_nodes(*a.subplans[i], *b.subplans[i]))
+            return false;
+    return true;
+}
+
+}   // namespace
+
+bool db_session::run_lifted(const plan_text& pt)
+{
+    if (m_failed || !m_cat_changes.empty() || (!m_txn && deferred(m_next_txn)) ||
+        (m_txn && m_txn->awaits_safe_snapshot()))
+        return false;
+    auto cat = catalog_for_statement();
+    if (cat != m_engine.catalog_now())
+        return false;
+    std::string key = plan_key(binding(*cat), {});
+    key += '\1';
+    key += pt.key;
+    key += '\0';
+    key += pt.classes;
+    auto e = std::static_pointer_cast<lifted_plan>(m_engine.cached_plan(key, cat.get()));
+    if (!e)
+    {
+        // Its first sighting: noted, and run by the plan of its own text, which is not kept.
+        m_engine.cache_plan(std::move(key), cat, std::make_shared<lifted_plan>());
+        m_lift_keeps_text = false;
+        return false;
+    }
+    if (e->refused)
+        return false;
+    m_lift_keeps_text = false;
+    if (!e->generic)
+    {
+        m_lift_seen = std::move(e);
+        return false;
+    }
+    const prepared& g = *e->generic;
+    if (m_engine.mirror() && !runs_on_mirror(*g.ast[0]))
+        return false;
+    // The unnamed portal of the last lifted run, unless a run still holds it.
+    if (!m_lift_portal || m_lift_portal.use_count() > 1)
+        m_lift_portal = std::make_shared<portal_state>();
+    portal_state& ps = *m_lift_portal;
+    ps.st = e->generic;
+    ps.args.clear();
+    ps.params.clear();
+    ps.running.reset();
+    ps.done = false;
+    const size_t n = pt.classes.size();
+    m_lift_values.resize(n);
+    for (size_t i = 0; i < n; ++i)
+        m_lift_values[i] = pg::text_value{false, pt.values[i]};
+    // A value that does not read as its parameter's type gets its error from its own text's plan, positioned there.
+    pg::sql_error err;
+    if (!param_values(*ps.st, m_lift_values, ps.args, ps.params, err))
+        return false;
+    lifted_go();
+    return true;
+}
+
+void db_session::lifted_go()
+{
+    std::weak_ptr<bool> alive = m_alive;
+    std::shared_ptr<portal_state> ps = m_lift_portal;
+    if (read_through_leader(ps->st->ast[0]->kind, [this, alive](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return statement_done(e, {});
+            lifted_go();
+        }))
+        return;
+    m_at = 0;
+    run_plan_portal(std::move(ps), 0, *m_out, alive,
+                    [this, alive](db_error e, std::string tag) {
+                        if (alive.expired())
+                            return;
+                        statement_done(e, std::move(tag));
+                    },
+                    [] {}, true);
+}
+
+void db_session::lift_compare(const prepared& literal)
+{
+    auto e = std::move(m_lift_seen);
+    const plan_text& pt = *m_lift_text;
+    auto g = std::make_shared<prepared>();
+    g->sql = pt.key;
+    g->runs_plan = true;
+    for (const char c : pt.classes)
+        g->client_types.push_back(c == 'i' ? types::int4 : c == 'l' ? types::int8 : c == 'n' ? types::numeric : 0);
+    pg::sql_error err;
+    bool same = parse_one(g->sql, g->ast, err) && g->ast.size() == 1 && g->ast[0]->kind == m_stmts[0]->kind &&
+                (g->ast[0]->kind != ast::stmt_kind::select || !runs_as_call(*g->ast[0])) && plan_prepared(*g, err) && g->fold_error.sqlstate.empty() &&
+                g->shape.rows == literal.shape.rows && g->shape.columns.size() == literal.shape.columns.size() &&
+                g->shape.param_types.size() == pt.classes.size() && literal.p && g->p && same_plan(*literal.p, *g->p);
+    for (size_t i = 0; same && i < literal.shape.columns.size(); ++i)
+    {
+        const pg::column& a = literal.shape.columns[i];
+        const pg::column& b = g->shape.columns[i];
+        same = a.name == b.name && a.type_oid == b.type_oid && a.type_len == b.type_len && a.type_mod == b.type_mod &&
+               a.table_oid == b.table_oid && a.table_column == b.table_column;
+    }
+    // A string's parameter takes the type its place gives it; one left unknown has none to read the value as.
+    for (size_t i = 0; same && i < pt.classes.size(); ++i)
+        same = g->shape.param_types[i] != 0 && g->shape.param_types[i] != types::unknown;
+    if (same)
+        e->generic = std::move(g);
+    else
+        e->refused = true;
 }
 
 void db_session::statement_done(const db_error& e, std::string tag)
@@ -2959,7 +3246,11 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         p->made_at = cat;
         if (!shape_of(*p, err))
             return done(db_error{err.sqlstate, err.message}, {});
-        if (!key.empty())
+        // The simple query's own statement, by its lifted key: compared, and its full text's plan not kept.
+        const bool own = !key.empty() && m_lift_text && &s == m_stmts[0].get();
+        if (own && m_lift_seen)
+            lift_compare(*p);
+        if (!key.empty() && (!own || m_lift_keeps_text))
         {
             // Kept, its tree with it: the bound query points into the tree.
             p->ast.push_back(std::move(m_stmts[0]));
@@ -6282,10 +6573,12 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
     });
 }
 
-std::string db_session::plan_key(const bind_context& cx) const
+std::string db_session::plan_key(const bind_context& cx, std::string_view text) const
 {
     // What binding and planning read besides the text: who (the rights), where (the path), and how constants parse.
-    std::string k = cx.user;
+    std::string k;
+    k.reserve(cx.user.size() + text.size() + 96);
+    k += cx.user;
     k += cx.superuser ? '\1' : '\0';
     k += cx.row_security ? '\1' : '\0';
     // MySQL's front binds otherwise: its ON DUPLICATE KEY, its comparisons, its DISTINCT by sql_mode.
@@ -6293,22 +6586,29 @@ std::string db_session::plan_key(const bind_context& cx) const
                            (cx.ci_literals ? 8 : 0));
     if (cx.groups)
         for (const std::string& g : *cx.groups)
-            k += g + ',';
+        {
+            k += g;
+            k += ',';
+        }
     k += '\0';
     for (const std::string& s : cx.search_path)
-        k += s + ',';
-    for (const char* g : {"timezone", "datestyle", "intervalstyle"})
+    {
+        k += s;
+        k += ',';
+    }
+    static constexpr std::string_view styles[] = {"timezone", "datestyle", "intervalstyle"};
+    for (const std::string_view g : styles)
     {
         k += '\0';
         k += guc(g);
     }
-    // The planner's switches: a plan made with one off is not one for a session with it on.
+    // The planner's switches, all enable_* in one walk of the sorted map: a plan made with one off is not one with it on.
     k += '\0';
-    for (const char* g : {"enable_hashjoin", "enable_mergejoin", "enable_nestloop", "enable_seqscan", "enable_indexscan",
-                          "enable_sort", "enable_hashagg"})
-        k += guc(g) == "off" ? '0' : '1';
+    constexpr std::string_view enable = "enable_";
+    for (auto it = m_gucs.lower_bound(enable); it != m_gucs.end() && it->first.starts_with(enable); ++it)
+        k += it->second == "off" ? '0' : '1';
     k += '\0';
-    k += m_query_text;
+    k += text;
     return k;
 }
 
@@ -7043,6 +7343,14 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         out.suspended();
         out.finished();
     };
+    run_plan_portal(std::move(ps), max_rows, out, alive, std::move(finish), std::move(parked), false);
+}
+
+// The lambdas stay themselves to the lock's callback: a std::function each would be one allocation more per Execute.
+template <class Finish, class Parked>
+void db_session::run_plan_portal(std::shared_ptr<portal_state> ps, uint32_t max_rows, pg::result_sink& out,
+                                 const std::weak_ptr<bool>& alive, Finish finish, Parked parked, bool columns)
+{
     // A point read without the executor; a row limit, which may suspend the portal, goes the executor's way.
     prepared& st = *ps->st;
     if (st.p && st.point_of != st.p.get())
@@ -7056,27 +7364,35 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
         if (st.made_at == catalog_for_statement())
+        {
+            if (columns)
+                out.columns(st.shape.columns);
             return m_txn->lock_table(st.point->tree, table_mode::access_share, lock_wait::block,
                                      [this, alive, ps, &out, finish, parked](db_error e) {
                                          if (alive.expired())
                                              return;
                                          point_select(ps, e, out, finish, parked);
                                      });
+        }
     }
     if (!max_rows && st.point_change)
     {
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
         if (st.made_at == catalog_for_statement())
+        {
+            if (columns && (st.shape.rows || !st.shape.columns.empty()))
+                out.columns(st.shape.columns);
             return m_txn->lock_table(st.point_change->table, st.point_change->lock, lock_wait::block,
                                      [this, alive, ps, &out, finish, parked](db_error e) {
                                          if (alive.expired())
                                              return;
                                          point_change(ps, e, out, finish, parked);
                                      });
+        }
     }
     auto params = ps->params;
-    run_query(ps->st, std::move(params), out, false, max_rows, finish, parked);
+    run_query(ps->st, std::move(params), out, columns, max_rows, finish, parked);
 }
 
 void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
@@ -7145,8 +7461,8 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
     }
     if (db_error b = m_txn->statement_begin(); !b.sqlstate.empty())
         return finish(b, {});
-    std::vector<std::string> text;
-    std::vector<bool> null;
+    std::vector<std::string>& text = m_point_text;
+    std::vector<bool>& null = m_point_null;
     const point_step st = run_point_read(*ps->st->point, *m_txn, ps->params, &m_zone, text, null, e);
     if (st == point_step::error)
         m_txn->abort_with(e);
@@ -7165,7 +7481,8 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
                        m_xact_start);
     if (st == point_step::row)
     {
-        std::vector<pg::text_value> v(text.size());
+        std::vector<pg::text_value>& v = m_point_row;
+        v.assign(text.size(), pg::text_value{});
         for (size_t i = 0; i < text.size(); ++i)
             if (!null[i])
                 v[i] = {false, text[i]};
@@ -7806,7 +8123,7 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
         cx.statement_ts = pg_now_us();
         cx.host = this;
         const std::function<uint64_t()> clock = mono_us;
-        if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
+        if (uint64_t timeout = 0; duration_ms(guc("statement_timeout"), timeout) && timeout)
         {
             cx.deadline_us = mono_us() + timeout * 1000;
             cx.now_us = &clock;
@@ -8092,7 +8409,7 @@ std::shared_ptr<db_session::lua_run> db_session::lua_start()
     auto r = std::make_shared<lua_run>(*this);
     r->cx.statement_ts = pg_now_us();
     r->cx.host = this;
-    if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
+    if (uint64_t timeout = 0; duration_ms(guc("statement_timeout"), timeout) && timeout)
     {
         r->cx.deadline_us = mono_us() + timeout * 1000;
         r->cx.now_us = &r->clock;

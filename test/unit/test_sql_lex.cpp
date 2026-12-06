@@ -391,3 +391,65 @@ TEST_CASE("the analysis cache keys on the whole text, keeps its own copy, and st
     tiny.of("SELECT 'cccccccccccccccccccccccccccccc'");
     CHECK(tiny.size() == 1);
 }
+
+namespace
+{
+
+// The plan key and its values as "key | class:value ...".
+std::string keyed(std::string_view text)
+{
+    sql::statement_info i;
+    sql::plan_text p;
+    std::string n;
+    REQUIRE(sql::analyze(text, dialect::postgres, i, &n, &p));
+    CHECK(n == sql::normalize(text, dialect::postgres));
+    if (!p.usable)
+        return "unusable";
+    std::string out = p.key + " |";
+    for (size_t k = 0; k < p.classes.size(); ++k)
+        out += std::string(" ") + p.classes[k] + ":" + p.values[k];
+    return out;
+}
+
+}   // namespace
+
+TEST_CASE("the plan key lifts the values of expressions out, with their class, and keeps every other literal")
+{
+    CHECK(keyed("UPDATE pgbench_accounts SET abalance = abalance + -1234 WHERE aid = 99;") ==
+          "update pgbench_accounts set abalance = abalance + $1 where aid = $2 | i:-1234 i:99");
+    CHECK(keyed("SELECT abalance FROM pgbench_accounts WHERE aid = 5") ==
+          "select abalance from pgbench_accounts where aid = $1 | i:5");
+    CHECK(keyed("INSERT INTO h (a, b, c) VALUES (1, 2147483648, 1.5e3, 'it''s', CURRENT_TIMESTAMP)") ==
+          "insert into h ( a , b , c ) values ( $1 , $2 , $3 , $4 , current_timestamp ) | i:1 l:2147483648 n:1.5e3 s:it's");
+    // The minus is the number's, so the smallest int4 is one.
+    CHECK(keyed("SELECT -2147483648, -2147483649, 99999999999999999999") ==
+          "select $1 , $2 , $3 | i:-2147483648 l:-2147483649 n:99999999999999999999");
+    // A binary minus stays an operator.
+    CHECK(keyed("SELECT a - 5 FROM t") == "select a - $1 from t | i:5");
+    // Typmods, typed literals, ORDER BY / GROUP BY / DISTINCT ON items, LIMIT and OFFSET stay as written.
+    CHECK(keyed("SELECT x::numeric(10,2), CAST(y AS varchar(3)), DATE '2020-01-01', INTERVAL '1 day' FROM t") ==
+          "select x :: numeric ( 10 , 2 ) , cast ( y as varchar ( 3 ) ) , date '2020-01-01' , interval '1 day' from t |");
+    CHECK(keyed("SELECT a, count(*) FROM t WHERE b > 3 GROUP BY 1 HAVING count(*) > 2 ORDER BY 2 DESC, 1 LIMIT 10 OFFSET 5") ==
+          "select a , count ( * ) from t where b > $1 group by 1 having count ( * ) > $2 order by 2 desc , 1 limit 10 offset 5 | i:3 i:2");
+    CHECK(keyed("SELECT DISTINCT ON (1) a FROM t WHERE b = 'x'") == "select distinct on ( 1 ) a from t where b = $1 | s:x");
+    CHECK(keyed("SELECT sum(a) OVER (PARTITION BY 1 ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t") ==
+          "select sum ( a ) over ( partition by 1 order by b rows between 1 preceding and current row ) from t |");
+    // A CTE's body is no typmod: its values are lifted.
+    CHECK(keyed("WITH c AS (SELECT * FROM t WHERE a = 1) SELECT * FROM c") ==
+          "with c as ( select * from t where a = $1 ) select * from c | i:1");
+    // An alias before FROM ends a type's words.
+    CHECK(keyed("SELECT a AS b FROM t WHERE c IN (1, 2)") == "select a as b from t where c in ( $1 , $2 ) | i:1 i:2");
+    // Strings with a prefix, dollar quotes or a backslash stay; so do numbers Postgres reads otherwise.
+    CHECK(keyed("SELECT E'a\\n', $$x$$, 'a\\b', 0x1F, 1_000 FROM t") ==
+          "select E'a\\n' , $$x$$ , 'a\\b' , 0x1F , 1_000 from t |");
+    // Comments go, case folds, spacing is one blank.
+    CHECK(keyed("select /* c */ A  FROM   T where X=1 -- end") == "select a from t where x = $1 | i:1");
+    // Not one statement of no parameters of its own: no key.
+    CHECK(keyed("SELECT 1; SELECT 2") == "unusable");
+    CHECK(keyed("SELECT $1") == "unusable");
+    CHECK(keyed("SELECT 'a'\n'b'") == "unusable");
+    sql::statement_info i;
+    sql::plan_text p;
+    REQUIRE(sql::analyze("SELECT 1", dialect::mysql, i, nullptr, &p));
+    CHECK(!p.usable);
+}

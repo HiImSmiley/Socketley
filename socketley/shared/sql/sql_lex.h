@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace socketley::sql
 {
@@ -63,6 +64,24 @@ struct statement_info
 
 // Fills `out` for `text`; false only for text that cannot be read at all (an unterminated quote is still read).
 bool analyze(std::string_view text, dialect d, statement_info& out);
+
+// A Postgres statement's text as a plan cache keys it: words lower-cased, one blank between tokens, comments dropped,
+// and each literal that stands where an expression's value goes lifted out as $1.., its class in `classes` ('i'
+// int4, 'l' int8, 'n' numeric, 's' a plain string) and its text in `values` (a string's quotes undone).  A literal in
+// a place that is no value's -- a typmod, an ORDER BY, GROUP BY or DISTINCT ON item, LIMIT, a typed literal's string
+// -- stays written in the key, so statements that differ in their values alone share one key.
+struct plan_text
+{
+    static constexpr size_t max_key = 16u << 10;
+    static constexpr size_t max_values = 1000;
+    std::string key;
+    std::string classes;
+    std::vector<std::string> values;   // the first classes.size() are this text's; the rest keep their capacity
+    bool usable{false};                // one statement, of no $n of its own, under max_key
+};
+// analyze() and, in the same pass over the text, the normalised text (`normalized`, as normalize() gives it) and the
+// plan key (`plan`, Postgres only; usable false for MySQL).
+bool analyze(std::string_view text, dialect d, statement_info& out, std::string* normalized, plan_text* plan);
 // The text with literals as $1.. (postgres) or ? (mysql), whitespace folded and comments dropped: what statistics
 // and the slow log show, and what the fingerprint is the hash of.
 std::string normalize(std::string_view text, dialect d);

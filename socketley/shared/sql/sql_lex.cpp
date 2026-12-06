@@ -73,9 +73,11 @@ struct hash_sink
 // Words after which a parenthesis keeps its space, since they are no function's name.
 bool spaced_before_paren(std::string_view text, const tok& t)
 {
-    for (const std::string_view kw : {"in", "values", "as", "exists", "any", "all", "from", "join", "using", "over",
-                                      "on", "and", "or", "not", "select", "where", "into", "table", "with", "returning",
-                                      "set", "then", "else", "when", "union", "lateral", "by"})
+    static constexpr std::string_view paren_words[] = {"in", "values", "as", "exists", "any", "all", "from", "join",
+                                                       "using", "over", "on", "and", "or", "not", "select", "where",
+                                                       "into", "table", "with", "returning", "set", "then", "else",
+                                                       "when", "union", "lateral", "by"};
+    for (const std::string_view kw : paren_words)
         if (is(text, t, kw))
             return true;
     return false;
@@ -385,24 +387,34 @@ bool volatile_function(std::string_view text, const tok& t, dialect d)
 {
     if (d == dialect::postgres)
     {
-        for (const std::string_view p : {"pg_advisory_", "pg_try_advisory_", "lo_", "uuid_generate", "pg_sleep"})
+        static constexpr std::string_view volatile_prefixes[] = {"pg_advisory_", "pg_try_advisory_", "lo_",
+                                                                 "uuid_generate", "pg_sleep"};
+        for (const std::string_view p : volatile_prefixes)
             if (starts(text, t, p))
                 return true;
-        for (const std::string_view f :
-             {"nextval", "setval", "currval", "lastval", "txid_current", "txid_current_if_assigned",
-              "pg_current_xact_id", "pg_current_xact_id_if_assigned", "pg_notify", "random", "random_normal",
-              "setseed", "gen_random_uuid", "uuidv4", "uuidv7", "now", "clock_timestamp", "statement_timestamp",
-              "transaction_timestamp", "timeofday", "set_config", "pg_cancel_backend", "pg_terminate_backend",
-              "pg_reload_conf", "pg_switch_wal", "pg_create_restore_point"})
+        static constexpr std::string_view volatile_names[] = {"nextval", "setval", "currval", "lastval", "txid_current",
+                                                              "txid_current_if_assigned", "pg_current_xact_id",
+                                                              "pg_current_xact_id_if_assigned", "pg_notify", "random",
+                                                              "random_normal", "setseed", "gen_random_uuid", "uuidv4",
+                                                              "uuidv7", "now", "clock_timestamp", "statement_timestamp",
+                                                              "transaction_timestamp", "timeofday", "set_config",
+                                                              "pg_cancel_backend", "pg_terminate_backend",
+                                                              "pg_reload_conf", "pg_switch_wal",
+                                                              "pg_create_restore_point"};
+        for (const std::string_view f : volatile_names)
             if (is(text, t, f))
                 return true;
         return false;
     }
-    for (const std::string_view f :
-         {"get_lock", "release_lock", "release_all_locks", "is_free_lock", "is_used_lock", "last_insert_id", "rand",
-          "uuid", "uuid_short", "now", "sysdate", "curdate", "curtime", "current_timestamp", "utc_timestamp",
-          "unix_timestamp", "sleep", "found_rows", "row_count", "connection_id", "nextval", "lastval", "setval",
-          "benchmark", "master_pos_wait", "source_pos_wait", "wait_for_executed_gtid_set"})
+    static constexpr std::string_view mysql_volatile_names[] = {"get_lock", "release_lock", "release_all_locks",
+                                                                "is_free_lock", "is_used_lock", "last_insert_id",
+                                                                "rand", "uuid", "uuid_short", "now", "sysdate",
+                                                                "curdate", "curtime", "current_timestamp",
+                                                                "utc_timestamp", "unix_timestamp", "sleep",
+                                                                "found_rows", "row_count", "connection_id", "nextval",
+                                                                "lastval", "setval", "benchmark", "master_pos_wait",
+                                                                "source_pos_wait", "wait_for_executed_gtid_set"};
+    for (const std::string_view f : mysql_volatile_names)
         if (is(text, t, f))
             return true;
     return false;
@@ -419,10 +431,12 @@ bool session_advisory_lock(std::string_view text, const tok& t, dialect d)
 // Words that end a FROM list's table and alias, so a comma after them lists no further table.
 bool ends_from_list(std::string_view text, const tok& t)
 {
-    for (const std::string_view kw : {"where", "join", "inner", "left", "right", "full", "cross", "natural", "on",
-                                      "using", "group", "order", "limit", "having", "window", "union", "intersect",
-                                      "except", "offset", "fetch", "for", "returning", "set", "values", "select",
-                                      "straight_join", "lock", "into", "procedure"})
+    static constexpr std::string_view from_list_enders[] = {"where", "join", "inner", "left", "right", "full", "cross",
+                                                            "natural", "on", "using", "group", "order", "limit",
+                                                            "having", "window", "union", "intersect", "except",
+                                                            "offset", "fetch", "for", "returning", "set", "values",
+                                                            "select", "straight_join", "lock", "into", "procedure"};
+    for (const std::string_view kw : from_list_enders)
         if (is(text, t, kw))
             return true;
     return false;
@@ -828,9 +842,11 @@ private:
         if (t.k == tk::word)
         {
             // Words between the keyword and the table: FROM ONLY t, JOIN LATERAL, TRUNCATE TABLE t, INTO TEMP t.
-            for (const std::string_view skip : {"only", "lateral", "table", "temp", "temporary", "unlogged",
-                                                "low_priority", "ignore", "quick", "delayed", "high_priority", "tables",
-                                                "if", "exists", "not"})
+            static constexpr std::string_view before_table_words[] = {"only", "lateral", "table", "temp", "temporary",
+                                                                      "unlogged", "low_priority", "ignore", "quick",
+                                                                      "delayed", "high_priority", "tables", "if",
+                                                                      "exists", "not"};
+            for (const std::string_view skip : before_table_words)
                 if (is(t, skip))
                     return;
             if (is(t, "outfile") || is(t, "dumpfile") || is(t, "select") || is(t, "with") || is(t, "values") ||
@@ -1077,11 +1093,295 @@ private:
     bool m_user_assign = false;
 };
 
+
+// ---- The plan key ----
+
+// Writes plan_text for a Postgres statement, token by token (see sql_lex.h).
+class plan_keyer
+{
+public:
+    plan_keyer(std::string_view text, plan_text& out) : m_t(text), m_o(out)
+    {
+        m_o.key.clear();
+        m_o.classes.clear();
+        m_o.usable = true;
+    }
+
+    void feed(const tok& t)
+    {
+        if (!m_o.usable)
+            return;
+        if (m_ended || t.k == tk::param || t.k == tk::uservar || t.k == tk::sysvar || m_o.key.size() > plan_text::max_key)
+        {
+            m_o.usable = false;
+            return;
+        }
+        if (t.k == tk::semicolon)
+        {
+            m_ended = true;
+            return;
+        }
+        if (m_minus)
+        {
+            // A minus sign before a number is the number's, as Postgres' grammar folds it into the constant.
+            m_minus = false;
+            if (t.k == tk::number && lift(t, true))
+                return;
+            put_token(tk::op, "-");
+            after(tk::op, "-");
+        }
+        if ((t.k == tk::number || t.k == tk::string) && m_value && !closed() && lift(t, false))
+            return;
+        const std::string_view s = m_t.substr(t.off, t.len);
+        if (t.k == tk::op && s == "-" && m_value && !closed())
+        {
+            m_minus = true;
+            return;
+        }
+        // Two strings in a row are one constant in Postgres (written on two lines): left to the parser.
+        if (t.k == tk::string && m_prev == tk::string)
+        {
+            m_o.usable = false;
+            return;
+        }
+        put_token(t.k, s);
+        after(t.k, s);
+    }
+
+    void finish()
+    {
+        if (m_minus)
+            put_token(tk::op, "-");
+        if (m_o.key.empty())
+            m_o.usable = false;
+    }
+
+private:
+    // Inside a typmod, an ORDER BY / GROUP BY / PARTITION BY list or DISTINCT ON's parentheses: nothing is lifted.
+    bool closed() const { return m_typmod >= 0 || m_zone >= 0; }
+
+    void put_token(tk k, std::string_view s)
+    {
+        if (!m_o.key.empty())
+            m_o.key += ' ';
+        if (k == tk::word)
+            for (const char c : s)
+                m_o.key += lower(c);
+        else
+            m_o.key.append(s);
+    }
+
+    bool lift(const tok& t, bool negative)
+    {
+        const std::string_view s = m_t.substr(t.off, t.len);
+        char cls = 's';
+        if (t.k == tk::number)
+        {
+            // Digits, at most one point, an exponent: Postgres' integer and numeric constants; 0x.., 1_000 stay.
+            size_t i = 0, digits = 0;
+            bool point = false, exp = false;
+            for (; i < s.size(); ++i)
+            {
+                const char c = s[i];
+                if (digit(static_cast<unsigned char>(c)))
+                    ++digits;
+                else if (c == '.' && !point && !exp)
+                    point = true;
+                else if ((c | 0x20) == 'e' && !exp && digits)
+                {
+                    exp = true;
+                    if (i + 1 < s.size() && (s[i + 1] == '+' || s[i + 1] == '-'))
+                        ++i;
+                    if (i + 1 >= s.size())
+                        return false;
+                }
+                else
+                    return false;
+            }
+            if (!digits)
+                return false;
+            if (point || exp)
+                cls = 'n';
+            else
+            {
+                size_t z = 0;
+                while (z + 1 < s.size() && s[z] == '0')
+                    ++z;
+                const std::string_view d = s.substr(z);
+                uint64_t v = 0;
+                if (d.size() > 19)
+                    cls = 'n';
+                else
+                {
+                    for (const char c : d)
+                        v = v * 10 + static_cast<uint64_t>(c - '0');
+                    if (v <= 2147483647ull + (negative ? 1 : 0))
+                        cls = 'i';
+                    else if (d.size() < 19 || v <= 9223372036854775807ull + (negative ? 1 : 0))
+                        cls = 'l';
+                    else
+                        cls = 'n';
+                }
+            }
+        }
+        else
+        {
+            // A plain '...' alone: a prefix (E, U&, B, X, N) or dollar quotes stay, and so does any backslash, whose
+            // meaning standard_conforming_strings decides.
+            if (s.size() < 2 || s.front() != '\'' || s.back() != '\'' || s.find('\\') != std::string_view::npos)
+                return false;
+        }
+        if (m_o.classes.size() >= plan_text::max_values)
+            return false;
+        const size_t n = m_o.classes.size();
+        if (n == m_o.values.size())
+            m_o.values.emplace_back();
+        std::string& v = m_o.values[n];
+        v.clear();
+        if (t.k == tk::number)
+        {
+            if (negative)
+                v += '-';
+            v.append(s);
+        }
+        else
+            for (size_t i = 1; i + 1 < s.size(); ++i)
+            {
+                v += s[i];
+                if (s[i] == '\'')
+                    ++i;   // '' is one quote
+            }
+        m_o.classes += cls;
+        if (!m_o.key.empty())
+            m_o.key += ' ';
+        m_o.key += '$';
+        m_o.key += std::to_string(n + 1);
+        m_prev = t.k;
+        m_value = false;
+        m_type = 0;
+        return true;
+    }
+
+    // The state after token `k` was written: whether a value may stand next, and the places nothing is lifted in.
+    void after(tk k, std::string_view s)
+    {
+        m_prev = k;
+        const int type = m_type;
+        m_type = 0;
+        switch (k)
+        {
+        case tk::lparen:
+            ++m_depth;
+            if (type >= 2 && m_typmod < 0)   // a type's word before it; AS ( is a CTE's body
+                m_typmod = m_depth;
+            if (m_distinct_on && m_zone < 0)
+                m_zone = m_depth;
+            m_distinct_on = false;
+            m_value = true;
+            return;
+        case tk::rparen:
+            --m_depth;
+            if (m_typmod > m_depth)
+                m_typmod = -1;
+            if (m_zone > m_depth)
+                m_zone = -1;
+            m_value = false;
+            return;
+        case tk::comma:
+            m_value = true;
+            return;
+        case tk::cast:
+            m_type = 1;
+            m_value = false;
+            return;
+        case tk::op:
+            m_value = true;
+            return;
+        case tk::ident:
+        case tk::dot:
+            // A type's name goes on over a schema and a quoted name.
+            m_type = type ? type + 1 : 0;
+            m_value = false;
+            return;
+        case tk::lbracket:
+        case tk::rbracket:
+            m_type = type;
+            m_value = false;
+            return;
+        case tk::word:
+            break;
+        default:
+            m_value = false;
+            return;
+        }
+        const tok w{tk::word, static_cast<uint32_t>(s.data() - m_t.data()), static_cast<uint32_t>(s.size())};
+        const auto kw = [&](std::string_view x) { return is(m_t, w, x); };
+        m_value = kw("and") || kw("or") || kw("not") || kw("when") || kw("then") || kw("else") || kw("between") ||
+                  kw("like") || kw("ilike") || kw("select") || kw("where");
+        // A clause's word ends an ORDER BY or GROUP BY list at its own depth.
+        if (m_zone >= 0 && m_zone == m_depth &&
+            (kw("limit") || kw("offset") || kw("fetch") || kw("for") || kw("having") || kw("window") || kw("union") ||
+             kw("intersect") || kw("except") || kw("returning") || kw("on") || kw("from") || kw("where") ||
+             kw("into")))
+            m_zone = -1;
+        if (kw("by") && m_by_ok && m_zone < 0)
+            m_zone = m_depth;
+        m_by_ok = kw("order") || kw("group") || kw("partition");
+        m_distinct_on = m_after_distinct && kw("on");
+        m_after_distinct = kw("distinct");
+        // After AS (CAST's) or ::, the words of a type's name, up to the four of `timestamp(3) with time zone`.
+        if (kw("as"))
+            m_type = 1;
+        else if (type && type < 5 && !m_value && !kw("from") && !kw("where") && !kw("join") && !kw("on") &&
+                 !kw("group") && !kw("order") && !kw("having") && !kw("limit") && !kw("union") && !kw("end") &&
+                 !kw("returning") && !kw("set") && !kw("values") && !kw("into") && !kw("using"))
+            m_type = type + 1;
+    }
+
+    std::string_view m_t;
+    plan_text& m_o;
+    tk m_prev{tk::semicolon};
+    int m_depth{0};
+    int m_typmod{-1};      // the depth inside a typmod's parentheses
+    int m_zone{-1};        // the depth of an ORDER BY / GROUP BY list, or inside DISTINCT ON's parentheses
+    int m_type{0};         // the words of a type's name seen after :: or AS, plus one
+    bool m_value{true};    // a literal here would be a value
+    bool m_minus{false};
+    bool m_ended{false};
+    bool m_by_ok{false}, m_distinct_on{false}, m_after_distinct{false};
+};
+
+struct tee_sink
+{
+    hash_sink& h;
+    std::string* s;
+    void put(std::string_view v)
+    {
+        h.put(v);
+        if (s)
+            s->append(v);
+    }
+    void put(char c)
+    {
+        h.put(c);
+        if (s)
+            *s += c;
+    }
+};
 }   // namespace
 
 bool analyze(std::string_view text, dialect d, statement_info& out)
 {
+    return analyze(text, d, out, nullptr, nullptr);
+}
+
+bool analyze(std::string_view text, dialect d, statement_info& out, std::string* normalized, plan_text* plan)
+{
     out = statement_info{};
+    if (plan)
+        plan->usable = false;
+    if (normalized)
+        normalized->clear();
     if (d == dialect::postgres && text.find('\0') != std::string_view::npos)
         return false;
     if (text.size() > max_lex_bytes)
@@ -1094,12 +1394,30 @@ bool analyze(std::string_view text, dialect d, statement_info& out)
     lexer l(text, d);
     analyser a(text, d, out);
     hash_sink h;
-    normaliser<hash_sink> n(text, d, h);
-    tok t;
-    while (l.next(t))
+    tee_sink ts{h, normalized};
+    normaliser<tee_sink> n(text, d, ts);
+    if (normalized)
+        normalized->reserve(text.size());
+    if (plan && d == dialect::postgres)
     {
-        a.feed(t);
-        n.feed(t, l.in_exec());
+        plan_keyer k(text, *plan);
+        tok t;
+        while (l.next(t))
+        {
+            a.feed(t);
+            n.feed(t, l.in_exec());
+            k.feed(t);
+        }
+        k.finish();
+    }
+    else
+    {
+        tok t;
+        while (l.next(t))
+        {
+            a.feed(t);
+            n.feed(t, l.in_exec());
+        }
     }
     n.finish();
     a.finish(l);
@@ -1107,6 +1425,8 @@ bool analyze(std::string_view text, dialect d, statement_info& out)
     {
         out.unanalysed = true;
         out.fingerprint = 0;
+        if (plan)
+            plan->usable = false;
         return true;
     }
     out.fingerprint = h.h.digest();

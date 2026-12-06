@@ -144,8 +144,9 @@ private:
         void finished() override;
     };
 
-    // The rules' and on_query's word on `text`; false with the refusal (42501) for one refused.
-    bool judged(std::string_view text, pg::sql_error& refusal);
+    // The rules' and on_query's word on `text`; false with the refusal (42501) for one refused.  `keyed`: a simple
+    // query's, whose plan key is made in the same pass (m_plan).
+    bool judged(std::string_view text, pg::sql_error& refusal, bool keyed = false);
     pg::result_sink& begin(std::string_view text, pg::result_sink& sink);
 
     // What judged() decided for a statement's text, kept with each prepared statement and portal made from it.
@@ -221,6 +222,7 @@ private:
     uint64_t m_fingerprint{0};
     // Shared with the prepared statements and portals made from it, so a Bind or an Execute copies no text.
     std::shared_ptr<const std::string> m_normalized{std::make_shared<const std::string>()};
+    plan_text m_plan;   // the last simple query's plan key
     std::unordered_map<std::string, verdict_of> m_prepared;
     std::unordered_map<std::string, verdict_of> m_portals;
     measure m_measure;

@@ -41,14 +41,19 @@ sql_session::~sql_session()
         m_engine->logical().session_ended(m_who.id);
 }
 
-bool sql_session::judged(std::string_view text, pg::sql_error& why)
+bool sql_session::judged(std::string_view text, pg::sql_error& why, bool keyed)
 {
     statement_info info;
     const dialect d = m_my.on ? dialect::mysql : dialect::postgres;
-    analyze(text, d, info);
+    std::string normalized;
+    analyze(text, d, info, &normalized, keyed ? &m_plan : nullptr);
+    // Only a query that reads or changes rows has a plan worth keeping.
+    if (keyed && info.first != kind::select && info.first != kind::insert && info.first != kind::update &&
+        info.first != kind::remove)
+        m_plan.usable = false;
     m_fingerprint = info.fingerprint;
     m_normalized = std::make_shared<const std::string>(info.unanalysed ? std::string(text.substr(0, 1024))
-                                                                     : normalize(text, d));
+                                                                     : std::move(normalized));
     std::string tables;
     for (size_t i = 0; i < info.table_count; ++i)
     {
@@ -170,14 +175,14 @@ void sql_session::run(std::string_view sql, pg::result_sink& sink)
     if (m_who.replication && repl_run(sql, sink))
         return;
     pg::sql_error why;
-    if (!judged(sql, why))
+    if (!judged(sql, why, true))
     {
         sink.error(why);
         sink.finished();
         return;
     }
     m_engine->mirror_refresh();
-    m_db->run(sql, begin(sql, sink));
+    m_db->run(sql, begin(sql, sink), m_plan.usable ? &m_plan : nullptr);
 }
 
 bool sql_session::prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> types,
