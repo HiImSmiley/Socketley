@@ -215,6 +215,7 @@ public:
     void drop_database(const std::string& name, bool force, uint32_t pid,
                        std::function<void(db::db_error)> done) override;
     void write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done) override;
+    void refs_changed(const std::string& database, std::function<void()> done) override;
     // pg_stat_activity and pg_cancel/terminate_backend: this shard's sessions, which are all of its databases'.
     std::vector<db::backend_activity> backends() const override;
     int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) override;
@@ -352,6 +353,9 @@ private:
     bool open_engine(db::db_engine& e, const db::engine_options& o, std::string& why);
     // Database `d`'s engine at <dir>/db/<oid>, made on first open; its files go when it is dropped and let go.
     std::shared_ptr<db::db_engine> open_database(const db::database_desc& d, std::string& why);
+    // Database `id`'s role counts written to socketley_global when its catalog makes them other than recorded there,
+    // `done` once they are as the catalog was at the call or later.
+    void count_refs(uint32_t id, std::function<void()> done = {});
     // socketley_global's catalog is read: the first start's databases written, every database opened, clients taken.
     void databases_ready();
     template <class F>
@@ -480,6 +484,13 @@ private:
     std::unique_ptr<db::db_engine> m_global;
     std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_dbs;   // by name
     std::map<std::string, std::shared_ptr<bool>, std::less<>> m_dropped;        // an open database's dropped flag
+    // A database whose role counts are being written to socketley_global, and who waits for them.
+    struct refs_write
+    {
+        bool busy{false}, again{false};
+        std::vector<std::function<void()>> waiters;
+    };
+    std::unordered_map<uint32_t, refs_write> m_refs_writes;
     // Engines their last session let go, freed on the next loop turn rather than inside one of their own callbacks.
     struct retired_db
     {

@@ -108,5 +108,7 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
 bool is_ddl(ast::stmt_kind k);
 // The command a DDL statement is, as Postgres names it in its refusals (CREATE TABLE, DROP VIEW ...).
 std::string ddl_command(const ast::statement& s);
+// How many of the objects of a database's catalog `v` each role owns or holds rights on, by role.
+catalog_view::role_refs role_refs_in(const catalog_view& v);
 
 }   // namespace socketley::sql::db

@@ -2104,8 +2104,13 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_savepoints.clear();
         give_back(m_engine, written);
         // The new catalog is read before the next statement, so this session sees its own DDL at once.
+        // What its DDL gives each role there is in socketley_global before the answer, so a DROP ROLE after it sees it.
         if (catalog && !rolled && e.sqlstate.empty())
-            m_engine.catalog_changed([e, rolled, done = std::move(done)]() mutable { done(e, rolled); });
+            m_engine.catalog_changed([e, rolled, cl = m_cluster, db = m_database, done = std::move(done)]() mutable {
+                if (!cl)
+                    return done(e, rolled);
+                cl->refs_changed(db, [e, rolled, done = std::move(done)]() mutable { done(e, rolled); });
+            });
         else
             done(e, rolled);
     };

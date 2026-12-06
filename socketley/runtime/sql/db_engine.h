@@ -109,6 +109,8 @@ public:
     std::shared_ptr<const catalog_view> catalog_now() const { return m_view; }
     // On a node of a cluster: told once the catalog is read again after another node's commit changed it.
     std::function<void()> on_followed;
+    // Told each time the catalog has been read, the first time at open.
+    std::function<void()> on_catalog;
     // A commit changed the catalog: it is read again, `done` once it is.
     void catalog_changed(std::function<void()> done);
     // Catalog rows written by a transaction of their own (socketley_global's databases), the catalog read again

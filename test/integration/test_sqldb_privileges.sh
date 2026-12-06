@@ -81,7 +81,12 @@ DB=carols step bob "CREATE TABLE theirs (id int)" "SELECT has_schema_privilege('
 # A table handed to the database's owner: it may make tables in public, so it may be given one there.
 DB=carols step postgres "GRANT CREATE ON SCHEMA public TO bob" "GRANT carol TO bob"
 DB=carols step bob "CREATE TABLE theirs (id int)" "ALTER TABLE theirs OWNER TO carol" "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'theirs'"
-DB=carols step postgres "REVOKE carol FROM bob" "REVOKE CREATE ON SCHEMA public FROM bob"
+# What a role holds in another database keeps it, counted as Postgres counts what it cannot describe from here.
+DB=carols step bob "CREATE TABLE again (id int)"
+step postgres "DROP ROLE bob"
+DB=carols step postgres "DROP TABLE again" "REVOKE carol FROM bob"
+step postgres "DROP ROLE bob"
+DB=carols step postgres "REVOKE CREATE ON SCHEMA public FROM bob"
 step postgres "GRANT CREATE ON SCHEMA public TO PUBLIC"
 step alice "CREATE TABLE t (id serial PRIMARY KEY, v text)" "INSERT INTO t (v) VALUES ('x')"
 step bob "SELECT * FROM t"

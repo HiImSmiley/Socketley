@@ -128,7 +128,7 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9, domain = 10, function = 11, publication = 12, collation = 13
+    extension = 9, domain = 10, function = 11, publication = 12, collation = 13, refs = 14
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -649,7 +649,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
     keys::reader r(key);
     int64_t kind = 0, o = 0;
     // The newest kind bounds what a key may name.
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::collation) || o < 0 ||
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::refs) || o < 0 ||
         o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
@@ -726,6 +726,12 @@ const database_desc* catalog_view::database(std::string_view name) const
         if (d.name == name)
             return &d;
     return nullptr;
+}
+
+const catalog_view::role_refs* catalog_view::refs_of(oid database) const
+{
+    const auto it = m_refs.find(database);
+    return it == m_refs.end() ? nullptr : &it->second;
 }
 
 const schema_desc* catalog_view::schema(oid id) const
@@ -913,6 +919,22 @@ void catalog::put_database(const database_desc& d, std::vector<catalog_change>& 
 void catalog::drop_database(oid id, std::vector<catalog_change>& out)
 {
     out.push_back({key_of(row_kind::database, id), std::nullopt});
+    out.push_back({key_of(row_kind::refs, id), std::nullopt});
+}
+
+void catalog::put_refs(oid db, const catalog_view::role_refs& refs, std::vector<catalog_change>& out)
+{
+    if (refs.empty())
+        return out.push_back({key_of(row_kind::refs, db), std::nullopt});
+    writer w;
+    w.u(1);
+    w.u(refs.size());
+    for (const auto& [role, n] : refs)
+    {
+        w.s(role);
+        w.u(n);
+    }
+    out.push_back({key_of(row_kind::refs, db), w.out});
 }
 
 void catalog::put_schema(const schema_desc& d, std::vector<catalog_change>& out)
@@ -1693,6 +1715,25 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         v.m_comments.push_back(std::move(d));
         return true;
     }
+    case row_kind::refs:
+    {
+        v.m_refs.erase(id);
+        if (!row)
+            return true;
+        reader r{*row};
+        if (r.u() != 1)
+            return false;
+        catalog_view::role_refs refs(r.count());
+        for (auto& [role, n] : refs)
+        {
+            role = r.s();
+            n = static_cast<uint32_t>(r.u());
+        }
+        if (!r.ok)
+            return false;
+        v.m_refs.emplace(id, std::move(refs));
+        return true;
+    }
     case row_kind::database:
     {
         std::erase_if(v.m_databases, [&](const database_desc& d) { return d.id == id; });
@@ -1927,6 +1968,8 @@ std::vector<catalog_change> catalog::global_rows(const catalog_view& v)
         put_privilege(p, out);
     for (const comment_desc& c : v.m_comments)
         put_comment(c, out);
+    for (const auto& [db, refs] : v.m_refs)
+        put_refs(db, refs, out);
     return out;
 }
 

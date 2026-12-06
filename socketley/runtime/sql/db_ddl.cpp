@@ -7519,42 +7519,74 @@ void ddl::move_names_in_acl(oid object, const std::string& from, const std::stri
     write_acl(object, to, std::move(items), global);
 }
 
+// Each object of a database's catalog `v` a role owns or holds rights on, as pg_shdepend has a row for it: `f(role,
+// line)` once per row, `line()` its description as Postgres' DETAIL gives it.
+template <class F>
+void each_dependent(const catalog_view& v, F&& f)
+{
+    const auto schema_name = [&](oid id) {
+        const schema_desc* s = v.schema(id);
+        return s ? s->name : std::string();
+    };
+    // A relation outside public is named with its schema, as getObjectDescription does.
+    const auto named = [&](const relation_desc& r) {
+        return r.schema == public_namespace ? r.name : schema_name(r.schema) + "." + r.name;
+    };
+    const auto type_named = [&](oid sc, const std::string& n) { return sc == public_namespace ? n : schema_name(sc) + "." + n; };
+    for (const schema_desc& sc : v.schemas())
+        f(sc.owner, [&] { return "owner of schema " + sc.name; });
+    for (const auto& r : v.relations())
+        f(r->owner, [&] { return "owner of " + relation_kind_name(*r) + " " + named(*r); });
+    for (const auto& r : v.relations())
+        for (const policy_desc& p : r->policies)
+            for (const std::string& role : p.roles)
+                f(role, [&] { return "target of policy " + p.name + " on table " + named(*r); });
+    for (const enum_desc& e : v.enums())
+        f(e.owner, [&] { return "owner of type " + type_named(e.schema, e.name); });
+    for (const domain_desc& d : v.domains())
+        f(d.owner, [&] { return "owner of type " + type_named(d.schema, d.name); });
+    for (const privilege_desc& p : v.all_privileges())
+    {
+        if (!p.rights)
+            continue;
+        const relation_desc* r = v.relation(p.object);
+        const schema_desc* sc = r ? nullptr : v.schema(p.object);
+        if (!r && !sc)
+            continue;
+        const std::string& owner = r ? r->owner : sc->owner;
+        const auto line = [&] { return r ? "privileges for " + relation_kind_name(*r) + " " + named(*r) : "privileges for schema " + sc->name; };
+        for (const std::string* role : {&p.grantee, &p.grantor})
+            if (!role->empty() && *role != owner && (role == &p.grantee || p.grantor != p.grantee))
+                f(*role, line);
+    }
+}
+
+catalog_view::role_refs counted_refs(const catalog_view& v)
+{
+    std::map<std::string, uint32_t, std::less<>> n;
+    each_dependent(v, [&](const std::string& role, const auto&) {
+        // The bootstrap role is pinned, as in Postgres: nothing of it is recorded, since it is never dropped.
+        if (!role.empty() && role != bootstrap_role)
+            ++n[role];
+    });
+    return {n.begin(), n.end()};
+}
+
 // What a role owns or holds rights on, as Postgres' DETAIL lists it; empty when nothing.
 std::string ddl::dependents_of(const std::string& role) const
 {
     std::string out;
     const auto add = [&](std::string line) { out += (out.empty() ? "" : "\n") + line; };
-    for (const schema_desc& sc : m_cur->schemas())
-        if (sc.owner == role)
-            add("owner of schema " + sc.name);
-    // A relation outside public is named with its schema, as getObjectDescription does.
-    const auto named = [&](const relation_desc& r) {
-        return r.schema == public_namespace ? r.name : schema_of(r.schema) + "." + r.name;
-    };
-    for (const auto& r : m_cur->relations())
-        if (r->owner == role)
-            add("owner of " + relation_kind_name(*r) + " " + named(*r));
-    for (const auto& r : m_cur->relations())
-        for (const policy_desc& p : r->policies)
-            if (std::find(p.roles.begin(), p.roles.end(), role) != p.roles.end())
-                add("target of policy " + p.name + " on table " + named(*r));
-    for (const enum_desc& e : m_cur->enums())
-        if (e.owner == role)
-            add("owner of type " + (e.schema == public_namespace ? e.name : schema_of(e.schema) + "." + e.name));
-    for (const domain_desc& d : m_cur->domains())
-        if (d.owner == role)
-            add("owner of type " + (d.schema == public_namespace ? d.name : schema_of(d.schema) + "." + d.name));
-    for (const privilege_desc& p : m_cur->all_privileges())
-        if ((p.grantee == role || p.grantor == role) && p.rights)
-        {
-            if (const relation_desc* r = m_cur->relation(p.object); r && r->owner != role)
-                add("privileges for " + relation_kind_name(*r) + " " + named(*r));
-            else if (const schema_desc* sc = m_cur->schema(p.object); sc && sc->owner != role)
-                add("privileges for schema " + sc->name);
-            else if (!m_g && p.object == database_acl_oid)
+    each_dependent(*m_cur, [&](const std::string& r, const auto& line) {
+        if (r == role)
+            add(line());
+    });
+    if (!m_g)
+        for (const privilege_desc& p : m_cur->all_privileges())
+            if ((p.grantee == role || p.grantor == role) && p.rights && p.object == database_acl_oid)
                 add("privileges for database " + m_cx.database_name);
-        }
     if (m_g)
+    {
         for (const database_desc& d : m_g->databases())
         {
             if (d.owner == role)
@@ -7563,6 +7595,13 @@ std::string ddl::dependents_of(const std::string& role) const
                 if ((p->grantee == role || p->grantor == role) && p->rights && d.owner != role)
                     add("privileges for database " + d.name);
         }
+        // Another database's objects are counted, as Postgres counts the rows of pg_shdepend it cannot describe.
+        for (const database_desc& d : m_g->databases())
+            if (const catalog_view::role_refs* refs = m_g->refs_of(d.id); refs && d.name != m_cx.database_name)
+                for (const auto& [r, n] : *refs)
+                    if (r == role && n)
+                        add(std::to_string(n) + (n == 1 ? " object" : " objects") + " in database " + d.name);
+    }
     return out;
 }
 
@@ -7889,6 +7928,11 @@ bool ddl::run(const ast::statement& s)
 }
 
 }   // namespace
+
+catalog_view::role_refs role_refs_in(const catalog_view& v)
+{
+    return counted_refs(v);
+}
 
 bool is_ddl(ast::stmt_kind k)
 {

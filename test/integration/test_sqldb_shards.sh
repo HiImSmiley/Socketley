@@ -128,6 +128,27 @@ for d in dbs:
     c.close()
 say("pg_database alike", len(lists))
 
+# A role that owns a table and holds a right in another shard's database is kept by a DROP ROLE on shard 0, which
+# reads the count that shard wrote to socketley_global; after the restart too.
+held_in = next(d for d in dbs if owners[d] != 0)
+keeper = connect("postgres")
+if phase == "first":
+    keeper.execute("CREATE ROLE kept LOGIN PASSWORD 'kept-pw'")
+    c = connect(held_in)
+    c.execute("GRANT CREATE ON SCHEMA public TO kept")
+    c.close()
+    k = connect(held_in, user="kept")
+    k.execute("CREATE TABLE kept_t (v int)")
+    k.close()
+try:
+    keeper.execute("DROP ROLE kept")
+    say("role held elsewhere", "dropped")
+except psycopg.Error as e:
+    # Its line alone: a copy of that database made later (dc) holds the same and is listed after it.
+    mine = [l for l in (e.diag.message_detail or "").splitlines() if l.endswith(" " + held_in)]
+    say("role held elsewhere", mine[0].replace(held_in, "<its database>") if mine else e.diag.message_detail)
+keeper.close()
+
 if phase == "first":
     # Many TLS connections at once, so some arrive while their handshake's tickets are still being sent: each is
     # handed once they are gone, its startup packet with it.
@@ -216,6 +237,7 @@ declare -A want=(
   ["postgres on"]="0"
   ["shards used"]="4"
   ["pg_database alike"]="1"
+  ["role held elsewhere"]="2 objects in database <its database>"
   ["role everywhere"]="8"
   ["cancelled"]="8"
   ["burst answered"]="192"
@@ -278,7 +300,7 @@ for i in 1 2 3 4 5; do
     early+="$(cat "$T/early.out") "
 done
 ok "$early" "$(printf 'ok:36 %.0s' 1 2 3 4 5)" "connections the moment five starts return each wait for their shard, none refused"
-ok "$seen" "$(( 16 + 5 ))" "every check ran"
+ok "$seen" "$(( 17 + 6 ))" "every check ran"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

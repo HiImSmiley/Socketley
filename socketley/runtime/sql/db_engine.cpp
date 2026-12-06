@@ -216,6 +216,8 @@ void db_engine::read_catalog()
     m_read_queued = false;
     for (auto& f : a)
         f();
+    if (on_catalog)
+        on_catalog();
 }
 
 void db_engine::write_catalog(std::vector<catalog_change> changes, std::function<void(db_error)> done)

@@ -603,6 +603,10 @@ public:
     // socketley_global's: the runtime's databases.
     const std::vector<database_desc>& databases() const { return m_databases; }
     const database_desc* database(std::string_view name) const;
+    // socketley_global's: per database, how many of its objects each role owns or holds rights on (pg_shdepend's rows
+    // of that database, counted), so a DROP ROLE elsewhere sees them.
+    using role_refs = std::vector<std::pair<std::string, uint32_t>>;
+    const role_refs* refs_of(oid database) const;
     oid next_oid() const { return m_next_oid; }
 
 private:
@@ -620,6 +624,7 @@ private:
     std::vector<privilege_desc> m_privileges;
     std::vector<role_desc> m_roles;
     std::vector<database_desc> m_databases;
+    std::unordered_map<oid, role_refs> m_refs;
     std::unordered_map<oid, table_stats> m_stats;
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
@@ -688,6 +693,8 @@ public:
     // and domains of that type moved with them: their 0x80000000 + 2 * id is the same in every database of the process.
     static void own_row_types(const catalog_view& v, oid db, std::vector<catalog_change>& out);
     static void drop_database(oid id, std::vector<catalog_change>& out);
+    // Database `db`'s role counts in socketley_global; empty ones drop the row.
+    static void put_refs(oid db, const catalog_view::role_refs& refs, std::vector<catalog_change>& out);
     // ANALYZE's figures of a relation; rows < 0 deletes them.
     static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);
     // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.

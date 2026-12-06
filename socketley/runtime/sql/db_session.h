@@ -48,6 +48,9 @@ public:
                                std::function<void(db_error)> done) = 0;
     // Rows of socketley_global a statement changes (roles, a database's ACL or owner), committed on their own.
     virtual void write_global(std::vector<catalog_change> changes, std::function<void(db_error)> done) = 0;
+    // Database `database`'s count of what each role holds there recorded in socketley_global as its catalog now says,
+    // `done` once it is, so a DROP ROLE after the DDL's answer sees it.
+    virtual void refs_changed(const std::string& database, std::function<void()> done) = 0;
     // This shard's signed-in sessions, for pg_stat_activity.
     virtual std::vector<backend_activity> backends() const = 0;
     // A cancel or an end of session `pid` asked by `user`: 1 done, 0 no such session, -1 not allowed.

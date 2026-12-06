@@ -1057,9 +1057,70 @@ std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d
         m_nodes->attach(group_key(d), &e->store());
     if (!e->mirror() && !m_nodes)
         e->when_ready([p = e.get(), id = d.id] { db::own_row_types(*p, id); });
+    // What its objects hold of each role goes to socketley_global, where a DROP ROLE in another database reads it.
+    if (!e->mirror())
+        e->on_catalog = [this, alive = m_alive, id = d.id] {
+            if (*alive)
+                count_refs(id);
+        };
     m_dbs[d.name] = e;
     m_dropped[d.name] = dropped;
     return e;
+}
+
+void sql_run::count_refs(uint32_t id, std::function<void()> done)
+{
+    refs_write& st = m_refs_writes[id];
+    if (done)
+        st.waiters.push_back(std::move(done));
+    if (st.busy)
+    {
+        st.again = true;
+        return;
+    }
+    const auto finish = [this, id] {
+        auto w = std::move(m_refs_writes[id].waiters);
+        m_refs_writes.erase(id);
+        for (auto& f : w)
+            f();
+    };
+    const auto g = global_view();
+    const db::database_desc* d = nullptr;
+    if (g)
+        for (const db::database_desc& x : g->databases())
+            if (x.id == id)
+                d = &x;
+    const auto it = d && !m_stopped ? m_dbs.find(d->name) : m_dbs.end();
+    // On a node of a cluster the database's leader writes them.
+    const auto v = it != m_dbs.end() && !(m_nodes && !m_nodes->leads(group_key(*d))) ? it->second->catalog_now() : nullptr;
+    if (!v)
+        return finish();
+    const db::catalog_view::role_refs refs = db::role_refs_in(*v);
+    const db::catalog_view::role_refs* had = g->refs_of(id);
+    if (had ? *had == refs : refs.empty())
+        return finish();
+    std::vector<db::catalog_change> ch;
+    db::catalog::put_refs(id, refs, ch);
+    st.busy = true;
+    // A write refused (a node not leading the catalog) is tried again at the database's next catalog change.
+    write_global(std::move(ch), [this, alive = m_alive, id, finish](db::db_error) {
+        if (!*alive)
+            return;
+        refs_write& w = m_refs_writes[id];
+        w.busy = false;
+        if (std::exchange(w.again, false))
+            return count_refs(id);
+        finish();
+    });
+}
+
+void sql_run::refs_changed(const std::string& database, std::function<void()> done)
+{
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(database) : nullptr;
+    if (!d)
+        return done();
+    count_refs(d->id, std::move(done));
 }
 
 void sql_run::free_retired()
