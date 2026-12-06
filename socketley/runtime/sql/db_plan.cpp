@@ -4161,6 +4161,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
         }
     }
     // Set-returning functions in the select list: each input row once for every row of the longest of them.
+    bool has_srfs = false;
     {
         std::vector<const bound::call*> srfs;
         bool nested = false;
@@ -4170,11 +4171,17 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             return fail("0A000", "a set-returning function in the arguments of another is not supported yet");
         if (!srfs.empty() && !project_set(srfs, cur, l))
             return false;
+        has_srfs = !srfs.empty();
     }
     // The target list, junk targets included (ORDER BY's), as one projection.
     auto pr = make<project_node>();
-    for (const target_entry& t : q.targets)
+    // A volatile target no sort key names is computed above the sort, as Postgres does: nextval() counts the rows kept.
+    const bool late_ok = !q.order_by.empty() && !sorted_by_scan && q.distinct_on.empty() && !q.distinct && !has_srfs;
+    std::vector<std::pair<uint16_t, program>> late;
+    std::vector<uint32_t> late_reads;   // the input columns the late targets read, appended to the projection
+    for (uint16_t ti = 0; ti < q.targets.size(); ++ti)
     {
+        const target_entry& t = q.targets[ti];
         program p;
         // A group key is read by its own target: GROUP BY a, ROLLUP (b) of two targets of one column NULLs only b's.
         const auto key = std::find_if(l.computed.begin(), l.computed.end(), [&](const auto& c) { return c.first == t.e.get(); });
@@ -4182,8 +4189,35 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             p = column_program(key->second, t.e->type);
         else if (!compile(*t.e, l, p))
             return false;
+        if (late_ok && p.volatile_ &&
+            std::none_of(q.order_by.begin(), q.order_by.end(), [&](const order_key& k) { return k.target == ti; }))
+        {
+            for (instruction& in : p.code)
+                if (in.op == opcode::column)
+                {
+                    const auto at = std::find(late_reads.begin(), late_reads.end(), in.b);
+                    if (at == late_reads.end())
+                        late_reads.push_back(in.b);
+                    in.b = static_cast<uint32_t>(q.targets.size() + (at - late_reads.begin()));
+                }
+            program null;
+            null.regs.push_back(p.type);
+            null.constants.push_back({datum{}, true});
+            instruction c;
+            c.op = opcode::constant;
+            c.type = p.type;
+            null.code.push_back(std::move(c));
+            null.type = p.type;
+            late.emplace_back(ti, std::move(p));
+            p = std::move(null);
+        }
         pr->out.push_back(p.type);
         pr->exprs.push_back(std::move(p));
+    }
+    for (const uint32_t c : late_reads)
+    {
+        pr->out.push_back(cur.n->out[c]);
+        pr->exprs.push_back(column_program(static_cast<uint16_t>(c), cur.n->out[c]));
     }
     pr->rows = cur.rows;
     pr->width = width_of(pr->out);
@@ -4296,6 +4330,20 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     // LIMIT over the top-n too: a NULL or negative count reads there as Postgres reads it.
     if (!limit(q, outer, cur.n))
         return false;
+    if (!late.empty())
+    {
+        auto up = make<project_node>();
+        for (uint16_t i = 0; i < q.targets.size(); ++i)
+        {
+            const auto it = std::find_if(late.begin(), late.end(), [&](const auto& x) { return x.first == i; });
+            up->exprs.push_back(it != late.end() ? std::move(it->second) : column_program(i, cur.n->out[i]));
+            up->out.push_back(cur.n->out[i]);
+        }
+        up->rows = cur.n->rows;
+        up->width = width_of(up->out);
+        up->children.push_back(std::move(cur.n));
+        cur.n = std::move(up);
+    }
     // The junk targets taken out again.
     if (!junk_gone && std::any_of(q.targets.begin(), q.targets.end(), [](const target_entry& t) { return t.junk; }))
     {
