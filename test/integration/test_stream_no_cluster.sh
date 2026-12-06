@@ -175,8 +175,9 @@ check("each compacted partition reads whole before the cleaner", before == [300]
 def runs():
     out = subprocess.run([BIN, "stats", "nc"], capture_output=True, text=True).stdout
     return sum(int(l.split(":")[1]) for l in out.splitlines() if l.split(":")[0].endswith("compaction_runs"))
+# Each partition's own cleaner pass, not a sum of runs that one shard's two passes can make.
 deadline = time.time() + 120
-while time.time() < deadline and runs() < 4:
+while time.time() < deadline and (runs() < 4 or any(len(read_all(p)) >= 300 for p in range(4))):
     time.sleep(1)
 def why_not():
     st = subprocess.run([BIN, "stats", "nc"], capture_output=True, text=True).stdout

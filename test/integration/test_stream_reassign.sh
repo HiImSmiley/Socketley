@@ -102,7 +102,10 @@ seq_ok r 3000 "$lport" && ok || bad "every acknowledged record is read from the 
 
 # ─── a throttled reassignment, listed and cancelled ────────────────────────
 KT kafka-topics.sh --create --topic slow --partitions 1 --replication-factor 1 >/dev/null
-head -c 30000000 /dev/urandom | base64 -w 1000 | timeout 60 kcat -P "${KC[@]}" -b "127.0.0.1:$PA" -t slow -X acks=all -X message.timeout.ms=20000 2>/dev/null
+# All 40 MB in before the move, or a produce cut short by a slow disk leaves the throttle nothing to hold.
+head -c 30000000 /dev/urandom | base64 -w 1000 | timeout 240 kcat -P "${KC[@]}" -b "127.0.0.1:$PA" -t slow -X acks=all -X message.timeout.ms=180000 2>/dev/null
+ends=$(KT kafka-get-offsets.sh --topic slow | awk -F: '$1 == "slow" {print $3}')
+[ "${ends:-0}" -ge 40000 ] && ok || bad "the 40 MB are in slow-0 before its move" "end offset ${ends:-none}"
 read -r LS RS _ <<<"$(desc slow 0)"
 echo '{"version":1,"partitions":[{"topic":"slow","partition":0,"replicas":[0,1000,2000]}]}' > "$T/s3.json"
 out=$(KT kafka-reassign-partitions.sh --execute --reassignment-json-file "$T/s3.json" --throttle 200000)

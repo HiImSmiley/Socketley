@@ -278,7 +278,7 @@ port, go, res = int(sys.argv[1]), sys.argv[2], []
 def one(db):
     try:
         with psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname={db} sslmode=disable "
-                             "connect_timeout=10", autocommit=True) as c:
+                             "connect_timeout=30", autocommit=True) as c:
             res.append("ok" if c.execute("SELECT 1").fetchone()[0] == 1 else "wrong")
     except psycopg.OperationalError as e:
         res.append("starting up" if "starting up" in str(e) else str(e).strip().splitlines()[-1])

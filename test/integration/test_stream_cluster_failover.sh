@@ -172,7 +172,7 @@ cont_all
 for _ in $(seq 1 120); do [ "$(isr_size "$L")" = 3 ] && break; sleep 0.5; done
 [ "$(isr_size "$L")" = 3 ] && ok || bad "both followers back in the in-sync set" "$(row "$L")"
 for _ in $(seq 1 40); do hw2=$(kreq "$(port_of "$L")" latest | awk '{print $2}'); [ "${hw2:-0}" -ge 110 ] && break; sleep 0.25; done
-[ "${hw2:-0}" -ge 110 ] && ok || bad "the record appended while they were stopped replicated and readable" "$hw2"
+[ "${hw2:-0}" -ge 110 ] && ok || bad "the record appended while they were stopped replicated and readable" "$hw2; $(row "$L")"
 
 # DeleteRecords on the leader: every follower's start follows.
 out=$(kreq "$(port_of "$L")" delete 10)
