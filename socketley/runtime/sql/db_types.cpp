@@ -1,4 +1,5 @@
 #include "db_types.h"
+#include "db_collation.h"
 #include "db_uca900.h"
 
 #include <array>
@@ -2878,6 +2879,23 @@ bool row_decoder::decode(std::string_view row, arena& a, const decode_target* ta
     return true;
 }
 
+namespace
+{
+// The collator a collatable value of `t` orders by: null for the bytes.
+const collator* collator_for(type_ref t)
+{
+    return t.coll && !bytewise_collation(t.coll) && collatable(t.oid) ? collator_of(t.coll) : nullptr;
+}
+
+std::string_view unpadded(type_oid t, std::string_view s)
+{
+    if (t == types::bpchar)
+        while (!s.empty() && s.back() == ' ')
+            s.remove_suffix(1);
+    return s;
+}
+}   // namespace
+
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::span<const bool> desc, std::string& out)
 {
@@ -2907,8 +2925,15 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
         case phys::interval: keys::put_interval(out, v.iv.micros, v.iv.days, v.iv.months, d); break;
         case phys::uuid: keys::put_uuid(out, v.uuid, d); break;
         case phys::bytes:
+            // A collation's sort key orders as it does (and holds the bytes after it where it is deterministic).
+            if (const collator* c = collator_for(types[i]))
+            {
+                std::string k;
+                c->key(unpadded(types[i].oid, v.s.view()), k);
+                keys::put_bytes(out, k, d);
+            }
             // bpchar compares without its trailing blanks.
-            if (types[i].oid == types::bpchar)
+            else if (types[i].oid == types::bpchar)
             {
                 std::string_view s = v.s.view();
                 while (!s.empty() && s.back() == ' ')
@@ -3049,6 +3074,17 @@ bool record_cmp(bytes_view x, bytes_view y, bool image, int& out, db_error& e)
 
 bool record_compare(bytes_view a, bytes_view b, int& out, db_error& err) { return record_cmp(a, b, false, out, err); }
 bool record_image_compare(bytes_view a, bytes_view b, int& out, db_error& err) { return record_cmp(a, b, true, out, err); }
+
+
+int compare(type_ref t, const datum& a, const datum& b)
+{
+    if (const collator* c = collator_for(t))
+    {
+        const int r = c->compare(unpadded(t.oid, a.s.view()), unpadded(t.oid, b.s.view()));
+        return r < 0 ? -1 : r > 0 ? 1 : 0;
+    }
+    return compare(t.oid, a, b);
+}
 
 int compare(type_oid t, const datum& a, const datum& b)
 {

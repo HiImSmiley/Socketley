@@ -126,6 +126,7 @@ struct instruction
     std::vector<std::string> names;       // row_build
     // call: the program's domain rules the function checks the values it builds by, `b` its result's domain
     uint32_t domains_from{0}, domains_to{0};
+    uint32_t coll{0};                     // call and the comparisons: the input collation, 0 for the default
 };
 
 struct domain_program;

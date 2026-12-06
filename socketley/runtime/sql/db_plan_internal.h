@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "db_bind_internal.h"
+#include "db_collation.h"
 #include "db_plan.h"
 
 namespace socketley::sql::db::detail
@@ -36,6 +37,9 @@ public:
         : m_p(p), m_l(l), m_tz(tz), m_err(err), m_sublink(std::move(s)) {}
 
     bool expr(const bound::expr& e, reg& out);
+    bool expr_of(const bound::expr& e, reg& out);
+    // The registers whose collation came from an explicit COLLATE, which wins over an implicit one (Postgres' strength).
+    std::set<reg> m_explicit_coll;
     // `e` as a condition that keeps a row only where true: an AND, and a NOT IN, go on only over the rows still true,
     // as Postgres' qual list ends at a NULL or false conjunct.
     bool qual(const bound::expr& e, reg& out)

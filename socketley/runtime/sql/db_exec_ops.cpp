@@ -1495,7 +1495,7 @@ int compare_keys(const std::vector<sort_key>& keys, std::span<const datum> a, nu
                 return c;
             continue;
         }
-        c = compare(keys[k].expr.type.oid, a[k], b[k]);
+        c = compare(keys[k].expr.type, a[k], b[k]);
         if (keys[k].desc)
             c = -c;
         if (c)

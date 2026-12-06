@@ -55,6 +55,7 @@ struct expr
     kind k;
     type_ref type;
     ast::loc_t loc{0};
+    bool explicit_coll{false};   // type.coll came from COLLATE, which wins over a column's (Postgres' strength)
     explicit expr(kind kk) : k(kk) {}
     virtual ~expr() = default;
 };

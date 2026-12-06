@@ -251,8 +251,7 @@ template <type_oid T, int OP>
 ROW_FN(compare_fn)
 {
     UNUSED_ROW;
-    (void)cx;
-    const int c = compare(T, a[0], a[1]);
+    const int c = cx.coll ? compare(type_ref{T, -1, cx.coll}, a[0], a[1]) : compare(T, a[0], a[1]);
     o.b = OP == 0 ? c == 0 : OP == 1 ? c != 0 : OP == 2 ? c < 0 : OP == 3 ? c <= 0 : OP == 4 ? c > 0 : c >= 0;
     return true;
 }

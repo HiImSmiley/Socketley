@@ -430,6 +430,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         const uint16_t first_row = resuming && pc == start ? ev.resume_row : 0;
         const mask& m = masks.back();
         column& dst = ev.regs[in.a];
+        cx.coll = in.coll;
         switch (in.op)
         {
         case opcode::column:
@@ -637,7 +638,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::ge:
         {
             const column &x = ev.regs[in.b], &y = ev.regs[in.c];
-            const type_oid t = in.type.oid;
+            const type_ref t{in.type.oid, in.type.typmod, in.coll};
             each(m, rows, first_row, [&](uint16_t i) {
                 if (x.null(i) || y.null(i))
                     return put_bool(dst, i, -1);

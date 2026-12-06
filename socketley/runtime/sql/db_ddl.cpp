@@ -1,5 +1,6 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
+#include "db_collation.h"
 #include "db_gin.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
@@ -881,6 +882,7 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         return false;
     if (const domain_desc* d = c.domain ? m_cur->domain(c.domain) : nullptr)
         c.collation = d->collation;
+    c.type.coll = collatable(c.type.oid) ? c.collation : 0;
     if (!compression_of(cd.compression, c.type, c.compression, cd.compression_loc))
         return false;
     // transformColumnDefinition: a column's NOT NULL, PRIMARY KEY, identity and serial agree on NO INHERIT.
@@ -924,6 +926,7 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         case ast::constraint::type::collate:
             if (!column_collation(k.collation, c.type, c.collation))
                 return false;
+            c.type.coll = collatable(c.type.oid) ? c.collation : 0;
             break;
         default:
         {
@@ -4574,6 +4577,8 @@ bool ddl::column_collation(const ast::qname& n, type_ref t, oid& out)
         out = 950;
     else if (c == "POSIX")
         out = 951;
+    else if (const predefined_collation* p = predefined_collation_named(c); p && collator_of(p->id))
+        out = p->id;
     else
         return fail("42704", "collation \"" + c + "\" for encoding \"UTF8\" does not exist", n.loc);
     return true;

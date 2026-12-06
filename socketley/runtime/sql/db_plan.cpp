@@ -65,6 +65,12 @@ constexpr double eq_selectivity = 0.005;
 constexpr double range_selectivity = 1.0 / 3;
 constexpr double other_selectivity = 0.5;
 
+// Whether two collations order alike: the same one, or both the bytes.
+bool same_collation(uint32_t a, uint32_t b)
+{
+    return a == b || (bytewise_collation(a) && bytewise_collation(b));
+}
+
 double times_other(double rows, size_t n)
 {
     return std::max(1.0, rows * std::pow(other_selectivity, static_cast<double>(n)));
@@ -320,6 +326,9 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out, std::span<co
             continue;
         if (!key_compatible(other.type.oid, col.type.oid))
             continue;
+        // A COLLATE on either side compares in another order than the index's keys.
+        if (collatable(col.type.oid) && (col.explicit_coll || other.explicit_coll))
+            continue;
         out.attno = attno;
         out.value = &other;
         out.op = c.op;
@@ -512,6 +521,9 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     const auto& cc = static_cast<const bound::column&>(*col);
     if (cc.levels_up != 0 || cc.rte != rte)
         return false;
+    // A pattern's prefix bounds bytes; a column in another collation keeps its keys in that one's order.
+    if (!ci && (!bytewise_collation(col->type.coll) || col->explicit_coll || c.args[1]->explicit_coll))
+        return false;
     out.prefix.clear();
     if (c.op == "~~" ? !like_prefix(pat.text, out.prefix) : !regex_prefix(pat.text, out.prefix))
         return false;
@@ -691,6 +703,7 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
     }
     out->type = e.type;
     out->loc = e.loc;
+    out->explicit_coll = e.explicit_coll;
     return out;
 }
 
@@ -2921,7 +2934,9 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
             const auto& [lr, la, ld] = l.order[i];
             const auto& [rr, ra, rd] = r.order[i];
             if (!a || !b || a->rte != lr || a->attno != la || b->rte != rr || b->attno != ra || ld != rd ||
-                a->type.oid != b->type.oid)
+                a->type.oid != b->type.oid || !same_collation(a->type.coll, b->type.coll) ||
+                !same_collation(a->type.coll, q.rtable[a->rte].types[a->attno - 1u].coll) ||
+                !same_collation(b->type.coll, q.rtable[b->rte].types[b->attno - 1u].coll))
                 return false;
         }
         return true;
@@ -3904,7 +3919,10 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             const bound::expr& e = *q.targets[k.target].e;
             const auto& [rte, attno, desc] = cur.order[i];
             const auto* c = e.k == bound::kind::column ? static_cast<const bound::column*>(&e) : nullptr;
-            const bool is_col = c && c->levels_up == 0 && c->rte == rte && c->attno == attno;
+            // The scan's order is its column's collation's: ORDER BY x COLLATE another one sorts.
+            const bool is_col = c && c->levels_up == 0 && c->rte == rte && c->attno == attno &&
+                                attno <= q.rtable[rte].types.size() &&
+                                same_collation(c->type.coll, q.rtable[rte].types[attno - 1u].coll);
             // A descending column's key puts its NULLs first, as DESC's default does.
             same_dir &= is_col && k.desc == desc && k.nulls_first == desc;
             all_reversed &= is_col && k.desc != desc && k.nulls_first == !desc;

@@ -386,6 +386,8 @@ bool decode(std::string_view row, relation_desc& d)
         c.ident = static_cast<column_desc::identity>(r.u());
         c.generated_sql = r.os();
         c.collation = static_cast<oid>(r.u());
+        // The collation travels with the column's type into its comparisons, sort keys and index keys.
+        c.type.coll = collatable(c.type.oid) ? c.collation : 0;
         c.missing_text = r.os();
     }
     d.indexes.resize(r.count());

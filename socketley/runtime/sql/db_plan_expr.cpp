@@ -130,6 +130,17 @@ bool compiler::constant(const bound::constant& c, reg& out)
 
 bool compiler::expr(const bound::expr& e, reg& out)
 {
+    if (!expr_of(e, out))
+        return false;
+    if (collatable(e.type.oid) && e.type.coll)
+        m_p.regs[out].coll = e.type.coll;
+    if (e.explicit_coll)
+        m_explicit_coll.insert(out);
+    return true;
+}
+
+bool compiler::expr_of(const bound::expr& e, reg& out)
+{
     const bool qual = std::exchange(m_qual, false);
     // An expression a node below already computed (a group key, an aggregate, a window call) is that column.
     for (const auto& [x, col] : m_l.computed)
@@ -207,8 +218,36 @@ bool compiler::expr(const bound::expr& e, reg& out)
                 return false;
             i.args.push_back(r);
         }
+        // Its input collation from its collatable arguments: an explicit one wins, two different implicit ones
+        // conflict (Postgres' merge_collation_state).
+        bool explicit_coll = false, conflict = false;
+        for (const reg r : i.args)
+        {
+            const type_ref& t = m_p.regs[r];
+            if (!collatable(t.oid) || !t.coll)
+                continue;
+            if (m_explicit_coll.count(r))
+            {
+                if (explicit_coll && i.coll != t.coll)
+                    return fail("42P21", "collation mismatch between explicit collations", e.loc);
+                i.coll = t.coll, explicit_coll = true, conflict = false;
+            }
+            else if (!explicit_coll && i.coll && i.coll != t.coll)
+                conflict = true;
+            else if (!explicit_coll)
+                i.coll = t.coll;
+        }
+        if (conflict)
+        {
+            // A comparison cannot choose; anything else carries the conflict up to whatever must.
+            if (!c.op.empty() && e.type.oid == types::bool_)
+                return fail("42P22", "could not determine which collation to use for string comparison", e.loc);
+            i.coll = collations::conflict;
+        }
         i.func = intern(c.func, e.type);
-        i.a = new_reg(e.type);
+        i.a = new_reg(collatable(e.type.oid) ? type_ref{e.type.oid, e.type.typmod, i.coll} : e.type);
+        if (explicit_coll && collatable(e.type.oid))
+            m_explicit_coll.insert(i.a);
         i.type = e.type;
         i.c = c.variadic_array ? 1 : 0;   // the last argument's elements are the variadic arguments
         i.d = c.domains.empty() ? c.arg_domain : 0;   // pg_typeof's argument's domain, its register the base type

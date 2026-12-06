@@ -67,7 +67,8 @@ struct type_ref
 {
     type_oid oid{types::unknown};
     int32_t typmod{-1};
-    bool operator==(const type_ref&) const = default;
+    uint32_t coll{0};   // a collatable value's collation (collation_oid), 0 for the default; no part of the type's identity
+    bool operator==(const type_ref& o) const { return oid == o.oid && typmod == o.typmod; }
 };
 
 // How a type's values sit in a datum.
@@ -275,6 +276,13 @@ bool hold_bits(type_ref t, std::string& datum_bytes, bool explicit_cast, db_erro
 // Sorting and hashing as Postgres' btree and hash opclasses do: -1, 0, 1 (text in byte order, the C collation;
 // numeric 12.5 equal to 12.50 and hashed alike; NaN after everything).
 int compare(type_oid t, const datum& a, const datum& b);
+// As compare(t.oid), a collatable value by its collation where it has one other than the bytes.
+int compare(type_ref t, const datum& a, const datum& b);
+// text, varchar, bpchar and name: the types a collation orders.
+inline bool collatable(type_oid t)
+{
+    return t == types::text || t == types::varchar || t == types::bpchar || t == types::name;
+}
 uint64_t hash(type_oid t, const datum& d);
 inline bool ci_text(type_oid t) { return t == types::citext || t == types::text_ai_ci; }
 // What a value of ci_text type `t` compares, sorts and hashes by: citext lower()ed (`s` itself where that changes
@@ -593,6 +601,7 @@ struct eval_context
     // The argument types of the call running (its resolved.args; an aggregate's arguments, not its state), which a
     // polymorphic or "any" function reads its values by.
     std::span<const type_oid> types{};
+    uint32_t coll{0};   // the call's input collation (Postgres' fncollation), 0 for the default
     // The session, for sequences and settings; and what a function that has to wait (session_host answered `wait`)
     // hands it to be called once it may ask again, after which it fails with the SQLSTATE "!wait".
     session_host* host{nullptr};
