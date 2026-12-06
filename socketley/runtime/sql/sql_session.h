@@ -38,6 +38,16 @@ struct session_who
     bool replication{false};   // replication=database: a walsender's commands too
 };
 
+// A transaction block's snapshot on a mirror, pinned again so the owner can take it over when the session moves.
+struct carried_snapshot
+{
+    std::shared_ptr<db::db_engine> engine;   // declared first, so the pin goes before its store
+    db::snapshot pin;
+    db::root at{};
+    uint64_t version{0}, gen{0};
+    bool serializable{false};
+};
+
 class sql_session final : public my::executor
 {
 public:
@@ -92,6 +102,20 @@ public:
     bool on_mirror() const { return m_engine->mirror(); }
     db::db_engine& engine() { return *m_engine; }
     std::vector<std::string> replay_state(char tx_at_start) const { return m_db->replay_state(tx_at_start); }
+    // The open block's snapshot pinned once more; false where it holds none.
+    bool carry(carried_snapshot& out)
+    {
+        db::isolation level{};
+        if (!m_db || !m_db->held_state(out.at, out.version, out.gen, level))
+            return false;
+        out.serializable = level == db::isolation::serializable;
+        out.pin = m_engine->store().taken_at(out.at, out.version);
+        out.engine = m_engine;
+        // socketley.debug_move reads_stale: the owner is named a state it freed long ago.
+        if (m_db->setting("socketley.debug_move") == "reads_stale")
+            out.version = 1;
+        return out.pin.valid();
+    }
     db::db_session& database() { return *m_db; }
     // A statement is running: since when, and the deadline a rule gave it (0 for --query-timeout).
     bool running() const { return m_measure.to != nullptr; }

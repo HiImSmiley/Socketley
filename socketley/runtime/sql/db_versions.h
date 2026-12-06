@@ -30,6 +30,8 @@ public:
 
     // A reader of the current state; unpin with the version pin() answered.
     uint64_t pin();
+    // A reader of `version`, an older state another shard read (its commit_ts `ts`): false once a page it reaches went.
+    bool pin_at(uint64_t version, uint64_t ts);
     void unpin(uint64_t version);
 
     // The checkpoint of `version` is durable: pages replaced at or before it are no longer on the disk's path.
@@ -64,6 +66,7 @@ private:
     std::map<uint64_t, uint64_t> m_ts;       // version -> its commit_ts, while pinned
     size_t m_pin_count{0};
     std::deque<batch> m_held, m_young;
+    uint64_t m_freed_upto{0};          // the newest version whose replaced pages were freed: older ones are incomplete
     uint64_t m_retained{0};
 };
 

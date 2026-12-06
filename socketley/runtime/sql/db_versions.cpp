@@ -1,5 +1,7 @@
 #include "db_versions.h"
 
+#include <algorithm>
+
 namespace socketley::sql::db
 {
 
@@ -28,6 +30,17 @@ uint64_t versions::pin()
     m_ts[m_version] = m_current.commit_ts;
     ++m_pin_count;
     return m_version;
+}
+
+bool versions::pin_at(uint64_t version, uint64_t ts)
+{
+    // A page replaced at V is gone once V was freed; a version reads every page replaced after it.
+    if (version == 0 || version > m_version || version < m_freed_upto)
+        return false;
+    ++m_pinned[version];
+    m_ts[version] = ts;
+    ++m_pin_count;
+    return true;
 }
 
 void versions::unpin(uint64_t version)
@@ -69,6 +82,7 @@ void versions::collect(std::vector<page_no>& out, uint64_t remote)
         const batch& b = m_young.front();
         out.insert(out.end(), b.pages.begin(), b.pages.end());
         m_retained -= b.pages.size();
+        m_freed_upto = std::max(m_freed_upto, b.version);
         m_young.pop_front();
     }
     while (!m_held.empty())
@@ -78,6 +92,7 @@ void versions::collect(std::vector<page_no>& out, uint64_t remote)
             break;
         out.insert(out.end(), b.pages.begin(), b.pages.end());
         m_retained -= b.pages.size();
+        m_freed_upto = std::max(m_freed_upto, b.version);
         m_held.pop_front();
     }
 }

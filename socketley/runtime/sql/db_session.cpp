@@ -245,6 +245,7 @@ const std::map<std::string, std::string, std::less<>>& default_gucs()
         {"hash_mem_multiplier", "2"},
         {"max_parallel_workers_per_gather", "2"},
         {"debug_parallel_query", "off"},
+        {"socketley.debug_move", "none"},
     };
     return d;
 }
@@ -1297,6 +1298,7 @@ bool db_session::read_moved(socketley::bytes::reader& r)
     m_explicit = true;
     if (!ensure_txn().sqlstate.empty())
         return false;
+    adopt_now();
     restore_gucs(now);
     m_local_saved = std::move(local);
     uint32_t n = 0;
@@ -1309,6 +1311,32 @@ bool db_session::read_moved(socketley::bytes::reader& r)
             return false;
     }
     return true;
+}
+
+void db_session::adopt_now()
+{
+    if (!m_adopt || !m_txn)
+        return;
+    const adopted a = *std::exchange(m_adopt, std::nullopt);
+    if (m_txn->level() == isolation::repeatable_read && !m_txn->snapshot_at(a.at, a.version, a.gen))
+        m_txn->end_with(db_error{"40001", "could not serialize access: the snapshot this transaction read on another "
+                                          "shard is gone from the owning shard"});
+}
+
+db_error db_session::failed_block() const
+{
+    // A block whose carried snapshot was gone answers its 40001 to every statement, not only to the replay's first.
+    if (m_txn && m_txn->ended_by())
+        return *m_txn->ended_by();
+    return db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"};
+}
+
+bool db_session::held_state(root& r, uint64_t& version, uint64_t& gen, isolation& level) const
+{
+    if (!m_explicit || !m_txn || m_txn->level() == isolation::read_committed || m_txn->aborted())
+        return false;
+    level = m_txn->level();
+    return m_txn->shared_state(r, version, gen);
 }
 
 char db_session::tx_status() const
@@ -2875,13 +2903,15 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
 {
     using K = ast::stmt_kind;
     if (m_failed && s.kind != K::transaction)
-        return done(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
-                    {});
+        return done(failed_block(), {});
     if (m_engine.mirror() && !runs_on_mirror(s))
         return done(owner_needed("a statement that writes"), {});
     // READ ONLY DEFERRABLE: the first statement that reads waits for its safe snapshot.
     const bool reads = s.kind != K::transaction && s.kind != K::set && s.kind != K::reset && s.kind != K::show &&
                        s.kind != K::wait;
+    // socketley.debug_move: a reading statement on a mirror moves its session, as a page only the owner holds does.
+    if (reads && m_engine.mirror() && setting("socketley.debug_move") != "none")
+        return done(owner_needed("socketley.debug_move"), {});
     if (reads && !m_txn && deferred(m_next_txn))
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return done(e, {});
@@ -3369,6 +3399,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         m_explicit = true;
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return done(e, {});
+        adopt_now();
         return done({}, "BEGIN");
     }
     case T::commit:
@@ -3725,6 +3756,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         if (v < 0 || v > 1024)
             return db_error{"22023", std::to_string(v) + " is outside the valid range for parameter \"max_parallel_workers_per_gather\" (0 .. 1024)"};
         value = std::to_string(v);
+    }
+    else if (name == "socketley.debug_move")
+    {
+        // reads: every read on a mirror moves; reads_stale: and names a state the owner no longer holds.
+        value = lower(value);
+        if (value != "none" && value != "reads" && value != "reads_stale")
+            return db_error{"22023", "invalid value for parameter \"socketley.debug_move\": \"" + value + "\""};
     }
     else if (name == "debug_parallel_query")
     {
@@ -6412,8 +6450,8 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
     }
     if (m_failed && !p->ast.empty() && p->ast[0]->kind != ast::stmt_kind::transaction)
     {
-        err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
-                            "", "", 0};
+        const db_error f = failed_block();
+        err = pg::sql_error{f.sqlstate, f.message, "", "", 0};
         return false;
     }
     for (const uint32_t t : param_types)
@@ -6753,8 +6791,8 @@ bool db_session::bind_portal(std::string_view portal, std::string_view statement
     // ROLLBACK and COMMIT end a failed block through Bind as through Parse, which psycopg and JDBC send them by.
     if (m_failed && (it->second->ast.empty() || it->second->ast[0]->kind != ast::stmt_kind::transaction))
     {
-        err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
-                            "", "", 0};
+        const db_error f = failed_block();
+        err = pg::sql_error{f.sqlstate, f.message, "", "", 0};
         return false;
     }
     // Postgres plans at Bind, so a constant that does not compute fails here and not at Parse.
@@ -6997,8 +7035,7 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         return;
     }
     if (m_failed)
-        return finish(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
-                      {});
+        return finish(failed_block(), {});
     auto parked = [this, alive, ps, &out] {
         if (alive.expired())
             return;

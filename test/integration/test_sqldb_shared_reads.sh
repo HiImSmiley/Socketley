@@ -17,6 +17,8 @@
 #   * a snapshot ended at the version store's bound while its scan waits for a page, the scan going on over pages
 #     freed meanwhile (or a subquery taking a newer snapshot) instead of saying 72000
 #   * ANALYZE's statistics rows counted as a change of the catalog: a mirror's REPEATABLE READ ends with 40001
+#   * a REPEATABLE READ block moved to the owner with a new snapshot (its second read sees commits its first did not),
+#     or ended where it need not be; one whose state the owner freed going on instead of 40001
 #   * a write refused on a reading shard instead of moved, or moved without its SET, its prepared statement or its BEGIN
 #   * a mirror's catalog read once: a table made since is "does not exist" there
 #   * DROP DATABASE blind to the other shards' readers
@@ -132,6 +134,46 @@ elif phase == "torn":
     if bad: say("first torn", bad[:3])
     say("busy", "yes" if reads[0] > 50 and writes[0] > 50 else f"reads {reads[0]} writes {writes[0]}")
 
+elif phase == "carry":
+    # A REPEATABLE READ block that read on a mirror and moves (socketley.debug_move stands in for a page only the owner
+    # holds) reads on at the same state on the owner, commits beside it unseen; one whose state the owner freed ends
+    # with 40001 at the client's next statement.  A connection on the owner itself moves nowhere and reads the same.
+    w = connect()
+    def bump(k):
+        for _ in range(k):
+            w.execute("UPDATE ticket SET n = n + 1 WHERE id = 1")
+    carried = set()
+    for _ in range(12):
+        c = connect()
+        c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        first = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+        bump(20)
+        w.execute("CHECKPOINT")
+        c.execute("SET socketley.debug_move = reads")
+        again = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+        bump(5)
+        third = one(c, "SELECT n FROM ticket")
+        c.execute("COMMIT")
+        carried.add((first == again and first[2] == third, one(c, "SELECT n FROM ticket") == third + 25))
+        c.close()
+    say("carried", sorted(carried))
+    w.execute("CHECKPOINT")
+    stale = []
+    for _ in range(12):
+        c = connect()
+        c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        c.execute("SELECT n FROM ticket")
+        c.execute("SET socketley.debug_move = reads_stale")
+        try:
+            c.execute("SELECT n FROM ticket")
+            stale.append("read")
+        except psycopg.Error as e:
+            stale.append(e.diag.sqlstate)
+        c.execute("ROLLBACK")
+        stale.append("usable" if one(c, "SELECT count(*) FROM ticket") == 1 else "broken")
+        c.close()
+    say("stale", "yes" if "40001" in stale and set(stale) <= {"40001", "read", "usable"} else sorted(set(stale)))
+
 elif phase == "move":
     res = set()
     for i in range(8):
@@ -229,6 +271,13 @@ done
 ok "$([ $((mo2 - mo)) -ge 1 ] && [ $((mi2 - mi)) -eq $((mo2 - mo)) ] && echo yes || echo "out $((mo2-mo)) in $((mi2-mi))")" yes \
    "writing sessions moved from reading shards to the owner, each taken there"
 ok "$(stat_sum move_refused)" 0 "no move refused"
+mo=$(stat_sum moved_out)
+out=$(run carry)
+check "$out" carried "[(True, True)]"
+check "$out" stale yes
+mo3=$(stat_sum moved_out)
+ok "$([ $((mo3 - mo)) -ge 2 ] && echo yes || echo "$((mo3 - mo))")" yes \
+   "REPEATABLE READ blocks moved from reading shards to the owner with their snapshot"
 run burst_db >/dev/null
 hb=$(stat_sum handed_out)
 out=$(run burst)

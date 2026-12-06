@@ -623,6 +623,9 @@ snapshot disk_store::taken_at(const shared_pages::published& v)
 
 snapshot disk_store::taken_at(const root& r, uint64_t version)
 {
+    // The owner: a state a mirror read, while no page it reaches was freed.
+    if (!m_reader)
+        return m_versions && m_versions->pin_at(version, r.commit_ts) ? make_snapshot(r, version) : snapshot{};
     shared_pages::published v;
     v.r = r;
     v.version = version;

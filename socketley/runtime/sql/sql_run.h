@@ -96,6 +96,9 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     bool parking{false}, parked{false};
     std::string move_state;  // what goes ahead of the client's bytes to the owner
     std::string my_moved;    // a MySQL session's own state, in place of a startup packet
+    std::optional<carried_snapshot> carried;   // the snapshot the pipeline began with, kept for a move
+    db::root adopt_at{};                       // moved in: the snapshot its block read where it came from
+    uint64_t adopt_version{0}, adopt_gen{0};
     bool muted{false}, resumed{false};
     std::string sign_in_method;
     std::vector<pg::sql_error> warnings;   // what sign_in_warnings hands the session once
@@ -310,6 +313,11 @@ private:
     void start_call(core_call& c);   // a call's first step, once its database has read its catalog
     // `f` after `ms` on the ring, unless the runtime stops first.
     void after(uint64_t ms, std::function<void()> f);
+    // A moved session's snapshot, pinned here for the owner's taking it over: held carried_hold_ms.
+    void keep_carried(carried_snapshot c);
+    static constexpr uint64_t carried_hold_ms = 10000;
+    std::map<uint64_t, carried_snapshot> m_carried;
+    uint64_t m_carried_next{0};
 
     // ── shards (plan 8.1) ──
     // The shard serving database `d`; this one with a single shard.
@@ -452,6 +460,8 @@ private:
         std::string as_user, method, key, startup;
         uint32_t number{0};
         uint64_t silent{0};
+        db::root at{};             // the snapshot its transaction block read on the mirror (version 0: none)
+        uint64_t version{0}, gen{0};
     };
     // --archive: the databases this shard writes, their logs and bases uploaded; a restore asked for, its errors.
     std::unique_ptr<db::archive> m_archive;

@@ -287,6 +287,13 @@ public:
     bool aborted() const { return m_state == state::aborted; }
     // A statement's error ends the transaction as one of its own would (the executor's 22012, 23502 ...).
     void abort_with(const db_error& e) { (void)fail(e.sqlstate, e.message); }
+    // As abort_with, and every statement until ROLLBACK answers `e` itself: a session's silent replay may run first.
+    void end_with(db_error e)
+    {
+        abort_with(e);
+        m_ended_by = std::move(e);
+    }
+    const std::optional<db_error>& ended_by() const { return m_ended_by; }
     bool finished() const { return m_state == state::committed || m_state == state::rolled_back; }
     bool rolled_back() const { return m_state == state::rolled_back; }
     uint64_t bytes() const { return m_bytes; }
@@ -670,6 +677,7 @@ private:
     bool m_schema_written{false};   // a catalog row but ANALYZE's
     // The statement that hears it through a read error takes it, so the next one hears 25P02.
     mutable db_error m_unreported;
+    std::optional<db_error> m_ended_by;   // end_with's error, answered while the transaction stays aborted
     mutable db_error m_read_error;
     uint64_t m_snap_gen{0};   // a mirror: the schema generation of m_snap
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock

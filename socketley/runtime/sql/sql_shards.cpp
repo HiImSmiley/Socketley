@@ -900,7 +900,8 @@ void sql_run::take_handed(int fd, std::string backlog)
     if (m.resumed)
     {
         reader s(rest);
-        if (!s.u64(m.silent) || m.silent > s.left())
+        if (!s.u64(m.silent) || !s.u64(m.version) || !s.u32(m.at.catalog_page) || !s.u64(m.at.commit_ts) ||
+            !s.u64(m.at.lsn) || !s.u64(m.gen) || m.silent > s.left())
         {
             ::close(fd);
             return;

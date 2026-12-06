@@ -198,6 +198,15 @@ public:
     // block's options with the settings before it and those SET LOCAL replaced; read_moved() opens that block again.
     void write_moved(socketley::bytes::writer& w) const;
     bool read_moved(socketley::bytes::reader& r);
+    // A REPEATABLE READ or SERIALIZABLE block's snapshot as another shard takes it (txn::shared_state); false for none.
+    bool held_state(root& r, uint64_t& version, uint64_t& gen, isolation& level) const;
+    // The answer to a statement in a failed block: 25P02, or the error that ended it (txn::end_with).
+    db_error failed_block() const;
+    // A session moved from a mirror: the replayed BEGIN of its REPEATABLE READ block reads on at `version`, the state its
+    // earlier statements read there, or its next statement answers 40001 where that state is gone.
+    void adopt_snapshot(const root& r, uint64_t version, uint64_t gen) { m_adopt = adopted{r, version, gen}; }
+    // The block just begun (a replayed BEGIN, a MySQL block read_moved opened) takes the adopted snapshot.
+    void adopt_now();
     // The settings back to `to`, what they drive (the zone, the styles) with them.
     void restore_gucs(const std::map<std::string, std::string, std::less<>>& to);
 
@@ -494,6 +503,12 @@ private:
     uint64_t m_hub{0};
     uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
     cluster_host* m_cluster{nullptr};
+    struct adopted
+    {
+        root at{};
+        uint64_t version{0}, gen{0};
+    };
+    std::optional<adopted> m_adopt;
     std::unique_ptr<fragment_run> m_fragment;   // this session runs a range of another shard's split
     // The planner's rows of a scan below which a split's ranges are not worth another shard's round.
     static constexpr double far_split_rows = 50000;

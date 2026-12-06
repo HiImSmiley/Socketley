@@ -114,6 +114,9 @@ void client_link::send(std::string_view bytes)
 void client_link::pipeline_done()
 {
     tx_at_start = exec ? exec->tx_status() : 'I';
+    carried.reset();
+    if (on_mirror && exec && tx_at_start == 'T' && !exec->carry(carried.emplace()))
+        carried.reset();
     pipeline_flushed();
 }
 
@@ -142,12 +145,33 @@ bool client_link::redirect(pg::sql_error& e)
                                              std::to_string(d ? run.owner_of(*d) : 0) + ", which this connection could not reach");
         return false;
     }
+    // A block whose earlier statements read here reads on at the same state on the owner; SERIALIZABLE's reads here
+    // were never tracked there, so it ends as a serialization failure, which its client retries.
+    std::optional<carried_snapshot> carry = tx_at_start == 'T' ? std::move(carried) : std::nullopt;
+    carried.reset();
+    if (carry && carry->serializable)
+    {
+        e = refusal("40001", "could not serialize access: this transaction read on a reading shard and must go on at "
+                             "the owning shard");
+        return false;
+    }
+    // The snapshot after the silent part's length; this shard's pin keeps its pages on the owner until it has them.
+    const auto carry_fields = [&](socketley::bytes::writer& w) {
+        w.u64(carry ? carry->version : 0);
+        w.u32(carry ? carry->at.catalog_page : 0);
+        w.u64(carry ? carry->at.commit_ts : 0);
+        w.u64(carry ? carry->at.lsn : 0);
+        w.u64(carry ? carry->gen : 0);
+        if (carry)
+            run.keep_carried(std::move(*carry));
+    };
     if (my)
     {
         // MySQL's session moves as its own state, its block begun again there, and the command runs again.
         my_moved = my->move_state();
         socketley::bytes::writer w;
         w.u64(0);
+        carry_fields(w);
         move_state = w.take() + my->command_bytes();
         held.clear();
         moving = true;
@@ -171,12 +195,20 @@ bool client_link::redirect(pg::sql_error& e)
     silent += answered;
     socketley::bytes::writer w;
     w.u64(silent.size());
+    carry_fields(w);
     move_state = w.take() + silent + live;
     held.clear();
     moving = true;
     hand_to = static_cast<int>(run.owner_of(*d));
     wake();
     return true;
+}
+
+void sql_run::keep_carried(carried_snapshot c)
+{
+    const uint64_t id = ++m_carried_next;
+    m_carried.emplace(id, std::move(c));
+    after(carried_hold_ms, [this, id] { m_carried.erase(id); });
 }
 
 bool client_link::tls_available() const
@@ -672,6 +704,8 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
         e->database().set_groups(idp_groups);
     if (e->on_mirror())
         mirror_pending = true;
+    if (resumed && adopt_version)
+        e->database().adopt_snapshot(adopt_at, adopt_version, adopt_gen);
     // A notification reaches the protocol's session of this connection while it lives.
     std::weak_ptr<client_link> me = run.shared_of(*this);
     e->database().listen_through(number, [me](const db::notification& n) {
@@ -1870,6 +1904,13 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
     {
         run.close_client(*l);
         return;
+    }
+    if (m && m->resumed)
+    {
+        // The snapshot its block read where it came from, which its block reads on at here.
+        l->adopt_at = m->at;
+        l->adopt_version = m->version;
+        l->adopt_gen = m->gen;
     }
     if (run.m_owner.get_protocol() == sql_instance::protocol::mysql)
         return run.start_mysql(l, m && m->resumed ? &m->startup : nullptr);

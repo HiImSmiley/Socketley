@@ -821,6 +821,8 @@ db_error txn::usable()
 {
     if (m_state == state::active)
         return {};
+    if (m_ended_by && m_state == state::aborted)
+        return *m_ended_by;
     if (m_unreported)
     {
         db_error e = std::move(m_unreported);
