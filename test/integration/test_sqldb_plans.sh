@@ -517,7 +517,10 @@ for q in "SELECT v FROM tb ORDER BY v LIMIT 20" "SELECT id, v FROM tb ORDER BY v
          "SELECT a, id FROM tb ORDER BY a DESC, id DESC LIMIT 12" "SELECT w FROM tb ORDER BY w LIMIT 9 OFFSET 5" \
          "SELECT f, id FROM tb ORDER BY f DESC, id LIMIT 11" "SELECT id, v FROM tb WHERE s LIKE '%ab%' ORDER BY v NULLS FIRST, id LIMIT 8" \
          "SELECT x.id, (SELECT y.v FROM tb y WHERE y.a = x.a ORDER BY y.v DESC NULLS LAST, y.id LIMIT 1) FROM tb x WHERE x.id < 40 ORDER BY 1" \
-         "SELECT v FROM (SELECT nextval('sq') n, v FROM tb ORDER BY v LIMIT 3) x; SELECT last_value FROM sq"; do
+         "SELECT v FROM (SELECT nextval('sq') n, v FROM tb ORDER BY v LIMIT 3) x; SELECT last_value FROM sq" \
+         "SELECT setval('sq', 1); SELECT nextval('sq') n, v, id FROM tb ORDER BY v DESC NULLS LAST, id LIMIT 4; SELECT last_value FROM sq" \
+         "SELECT setval('sq', 1); SELECT nextval('sq') + a, id FROM tc WHERE id < 40 ORDER BY a, id; SELECT last_value FROM sq" \
+         "SELECT setval('sq', 1); SELECT nextval('sq') n FROM tb ORDER BY n DESC LIMIT 2; SELECT last_value FROM sq"; do
     same_order "stored top-n bound: ${q:0:60}" "$q"
 done
 for q in "SELECT count(*) FROM tb WHERE s LIKE '%ab%'" "SELECT id FROM tb WHERE s LIKE '%é1%'" \
