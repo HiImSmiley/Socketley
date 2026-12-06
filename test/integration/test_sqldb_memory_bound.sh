@@ -107,8 +107,10 @@ for i in $(seq 0 15); do
         "INSERT INTO big SELECT g, g % 97, repeat('x', 300) FROM generate_series($((i * 200000 + 1)), $(((i + 1) * 200000))) g")
     [ "$out" = "" ] || { echo "    $out" | head -3; break; }
 done
-waiting=$("$BIN" stats big 2>/dev/null | sed -n 's/^db_page_writes_waiting://p')
-cached=$("$BIN" stats big 2>/dev/null | sed -n 's/^db_pages_cached://p')
+# Both from one snapshot of the stats: read apart, writes still draining meanwhile make them disagree.
+st=$("$BIN" stats big 2>/dev/null)
+waiting=$(sed -n 's/^db_page_writes_waiting://p' <<<"$st")
+cached=$(sed -n 's/^db_pages_cached://p' <<<"$st")
 ok "$([ "${waiting:-0}" -le "${cached:-0}" ] && echo within || echo "${waiting:-none} waiting for ${cached:-none} pages")" within \
    "no more writes wait than the pool holds pages: a page asked for again joins its waiting write"
 "$BIN" checkpoint big >/dev/null 2>&1
