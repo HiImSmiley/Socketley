@@ -3210,6 +3210,15 @@ check iso 'CREATE TABLE pg19_st (a int, b text); INSERT INTO pg19_st VALUES (1, 
 WANT
 )"
 
+# A row a CHECK refuses after the reader read past its first MiB: the batch keeps its rows' text, so CONTEXT quotes it.
+big=$(awk 'BEGIN { for (i = 1; i <= 30000; i++) printf "%d\\t%s\\n", i, i == 18585 ? "bad" : sprintf("%050d", i) }')
+checkin 'CREATE TABLE pg19_cbig (id int, s text CHECK (s <> '\''bad'\'')); COPY pg19_cbig FROM STDIN' "$big" "$(cat <<'WANT'
+ERROR:  new row for relation "pg19_cbig" violates check constraint "pg19_cbig_s_check"
+DETAIL:  Failing row contains (18585, bad).
+CONTEXT:  COPY pg19_cbig, line 18585: "18585	bad"
+WANT
+)"
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

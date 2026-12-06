@@ -55,6 +55,10 @@ public:
     uint64_t line() const { return m_line; }
     // The row just read as it came, valid until the next feed() or next().
     std::string_view raw() const { return m_raw; }
+    // Where that row starts in the text kept, which stays put while hold() keeps next() from dropping what it read.
+    size_t raw_at() const { return static_cast<size_t>(m_raw.data() - m_buf.data()); }
+    std::string_view kept(size_t at, size_t n) const { return std::string_view(m_buf).substr(at, n); }
+    void hold(bool on) { m_hold = on; }
     // Whether field `i` of the row just read was DEFAULT's marker (read as NULL).
     bool defaulted(size_t i) const { return i < m_defaulted.size() && m_defaulted[i]; }
     // HEADER MATCH: the header line must give these names in this order.
@@ -76,6 +80,7 @@ private:
     enum class eol : uint8_t { unknown, nl, cr, crnl } m_eol{eol::unknown};
     uint32_t m_header_read{0};
     bool m_ended{false};
+    bool m_hold{false};
 };
 
 // Postgres' limit_printout_length: a value in a CONTEXT line, cut to 100 bytes and "..." past that.

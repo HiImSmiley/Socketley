@@ -5150,12 +5150,26 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
     if (n.options.header_match)
         rd.expect_header(n.names);
     e.copy.relation = n.relation;
+    e.copy.reader = &rd;
+    // The rows' places point into this frame's reader, so they go with it, however the statement ends.
+    struct unhook
+    {
+        env& e;
+        ~unhook()
+        {
+            e.copy.lines.clear();
+            e.copy.row = UINT16_MAX;
+            e.copy.reader = nullptr;
+        }
+    } unhooked{e};
+    // Made once: an error object per row costs its strings' construction on every row that has none.
+    db_error err;
     for (;;)
     {
         shape(out, n.out);
         e.copy.lines.clear();
-        e.copy.text.clear();
         e.copy.row = UINT16_MAX;
+        rd.hold(false);
         for (;;)
         {
             // What came in so far goes to the reader; it gives the rows that are whole.
@@ -5164,7 +5178,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 rd.feed(e.copy.bytes);
                 e.copy.bytes.clear();
             }
-            db_error err;
+            if (!err.sqlstate.empty())
+                err = db_error{};
             const auto r = rd.next(fields, quoted, e.copy.done, err);
             if (r == copy_reader::result::error)
             {
@@ -5190,8 +5205,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                     co_yield &out;
                     shape(out, n.out);
                     e.copy.lines.clear();
-                    e.copy.text.clear();
                     e.copy.row = UINT16_MAX;
+                    rd.hold(false);
                 }
                 // Until the session hands over more (or the end).
                 co_await wait_awaiter{e, [slot = e.copy.slot](std::function<void()> cb) {
@@ -5352,8 +5367,9 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
             if (skip)
                 continue;
             ++out.rows;
-            e.copy.lines.push_back({rd.line(), {static_cast<uint32_t>(e.copy.text.size()), static_cast<uint32_t>(rd.raw().size())}});
-            e.copy.text += rd.raw();
+            // The batch's rows keep their text in the reader until it is handed on, so no row is copied.
+            rd.hold(true);
+            e.copy.lines.push_back({rd.line(), {rd.raw_at(), static_cast<uint32_t>(rd.raw().size())}});
             if (n.where)
             {
                 // COPY FROM ... WHERE: a row it does not take leaves.
@@ -5371,7 +5387,6 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 if (w.null(0) || !w.values[0].b)
                 {
                     --out.rows;
-                    e.copy.text.resize(e.copy.lines.back().second.first);
                     e.copy.lines.pop_back();
                 }
             }
@@ -5380,8 +5395,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 co_yield &out;
                 shape(out, n.out);
                 e.copy.lines.clear();
-                e.copy.text.clear();
                 e.copy.row = UINT16_MAX;
+                rd.hold(false);
                 co_await checkpoint_awaiter{e};
             }
         }
@@ -6855,7 +6870,7 @@ std::string env::copy_context() const
 {
     const auto& [line, at] = copy.lines[copy.row];
     return "COPY " + copy.relation + ", line " + std::to_string(line) + ": \"" +
-           copy_printout(std::string_view(copy.text).substr(at.first, at.second)) + "\"";
+           copy_printout(copy.reader->kept(at.first, at.second)) + "\"";
 }
 
 namespace

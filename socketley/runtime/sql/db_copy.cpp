@@ -339,7 +339,7 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
 copy_reader::result copy_reader::next(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted,
                                       bool final, db_error& err)
 {
-    if (m_at > (1u << 20))
+    if (m_at > (1u << 20) && !m_hold)
     {
         // What was read goes, so the buffer holds the rows to come alone.
         m_buf.erase(0, m_at);
