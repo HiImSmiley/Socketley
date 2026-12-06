@@ -2375,13 +2375,22 @@ void log::close_clean()
 {
     if (!m_segs.empty() && !m_destroyed)
     {
-        seal(m_segs.back());
+        segment& s = m_segs.back();
+        struct stat before{}, after{};
+        const bool room = m_room && m_room->base == s.base;
+        const bool sized = s.fd >= 0 && ::fstat(s.fd, &before) == 0;
+        seal(s);
+        // A sync only where one is owed, records past the last one or the room ahead cut off: a stop of a node of
+        // many idle partitions synced each twice, seconds on a busy disk while the node was leaving its cluster.
+        const bool owed = m_synced < m_end || room || !sized || ::fstat(s.fd, &after) != 0 ||
+                          after.st_size != before.st_size;
         // Everything on the disk, then said so: the next start trusts the active segment and reads nothing again.
-        if (m_segs.back().fd >= 0 && ::fdatasync(m_segs.back().fd) == 0)
+        if (s.fd >= 0 && (!owed || ::fdatasync(s.fd) == 0))
         {
             m_recovery_point = -1;
             set_recovery_point(m_end);
-            write_file_atomic(m_dir + "/.clean", "", true);
+            // Written after the records are on the disk, so it needs no sync of its own: lost, the next start reads.
+            write_file_atomic(m_dir + "/.clean", "", false);
         }
     }
     if (!m_segs.empty())

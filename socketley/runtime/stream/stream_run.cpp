@@ -526,10 +526,32 @@ bool stream_run::on_node_frame(uint32_t from, char tag, std::string_view body)
         for (const auto& c : m_nodes.nodes)
             if (c.number == from)
                 node = &c;
-        fence_node(from, node ? "node " + node->name : "node " + std::to_string(from));
-        mark_stopped(from, true);
-        std::string why;
-        save_topics(why);
+        const bool fenced = fence_node(from, node ? "node " + node->name : "node " + std::to_string(from));
+        // A node says it stops until it is answered, so its repeats propose nothing new.
+        if (fenced || !node_stopped(from))
+        {
+            LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": node " +
+                      (node ? node->name : std::to_string(from)) + " stops: fenced at once, led elsewhere")
+                         .c_str());
+            mark_stopped(from, true);
+            std::string why;
+            save_topics(why);
+        }
+        // Answered once its stop is committed: a controller elected after it then knows of it too.
+        when_meta_done([this, from, alive = m_alive](bool ok) {
+            if (*alive && ok && m_cluster)
+                m_cluster->send_to(from, 's', node_frame::encode_stopping(from));
+        });
+        return true;
+    }
+    if (tag == 's')
+    {
+        // The controller's answer to this node's 'S': its stop is in the committed metadata.
+        uint32_t n = 0;
+        if (!node_frame::decode_stopping(body, n))
+            return false;
+        if (n == m_node_number && m_leaving)
+            m_leave_committed = true;
         return true;
     }
     return false;
@@ -587,8 +609,9 @@ void stream_run::stop()
     // Answers still waiting for a sync are let go: their connections close with the run.
     m_meta.close();
     // Controlled shutdown: the controller asked to lead this node's partitions elsewhere and to take its replicas out
-    // of the in-sync sets before its link goes, a node that only follows as well as one that leads.
-    if (m_cluster && m_cluster->links_up() > 0 && (leads_replicated_here() || in_sync_sets_here()))
+    // of the in-sync sets before its link goes, a node that only follows as well as one that leads, and one whose own
+    // copy of the metadata does not show it in an in-sync set yet.
+    if (m_cluster && m_cluster->links_up() > 0 && replicas_here())
     {
         m_leaving = true;
         m_leave_deadline_ms = wall::now_ms_coarse() + 5000;
@@ -608,8 +631,16 @@ void stream_run::stop()
             else
                 propose_leave();
         }
-        else if (const int32_t cb = m_cluster->controller_broker(); cb >= 0)
-            m_cluster->send_to(node_of_broker(cb), 'S', node_frame::encode_stopping(m_node_number));
+        else
+        {
+            // A node that follows stays as well, until the controller answers that its stop is committed: its worker
+            // otherwise ended 10 ms after one 'S' nothing repeated.
+            m_leave_committed = false;
+            say_stopping(wall::now_ms_coarse());
+            socketley::hold_exit = true;
+            if (socketley::widen_exit_bound)
+                socketley::widen_exit_bound(socketley::leave_exit_bound_sec);
+        }
         LOG_INFO(("stream " + std::string(m_owner.get_name()) + ": leaving the cluster; the controller leads this "
                   "node's partitions elsewhere first").c_str());
     }
@@ -621,6 +652,14 @@ void stream_run::stop()
         m_mirror->stop();
     for (auto& [b, f] : m_fetchers)
         f->stop();
+    // A node that leaves closes its logs once it has left: their syncs, a few a partition, held its 'S' and its Raft
+    // heartbeats unsent (9 s for 56 partitions on a busy disk), and the controller fenced it by its session.
+    if (!m_leaving)
+        close_logs();
+}
+
+void stream_run::close_logs()
+{
     for (auto& [name, parts] : m_parts)
         for (auto& p : parts)
             if (p && p->log)
@@ -638,9 +677,23 @@ void stream_run::propose_leave()
     when_meta_done([this, alive = m_alive](bool ok) {
         if (!*alive)
             return;
+        if (!ok)
+            LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": this node's stop was not committed; the next "
+                      "controller fences it by its session").c_str());
         m_leave_committed = ok;
-        socketley::hold_exit = false;
+        // The voters learn that they committed from this node's next round, or else an election and a lease later:
+        // it hands its leadership over and stays until it no longer leads.
+        m_leave_handing = ok && m_cluster && m_cluster->hand_over();
+        if (!m_leave_handing)
+            socketley::hold_exit = false;
     });
+}
+
+void stream_run::say_stopping(int64_t now_ms)
+{
+    m_leave_said_ms = now_ms;
+    if (const int32_t cb = m_cluster->controller_broker(); cb >= 0 && node_of_broker(cb) != m_node_number)
+        m_cluster->send_to(node_of_broker(cb), 'S', node_frame::encode_stopping(m_node_number));
 }
 
 bool stream_run::drained()
@@ -652,11 +705,29 @@ bool stream_run::drained()
     }
     if (m_leaving)
     {
-        if ((leads_replicated_here() || in_sync_sets_here() || !m_leave_committed) &&
+        // The stopped run ticks no more, but its links and the controller's Raft go on until it has left: a leader
+        // that sent no heartbeat was replaced by an election before its leave was committed.
+        if (const int64_t now = wall::now_ms_coarse(); now != m_leave_ticked_ms)
+        {
+            m_leave_ticked_ms = now;
+            m_cluster->tick(now);
+        }
+        if (!m_cluster->is_leader() && !m_leave_committed && wall::now_ms_coarse() - m_leave_said_ms >= 250)
+            say_stopping(wall::now_ms_coarse());
+        if (m_leave_handing && !m_cluster->is_leader())
+        {
+            m_leave_handing = false;
+            socketley::hold_exit = false;
+        }
+        if ((leads_replicated_here() || in_sync_sets_here() || !m_leave_committed || m_leave_handing) &&
             wall::now_ms_coarse() < m_leave_deadline_ms)
             return false;
+        if (!m_leave_committed)
+            LOG_WARN(("stream " + std::string(m_owner.get_name()) + ": left the cluster without the controller's "
+                      "answer to its stop; it fences this node by its session").c_str());
         m_leaving = false;
         socketley::hold_exit = false;
+        close_logs();
         if (m_cluster)
             m_cluster->stop();
     }

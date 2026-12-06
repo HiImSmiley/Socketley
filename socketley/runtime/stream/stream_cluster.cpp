@@ -524,6 +524,21 @@ bool stream_cluster::is_leader() const
     return m_group.is_open() && m_group.core().current_role() == raft::role::leader;
 }
 
+bool stream_cluster::hand_over()
+{
+    if (!is_leader())
+        return false;
+    const raft::node& core = m_group.core();
+    if (core.transferee() != raft::no_node)
+        return true;
+    raft::node_id best = raft::no_node;
+    for (const raft::node_id v : core.voters())
+        if (v != core.id() && m_links.up(static_cast<uint32_t>(v - 1)) &&
+            (best == raft::no_node || core.match_index(v) > core.match_index(best)))
+            best = v;
+    return best != raft::no_node && m_group.transfer_leadership(best);
+}
+
 uint64_t stream_cluster::commit_index() const
 {
     return m_group.is_open() ? m_group.core().commit_index() : 0;

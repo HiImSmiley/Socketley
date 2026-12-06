@@ -912,16 +912,28 @@ private:
     // the metadata leads none of its replicated partitions here, 5 s at most.
     bool m_leaving{false};
     int64_t m_leave_deadline_ms{0};
+    // A node that follows says it stops again every 250 ms until the controller answers ('s'), a lost 'S' costing a
+    // 9 s session otherwise.
+    void say_stopping(int64_t now_ms);
+    // Every partition's log closed clean, at the stop or, for a node that leaves, once it has left.
+    void close_logs();
+    int64_t m_leave_said_ms{0};
+    int64_t m_leave_ticked_ms{0};
     bool leads_replicated_here() const;
     // Whether a replica of this node is in an in-sync set with another node's (a stop takes it out first).
     bool in_sync_sets_here() const;
+    // Whether this node holds a replica of a partition that has more than one.
+    bool replicas_here() const;
     // A node that stopped in a controlled shutdown, as the metadata keeps it ("stopped.<name>=1" among the broker
     // settings) until the node is heard from again: every controller knows it, not only the one it told.
     bool node_stopped(uint32_t number) const;
     void mark_stopped(uint32_t number, bool stopped);
-    // The controller's own node, stopping: its fence and stop proposed, and the leave counted committed once they are.
+    // The controller's own node, stopping: its fence and stop proposed, and the leave counted committed once they are;
+    // a node that follows counts it committed once the controller answers its 'S'.
     void propose_leave();
     bool m_leave_committed{true};
+    // The controller's own node, its leave committed, while the voter it handed its leadership to has not taken it.
+    bool m_leave_handing{false};
     // The lease: until when this node may take writes for a partition with more replicas than its leader, renewed
     // by the controller's answer to each heartbeat (from when it was sent, the session less 2 s), so a node cut off
     // stops writing before the controller hands its partitions to others.

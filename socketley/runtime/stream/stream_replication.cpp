@@ -629,6 +629,19 @@ bool stream_run::in_sync_sets_here() const
     return false;
 }
 
+bool stream_run::replicas_here() const
+{
+    for (const auto& [name, t] : m_topics.all())
+        for (size_t i = 0; i < t.owners.size(); ++i)
+        {
+            const auto replicas = replicas_of(t, i);
+            if (replicas.size() > 1 &&
+                std::any_of(replicas.begin(), replicas.end(), [&](int32_t r) { return led_on_this_node(r); }))
+                return true;
+        }
+    return false;
+}
+
 bool stream_run::leads_replicated_here() const
 {
     for (const auto& [name, t] : m_topics.all())

@@ -54,6 +54,9 @@ public:
     void propose(std::string record, std::function<void(bool)> done);
     // Whether this node's shard 0 leads the controller, and the broker id of the one that does (-1 for none known).
     bool is_leader() const;
+    // At the controller's leader that stops: its leadership handed to the voter with the most of its log whose link is
+    // up, which campaigns at once; false when no voter can take it.
+    bool hand_over();
     // At its leader: whether a quorum of the controller's voters answered within the election timeout.
     bool has_quorum() const;
     // The controller's log: committed as this node knows it, and applied here.

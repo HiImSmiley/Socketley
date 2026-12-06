@@ -54,11 +54,14 @@ for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 
 # A stop is a controlled shutdown: the controller fences c at once, so its replicas leave every in-sync set
 # within seconds, not after the replica lag time (30 s) -- and stay out while c hands over and still fetches.
+seen_c=$("$BIN" rc nodes 2>&1)
 "$BIN" stop rc >/dev/null 2>&1
 t0=$(date +%s%N); gone=""
 for _ in $(seq 1 120); do [ "$(n_under ra rb)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
 [ -n "$gone" ] && ok || bad "with c gone its replicas leave the in-sync sets" "$(n_under ra rb) of 6 under-replicated after 30 s"
-[ -n "$gone" ] && [ "$gone" -le 5000 ] && ok || bad "a stopped node leaves all six in-sync sets at once, not by the lag time" "${gone:-not within 30000} ms"
+[ -n "$gone" ] && [ "$gone" -le 5000 ] && ok || bad "a stopped node leaves all six in-sync sets at once, not by the lag time" \
+    "${gone:-not within 30000} ms; c's nodes before it stopped: $(tr '\n' ';' <<<"$seen_c")"
+echo "  (c left in ${gone:-?} ms)"
 sleep 6
 [ "$(n_under ra rb)" -ge 6 ] && ok || bad "and is not taken back while it hands over" "$(n_under ra rb) of 6 under-replicated 6 s later"
 
@@ -77,6 +80,7 @@ t0=$(date +%s%N); gone=""
 for _ in $(seq 1 120); do [ "$(n_under ra rb)" -ge 6 ] && { gone=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.25; done
 [ "$nl_c" = 0 ] && [ -n "$gone" ] && [ "$gone" -le 5000 ] && ok \
     || bad "a node that only follows, stopped, leaves the six in-sync sets at once too" "it led $nl_c; ${gone:-not within 30000} ms"
+echo "  (c, following, left in ${gone:-?} ms)"
 "$BIN" start rc >/dev/null 2>&1
 for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 
@@ -120,6 +124,7 @@ if [ -n "$cn" ]; then
     left=$(n_under $others)
     [ -n "$gone" ] && [ "$gone" -le 5000 ] && [ "$left" -ge 6 ] && ok \
         || bad "the controller's node, stopped, leaves all six in-sync sets at once and stays out" "${gone:-not within 30000} ms; $left of 6 6 s later"
+    echo "  (the controller's node left in ${gone:-?} ms)"
     "$BIN" start "r$cn" >/dev/null 2>&1
     for _ in $(seq 1 120); do [ -z "$(under ra rb rc)" ] && break; sleep 0.5; done
 else
