@@ -186,6 +186,7 @@ public:
     bool lastval(int64_t& out, db_error& err) override;
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
     bool setting(std::string_view name, std::string& out) override;
+    uint64_t* prng() override { return m_prng; }
     bool set_setting(std::string_view name, std::optional<std::string_view> value, bool local, std::string& out,
                      db_error& err) override;
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
@@ -402,6 +403,7 @@ private:
     // SET ROLE and SET SESSION AUTHORIZATION, checked against the catalog.
     db_error set_role(bool authorization, std::string value);
     uint64_t m_id{0};
+    uint64_t m_prng[2]{0, 0};   // random()'s state, seeded from the kernel on first use or by setseed
 
     std::shared_ptr<txn> m_txn;
     bool m_explicit{false};              // inside BEGIN ... COMMIT

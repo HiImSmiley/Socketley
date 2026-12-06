@@ -653,6 +653,8 @@ public:
     virtual answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) = 0;
     // current_setting(name): false (42704) for one that does not exist.
     virtual bool setting(std::string_view name, std::string& out) = 0;
+    // The session's generator state for random() and setseed(); null for one of the process.
+    virtual uint64_t* prng() { return nullptr; }
     // set_config(name, value, is_local): the setting changed as SET [LOCAL] changes it, its new value in `out`.
     virtual bool set_setting(std::string_view name, std::optional<std::string_view> value, bool local, std::string& out,
                              db_error& err);

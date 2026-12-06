@@ -1427,14 +1427,77 @@ ROW_FN(float_exp)
     return true;
 }
 
+// random()'s generator: xoroshiro128** (Blackman and Vigna) seeded through splitmix64, as Postgres seeds its own,
+// so setseed(x) gives the same values there and here.
+uint64_t splitmix64(uint64_t& x)
+{
+    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+void prng_seed(uint64_t* s, uint64_t seed)
+{
+    s[0] = splitmix64(seed);
+    s[1] = splitmix64(seed);
+}
+
+// A double in [0, 1) of 52 random bits, from the session's state (seeded from the kernel on its first use).
+double prng_double(eval_context& cx)
+{
+    thread_local uint64_t own[2]{0, 0};
+    uint64_t* s = cx.host && cx.host->prng() ? cx.host->prng() : own;
+    if (s[0] == 0 && s[1] == 0)
+    {
+        uint64_t seed = 0;
+        if (getrandom(&seed, sizeof seed, 0) != static_cast<ssize_t>(sizeof seed))
+            seed = static_cast<uint64_t>(std::time(nullptr)) ^ reinterpret_cast<uintptr_t>(s);
+        prng_seed(s, seed);
+    }
+    const auto rotl = [](uint64_t x, int k) { return (x << k) | (x >> (64 - k)); };
+    const uint64_t s0 = s[0];
+    uint64_t s1 = s[1];
+    const uint64_t r = rotl(s0 * 5, 7) * 9;
+    s1 ^= s0;
+    s[0] = rotl(s0, 24) ^ s1 ^ (s1 << 16);
+    s[1] = rotl(s1, 37);
+    return std::ldexp(static_cast<double>(r >> 12), -52);
+}
+
 ROW_FN(random_fn)
 {
     UNUSED_ROW;
-    static uint64_t s = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(std::time(nullptr));
-    s ^= s << 13;
-    s ^= s >> 7;
-    s ^= s << 17;
-    o.f64 = static_cast<double>(s >> 11) / 9007199254740992.0;
+    o.f64 = prng_double(cx);
+    return true;
+}
+
+ROW_FN(setseed_fn)
+{
+    UNUSED_ROW;
+    const double x = a[0].f64;
+    if (!(x >= -1.0 && x <= 1.0))
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%g", x);
+        e = err("22003", std::string("setseed parameter ") + buf + " is out of allowed range [-1,1]");
+        return false;
+    }
+    uint64_t* s = cx.host ? cx.host->prng() : nullptr;
+    if (s)
+        prng_seed(s, static_cast<uint64_t>(static_cast<int64_t>(static_cast<double>((uint64_t{1} << 52) - 1) * x)));
+    o = datum{};
+    on = true;
+    return true;
+}
+
+// Box-Muller over two draws taken from (0, 1].
+ROW_FN(random_normal_fn)
+{
+    UNUSED_ROW;
+    const double mean = n.size() > 0 ? a[0].f64 : 0.0, stddev = n.size() > 1 ? a[1].f64 : 1.0;
+    const double u1 = 1.0 - prng_double(cx), u2 = 1.0 - prng_double(cx);
+    o.f64 = mean + stddev * (std::sqrt(-2.0 * std::log(u1)) * std::sin(2.0 * M_PI * u2));
     return true;
 }
 
@@ -2745,6 +2808,10 @@ registry& reg()
         add_fn(g, "log", {float8}, float8, float_log10);
         add_fn(g, "log10", {float8}, float8, float_log10);
         add_fn(g, "random", {}, float8, random_fn, true, volatility::volatile_);
+        add_fn(g, "setseed", {float8}, void_, setseed_fn, true, volatility::volatile_);
+        add_fn(g, "random_normal", {}, float8, random_normal_fn, true, volatility::volatile_);
+        add_fn(g, "random_normal", {float8}, float8, random_normal_fn, true, volatility::volatile_);
+        add_fn(g, "random_normal", {float8, float8}, float8, random_normal_fn, true, volatility::volatile_);
         add_fn(g, "gen_random_uuid", {}, uuid, gen_uuid_fn, true, volatility::volatile_);
         // time
         add_fn(g, "now", {}, timestamptz, now_fn, true, volatility::stable);

@@ -160,6 +160,11 @@ ok "$(q "BEGIN; SELECT ins(20, 'r'); ROLLBACK; SELECT count(*) FROM t WHERE id =
    "the body's change belongs to the caller's transaction"
 ok "$(printf 'SELECT ins3($1) \\bind 13 \\g\nSELECT ins2($1::int) AS n \\gdesc\n' | timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 | tr '\n' ' ' | sed 's/ $//')" \
    "z13 n|integer" "through Parse, Bind and Describe: the parameter, the column's name and type"
+ok "$(q "SELECT setseed(0.5); SELECT random(), random(), random()")" " 0.9851677175347999|0.825301858027981|0.12974610012450416" \
+   "setseed(0.5) then random(): Postgres 18's values"
+ok "$(q "SELECT setseed(1); SELECT random_normal(), random(); SELECT random_normal(5, 2) > -100")" " 1.0065327837413809|0.3875091442400458 t" \
+   "random_normal after setseed(1): Postgres 18's value, then the next draw"
+ok "$(qs "SELECT setseed(2)")" "22003" "setseed outside [-1,1]: 22003"
 ok "$(q "SELECT convert_to('aé', 'UTF8'), convert_to('aé', 'LATIN1'), convert_from('\\x61e9'::bytea, 'LATIN1'), convert_from(convert_to('xé','utf-8'), 'UTF8'), convert('\\x61e9'::bytea, 'LATIN1', 'UTF8')")" \
    '\x61c3a9|\x61e9|aé|xé|\x61c3a9' "convert_to, convert_from and convert between UTF8 and LATIN1, as Postgres 18"
 ok "$(qs "SELECT convert_to('€', 'LATIN1')") $(qs "SELECT convert_from('\\xff'::bytea, 'UTF8')") $(qs "SELECT convert_to('a', 'nope')")" \
