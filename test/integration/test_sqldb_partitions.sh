@@ -445,6 +445,7 @@ CREATE TABLE cld PARTITION OF cl DEFAULT;
 INSERT INTO cl VALUES ('ABC'), ('aBc'), ('xyz'), ('q');
 SELECT tableoid::regclass, a FROM cl ORDER BY a COLLATE "C";
 EXPLAIN (COSTS OFF) SELECT * FROM cl WHERE a = 'Abc';
+-- @icu-sortkey-begin
 CREATE TABLE ch (a text COLLATE ci) PARTITION BY HASH (a);
 CREATE TABLE ch0 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 0);
 CREATE TABLE ch1 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 1);
@@ -452,6 +453,8 @@ CREATE TABLE ch2 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 2);
 CREATE TABLE ch3 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 3);
 INSERT INTO ch VALUES ('abc'), ('ABC'), ('hello'), ('HELLO'), ('Straße'), ('STRASSE'), ('x'), ('y'), ('z'), ('Q');
 SELECT tableoid::regclass, a FROM ch ORDER BY a COLLATE "C";
+SELECT count(*) FROM ch WHERE a = 'straSSe';
+-- @icu-sortkey-end
 CREATE TABLE cd (a text COLLATE "de-x-icu") PARTITION BY HASH (a);
 CREATE TABLE cd0 PARTITION OF cd FOR VALUES WITH (MODULUS 3, REMAINDER 0);
 CREATE TABLE cd1 PARTITION OF cd FOR VALUES WITH (MODULUS 3, REMAINDER 1);
@@ -526,6 +529,14 @@ RESET ROLE;
 DROP TABLE rp;
 DROP ROLE rp_role;
 SQL
+# A hash over a nondeterministic collation hashes ICU's sort key, whose bytes change with ICU's version: compared only
+# with an oracle on the ICU this one has (PostgreSQL's images link ICU 78).
+icu_pg=$(pg_sql "SELECT collversion FROM pg_collation WHERE collname = 'und-x-icu'")
+icu_us=$(sql_psql "$P" postgres postgres postgres "SELECT collversion FROM pg_collation WHERE collname = 'und-x-icu'")
+if [ "$icu_pg" != "$icu_us" ]; then
+    sed -i '/^-- @icu-sortkey-begin/,/^-- @icu-sortkey-end/d' "$T/script.sql"
+    echo "  NOTE: the oracle's ICU collations are version $icu_pg, ours $icu_us: the hash over a sort key is not compared"
+fi
 
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \
             "host=127.0.0.1 port=$1 user=postgres dbname=postgres sslmode=disable" -f "$T/script.sql" 2>&1 |
