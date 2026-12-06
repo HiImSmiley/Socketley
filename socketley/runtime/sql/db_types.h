@@ -48,6 +48,8 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
 // Text compared without regard to case: citext as the extension makes it, and text_ai_ci for MySQL's _ci columns, which
 // also ignores accents; fixed OIDs in the range Postgres leaves unused, where an extension's would be handed out.
 inline constexpr type_oid citext = 9810, text_ai_ci = 9812;
+// pgvector's types (CREATE EXTENSION vector) beside them, each with its array after it.
+inline constexpr type_oid vector = 9814, halfvec = 9816, sparsevec = 9818;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -57,7 +59,8 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           jsonb_array = 3807, name_array = 1003, tid_array = 1010, inet_array = 1041,
                           cidr_array = 651, money_array = 791, macaddr_array = 1040, macaddr8_array = 775,
                           bit_array = 1561, varbit_array = 1563, timetz_array = 1270, pg_lsn_array = 3221,
-                          jsonpath_array = 4073, citext_array = 9811, text_ai_ci_array = 9813;
+                          jsonpath_array = 4073, citext_array = 9811, text_ai_ci_array = 9813,
+                          vector_array = 9815, halfvec_array = 9817, sparsevec_array = 9819;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.

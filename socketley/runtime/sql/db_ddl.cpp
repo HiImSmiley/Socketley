@@ -13,10 +13,12 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 
 #include "db_bind_internal.h"
 #include "db_plan_internal.h"
 #include "db_txn.h"
+#include "db_vector.h"
 #include "db_datetime.h"
 #include "../../shared/sql/pg_auth.h"
 
@@ -2216,7 +2218,8 @@ struct builtin_extension
 {
     std::string_view name, version;
 };
-constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}, {"citext", "1.8"}};
+constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}, {"citext", "1.8"},
+                                                      {"vector", "0.8.7"}};
 
 }   // namespace
 
@@ -2239,7 +2242,7 @@ bool ddl::create_extension(const ast::create_extension_statement& s)
             b = &x;
     if (!b)
         return fail("0A000", "extension \"" + s.name + "\" is not available\nHINT:  The sql runtime has pgcrypto "
-                             "(gen_random_uuid), uuid-ossp, citext and plpgsql built in and loads no other extension.", s.loc);
+                             "(gen_random_uuid), uuid-ossp, citext, vector (pgvector) and plpgsql built in and loads no other extension.", s.loc);
     if (!s.version.empty() && s.version != b->version)
         return fail("22023", "extension \"" + s.name + "\" has no installation script nor update path for version \"" +
                                  s.version + "\"", s.loc);
@@ -3650,6 +3653,12 @@ bool ddl::drop(const ast::drop_statement& s)
             if (x->name == "citext" &&
                 !drop_type_users(types::citext, types::citext_array, "extension citext", "citext", s.cascade, 0))
                 return false;
+            if (x->name == "vector")
+                for (const auto& [t, arr, nm] : {std::tuple{types::vector, types::vector_array, "vector"},
+                                                 std::tuple{types::halfvec, types::halfvec_array, "halfvec"},
+                                                 std::tuple{types::sparsevec, types::sparsevec_array, "sparsevec"}})
+                    if (!drop_type_users(t, arr, "extension vector", nm, s.cascade, 0))
+                        return false;
             std::vector<catalog_change> ch;
             catalog::drop_extension(x->id, ch);
             apply(std::move(ch));

@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "../util/byte_codec.h"
 #include "../util/civil_time.h"
 #include "pg_inet.h"
+#include "../search/vectors.h"
 
 namespace socketley::sql::pg
 {
@@ -807,6 +809,154 @@ constexpr array_pair arrays[] = {
     {1563, 1562}, {3221, 3220}, {4073, 4072},
 };
 
+// pgvector's vector (9814), halfvec (9816) and sparsevec (9818) at the OIDs the sql runtime gives them: their send
+// form from their text, and a text their input reads back from their recv form.
+bool vector_text_to_binary(uint32_t type, std::string_view text, std::string& out)
+{
+    std::string t(text);
+    const char* p = t.c_str();
+    char* end = nullptr;
+    const auto skip = [&] {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            ++p;
+    };
+    if (type == 9818)
+    {
+        std::vector<std::pair<uint32_t, float>> el;
+        skip();
+        if (*p++ != '{')
+            return false;
+        skip();
+        while (*p != '}')
+        {
+            const long i = std::strtol(p, &end, 10);
+            if (end == p || *end != ':' || i < 1)
+                return false;
+            p = end + 1;
+            const float v = std::strtof(p, &end);
+            if (end == p)
+                return false;
+            el.emplace_back(static_cast<uint32_t>(i - 1), v);
+            p = end;
+            skip();
+            if (*p == ',')
+                ++p;
+            else if (*p != '}')
+                return false;
+            skip();
+        }
+        ++p;
+        skip();
+        if (*p++ != '/')
+            return false;
+        const long dim = std::strtol(p, &end, 10);
+        if (end == p)
+            return false;
+        bc::append_be32(out, static_cast<uint32_t>(dim));
+        bc::append_be32(out, static_cast<uint32_t>(el.size()));
+        bc::append_be32(out, 0);
+        for (const auto& e : el)
+            bc::append_be32(out, e.first);
+        for (const auto& e : el)
+        {
+            uint32_t bits;
+            std::memcpy(&bits, &e.second, 4);
+            bc::append_be32(out, bits);
+        }
+        return true;
+    }
+    std::vector<float> x;
+    skip();
+    if (*p++ != '[')
+        return false;
+    for (;;)
+    {
+        const float v = std::strtof(p, &end);
+        if (end == p)
+            return false;
+        x.push_back(v);
+        p = end;
+        skip();
+        if (*p == ']')
+            break;
+        if (*p++ != ',')
+            return false;
+    }
+    if (x.size() > 0x7fff)
+        return false;
+    out += static_cast<char>(x.size() >> 8);
+    out += static_cast<char>(x.size() & 0xff);
+    out.append(2, '\0');
+    for (const float f : x)
+        if (type == 9816)
+        {
+            const uint16_t h = socketley::search::to_f16(f);
+            out += static_cast<char>(h >> 8);
+            out += static_cast<char>(h & 0xff);
+        }
+        else
+        {
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            bc::append_be32(out, bits);
+        }
+    return true;
+}
+
+void put_shortest(std::string& out, float f)
+{
+    char buf[32];
+    const auto r = std::to_chars(buf, buf + sizeof buf, f);
+    out.append(buf, r.ptr);
+}
+
+bool vector_binary_to_text(uint32_t type, std::string_view b, std::string& out)
+{
+    if (type == 9818)
+    {
+        if (b.size() < 12)
+            return false;
+        const uint32_t dim = bc::load_be32(b.data()), nnz = bc::load_be32(b.data() + 4);
+        if (b.size() != 12 + static_cast<size_t>(nnz) * 8)
+            return false;
+        out = "{";
+        for (uint32_t i = 0; i < nnz; ++i)
+        {
+            const uint32_t bits = bc::load_be32(b.data() + 12 + static_cast<size_t>(nnz) * 4 + i * 4);
+            float f;
+            std::memcpy(&f, &bits, 4);
+            out += (i ? "," : "") + std::to_string(static_cast<uint64_t>(bc::load_be32(b.data() + 12 + i * 4)) + 1) + ":";
+            put_shortest(out, f);
+        }
+        out += "}/" + std::to_string(static_cast<int32_t>(dim));
+        return true;
+    }
+    if (b.size() < 4)
+        return false;
+    const auto dim = static_cast<uint16_t>(static_cast<uint8_t>(b[0]) << 8 | static_cast<uint8_t>(b[1]));
+    const size_t w = type == 9816 ? 2 : 4;
+    if (b[2] || b[3] || b.size() != 4 + dim * w)
+        return false;
+    out = "[";
+    for (size_t i = 0; i < dim; ++i)
+    {
+        const char* q = b.data() + 4 + i * w;
+        float f;
+        if (w == 2)
+            f = socketley::search::from_f16(static_cast<uint16_t>(static_cast<uint8_t>(q[0]) << 8 | static_cast<uint8_t>(q[1])));
+        else
+        {
+            const uint32_t bits = bc::load_be32(q);
+            std::memcpy(&f, &bits, 4);
+        }
+        if (i)
+            out += ',';
+        put_shortest(out, f);
+    }
+    out += ']';
+    return true;
+}
+
 }   // namespace
 
 uint32_t array_element(uint32_t array_oid)
@@ -834,6 +984,9 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
     };
     switch (type)
     {
+    case 9814:
+    case 9816:
+    case 9818: return vector_text_to_binary(type, text, out) || fail();
     case 16:   // bool
     {
         const std::string_view t = trim(text);
@@ -1172,6 +1325,9 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     out.clear();
     switch (type)
     {
+    case 9814:
+    case 9816:
+    case 9818: return vector_binary_to_text(type, b, out);
     case 790:
     {
         if (b.size() != 8)

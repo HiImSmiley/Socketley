@@ -54,53 +54,6 @@ float similarity(vec_metric m, std::span<const float> a, std::span<const float> 
     return m == vec_metric::l2 ? -l2_squared(a, b) : dot(a, b);
 }
 
-uint16_t to_f16(float f)
-{
-    const uint32_t x = std::bit_cast<uint32_t>(f);
-    const uint32_t sign = (x >> 16) & 0x8000;
-    int32_t exp = static_cast<int32_t>((x >> 23) & 0xff) - 127 + 15;
-    uint32_t mant = x & 0x7fffff;
-    if (exp <= 0)
-    {
-        if (exp < -10)
-            return static_cast<uint16_t>(sign);
-        mant |= 0x800000;
-        const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        uint32_t h = mant >> shift;
-        if ((mant >> (shift - 1)) & 1)
-            ++h;   // rounded
-        return static_cast<uint16_t>(sign | h);
-    }
-    if (exp >= 31)
-        return static_cast<uint16_t>(sign | 0x7c00 | (((x >> 23) & 0xff) == 0xff && mant ? 0x200 : 0));
-    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
-    if (mant & 0x1000)
-        ++h;   // rounded half up; a carry into the exponent is the right next value
-    return static_cast<uint16_t>(h);
-}
-
-float from_f16(uint16_t h)
-{
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000) << 16;
-    uint32_t exp = (h >> 10) & 0x1f;
-    uint32_t mant = h & 0x3ff;
-    if (exp == 0)
-    {
-        if (mant == 0)
-            return std::bit_cast<float>(sign);
-        while (!(mant & 0x400))
-        {
-            mant <<= 1;
-            --exp;
-        }
-        ++exp;
-        mant &= 0x3ff;
-    }
-    else if (exp == 31)
-        return std::bit_cast<float>(sign | 0x7f800000 | (mant << 13));
-    return std::bit_cast<float>(sign | ((exp + 127 - 15) << 23) | (mant << 13));
-}
-
 void int8_codes::calibrate(std::span<const float> all, size_t d)
 {
     dim = d;

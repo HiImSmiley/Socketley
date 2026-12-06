@@ -6,6 +6,7 @@
 
 #include "db_datetime.h"
 #include "db_exec_internal.h"
+#include "db_vector.h"
 #include "db_json.h"
 
 namespace socketley::sql::db::exec
@@ -97,6 +98,9 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
         d.s = a.own(encode_timetz(dt::round_precision(us, t.typmod), west));
         return true;
     }
+    case types::vector:
+    case types::halfvec:
+    case types::sparsevec: return vec::hold(t.oid, d.s.view(), t.typmod, e);
     case types::bit:
     case types::varbit:
     {

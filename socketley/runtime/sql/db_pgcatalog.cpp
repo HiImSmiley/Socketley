@@ -413,6 +413,9 @@ std::string format_type(type_oid ty, int32_t tm)
     case types::timetz: return tm < 0 ? "time with time zone" : "time(" + std::to_string(tm) + ") with time zone";
     case types::bit: return tm < 0 ? "bit" : "bit(" + std::to_string(tm) + ")";
     case types::varbit: return tm < 0 ? "bit varying" : "bit varying(" + std::to_string(tm) + ")";
+    case types::vector: return tm < 0 ? "vector" : "vector(" + std::to_string(tm) + ")";
+    case types::halfvec: return tm < 0 ? "halfvec" : "halfvec(" + std::to_string(tm) + ")";
+    case types::sparsevec: return tm < 0 ? "sparsevec" : "sparsevec(" + std::to_string(tm) + ")";
     case types::interval: return "interval" + dt::interval_typmod_text(tm);
     default: break;
     }

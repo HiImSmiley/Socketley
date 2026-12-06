@@ -10,6 +10,7 @@
 #include "db_plan_internal.h"
 #include "db_trigger.h"
 #include "db_txn.h"
+#include "db_vector.h"
 
 namespace socketley::sql::db
 {
@@ -231,8 +232,10 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
     if (!oid)
     {
         ti = type_by_name(name);
-        // citext is the extension's: a database that has not made it knows no such type.
-        if (!ti || (ti->oid == types::citext && !m_cx.catalog->extension("citext")))
+        // citext and pgvector's types are their extensions': a database that has not made it knows no such type.
+        const bool vector_type = ti && (vec::is_vector_type(ti->oid) || vec::is_vector_type(ti->element));
+        if (!ti || (ti->oid == types::citext && !m_cx.catalog->extension("citext")) ||
+            (vector_type && !m_cx.catalog->extension("vector")))
             return fail("42704", "type \"" + name + "\" does not exist", t.loc);
         oid = ti->oid;
     }

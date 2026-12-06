@@ -26,6 +26,7 @@
 #include "../../shared/util/unicode.h"
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
+#include "db_vector.h"
 #include "db_json.h"
 #include "db_keys.h"
 #include "db_txn.h"
@@ -63,6 +64,9 @@ const type_info builtin[] = {
     {types::varchar, "varchar", C::string, false, phys::bytes, 0, types::varchar_array, -1},
     {types::citext, "citext", C::string, false, phys::bytes, 0, types::citext_array, -1},
     {types::text_ai_ci, "text_ai_ci", C::string, false, phys::bytes, 0, types::text_ai_ci_array, -1},
+    {types::vector, "vector", C::user, false, phys::bytes, 0, types::vector_array, -1},
+    {types::halfvec, "halfvec", C::user, false, phys::bytes, 0, types::halfvec_array, -1},
+    {types::sparsevec, "sparsevec", C::user, false, phys::bytes, 0, types::sparsevec_array, -1},
     {types::date, "date", C::datetime, false, phys::int32, 0, types::date_array, 4},
     {types::time, "time", C::datetime, false, phys::int64, 0, types::time_array, 8},
     {types::timestamp, "timestamp", C::datetime, false, phys::int64, 0, types::timestamp_array, 8},
@@ -113,6 +117,9 @@ const type_info builtin[] = {
     {types::varchar_array, "_varchar", C::array, false, phys::bytes, types::varchar, 0, -1},
     {types::citext_array, "_citext", C::array, false, phys::bytes, types::citext, 0, -1},
     {types::text_ai_ci_array, "_text_ai_ci", C::array, false, phys::bytes, types::text_ai_ci, 0, -1},
+    {types::vector_array, "_vector", C::array, false, phys::bytes, types::vector, 0, -1},
+    {types::halfvec_array, "_halfvec", C::array, false, phys::bytes, types::halfvec, 0, -1},
+    {types::sparsevec_array, "_sparsevec", C::array, false, phys::bytes, types::sparsevec, 0, -1},
     {types::int8_array, "_int8", C::array, false, phys::bytes, types::int8, 0, -1},
     {types::float4_array, "_float4", C::array, false, phys::bytes, types::float4, 0, -1},
     {types::float8_array, "_float8", C::array, false, phys::bytes, types::float8, 0, -1},
@@ -502,13 +509,13 @@ const type_info* type_of(type_oid t)
     }();
     if (t < by_oid.size())
         return by_oid[t];
-    // The case-insensitive texts sit above the table, where Postgres hands out no OID of its own.
-    if (t - types::citext < 4u)
+    // The case-insensitive texts and pgvector's types sit above the table, where Postgres hands out no OID of its own.
+    if (t - types::citext < 10u)
     {
-        static const std::array<const type_info*, 4> ci = [] {
-            std::array<const type_info*, 4> m{};
+        static const std::array<const type_info*, 10> ci = [] {
+            std::array<const type_info*, 10> m{};
             for (const type_info& i : builtin)
-                if (i.oid - types::citext < 4u)
+                if (i.oid - types::citext < 10u)
                     m[i.oid - types::citext] = &i;
             return m;
         }();
@@ -564,6 +571,12 @@ int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view in
             return bad("22023", "NUMERIC scale " + std::to_string(sc) + " must be between -1000 and 1000");
         return static_cast<int32_t>(((p << 16) | (sc & 0x7ff)) + 4);
     }
+    case types::vector:
+    case types::halfvec:
+    case types::sparsevec:
+        if (mods.size() != 1)
+            return bad("22023", "invalid type modifier");
+        return vec::typmod_of(t, mods[0], e);
     case types::bit:
     case types::varbit:
     {
@@ -1376,6 +1389,9 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::int8: out += std::to_string(d.i64); return;
     case types::money: out += money_text(d.i64); return;
     case types::pg_lsn: out += pg::pg_lsn_text(static_cast<uint64_t>(d.i64)); return;
+    case types::vector:
+    case types::halfvec:
+    case types::sparsevec: vec::to_text(t.oid, d.s.view(), out); return;
     case types::macaddr:
     case types::macaddr8:
     {
@@ -1811,6 +1827,16 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
             return false;
         }
         out.i64 = static_cast<int64_t>(v);
+        return true;
+    }
+    case types::vector:
+    case types::halfvec:
+    case types::sparsevec:
+    {
+        std::string bytes;
+        if (!vec::from_text(t.oid, text, t.typmod, bytes, e))
+            return false;
+        out.s = a.own(std::move(bytes));
         return true;
     }
     case types::macaddr:
@@ -2945,6 +2971,12 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
                 std::string k;
                 keys::put_bytes(out, ci_key(types[i].oid, v.s.view(), k), d);
             }
+            else if (vec::is_vector_type(types[i].oid))
+            {
+                std::string k;
+                vec::key_bytes(types[i].oid, v.s.view(), k);
+                keys::put_bytes(out, k, d);
+            }
             else if (types[i].oid == types::jsonb)
             {
                 // jsonb's order and equality, not its text's: 25 and 25.0 are one key.
@@ -3110,6 +3142,8 @@ int compare(type_oid t, const datum& a, const datum& b)
         jsonb::read(b.s.view(), y);
         return jsonb::compare(x, y);
     }
+    if (vec::is_vector_type(t))
+        return vec::compare(t, a.s.view(), b.s.view());
     if (t == types::bpchar)
     {
         const int c = unpad(a.s).compare(unpad(b.s));
@@ -3269,6 +3303,8 @@ uint64_t hash(type_oid t, const datum& d)
         jsonb::write_normal(v, n);
         return hash_bytes(n);
     }
+    if (vec::is_vector_type(t))
+        return vec::hash(t, d.s.view());
     if (t == types::bpchar)
         return hash_bytes(unpad(d.s));
     if (ci_text(t))

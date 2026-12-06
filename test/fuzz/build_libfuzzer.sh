@@ -102,7 +102,7 @@ if [ -f "$ROOT/thirdparty/icu/lib/libicui18n.a" ] && [ -f "$ROOT/thirdparty/icu/
 fi
 want fuzz_sqldb_copy_ops && build fuzz_sqldb_copy_ops "$ROOT/test/fuzz/fuzz_sqldb_copy_ops.cpp" \
     "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_numeric.cpp" \
-    "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" "$ROOT/socketley/runtime/sql/db_types.cpp" \
+    "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" "$ROOT/socketley/runtime/sql/db_types.cpp" "$ROOT/socketley/runtime/sql/db_vector.cpp" \
     "$ROOT/socketley/runtime/sql/db_json.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
     "$ROOT/socketley/runtime/sql/db_keys.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
     "$ROOT/socketley/runtime/sql/db_collation.cpp" "$ROOT/socketley/runtime/sql/db_uca900.cpp" "${ICU[@]}"
@@ -770,7 +770,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_collation.cpp" \
                 "$ROOT/socketley/runtime/sql/db_uca900.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_numfmt.cpp" \
-                "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" "$ROOT/socketley/runtime/sql/db_funcs_vector.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_text.cpp" "$ROOT/socketley/runtime/sql/db_bind.cpp" \
                 "$ROOT/socketley/runtime/sql/db_jsonpath.cpp" "$ROOT/socketley/runtime/sql/db_regex.cpp" \
                 "$ROOT/socketley/runtime/sql/db_bulk.cpp" \
@@ -782,7 +782,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
                 "$ROOT/socketley/runtime/sql/db_checkpoint.cpp" "$ROOT/socketley/runtime/sql/db_keys.cpp" \
                 "$ROOT/socketley/runtime/sql/db_numeric.cpp" "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" \
-                "$ROOT/socketley/runtime/sql/db_types.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
+                "$ROOT/socketley/runtime/sql/db_types.cpp" "$ROOT/socketley/runtime/sql/db_vector.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs.cpp" "$ROOT/socketley/runtime/sql/db_stats.cpp" \
                 "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
                 "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/regex.cpp" \

@@ -17,6 +17,7 @@
 #include "db_collation.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
+#include "db_vector.h"
 #include <tuple>
 #include "db_txn.h"
 #include "db_types.h"
@@ -3051,6 +3052,7 @@ registry& reg()
         register_numfmt(g);
         register_math(g);
         register_types(g);
+        vec::register_functions(g);
         register_mysql(g);
         return x;
     }();
