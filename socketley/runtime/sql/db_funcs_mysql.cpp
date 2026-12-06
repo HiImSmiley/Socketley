@@ -1,6 +1,8 @@
 // MySQL's own functions and arithmetic for the MySQL front (plan sqldb_P61 9.x), under socketley_my_* names the
 // dialect's translation calls, so a Postgres session never sees them under MySQL's names.
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -624,6 +626,84 @@ ROW_FN(my_log_fn)
     }
     else
         o.f64 = BASE == 0 ? std::log(x) : BASE == 2 ? std::log2(x) : std::log10(x);
+    return true;
+}
+
+// ROUND(x, d) and TRUNCATE(x, d) of a DOUBLE: x scaled by 10^d, rint (half to even) or toward zero, scaled back; a
+// scale past the double's range gives 0 for d < 0 and x itself for d > 0, as MySQL's.
+double my_round_double(double v, int64_t d, bool truncate)
+{
+    const uint64_t ad = d < 0 ? 0 - static_cast<uint64_t>(d) : static_cast<uint64_t>(d);
+    const double tmp = ad > 400 ? HUGE_VAL : std::pow(10.0, static_cast<double>(ad));
+    const volatile double scaled = v * tmp;
+    if (d < 0 && std::isinf(tmp))
+        return 0.0;
+    if (d >= 0 && std::isinf(scaled))
+        return v;
+    if (truncate)
+        return v >= 0 ? (d < 0 ? std::floor(v / tmp) * tmp : std::floor(scaled) / tmp)
+                      : (d < 0 ? std::ceil(v / tmp) * tmp : std::ceil(scaled) / tmp);
+    return d < 0 ? std::rint(v / tmp) * tmp : std::rint(scaled) / tmp;
+}
+
+// ROUND and TRUNCATE with a second argument: a DOUBLE as above, a DECIMAL half away from zero, an integer to tens.
+template <bool TRUNC, int KIND>   // 0 float8, 1 numeric, 2 int8, 3 int4
+ROW_FN(my_round_fn)
+{
+    UNUSED_ROW;
+    const int64_t d = a[1].i64;
+    if constexpr (KIND == 0)
+        o.f64 = my_round_double(a[0].f64, d, TRUNC);
+    else if constexpr (KIND == 1)
+    {
+        const int dd = static_cast<int>(std::clamp<int64_t>(d, -16383, 16383));
+        numeric r = TRUNC ? a[0].num->trunc(dd) : a[0].num->round(dd);
+        if (r.overflows())
+            return e = err("22003", "value overflows numeric format"), false;
+        o.num = cx.out->own(std::move(r));
+    }
+    else
+    {
+        o.i64 = KIND == 3 ? a[0].i32 : a[0].i64;
+        if (d >= 0)
+            return true;
+        if (d <= -19)
+            return o.i64 = 0, true;
+        __int128 p = 1;
+        for (int64_t i = 0; i < -d; ++i)
+            p *= 10;
+        const __int128 v = o.i64;
+        __int128 q = v / p;
+        if (!TRUNC && (v % p) * 2 / p != 0)
+            q += v < 0 ? -1 : 1;
+        const __int128 r = q * p;
+        if (r > INT64_MAX || r < INT64_MIN)
+            return e = err("22003", "BIGINT value is out of range"), false;
+        o.i64 = static_cast<int64_t>(r);
+    }
+    return true;
+}
+
+// A DOUBLE of fixed decimals as MySQL's text of it: that many digits after the point.
+ROW_FN(my_fixed_text_fn)
+{
+    UNUSED_ROW;
+    char buf[400];
+    const int k = std::snprintf(buf, sizeof buf, "%.*f", std::clamp(a[1].i32, 0, 30), a[0].f64);
+    if (k <= 0 || static_cast<size_t>(k) >= sizeof buf || !std::isfinite(a[0].f64))
+        o = bytes_out(cx, mysql_float_text(a[0].f64, false));
+    else
+        o = bytes_out(cx, std::string(buf, static_cast<size_t>(k)));
+    return true;
+}
+
+// Two DOUBLEs of fixed decimals d compared as MySQL's compare_real_fixed: 0 within 5e-(d+1), else the sign.
+ROW_FN(my_cmp_fixed_fn)
+{
+    UNUSED_ROW;
+    const double x = a[0].f64, y = a[1].f64;
+    const double precision = 5.0 / std::pow(10.0, static_cast<double>(a[2].i32 + 1));
+    o.i32 = x == y || std::fabs(x - y) < precision ? 0 : x < y ? -1 : 1;
     return true;
 }
 
@@ -1907,6 +1987,16 @@ void register_mysql(registry& g)
     add_fn(g, "socketley_my_oct", {any}, text, my_base_fn<8>, true, S);
     add_fn(g, "socketley_my_format", {any, int8}, text, my_format_fn, true, S);
     add_fn(g, "socketley_my_format", {any, int8, text}, text, my_format_fn, true, S);
+    add_fn(g, "socketley_my_cmp_fixed", {float8, float8, int4}, int4, my_cmp_fixed_fn);
+    add_fn(g, "socketley_my_fixed_text", {float8, int4}, text, my_fixed_text_fn);
+    add_fn(g, "socketley_my_round", {float8, int8}, float8, my_round_fn<false, 0>);
+    add_fn(g, "socketley_my_round", {types::numeric, int8}, types::numeric, my_round_fn<false, 1>);
+    add_fn(g, "socketley_my_round", {int4, int8}, int8, my_round_fn<false, 3>);
+    add_fn(g, "socketley_my_round", {int8, int8}, int8, my_round_fn<false, 2>);
+    add_fn(g, "socketley_my_truncate", {float8, int8}, float8, my_round_fn<true, 0>);
+    add_fn(g, "socketley_my_truncate", {types::numeric, int8}, types::numeric, my_round_fn<true, 1>);
+    add_fn(g, "socketley_my_truncate", {int4, int8}, int8, my_round_fn<true, 3>);
+    add_fn(g, "socketley_my_truncate", {int8, int8}, int8, my_round_fn<true, 2>);
     add_fn(g, "socketley_my_ln", {float8}, float8, my_log_fn<0>);
     add_fn(g, "socketley_my_log2", {float8}, float8, my_log_fn<2>);
     add_fn(g, "socketley_my_log10", {float8}, float8, my_log_fn<10>);

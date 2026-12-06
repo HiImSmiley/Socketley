@@ -5,7 +5,7 @@
 # with AUTO_INCREMENT and its keys, DESCRIBE, SHOW, LAST_INSERT_ID, ON DUPLICATE KEY UPDATE, REPLACE, UPDATE and
 # DELETE with ORDER BY and LIMIT, SQL_CALC_FOUND_ROWS, autocommit, a failed statement rolled back alone inside a
 # transaction, user and system variables, the zero date, and several statements in one packet. Every expected answer
-# is what MySQL 8.4.7 gave to the same client.
+# is what MySQL 8.4.7 (8.4.13 for the later cases) gave to the same client.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -307,6 +307,33 @@ LUA
 else
     echo "  SKIP: prepared statements need sysbench"
 fi
+# DOUBLE's decimals, ROUND and TRUNCATE, MySQL's text of a double, fixed-decimal comparisons and numbers in string
+# functions, each answer MySQL 8.4.13's.
+ok "$(q "SELECT PI(), PI()*2, PI()+1e0, PI()+1, PI()/2, -PI(), ABS(-PI()), PI()*1e0, DEGREES(PI()), SQRT(PI())")" \
+   "3.141593|6.283185|4.141592653589793|4.141593|1.5707963268|-3.141593|3.141593|3.141592653589793|180|1.7724538509055159" \
+   "a DOUBLE carries MySQL's decimals: PI() six, + - and * as MySQL adds them, / four more, a 1e0 literal none"
+ok "$(q "SELECT ROUND(PI(),3), ROUND(PI()), ROUND(2.5e0), ROUND(-2.5e0), ROUND(0.125e0,2), ROUND(1.005e0,2), ROUND(12345.678e0,-2), ROUND(1e300,-400), ROUND(5,1), ROUND(15,-1), ROUND(-15,-1), ROUND('2.5',0), ROUND(2.5,0), ROUND(2.567,2), ROUND(NULL,1)")" \
+   "3.142|3|2|-2|0.12|1|12300|0|5|20|-20|2|3|2.57|NULL" \
+   "ROUND and TRUNCATE of a DOUBLE scale and round half to even, a DECIMAL half away from zero, an integer to tens"
+ok "$(q "SELECT TRUNCATE(PI(),2), TRUNCATE(1e0/3,4), TRUNCATE(-1.999e0,1), TRUNCATE(5,1), TRUNCATE(15,-1), TRUNCATE(2.567,2), TRUNCATE(1e0/3,3)*3, TRUNCATE('2.59',1)")" \
+   "3.14|0.3333|-1.9|5|10|2.56|0.9990000000000001|2.5" \
+   "TRUNCATE of a DOUBLE, a DECIMAL, an integer and a string"
+ok "$(q "SELECT SUM(PI()), AVG(PI()), MAX(PI()), IFNULL(PI(), 1), IF(1, PI(), 2), ROUND(PI(),3)+PI(), ROUND(1e0/3, 20)")" \
+   "3.141593|3.1415926536|3.141593|3.141593|3.141593|6.283592653589793|0.3333333333333333" \
+   "aggregates and IF keep a DOUBLE's decimals, AVG adds four, ROUND's result has none"
+ok "$(q "SELECT CAST(PI() AS CHAR), CONCAT(PI(), ''), CONCAT('x', PI()*2), CAST(PI()-PI() AS CHAR), CONCAT(1e20), CAST(1e-7 AS CHAR), CONCAT(ROUND(PI(),2)), -0e0, 1e0-1e0")" \
+   "3.141593|3.141593|x6.283185|0.000000|1e20|0.0000001|3.14|-0|0" \
+   "a DOUBLE as text: fixed decimals in CONCAT and CAST, MySQL's exponents, a signed zero"
+ok "$(q "SELECT 1e15, 1e14, 123456789012345.67e0, 1234567890123456.8e0, 1.2345678901234568e17, 1e-15, 1e-14, 1.5e-7, 3e0*1e100, -2e-300, 1e0/0.0000003")" \
+   "1e15|100000000000000|123456789012345.67|1234567890123456.8|1.2345678901234568e17|0.000000000000001|0.00000000000001|0.00000015|3.0000000000000002e100|-2e-300|3333333.3333333335" \
+   "a DOUBLE's text switches to an exponent where MySQL's does: past 15 digits before the point, past 14 zeros after it"
+ok "$(q "SELECT PI() = 3.141593, PI() > 3.141592653589793, PI() = 3.14159, PI() < 3.1416, PI()*2 = 6.283185, PI() = 3")" \
+   "1|0|0|1|1|0" \
+   "two numbers with fixed decimals compare within half a unit of the last of them, as MySQL's compare_real_fixed"
+ok "$(q "SELECT LENGTH(123), CHAR_LENGTH(1.5), UPPER(1), SUBSTRING(12345,2), REPLACE(123,2,9), LPAD(5,3,'0'), LEFT(12345,2), REVERSE(123), TRIM(5), LOCATE(2,123), RIGHT(PI(),2), INSTR(123,2), REPEAT(1,3), LENGTH(PI()), MD5(1), ASCII(5), LOWER(1e20), SUBSTRING_INDEX(1.25, '.', 1)")" \
+   "3|3|1|2345|193|005|12|321|5|2|93|2|111|8|c4ca4238a0b923820dcc509a6f75849b|53|1e20|1" \
+   "a string function takes a number as its text"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]

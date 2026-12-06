@@ -111,6 +111,7 @@ public:
     {
         m_mysql = on;
         m_mysql_full_group_by = full_group_by;
+        m_zone.mysql_floats = on;
     }
     int64_t my_insert_id() const { return m_my_insert_id; }
     // The last statement's affected rows as MySQL counts them (statement_run::changed).

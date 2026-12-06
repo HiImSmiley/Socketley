@@ -1413,8 +1413,12 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
             out += pg::format_inet(v, t.oid == types::cidr);
         return;
     }
-    case types::float4: out += float4_text(d.f32, tz ? tz->extra_float_digits : 1); return;
-    case types::float8: out += float8_text(d.f64, tz ? tz->extra_float_digits : 1); return;
+    case types::float4:
+        out += tz && tz->mysql_floats ? mysql_float_text(d.f32, true) : float4_text(d.f32, tz ? tz->extra_float_digits : 1);
+        return;
+    case types::float8:
+        out += tz && tz->mysql_floats ? mysql_float_text(d.f64, false) : float8_text(d.f64, tz ? tz->extra_float_digits : 1);
+        return;
     case types::numeric: out += d.num->text(); return;
     case types::date: out += dt::date_text(d.i32, tz); return;
     case types::time: out += dt::time_text(d.i64); return;
@@ -3099,6 +3103,42 @@ std::string shortest(const char* first, const char* last, int fixed_below)
 }
 
 }   // namespace
+
+std::string mysql_float_text(double v, bool single)
+{
+    if (!std::isfinite(v))
+        return float8_text(v);
+    if (v == 0)
+        return std::signbit(v) ? "-0" : "0";
+    char sci[64];
+    const auto r = single ? std::to_chars(sci, sci + sizeof sci, static_cast<float>(v), std::chars_format::scientific)
+                          : std::to_chars(sci, sci + sizeof sci, v, std::chars_format::scientific);
+    const std::string_view t(sci, static_cast<size_t>(r.ptr - sci));
+    const size_t e = t.find('e');
+    const size_t neg = t.front() == '-';
+    std::string digits;
+    for (const char c : t.substr(neg, e - neg))
+        if (c != '.')
+            digits += c;
+    int exp10 = 0;
+    std::from_chars(t.data() + e + 1 + (t[e + 1] == '+'), t.data() + t.size(), exp10);
+    const int p = exp10 + 1, n = static_cast<int>(digits.size());
+    std::string out(neg ? "-" : "");
+    if (p > -15 && (p <= 15 || n > p))
+    {
+        if (p <= 0)
+            out.append("0.").append(static_cast<size_t>(-p), '0').append(digits);
+        else if (n <= p)
+            out.append(digits).append(static_cast<size_t>(p - n), '0');
+        else
+            out.append(digits, 0, static_cast<size_t>(p)).append(".").append(digits, static_cast<size_t>(p));
+        return out;
+    }
+    out.append(digits, 0, 1);
+    if (n > 1)
+        out.append(".").append(digits, 1);
+    return out.append("e").append(std::to_string(exp10));
+}
 
 std::string float8_text(double v, int extra_float_digits)
 {

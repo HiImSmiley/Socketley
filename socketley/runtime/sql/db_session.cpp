@@ -3054,6 +3054,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         z.intervals = m_zone.intervals;
         z.extra_float_digits = m_zone.extra_float_digits;
         z.bytea_escape = m_zone.bytea_escape;
+        z.mysql_floats = m_zone.mysql_floats;
         z.xact_ts = m_zone.xact_ts;
         m_zone = z;
     }

@@ -300,6 +300,7 @@ struct zone
     interval_style intervals{interval_style::postgres};
     int extra_float_digits{1};
     bool bytea_escape{false};   // bytea_output escape, else hex
+    bool mysql_floats{false};   // a MySQL session's: doubles written as MySQL writes them (mysql_float_text)
     int64_t xact_ts{0};         // the open transaction's start, which 'now' and 'today' read (0: none, the clock)
 };
 // The zone a TimeZone setting names; false for one Postgres would refuse (22023).
@@ -663,6 +664,9 @@ public:
 // same value, in fixed notation for a decimal exponent from -4 up to 15 (float4: 6) and in d.ddde+XX past it.
 // float8out and float4out: the shortest exact digits, or with extra_float_digits 0 or less %.*g of 15 (6) plus it.
 std::string float8_text(double v, int extra_float_digits = 1);
+// A float as MySQL writes it from its shortest digits: fixed while the point sits within 15 places of the first digit
+// (or digits follow it), else d.ddde<exp> without a plus (1e20, 1.5e-25, 0.0000001).
+std::string mysql_float_text(double v, bool single);
 std::string float4_text(float v, int extra_float_digits = 1);
 
 }   // namespace socketley::sql::db

@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "sql_lex.h"
@@ -1354,7 +1356,8 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
                                   ((t == 1114 || t == 1083) &&
                                    (m_col_mods[i] > 0 || (m_col_mods[i] < 0 && values[i].text.find('.') != std::string_view::npos))) ||
                                   ((t == 1082 || t == 1114) && values[i].text.ends_with("infinity")) ||
-                                  (t == 1700 && m_col_mods[i] >= 4 && decimals_differ(values[i].text, (m_col_mods[i] - 4) & 0xffff)));
+                                  (t == 1700 && m_col_mods[i] >= 4 && decimals_differ(values[i].text, (m_col_mods[i] - 4) & 0xffff)) ||
+                                  ((t == 700 || t == 701) && m_col_mods[i] >= 0 && m_col_mods[i] < 31));
     }
     if (!any)
         return values;
@@ -1387,6 +1390,24 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
         case 1082:
             if (v.text.ends_with("infinity"))
                 v.text = "0000-00-00";
+            break;
+        case 700:
+        case 701:
+            // A DOUBLE with fixed decimals (PI(), what arithmetic made of it) shows that many, as MySQL's.
+            if (m_col_mods[i] >= 0 && m_col_mods[i] < 31)
+            {
+                double d = 0;
+                if (std::from_chars(v.text.data(), v.text.data() + v.text.size(), d).ec == std::errc() && std::isfinite(d))
+                {
+                    char buf[400];
+                    const int n = std::snprintf(buf, sizeof buf, "%.*f", m_col_mods[i], d);
+                    if (n > 0 && static_cast<size_t>(n) < sizeof buf)
+                    {
+                        m_value_text[i].assign(buf, static_cast<size_t>(n));
+                        v.text = m_value_text[i];
+                    }
+                }
+            }
             break;
         case 1700:
             // A DECIMAL shows the scale its type says: MySQL's division keeps more digits than it shows.

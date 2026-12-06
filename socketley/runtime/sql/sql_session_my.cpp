@@ -2160,8 +2160,8 @@ void sql_session::describe(const pg::column& c, my::column_def& out, std::string
     case 23:
     case 26: number(field_type::long_, 11); break;
     case 20: number(field_type::longlong, 20); break;
-    case 700: number(field_type::float_, 12); out.decimals = 31; break;
-    case 701: number(field_type::double_, 22); out.decimals = 31; break;
+    case 700: number(field_type::float_, 12); out.decimals = m >= 0 && m < 31 ? static_cast<uint8_t>(m) : 31; break;
+    case 701: number(field_type::double_, 22); out.decimals = m >= 0 && m < 31 ? static_cast<uint8_t>(m) : 31; break;
     case 1700:
         if (m >= 4)
         {

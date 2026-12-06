@@ -1174,7 +1174,10 @@ private:
         if (w == "rand")
             return with_args(0, 1) && done("random()");
         if (w == "truncate")
-            return plain("trunc");
+            return with_args(2, 2) && done("socketley_my_truncate(" + a[0] + ", " + a[1] + ")");
+        if (w == "round")
+            return with_args(1, 2) &&
+                   done(a.size() == 1 ? "round(" + a[0] + ")" : "socketley_my_round(" + a[0] + ", " + a[1] + ")");
         if (w == "pow")
             return plain("power");
         if (w == "log")
