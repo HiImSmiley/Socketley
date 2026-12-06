@@ -3039,6 +3039,79 @@ bool row_decoder::decode(std::string_view row, arena& a, const decode_target* ta
     return true;
 }
 
+// A row whose count takes one varint byte and whose fields up to the last one read are fixed and not NULL is written
+// here with no call, its NULL bits cleared once per word of 64 rows; any other row goes through decode.
+bool row_decoder::decode_run(const std::string_view* rows, size_t count, arena& a, const decode_target* targets,
+                             uint16_t r) const
+{
+    if (!m_all_fixed || m_fields.empty())
+    {
+        for (size_t i = 0; i < count; ++i)
+            if (!decode(rows[i], a, targets, static_cast<uint16_t>(r + i)))
+                return false;
+        return true;
+    }
+    const size_t need = m_fields.size();
+    size_t word = r >> 6;
+    uint64_t done = 0;
+    const auto flush = [&] {
+        if (done)
+            for (const fixed_out& f : m_fixed)
+                targets[f.out].nulls[word] &= ~done;
+        done = 0;
+    };
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto ri = static_cast<uint16_t>(r + i);
+        if (static_cast<size_t>(ri >> 6) != word)
+        {
+            flush();
+            word = ri >> 6;
+        }
+        const std::string_view row = rows[i];
+        const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+        const size_t n = row.empty() ? 0 : p[0];
+        const size_t at = 1 + (n + 7) / 8;
+        if (n >= 0x80 || n < need || row.size() < at + m_fixed_width)
+        {
+            if (!decode(row, a, targets, ri))
+            {
+                flush();
+                return false;
+            }
+            continue;
+        }
+        uint64_t bits = 0;
+        for (uint8_t k = 0; k < m_bits_bytes; ++k)
+            bits |= uint64_t{p[1 + k]} << (8 * k);
+        if (bits & m_null_mask)
+        {
+            if (!decode(row, a, targets, ri))
+            {
+                flush();
+                return false;
+            }
+            continue;
+        }
+        const char* const base = row.data() + at;
+        for (const fixed_out& f : m_fixed)
+        {
+            datum& d = targets[f.out].values[ri];
+            switch (f.width)
+            {
+            case 0: d.b = base[f.offset] != 0; break;
+            case 2: std::memcpy(&d.i16, base + f.offset, 2); break;
+            case 4: std::memcpy(&d.i32, base + f.offset, 4); break;
+            case 8: std::memcpy(&d.i64, base + f.offset, 8); break;
+            default: std::memcpy(static_cast<void*>(&d), base + f.offset, 16); break;   // interval, uuid
+            }
+        }
+        done |= uint64_t{1} << (ri & 63);
+    }
+    flush();
+    return true;
+}
+
 namespace
 {
 // The collator a collatable value of `t` orders by: null for the bytes.

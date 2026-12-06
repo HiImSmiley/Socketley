@@ -408,6 +408,8 @@ public:
     row_decoder(std::span<const type_ref> types, std::span<const uint16_t> want, const missing_values* missing);
     // The row's columns into targets[w] for want[w], row `r`; false for bytes that are no such row.
     bool decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const;
+    // rows[0..count) as rows r, r + 1, ...; false at the first one that is no such row.
+    bool decode_run(const std::string_view* rows, size_t count, arena& a, const decode_target* targets, uint16_t r) const;
     // No stored column is read: a row's decoding writes nothing.
     bool reads_nothing() const { return m_fields.empty(); }
 

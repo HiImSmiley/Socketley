@@ -903,6 +903,18 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     const bool clear = inside && begun, by_bound = !in_place && bound.has_value(),
                                by_contains = !in_place && !contains.empty();
                     const decode_target* const tg = targets.data();
+                    // Every row of the run inside, none checked on its bytes, no row id: the run decoded as one.
+                    if (clear && !by_bound && !by_contains && !blind && row_ids.empty() && run.n)
+                    {
+                        if (!dec.decode_run(run.rows, run.n, out.values, tg, rows))
+                            decode_failed = true;
+                        else
+                        {
+                            rows = static_cast<uint16_t>(rows + run.n);
+                            seen += static_cast<uint32_t>(run.n);
+                        }
+                        run.n = 0;
+                    }
                     for (size_t i = 0, rn = run.n; i < rn; ++i)
                     {
                         const std::string_view k = run.keys[i];
@@ -3765,7 +3777,6 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                     }
                     for (size_t a = 0; a < na; ++a)
                     {
-                        const agg_call& c = n.aggs[a];
                         const column* f = fc[a];
                         const column* x = ac[a];
                         bool ok = true;
