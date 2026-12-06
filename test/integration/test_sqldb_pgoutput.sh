@@ -18,6 +18,7 @@
 #   * pg_replication_slots not showing the slot, or keeping it after DROP SUBSCRIPTION
 #   * LSNs in another unit than the log's bytes: pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) not the
 #     bytes written since the subscriber confirmed, or not 0 once it caught up
+#   * a confirmed position not reaching the slots file, or a worker killed after it starting from an older one
 #   * a slot further behind than the changes kept in memory refused or served from a gap (the log not read)
 #   * a transaction past the memory bound lost or invalidating the slots; a streaming subscriber's blocks or stream
 #     commit malformed; the transaction's file kept after every slot confirmed it
@@ -188,6 +189,28 @@ for _ in $(seq 1 60); do
     [ "$lag" = 0 ] && break; sleep 0.5
 done
 [ "$lag" = 0 ] && ok "once the subscriber confirmed the last commit, the lag is 0" || bad "the lag after catching up is 0" "$lag"
+
+# The confirmed position reaches the slots file within a few seconds, written off the loop, and a worker killed after
+# it starts from there: the subscriber, disabled meanwhile, would otherwise get from the slot what it already holds.
+on_pg "ALTER SUBSCRIPTION s DISABLE" >/dev/null
+for _ in $(seq 1 40); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 's'")" = f ] && break; sleep 0.25; done
+c=$(on_skl "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 's'")
+IFS=/ read -r hi lo <<<"$c"; cn=$(( (16#${hi:-0} << 32) | 16#${lo:-0} ))
+sf=$(find "$T/db" -name slots | head -1); held=
+for _ in $(seq 1 60); do held=$(awk '$1 == "s" { print $3 }' "$sf" 2>/dev/null); [ "$held" = "$cn" ] && break; sleep 0.25; done
+[ "$held" = "$cn" ] && ok "the slots file holds the confirmed position within seconds ($c)" ||
+    bad "the slots file holds the confirmed position" "file ${held:-none} ($sf), slot $c = $cn"
+[ -z "$(find "$T/db" -name 'slots.*.tmp')" ] && ok "no half-written slots file is left beside it" ||
+    bad "no half-written slots file is left" "$(find "$T/db" -name 'slots.*.tmp')"
+w=$(ss -Hltnp "sport = :$P" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+[ -n "$w" ] && kill -9 "$w"
+for _ in $(seq 1 40); do sleep 0.25; w2=$(ss -Hltnp "sport = :$P" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+    [ -n "$w2" ] && [ "$w2" != "$w" ] && sql_ready "$P" >/dev/null && break; done
+sql_ready "$P" >/dev/null || "$BIN" start pub >/dev/null 2>&1
+out=$(on_skl "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 's'")
+[ "$out" = "$c" ] && ok "after the worker is killed the slot starts from the position confirmed before" ||
+    bad "the slot starts from the position confirmed before the kill" "$out, confirmed $c"
+on_pg "ALTER SUBSCRIPTION s ENABLE" >/dev/null
 
 # One transaction of 110 MB: its changes go to a file past the memory bound and reach a subscriber with streaming on
 # in blocks before the commit, and one without streaming whole after it; the file goes once both confirmed.

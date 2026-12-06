@@ -160,7 +160,12 @@ private:
     };
     std::shared_ptr<const logical_rel> shape_of(const relation_desc& r, const std::shared_ptr<const catalog_view>& view);
     void capture(bool on);
+    // The slots file written whole and made durable before this returns: a slot made or dropped is on disk when answered.
     void save();
+    // The same off the loop, for the confirmed positions a tick writes: the syncs on the ring, the rename once the data is down.
+    void save_async();
+    // The slots' text, and the positions a restart reads back from it.
+    std::string slots_text(uint64_t& restart, uint64_t& confirmed) const;
     // The shapes a feed names, in <dir>/slot_shapes: each made durable before a commit's feed can name it.
     void load_shapes();
     void save_shape(const logical_rel& r);
@@ -177,6 +182,10 @@ private:
     int64_t m_saved_us{0};
     uint64_t m_saved_restart{UINT64_MAX}, m_saved_confirmed{UINT64_MAX};
     static constexpr int64_t save_every_us = 5'000'000;
+    // Every save takes the next number; one on the ring renames only if no save began after it.
+    uint64_t m_save_gen{0};
+    bool m_saving{false};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::deque<logical_change> m_ring;
     size_t m_bytes{0};
     uint64_t m_from{0}, m_head{0};

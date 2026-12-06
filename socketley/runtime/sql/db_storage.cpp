@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 
+#include "../../shared/persist/replaced_file_ring.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/disk_room.h"
 
@@ -1909,67 +1910,78 @@ void disk_store::checkpoint(std::function<void(bool)> done)
         m_pool->sync([this, version, at, log_at, done, ok, alive](bool synced) {
             if (!alive.lock())
                 return;
-            std::string w;
-            bool good = *ok && synced;
-            if (good)
-            {
-                // Free in `control`: what is free now, what newer versions made, what versions up to it replaced
-                // and readers still hold -- none of it reached from the root it records.
-                control c;
-                c.at = at;
-                c.file_pages = m_pool->file_pages();
-                c.next_tree = m_next_tree;
-                c.free = m_pool->free_pages();
-                c.free.insert(c.free.end(), m_pool->made().begin(), m_pool->made().end());
-                for (const auto& [p, born] : m_born)
-                    if (born > version)
-                        c.free.push_back(p);
-                m_versions->held_upto(version, c.free);
-                // A load's pages, until a version this checkpoint holds carries them: recovery takes back those of a
-                // commit in the log after it.
-                for (const auto& [id, pages] : m_load_pages)
-                    c.free.insert(c.free.end(), pages.begin(), pages.end());
-                for (const auto& [v, pages] : m_loads_published)
-                    if (v > version)
-                        c.free.insert(c.free.end(), pages.begin(), pages.end());
-                std::sort(c.free.begin(), c.free.end());
-                c.free.erase(std::unique(c.free.begin(), c.free.end()), c.free.end());
-                good = write_control(m_control_path, c, w);
-            }
-            if (good)
-            {
-                m_versions->checkpointed(version);
-                std::erase_if(m_loads_published, [version](const auto& l) { return l.first <= version; });
-                if (m_opts.replicated)
+            // What follows the control file on the disk, or its refusal.
+            auto after = [this, version, at, log_at, done, ok, synced, alive](bool good, std::string w) {
+                if (!alive.lock())
+                    return;
+                if (good)
                 {
-                    m_repl_bytes -= std::min(m_repl_bytes, log_at);
-                    m_opts.replicated->checkpointed(at.lsn);
-                    std::erase_if(m_failed_own, [&](uint64_t l) { return l <= at.lsn; });
+                    m_versions->checkpointed(version);
+                    std::erase_if(m_loads_published, [version](const auto& l) { return l.first <= version; });
+                    if (m_opts.replicated)
+                    {
+                        m_repl_bytes -= std::min(m_repl_bytes, log_at);
+                        m_opts.replicated->checkpointed(at.lsn);
+                        std::erase_if(m_failed_own, [&](uint64_t l) { return l <= at.lsn; });
+                    }
+                    else
+                        m_wal.drop_before(at.lsn);
+                    m_ckpt_lsn = at.lsn;
+                    for (auto it = m_born.begin(); it != m_born.end();)
+                        it = it->second <= version ? m_born.erase(it) : std::next(it);
+                    collect();
+                    ++m_checkpoints;
+                }
+                else if (*ok && !synced)
+                {
+                    // A sync that failed may have dropped pages it marked written: no checkpoint is trusted after it.
+                    if (m_broken.empty())
+                        m_broken = "a checkpoint's pages could not be synced";
                 }
                 else
-                    m_wal.drop_before(at.lsn);
-                m_ckpt_lsn = at.lsn;
-                for (auto it = m_born.begin(); it != m_born.end();)
-                    it = it->second <= version ? m_born.erase(it) : std::next(it);
-                collect();
-                ++m_checkpoints;
-            }
-            else if (*ok && !synced)
-            {
-                // A sync that failed may have dropped pages it marked written: no checkpoint is trusted after it.
-                if (m_broken.empty())
-                    m_broken = "a checkpoint's pages could not be synced";
-            }
-            else
-                refused("a checkpoint failed" + (w.empty() ? std::string() : ": " + w));
-            m_ckpt_running = false;
-            done(good);
-            // The CHECKPOINTs asked for meanwhile share one more, begun after this one.
-            if (!m_ckpt_next.empty() && alive.lock())
-                checkpoint([waiting = std::exchange(m_ckpt_next, {})](bool r) {
-                    for (const auto& w : waiting)
-                        w(r);
-                });
+                    refused("a checkpoint failed" + (w.empty() ? std::string() : ": " + w));
+                m_ckpt_running = false;
+                done(good);
+                // The CHECKPOINTs asked for meanwhile share one more, begun after this one.
+                if (!m_ckpt_next.empty() && alive.lock())
+                    checkpoint([waiting = std::exchange(m_ckpt_next, {})](bool r) {
+                        for (const auto& w : waiting)
+                            w(r);
+                    });
+            };
+            if (!(*ok && synced))
+                return after(false, {});
+            // Free in `control`: what is free now, what newer versions made, what versions up to it replaced
+            // and readers still hold -- none of it reached from the root it records.
+            control c;
+            c.at = at;
+            c.file_pages = m_pool->file_pages();
+            c.next_tree = m_next_tree;
+            c.free = m_pool->free_pages();
+            c.free.insert(c.free.end(), m_pool->made().begin(), m_pool->made().end());
+            for (const auto& [p, born] : m_born)
+                if (born > version)
+                    c.free.push_back(p);
+            m_versions->held_upto(version, c.free);
+            // A load's pages, until a version this checkpoint holds carries them: recovery takes back those of a
+            // commit in the log after it.
+            for (const auto& [id, pages] : m_load_pages)
+                c.free.insert(c.free.end(), pages.begin(), pages.end());
+            for (const auto& [v, pages] : m_loads_published)
+                if (v > version)
+                    c.free.insert(c.free.end(), pages.begin(), pages.end());
+            std::sort(c.free.begin(), c.free.end());
+            c.free.erase(std::unique(c.free.begin(), c.free.end()), c.free.end());
+            // The control file's syncs on the ring: the loop serves on while the journal commits them.
+            if (m_io && socketley::replace_file_on_ring(*m_io, m_control_path, encode_control(c), nullptr,
+                                                       [after, path = m_control_path](int r) mutable {
+                                                           after(r == 0, r == 0 ? std::string()
+                                                                                : path + ": " + std::strerror(-r));
+                                                       }))
+                return;
+            std::string w;
+            const bool good = write_control(m_control_path, c, w);
+            after(good, std::move(w));
         });
     };
     const auto one_done = [left, ok, finish](bool written) {

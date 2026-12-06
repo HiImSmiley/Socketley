@@ -15,6 +15,7 @@
 #include "db_engine.h"
 #include "db_wal.h"
 #include "../../shared/persist/replaced_file.h"
+#include "../../shared/persist/replaced_file_ring.h"
 #include "../../shared/sql/pg_logical.h"
 #include "../../shared/sql/pg_repl.h"
 #include "../../shared/util/byte_codec.h"
@@ -85,6 +86,7 @@ uint32_t xid32(uint64_t xid)
 
 logical_log::~logical_log()
 {
+    *m_alive = false;
     if (m_shapes_fd >= 0)
         ::close(m_shapes_fd);
 }
@@ -176,15 +178,28 @@ void logical_log::capture(bool on)
     m_e.txns().set_keep_before(m_e.changes().on());
 }
 
+std::string logical_log::slots_text(uint64_t& restart, uint64_t& confirmed) const
+{
+    std::string out;
+    restart = confirmed = UINT64_MAX;
+    for (const auto& [n, s] : m_slots)
+        if (!s.temporary)
+        {
+            out += n + " " + s.plugin + " " + std::to_string(s.confirmed) + " " + std::to_string(s.restart) + " " +
+                   (s.two_phase ? "1" : "0") + " " + (s.failover ? "1" : "0") + "\n";
+            restart = std::min(restart, s.restart);
+            confirmed = std::min(confirmed, s.confirmed);
+        }
+    return out;
+}
+
 void logical_log::save()
 {
     if (m_dir.empty())
         return;
-    std::string out;
-    for (const auto& [n, s] : m_slots)
-        if (!s.temporary)
-            out += n + " " + s.plugin + " " + std::to_string(s.confirmed) + " " + std::to_string(s.restart) + " " +
-                   (s.two_phase ? "1" : "0") + " " + (s.failover ? "1" : "0") + "\n";
+    ++m_save_gen;
+    uint64_t restart = 0, confirmed = 0;
+    const std::string out = slots_text(restart, confirmed);
     std::string why;
     m_saved_us = now_us();
     if (!replace_file(m_dir + "/slots", out, durability::data_and_dir, &why))
@@ -194,13 +209,41 @@ void logical_log::save()
     }
     m_dirty = false;
     // What a restart reads back: the log and the spill files stay for these, not for the positions confirmed since.
-    m_saved_restart = m_saved_confirmed = UINT64_MAX;
-    for (const auto& [n, s] : m_slots)
-        if (!s.temporary)
+    m_saved_restart = restart;
+    m_saved_confirmed = confirmed;
+}
+
+void logical_log::save_async()
+{
+    socketley::file_io* io = m_e.io();
+    if (!io)
+        return save();
+    if (m_dir.empty() || m_saving)
+        return;
+    const uint64_t gen = ++m_save_gen;
+    uint64_t restart = 0, confirmed = 0;
+    const std::string out = slots_text(restart, confirmed);
+    m_saved_us = now_us();
+    auto alive = m_alive;
+    // A save begun since holds newer positions, a slot made or dropped among them: this one gives way to it.
+    auto keep = [this, alive, gen] { return *alive && gen == m_save_gen; };
+    auto done = [this, alive, gen, restart, confirmed](int r) {
+        if (!*alive)
+            return;
+        m_saving = false;
+        if (r < 0)
+            m_dirty = true;   // the next tick writes it again
+        else if (r == 0 && gen == m_save_gen)
         {
-            m_saved_restart = std::min(m_saved_restart, s.restart);
-            m_saved_confirmed = std::min(m_saved_confirmed, s.confirmed);
+            m_saved_restart = restart;
+            m_saved_confirmed = confirmed;
         }
+    };
+    if (socketley::replace_file_on_ring(*io, m_dir + "/slots", out, std::move(keep), std::move(done)))
+    {
+        m_dirty = false;
+        m_saving = true;
+    }
 }
 
 void logical_log::create(replication_slot s, std::function<void(db_error, uint64_t)> done)
@@ -856,7 +899,7 @@ void logical_log::tick()
     // Confirmed positions reach the disk every few seconds, as Postgres' reach it at a checkpoint: a restart may send
     // a subscriber commits it confirmed since, which its origin skips.
     if (m_dirty && now_us() - m_saved_us >= save_every_us)
-        save();
+        save_async();
     trim();
     if (!m_slots.empty())
     {
