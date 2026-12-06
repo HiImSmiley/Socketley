@@ -2695,8 +2695,10 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                          : m_state == state::needs_login ? "needs-login"
                          : m_state == state::refused    ? "refused"
                                                         : "connecting";
-        out = "# " + std::string(m_owner.get_name()) + " " + st + " as " + (m_self.name.empty() ? "-" : m_self.name) +
-              " " + block_text(m_self.v4, false) + " on " + m_ifname + (m_why.empty() ? "" : ": " + m_why) + "\n";
+        // A field not known yet is "-", so a reader splitting on blanks finds the address where it always is.
+        const auto known = [](std::string s) { return s.empty() ? std::string("-") : s; };
+        out = "# " + std::string(m_owner.get_name()) + " " + st + " as " + known(m_self.name) + " " +
+              known(block_text(m_self.v4, false)) + " on " + known(m_ifname) + (m_why.empty() ? "" : ": " + m_why) + "\n";
         if (v == "status")
         {
             out += "# linked " + std::string(m_link ? "yes" : "no") + ", policy " +
@@ -2724,7 +2726,7 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                                                                                                                    : "direct";
             else if (p.member)
                 path = "member";
-            out += p.name + "\t" + block_text(p.v4, false) + "\t" + path + "\t" +
+            out += known(p.name) + "\t" + known(block_text(p.v4, false)) + "\t" + path + "\t" +
                    (k ? endpoint_text(k->endpoint) : std::string("-")) + "\t" +
                    (k && k->last_handshake_s ? std::to_string(now - k->last_handshake_s) + "s" : std::string("-")) +
                    "\t" + std::to_string(k ? k->rx : 0) + "\t" + std::to_string(k ? k->tx : 0) + "\n";
