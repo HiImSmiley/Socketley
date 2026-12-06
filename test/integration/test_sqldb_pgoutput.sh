@@ -238,16 +238,31 @@ out=$(on_pg "CREATE SUBSCRIPTION sb_on CONNECTION '$CONN' PUBLICATION pb WITH (s
 out+=$(on_pgd sub2 "CREATE SUBSCRIPTION sb_off CONNECTION '$CONN' PUBLICATION pb WITH (streaming = off)")
 grep -q ERROR <<<"$out" && bad "subscriptions with streaming on and off" "$out" || ok "subscriptions with streaming on and off"
 for _ in $(seq 1 60); do [ "$(on_skl "SELECT count(*) FROM pg_replication_slots WHERE slot_name IN ('sb_on', 'sb_off') AND active")" = 2 ] && break; sleep 0.5; done
-on_skl "INSERT INTO big SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 110000) g" >/dev/null
+# A lock on big holds the streaming subscriber's apply at the commit, after it has every block of the transaction.
+( printf 'BEGIN;\nLOCK TABLE big IN ACCESS EXCLUSIVE MODE;\n'; while [ ! -e "$T/unlock_big" ]; do sleep 0.1; done; printf 'COMMIT;\n' ) |
+    PGPASSWORD=postgres "$(pg_bin)/psql" -Xq -h "$PG_SOCK" -p "$PGP" -U postgres -d postgres >/dev/null 2>&1 &
+locker=$!
+for _ in $(seq 1 50); do [ "$(on_pg "SELECT count(*) FROM pg_locks WHERE relation = 'big'::regclass AND mode = 'AccessExclusiveLock' AND granted")" = 1 ] && break; sleep 0.1; done
+# The position inside the transaction, before its commit: what the slot may be confirmed up to until it is applied.
+Lb=$(on_skl "INSERT INTO big SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 110000) g; SELECT pg_current_wal_lsn()")
 spills=$(find "$T/db" -name '*.spill' | wc -l)
 [ "$spills" -ge 1 ] && ok "the transaction's changes went to a file" || bad "the transaction's changes went to a file" "$spills files"
+# A subscriber confirms the last position it received once nothing it applied waits for its disk: what the blocks of an
+# uncommitted transaction say they reach must stay before that transaction, or its slot passes it unapplied.
+# The apply waits on the lock once the commit has come, after every block before it.
+for _ in $(seq 1 480); do [ "$(on_pg "SELECT count(*) FROM pg_locks WHERE relation = 'big'::regclass AND NOT granted")" -ge 1 ] && break; sleep 0.5; done
+sleep 1
+out="$(on_skl "SELECT confirmed_flush_lsn <= '$Lb' FROM pg_replication_slots WHERE slot_name = 'sb_on'")|$(on_pg "SELECT count(*) FROM pg_locks WHERE relation = 'big'::regclass AND NOT granted")"
+[ "$out" = "t|1" ] && ok "a slot is not confirmed past a streamed transaction its subscriber has not applied" ||
+    bad "a slot is not confirmed past a streamed transaction its subscriber has not applied" "$out: $(on_skl "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'sb_on'"), the transaction at $Lb, $(on_pg "SELECT received_lsn FROM pg_stat_subscription WHERE subname = 'sb_on' AND relid IS NULL") received"
+touch "$T/unlock_big"; wait "$locker" 2>/dev/null
 BQ="SELECT count(*), sum(length(v)), md5(string_agg(md5(v), ',' ORDER BY id)) FROM big"
 agree "a transaction of 110 MB reaches a subscriber with streaming on whole" "$BQ" "" 240
 until=$(( SECONDS + 240 ))
 while [ "$SECONDS" -lt "$until" ] && [ "$(on_skl "$BQ")" != "$(on_pgd sub2 "$BQ")" ]; do sleep 1; done
 [ "$(on_skl "$BQ")" = "$(on_pgd sub2 "$BQ")" ] && ok "and one without streaming whole after its commit" ||
     bad "a transaction of 110 MB reaches a subscriber without streaming" "runtime $(on_skl "$BQ"), Postgres $(on_pgd sub2 "$BQ"); $(grep -E 'ERROR|FATAL' "$T/pg.log" | tail -2 | tr '\n' ' ')"
-out=$(on_skl "SELECT slot_name, spill_txns, spill_count > 1, spill_bytes > 100000000, stream_txns, stream_count > 1, stream_bytes > 100000000, mem_exceeded_count FROM pg_stat_replication_slots WHERE slot_name IN ('sb_on', 'sb_off') ORDER BY 1")
+out=$(on_skl "SELECT slot_name, spill_txns, spill_count > 1, spill_bytes > 50000000, stream_txns, stream_count > 1, stream_bytes > 100000000, mem_exceeded_count FROM pg_stat_replication_slots WHERE slot_name IN ('sb_on', 'sb_off') ORDER BY 1")
 [ "$out" = "$(printf 'sb_off|1|t|t|0|f|f|1\nsb_on|0|f|f|1|t|t|1')" ] &&
     ok "the slots count the transaction past the bound: spilled to one subscriber, streamed to the other" ||
     bad "the slots count the transaction past the bound" "$out"

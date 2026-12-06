@@ -1103,30 +1103,48 @@ bool walsender::passes(const published& p, int op, const logical_change& c, uint
 void walsender::keepalive(bool reply)
 {
     std::string b(1, 'k');
-    socketley::bytes::append_be64(b, m_e.logical().wal_end());
+    socketley::bytes::append_be64(b, sent_through());
     socketley::bytes::append_be64(b, static_cast<uint64_t>(now_us() - pg::pg_epoch_offset_us));
     b += reply ? '\1' : '\0';
     m_send(b);
     m_last_us = now_us();
 }
 
-void walsender::xlog(uint64_t lsn)
+void walsender::xlog(uint64_t lsn, bool ends)
 {
-    // Each pgoutput message in an XLogData of its own, as Postgres' walsender sends them.
+    // Each pgoutput message in an XLogData of its own, as Postgres' walsender sends them; a subscriber confirms what
+    // the headers say it received, so a message before the commit names the commit before it.
+    const uint64_t at = ends ? lsn : m_sent;
     m_msg.assign(1, 'w');
-    socketley::bytes::append_be64(m_msg, lsn);
-    socketley::bytes::append_be64(m_msg, m_e.logical().wal_end());
+    socketley::bytes::append_be64(m_msg, at);
+    socketley::bytes::append_be64(m_msg, at);
     socketley::bytes::append_be64(m_msg, static_cast<uint64_t>(now_us() - pg::pg_epoch_offset_us));
     m_msg += m_buf;
     m_send(m_msg);
     m_txn_bytes += m_buf.size();
-    m_state.sent = std::max(m_state.sent, lsn);
+    m_state.sent = std::max(m_state.sent, at);
     m_buf.clear();
+}
+
+uint64_t walsender::sent_through() const
+{
+    // Past the ring's last commit every commit up to the head published nothing: the stream is there.
+    const logical_log& log = m_e.logical();
+    if (m_txn == 0 && m_sent >= log.from() && (log.ring().empty() || log.ring().back().lsn <= m_sent))
+        return std::max(m_sent, log.head());
+    return m_sent;
 }
 
 bool walsender::caught_up() const
 {
-    return m_sent >= m_e.logical().head();
+    return sent_through() >= m_e.logical().head();
+}
+
+walsender::state walsender::progress() const
+{
+    state s = m_state;
+    s.sent = std::max(s.sent, sent_through());
+    return s;
 }
 
 bool walsender::read_cold()
@@ -1194,11 +1212,6 @@ bool walsender::read_spill(const logical_change& c)
         const ssize_t n = ::pread(fd, data.data(), data.size(), static_cast<off_t>(m_spill_at));
         if (n != static_cast<ssize_t>(data.size()))
             break;
-        if (m_slot && !m_streamed)
-        {
-            ++m_slot->stats.spill_count;
-            m_slot->stats.spill_bytes += data.size();
-        }
         size_t at = 0, last = 0;
         uint64_t got = 0;
         while (m_spill_done + got < sp.count && txn::get_captured(data, at, cap))
@@ -1220,6 +1233,11 @@ bool walsender::read_spill(const logical_change& c)
         }
         if (got)
         {
+            if (m_slot && !m_streamed)
+            {
+                ++m_slot->stats.spill_count;
+                m_slot->stats.spill_bytes += last;
+            }
             m_spill_at += last;
             ::close(fd);
             return true;
@@ -1509,7 +1527,7 @@ void walsender::pump()
                 xlog(lsn);
             }
             pg::logical_writer{m_buf}.stream_commit(xid32(q[at].xid), lsn, lsn, q[at].ts_us - pg::pg_epoch_offset_us);
-            xlog(lsn);
+            xlog(lsn, true);
             for (const auto& [rel, v] : m_stream_told)
                 m_told[rel] = v;
             m_last_us = now_us();
@@ -1517,7 +1535,7 @@ void walsender::pump()
         else if (m_begun)
         {
             pg::logical_writer{m_buf}.commit(lsn, lsn, q[at].ts_us - pg::pg_epoch_offset_us);
-            xlog(lsn);
+            xlog(lsn, true);
             m_last_us = now_us();
         }
         m_sent = lsn;

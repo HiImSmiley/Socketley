@@ -267,7 +267,7 @@ public:
         int64_t reply_us{0}, start_us{0};
     };
     const options& opts() const { return m_o; }
-    const state& progress() const { return m_state; }
+    state progress() const;
     bool caught_up() const;
 
     // A spilled transaction goes in pieces this large, and in blocks of this many bytes when streamed.
@@ -291,7 +291,9 @@ private:
     // One change sent (false: not published here); `lsn` its commit's.
     void send_change(const logical_change& c, uint64_t lsn);
     // The pgoutput message in m_buf as one XLogData at `lsn`.
-    void xlog(uint64_t lsn);
+    void xlog(uint64_t lsn, bool ends = false);
+    // What the stream has sent through: past the last commit sent while no commit after it publishes anything.
+    uint64_t sent_through() const;
     // The next piece of the spilled transaction `c`, after m_spill_done of its changes, into m_spill_part.
     bool read_spill(const logical_change& c);
     void fail(db_error e);
