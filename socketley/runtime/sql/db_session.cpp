@@ -5987,6 +5987,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
                     (*loop)();
             });
         };
+        turn_slice slice;
         arena a;
         std::vector<datum> vals(st->types.size()), kv(st->key_cols.size());
         auto nulls = std::make_unique<bool[]>(st->types.size());
@@ -6018,6 +6019,8 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
             // Before the next row is taken, which a wait would drop.
             if (load && m_txn->load_behind(again))
                 return;
+            if (slice.spent())
+                return again();
             std::string_view key, row;
             const step got = st->cur->next(key, row);
             if (got == step::wait)
@@ -6119,10 +6122,13 @@ void db_session::copy_tree(tree_id from, tree_id to, std::function<void(db_error
                     (*loop)();
             });
         };
+        turn_slice slice;
         for (;;)
         {
             if (m_txn->load_behind(again))
                 return;
+            if (slice.spent())
+                return again();
             std::string_view key, row;
             const step got = st->cur->next(key, row);
             if (got == step::wait)
@@ -6225,6 +6231,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                     (*loop)();
             });
         };
+        turn_slice slice;
         arena a;
         std::vector<datum> vals(fs->types.size());
         auto nulls = std::make_unique<bool[]>(fs->types.size());
@@ -6233,6 +6240,8 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             // Before the next row is taken, which a wait would drop.
             if (fs->load && m_txn->load_behind(again))
                 return;
+            if (slice.spent())
+                return again();
             std::string_view key, row;
             const step st = fs->graph_done ? step::end : fs->cur->next(key, row);
             if (st == step::wait)

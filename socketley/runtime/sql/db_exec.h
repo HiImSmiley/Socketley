@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "db_slice.h"
 #include "db_catalog.h"
 #include "db_copy.h"
 #include "db_gin.h"
@@ -920,7 +921,7 @@ public:
 
 struct exec_options
 {
-    uint64_t budget_us{2000};             // the turn's share before a statement parks
+    uint64_t budget_us{turn_budget_us};   // the turn's share before a statement parks
     uint64_t work_mem{64u << 20};         // a sort, hash or aggregate past it spills, or ends with 53200
     uint64_t hash_mem{0};                 // a hash aggregate's instead: work_mem times hash_mem_multiplier
     std::string temp_dir;                 // where it spills

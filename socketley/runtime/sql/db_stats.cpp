@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include "db_slice.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db
@@ -195,11 +196,17 @@ analyze_run::~analyze_run() = default;
 
 step analyze_run::run(std::function<void()> ready)
 {
+    turn_slice slice;
     // The transaction's own view is one scan under its snapshot: renewing it would lose the rows it wrote.
     while (m_own)
     {
         if (!m_own_cur)
             m_own_cur = m_own->scan(m_r->tree, {}, false);
+        if (slice.spent())
+        {
+            ready();
+            return step::wait;
+        }
         std::string_view key, row;
         const step st = m_own_cur->next(key, row);
         if (st == step::wait)
@@ -227,6 +234,11 @@ step analyze_run::run(std::function<void()> ready)
                 m_snap = m_store.latest();
             // The table's last key first: rows inserted past it while the run goes on are not chased.
             m_cur = m_store.scan(m_snap, m_r->tree, m_end ? m_after : std::string(), !m_end);
+        }
+        if (slice.spent())
+        {
+            ready();
+            return step::wait;
         }
         std::string_view key;
         row_view row;

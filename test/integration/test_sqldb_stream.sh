@@ -111,7 +111,7 @@ for tb in t k2 nokey fu; do
     out=$("$BIN" ev topic create "sq.$tb" --config "source=sql://db/shop/public.$tb" --config source.schemas=true \
         --config source.name=pgp 2>&1) && ok || bad "a topic of public.$tb is made" "$out"
 done
-"$BIN" ev topic create sq.all --config "source=sql://db/shop" >/dev/null 2>&1 && ok || bad "a topic of every table is made" ""
+out=$("$BIN" ev topic create sq.all --config "source=sql://db/shop" 2>&1) && ok || bad "a topic of every table is made" "$out; $(tail -3 "$SOCKETLEY_DLOG")"
 
 # ─── Debezium's Postgres connector over Postgres 18, beside it ───────────────
 DBZ=0
