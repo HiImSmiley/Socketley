@@ -2600,6 +2600,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
         for (const std::string& c : s.columns)
         {
             const size_t ci = static_cast<size_t>(&c - s.columns.data());
+            const ast::loc_t at_c = ci < s.column_locs.size() ? s.column_locs[ci] : s.loc;
             std::vector<std::string> path;
             if (ci < s.column_indirection.size())
                 for (const ast::expr_ptr& x : s.column_indirection[ci])
@@ -2612,7 +2613,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             int at = -1;
             if (view)
             {
-                const column_desc* col = view_column(q->rtable[0], c, 'i', s.loc);
+                const column_desc* col = view_column(q->rtable[0], c, 'i', at_c);
                 if (!col)
                     return false;
                 at = col->attnum - 1;
@@ -2621,7 +2622,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 if (!r->columns[i].dropped && (r->columns[i].name == c || (m_cx.mysql && fold_equal(r->columns[i].name, c))))
                     at = static_cast<int>(i);
             if (at < 0)
-                return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", s.loc);
+                return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", at_c);
             const auto seen = std::find(q->insert_columns.begin(), q->insert_columns.end(), static_cast<uint16_t>(at));
             if (seen != q->insert_columns.end())
             {
@@ -2630,7 +2631,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 for (size_t k = 0; k < entry_slot.size(); ++k)
                     earlier_path = earlier_path || (entry_slot[k] == slot && !entry_path[k].empty());
                 if (path.empty() || !earlier_path)
-                    return fail("42701", "column \"" + c + "\" specified more than once", s.loc);
+                    return fail("42701", "column \"" + c + "\" specified more than once", at_c);
                 entry_slot.push_back(slot);
             }
             else

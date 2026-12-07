@@ -3491,6 +3491,7 @@ private:
             do
             {
                 s->column_indirection.emplace_back();
+                s->column_locs.push_back(here());
                 s->columns.push_back(set_target(s->column_indirection.back()));
             } while (accept(tk::comma));
             expect(tk::rparen);

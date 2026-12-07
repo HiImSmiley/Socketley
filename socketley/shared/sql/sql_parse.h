@@ -531,6 +531,7 @@ struct insert_statement final : statement
     qname table;
     std::string alias;
     std::vector<std::string> columns;
+    std::vector<loc_t> column_locs;   // where each listed column is named, for an error that points at it
     std::vector<std::vector<expr_ptr>> column_indirection;
     enum class overriding : uint8_t { none, system, user } over{overriding::none};
     bool default_values{false};
