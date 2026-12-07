@@ -19,6 +19,9 @@
 #   * a ROLLBACK of a spilled transaction that leaves any of its rows
 #   * a write set that spills again every few hundred rows once its keys alone pass --max-tx-bytes / 8: over a
 #     thousand runs, each passed over by its scans (db_spill_runs counts them: 96 after the fix, the bound is 200)
+#   * an apply that, each time it waits for a page of a delta tree, reads the span's rows before that page again: the
+#     span grows with --cache, so the INSERT of 1.2M rows took 16.7 s at 256M and 10.3 s at 32M (db_delta_rows_read
+#     against db_spill_rows: each spilled row read once)
 #   * a change in WITH over spilled rows refused with 54000, or whose other parts read the rows as it left them
 #     instead of as they were when the statement began (w1-w5, by key, by index and by scan)
 set -uo pipefail
@@ -67,6 +70,15 @@ SELECT 's1', count(*), sum(v) FROM t;
 SQL
 )
 ok "$(line "$out" s1)" "s1|400001|80000200000" "an INSERT of 400k rows past --max-tx-bytes 96M commits every row"
+dbstat() { "$BIN" stats db 2>/dev/null | sed -n "s/^$1://p"; }
+for i in $(seq 1 100); do
+    [ "$(dbstat db_delta_rows_read)" -ge "$(dbstat db_spill_rows)" ] 2>/dev/null && break
+    sleep 0.1
+done
+sr=$(dbstat db_spill_rows); dr=$(dbstat db_delta_rows_read)
+echo "    $sr rows spilled, the apply read $dr of them, after $(dbstat db_apply_tries) tries"
+ok "$( [ "${sr:-0}" -gt 0 ] && [ "$dr" = "$sr" ] && echo once || echo "$dr read of $sr")" once \
+   "the commit's apply reads each spilled row once, though it waits for pages between"
 
 out=$(run <<'SQL'
 BEGIN;

@@ -1781,6 +1781,7 @@ bool txn::spill()
             load->seal([&why](std::string w, std::optional<bulk_load::duplicate>) { why = std::move(w); });
             st->runs.push_back(std::move(load));
             ++m_mgr.m_spill_runs;
+            m_mgr.m_spill_rows += rows.size();
             st->add(std::move(d));
             if (!why.empty())
             {

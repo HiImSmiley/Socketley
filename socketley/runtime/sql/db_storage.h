@@ -275,6 +275,8 @@ public:
     // Another node's committed entries handed here and not yet read into pages, which a leader paces by; its peak.
     size_t apply_backlog() const;
     size_t apply_backlog_peak() const { return m_backlog_peak; }
+    // The rows applies read from delta trees: each once, however often an apply waits for pages.
+    uint64_t delta_rows_read() const { return m_delta_rows; }
     // The leader's pace let the next pieces go again.
     void room_opened() { stage(); }
     // The commits logged and not yet answered, those of them not yet on the disk, whether an apply waits for pages
@@ -501,6 +503,7 @@ private:
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};
     uint64_t m_apply_tries{0};             // applies that stopped for pages to read, each try counted
+    uint64_t m_delta_rows{0};
     bool m_apply_reading{false};           // an apply's pages (or its early writes) are on their way: only their end tries it again
     uint64_t m_heap_owed{0};               // heap frames evicted since the last malloc_trim
     bool m_pause_off{false};
@@ -530,10 +533,19 @@ private:
         std::map<tree_id, page_no> roots;
         std::map<tree_id, size_t> done;
         // Each tree's delta trees with their commit_ts, applied in order before its changes; the one being applied
-        // and the key it goes on from.
+        // and the span of it read so far.
         std::map<tree_id, std::vector<std::pair<const loaded_tree*, uint64_t>>> deltas;
         std::map<tree_id, size_t> delta_at;
-        std::map<tree_id, std::string> delta_from;
+        struct delta_span
+        {
+            std::string from;                        // the key the span starts at
+            std::vector<std::string> keys, cells;    // its rows, a cell without its mark; written over by the next span
+            std::vector<char> rows;                  // per row: a row, or a delete
+            size_t n{0};                             // rows read
+            bool end{false};                         // the delta tree ends within it
+        };
+        // Kept across tries: a try that waits for a page reads none of the span's rows before it again.
+        std::map<tree_id, delta_span> spans;
         // A batch of one large commit in key order: each tree's changes are a range of its own, read in place.
         const db::commit* sole{nullptr};
         uint64_t sole_ts{0};
