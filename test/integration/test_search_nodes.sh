@@ -45,13 +45,28 @@ same "the leader's write succeeds" "$(wait_task "${PORT[$L]}" "$t")" "succeeded"
 same "and is on every node" "$(for n in a b c; do wait_docs "${PORT[$n]}" books 2; done | tr '\n' ' ')" "2 2 2 "
 F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
 same "the same task uid is the same task on a follower" "$(api "${PORT[$F]}" GET "/tasks/$t" | jq_py 'print(d["type"], d["status"], d["details"]["receivedDocuments"])')" "documentAdditionOrUpdate succeeded 2"
-h=$(curl -s -D - -o /dev/null -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:${PORT[$F]}/indexes/books/documents" --data '[{"id":3}]' | tr -d '\r')
-same "a follower answers a write 307 to the leader" "$(echo "$h" | head -1 | cut -d' ' -f2) $(echo "$h" | awk -F': ' 'tolower($1)=="location" {print $2}')" "307 http://127.0.0.1:${PORT[$L]}/indexes/books/documents"
+# The leader as it is now, which an election beside a parallel suite may have moved since; asked again if one did.
+followed() {
+    local _ h
+    for _ in $(seq 1 5); do
+        L=none; for _ in $(seq 1 100); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
+        F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
+        h=$(curl -s -D - -o /dev/null -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:${PORT[$F]}/indexes/books/documents" --data '[{"id":3}]' | tr -d '\r')
+        got="$(echo "$h" | head -1 | cut -d' ' -f2) $(echo "$h" | awk -F': ' 'tolower($1)=="location" {print $2}')"
+        [ "$got" = "307 http://127.0.0.1:${PORT[$L]}/indexes/books/documents" ] && [ "$(leader)" = "$L" ] && return
+    done
+}
+followed
+same "a follower answers a write 307 to the leader" "$got" "307 http://127.0.0.1:${PORT[$L]}/indexes/books/documents"
 same "which a client follows" "$(curl -s -L --location-trusted -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json' "http://127.0.0.1:${PORT[$F]}/indexes/books/documents" --data '[{"id":3,"title":"Ubik"}]')" "202"
 same "and a follower searches its own copy" "$(wait_docs "${PORT[$F]}" books 3) $(api "${PORT[$F]}" POST /indexes/books/search --data '{"q":"ubik"}' | hit_ids)" "3 3"
 
 "$BIN" stop s$F >/dev/null 2>&1
-t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":4,"title":"Solaris"}]' | task_of)
+# Written at whichever of the two leads, as a client that follows the 307 does.
+t=""; for _ in $(seq 1 50); do
+    L=$(leader); [ "$L" != none ] && [ "$L" != "$F" ] && t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":4,"title":"Solaris"}]' | task_of)
+    [ -n "$t" ] && break; sleep 0.2
+done
 same "two nodes of three still commit" "$(wait_task "${PORT[$L]}" "$t")" "succeeded"
 "$BIN" start s$F >/dev/null 2>&1
 same "the stopped node catches up" "$(wait_docs "${PORT[$F]}" books 4)" "4"

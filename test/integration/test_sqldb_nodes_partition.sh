@@ -125,6 +125,12 @@ if mode == "one":
 acked, sums = open(sys.argv[3], "a", buffering=1), open(sys.argv[4], "a", buffering=1)
 ports = sys.argv[5:]
 lock = threading.Lock()
+# Each transfer thread's phase, the node it talks to and since when, and its last error: what a failure prints.
+state = {}
+def mark(k, phase, c=None, err=None):
+    port = c.info.port if c is not None and not c.closed else "-"
+    old = state.get(k, ("", "", 0, ""))
+    state[k] = (phase, port, time.time(), err if err is not None else old[3])
 def transfers(k):
     rng = random.Random(k)
     tid = k * 1000000
@@ -133,20 +139,32 @@ def transfers(k):
         tid += 1
         try:
             if c is None or c.closed:
+                mark(k, "connect")
                 c = ready("bank")
             a, b = rng.sample(range(1, 11), 2)
             x = rng.randint(1, 50)
+            mark(k, "transfer", c)
             with c.transaction():
                 c.execute("UPDATE acct SET bal = bal - %s WHERE id = %s", (x, a))
                 c.execute("UPDATE acct SET bal = bal + %s WHERE id = %s", (x, b))
                 c.execute("INSERT INTO ledger VALUES (%s, %s, %s, %s)", (tid, a, b, x))
+                mark(k, "commit", c)
             with lock:
                 acked.write(f"{tid}\n")
-        except psycopg.OperationalError:
+        except psycopg.OperationalError as e:
+            mark(k, "reconnect", c, type(e).__name__ + ": " + str(e).strip().splitlines()[0][:120])
             c = None
             time.sleep(0.05)
-        except psycopg.Error:
+        except psycopg.Error as e:
+            mark(k, "retry", c, type(e).__name__ + ": " + str(e).strip().splitlines()[0][:120])
             time.sleep(0.01)
+def dump():
+    while True:
+        now = time.time()
+        text = "".join(f"t{k} {p} port {port} for {now - t:.1f} s; last error {e}\n" for k, (p, port, t, e) in sorted(state.items()))
+        with open(sys.argv[3] + ".state", "w") as f:
+            f.write(text)
+        time.sleep(0.5)
 def reader(port):
     c = None
     while True:
@@ -162,6 +180,7 @@ def reader(port):
             time.sleep(0.05)
 ts = [threading.Thread(target=transfers, args=(k,), daemon=True) for k in range(1, 9)]
 ts += [threading.Thread(target=reader, args=(p,), daemon=True) for p in ports]
+ts.append(threading.Thread(target=dump, daemon=True))
 for t in ts: t.start()
 while True: time.sleep(1)
 PY
@@ -205,7 +224,11 @@ for _ in $(seq 1 600); do [ "$(sort -u "$T/acked" 2>/dev/null | wc -l)" -ge 50 ]
 kill "$LOAD" 2>/dev/null; wait "$LOAD" 2>/dev/null; LOAD=""
 
 n=$(sort -u "$T/acked" | wc -l)
-[ "$n" -ge 50 ] && ok "$n transfers answered while the cluster was cut apart" || bad "transfers answered while the cluster was cut apart" "$n ($(tail -2 "$T/load.err"))"
+if [ "$n" -ge 50 ]; then ok "$n transfers answered while the cluster was cut apart"; else
+    bad "transfers answered while the cluster was cut apart" "$n ($(tail -2 "$T/load.err"))"
+    sed 's/^/    load: /' "$T/acked.state" 2>/dev/null
+    for m in a b c; do echo "    $m (${PORT[$m]}): $("$BIN" "$m" nodes 2>&1 | awk -F'\t' '$1=="bank"' | tr '\t' ' ')"; done
+fi
 same "the cluster takes a transfer after the cuts" "$(timeout 120 "$PY" "$T/bank.py" "$ALL" one 999000001 2>&1 | tail -1)" "ok"
 echo 999000001 >> "$T/acked"
 L=$(wait_leader)

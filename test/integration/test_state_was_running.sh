@@ -87,8 +87,10 @@ if [ "$AFTER_CREATE" = '"was_running": true,' ]; then pass
 else fail "create -s records was_running true" \
           "the record says '${AFTER_CREATE:-<nothing>}'"; fi
 
+# The state file is written after the answer, and a parallel suite's disk takes seconds: the text is waited for.
+await_line() { local _; for _ in $(seq 1 200); do [ "$(line_of "$REC")" = "$1" ] && return; sleep 0.05; done; }
 "$BIN" stop wr_live >/dev/null 2>&1 || true
-sleep 0.5
+await_line '"was_running": false,'
 AFTER_STOP=$(line_of "$REC")
 if [ "$AFTER_STOP" = '"was_running": false,' ]; then pass
 else fail "stop records was_running false, comma and all" \
@@ -98,7 +100,7 @@ else fail "stop records was_running false, comma and all" \
           "next comma"; fi
 
 "$BIN" start wr_live >/dev/null 2>&1 || true
-sleep 0.8
+await_line '"was_running": true,'
 AFTER_START=$(line_of "$REC")
 if [ "$AFTER_START" = '"was_running": true,' ]; then pass
 else fail "a second start records was_running true again" \
