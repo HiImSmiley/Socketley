@@ -284,6 +284,7 @@ lock_status lock_manager::acquire_target(const lock_request& r, done_fn done)
         if (reaches(b, r.owner, seen))
         {
             drop_if_empty(name);
+            ++m_deadlocks;
             return lock_status::deadlock;
         }
     }

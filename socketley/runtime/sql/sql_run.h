@@ -243,6 +243,8 @@ public:
     void refs_changed(const std::string& database, std::function<void()> done) override;
     // pg_stat_activity and pg_cancel/terminate_backend: this shard's sessions, which are all of its databases'.
     std::vector<db::backend_activity> backends() const override;
+    std::vector<db::database_activity> database_stats() const override;
+    std::vector<db::system_row> lock_rows() const override;
     int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) override;
     // A split's ranges on the shards that mirror the database, neither this one nor its owner.
     uint32_t split_shards(const std::string& database) const override;

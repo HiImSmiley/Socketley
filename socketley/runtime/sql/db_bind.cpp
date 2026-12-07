@@ -210,7 +210,8 @@ struct from_binder
                     sys = system_relation(pg_catalog_namespace, name);
                 else if (t.name.parts.size() == 2 && t.name.parts[0] == "pg_catalog")
                     sys = system_relation(pg_catalog_namespace, name);
-                else if (t.name.parts.size() == 2 && t.name.parts[0] == "information_schema")
+                else if (t.name.parts.size() == 2 && t.name.parts[0] == "information_schema" &&
+                         (b.cx().mysql || !name.starts_with("innodb_")))
                     sys = system_relation(information_schema_namespace, name);
                 if (sys)
                     r = sys.get();

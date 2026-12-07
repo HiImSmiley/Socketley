@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <thread>
 #include <filesystem>
+#include <sys/stat.h>
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -1838,6 +1839,9 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
         }
         return true;
     }
+    // No replayed commit keeps its time here: NULL, as Postgres answers before a standby replayed one.
+    if (name == "pg_last_xact_replay_timestamp")
+        return true;
     // A mirror replays the owner's log, as a standby does.
     if (name == "pg_is_in_recovery")
     {
@@ -2059,6 +2063,32 @@ bool db_session::publication_tables(const std::vector<std::string>& names,
 bool db_session::catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args,
                               std::vector<std::vector<std::optional<std::string>>>& out, db_error& err)
 {
+    // The database's log files, the local one's segments or the raft log's of --nodes: their names are its own.
+    if (name == "pg_ls_waldir")
+    {
+        if (!who(*catalog_for_statement()).superuser)
+        {
+            err = db_error{"42501", "permission denied for function pg_ls_waldir"};
+            return false;
+        }
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        for (const char* sub : {"/wal", "/raft"})
+            for (const fs::directory_entry& f : fs::directory_iterator(m_engine.store().dir() + sub, ec))
+            {
+                if (!f.is_regular_file(ec))
+                    continue;
+                struct stat st{};
+                if (::stat(f.path().c_str(), &st) != 0)
+                    continue;
+                datum d{};
+                d.i64 = (static_cast<int64_t>(st.st_mtim.tv_sec) - int64_t{946684800}) * 1000000;
+                std::string when;
+                to_text({types::timestamptz, -1}, d, when, nullptr);
+                out.push_back({f.path().filename().string(), std::to_string(st.st_size), std::move(when)});
+            }
+        return true;
+    }
     return db::catalog_rows(name, args, *catalog_for_statement(), out, err);
 }
 
@@ -2701,6 +2731,19 @@ system_context db_session::system() const
         const std::string user = cx.user;
         cx.backends = [c] { return c->backends(); };
         cx.signal = [c, user, su](uint32_t pid, bool terminate) { return c->signal_backend(pid, terminate, user, su); };
+        cx.databases = [c] { return c->database_stats(); };
+        cx.lock_rows = [c] { return c->lock_rows(); };
+    }
+    else
+    {
+        // A session outside a runtime: its own database alone.
+        cx.databases = [this] { return std::vector<database_activity>{activity_of(m_database, m_engine)}; };
+        cx.lock_rows = [this, g = cx.global] {
+            std::vector<system_row> out;
+            const database_desc* d = g ? g->database(m_database) : nullptr;
+            lock_rows_of(m_engine, d ? d->id : 16384, {}, out);
+            return out;
+        };
     }
     return cx;
 }

@@ -160,7 +160,7 @@ public:
     // A number for a session's temporary schema, above every pg_temp_N the catalog held when it was first read.
     uint64_t next_temp() { return ++m_temps; }
     // The rows a transaction inserted, updated and deleted per table, at its end: pg_stat_*_tables' counters, and
-    // once committed its live and dead rows and autovacuum's analyze rule.
+    // once committed its live and dead rows and autovacuum's analyze rule; every transaction's end comes here once.
     void count_tuples(const std::unordered_map<tree_id, txn::tup_counts>& tups, bool committed);
     // pg_stat_*_tables' and _indexes' counters by tree, since the process began.
     rel_stats_maps& rel_stats() { return m_rel_stats; }
@@ -178,6 +178,9 @@ public:
     std::shared_ptr<void> cached_plan(const std::string& key, const catalog_view* at);
     void cache_plan(std::string key, std::shared_ptr<const catalog_view> at, std::shared_ptr<void> p);
     uint64_t plan_cache_hits() const { return m_plan_hits; }
+    // Transactions ended committed and rolled back (pg_stat_database's xact_commit and xact_rollback).
+    uint64_t xact_commit() const { return m_xact_commit; }
+    uint64_t xact_rollback() const { return m_xact_rollback; }
     size_t plan_cache_size() const { return m_plans.size(); }
     static constexpr size_t plan_cache_entries = 1024;
     // A plan weighs about 150 bytes per byte of its text (a 69 KB INSERT's 10 MB), so the texts are bounded too.
@@ -238,7 +241,7 @@ private:
     };
     std::unordered_map<std::string, cached> m_plans;
     std::list<std::string> m_plan_lru;               // the most recently used first
-    uint64_t m_plan_hits{0};
+    uint64_t m_plan_hits{0}, m_xact_commit{0}, m_xact_rollback{0};
     size_t m_plan_text{0};                           // the cached keys' bytes
     const catalog_view* m_plan_cat{nullptr};         // the catalog the cached plans were made under
     std::vector<std::shared_ptr<void>> m_held;

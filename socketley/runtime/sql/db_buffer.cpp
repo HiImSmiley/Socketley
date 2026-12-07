@@ -71,6 +71,7 @@ const char* buffer_pool::page(page_no p)
     slot* s = find(p);
     if (!s)
         return nullptr;
+    ++m_hits;
     s->referenced = true;
     return s->bytes;
 }

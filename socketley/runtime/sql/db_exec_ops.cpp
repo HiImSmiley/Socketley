@@ -7115,6 +7115,37 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
+        else if (f == "pg_ls_waldir")
+        {
+            std::vector<std::vector<std::optional<std::string>>> rows;
+            db_error err;
+            if (!e.cx.host || !e.cx.host->catalog_rows(f, {}, rows, err))
+            {
+                e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_ls_waldir() needs a session"} : err);
+                SQL_FAIL();
+            }
+            static const type_ref kinds[3] = {{types::text, -1}, {types::int8, -1}, {types::timestamptz, -1}};
+            for (const auto& r : rows)
+            {
+                std::pair<datum, bool> vals[3];
+                for (size_t c = 0; c < 3; ++c)
+                {
+                    datum d{};
+                    if (!from_text(kinds[c], *r[c], out.values, d, err))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    vals[c] = {d, false};
+                }
+                emit({vals[0], vals[1], vals[2]});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
         else if (f == "pg_get_sequence_data")
         {
             std::optional<int64_t> last;

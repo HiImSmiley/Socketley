@@ -111,6 +111,8 @@ public:
     // Waits begun, and the microseconds the granted ones waited together.
     uint64_t waits() const { return m_waits; }
     uint64_t wait_us() const { return m_wait_us; }
+    // Requests refused because waiting would close a cycle (pg_stat_database's deadlocks).
+    uint64_t deadlocks() const { return m_deadlocks; }
     // pg_stat_lock: per kind, the waits granted after more than a second (Postgres' default deadlock_timeout) and
     // their microseconds, counted since `since` (microseconds after 2000-01-01, as now() counts).
     struct long_waits
@@ -190,7 +192,7 @@ private:
 
     std::unordered_map<std::string, target> m_targets;
     std::unordered_map<uint64_t, std::vector<std::string>> m_owned;   // the targets an owner holds a lock on
-    uint64_t m_waits{0}, m_wait_us{0};
+    uint64_t m_waits{0}, m_wait_us{0}, m_deadlocks{0};
     static int64_t wall_us();
     long_waits m_long[3];
     int64_t m_since{wall_us()};

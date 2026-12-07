@@ -13,6 +13,7 @@
 #include <span>
 
 #include "db_datetime.h"
+#include "db_engine.h"
 #include "db_locks.h"
 #include "db_trigger.h"
 #include "db_types.h"
@@ -2029,7 +2030,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({b(false), t(at), t(at), t("1"), t(at), t("1"), null, null, t("not paused")});
         }
     }
-    else if (name.starts_with("pg_stat_") && (name.ends_with("_tables") || name.ends_with("_indexes")))
+    else if ((name.starts_with("pg_stat_") && (name.ends_with("_tables") || name.ends_with("_indexes"))) ||
+             (name.starts_with("pg_statio_") && name.ends_with("_tables")))
     {
         const auto when = [](int64_t us) {
             if (!us)
@@ -2048,7 +2050,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             return t(std::move(s));
         };
         const auto count = [](uint64_t v) { return n(static_cast<int64_t>(v)); };
-        const bool all = name.starts_with("pg_stat_all_"), sys = name.starts_with("pg_stat_sys_");
+        const bool statio = name.starts_with("pg_statio_");
+        const bool all = name.starts_with("pg_stat_all_") || name.starts_with("pg_statio_all_");
+        const bool sys = name.starts_with("pg_stat_sys_") || name.starts_with("pg_statio_sys_");
         const bool indexes = name.ends_with("_indexes");
         static const rel_stats none{};
         const auto of = [&](const rel_stats_map* m, tree_id tree) -> const rel_stats& {
@@ -2081,6 +2085,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const rel_stats& st = of(cx.rel_stats ? &cx.rel_stats->tables : nullptr, r->tree);
             // A table without an index has no index scans: NULL, as Postgres shows.
             const bool keyed = !r->indexes.empty();
+            // Blocks are not counted per table, so 0 as with track_counts off; no TOAST table, so its columns NULL.
+            if (statio)
+            {
+                out.push_back({n(r->id), t(schema), t(r->name), t("0"), t("0"), keyed ? t("0") : null,
+                               keyed ? t("0") : null, null, null, null, null, null});
+                continue;
+            }
             out.push_back({n(r->id), t(schema), t(r->name), count(st.seq_scan), when(st.last_seq_scan),
                            count(st.seq_tup_read), keyed ? count(st.idx_scan) : null,
                            keyed ? when(st.last_idx_scan) : null, keyed ? count(st.idx_tup_fetch) : null,
@@ -2092,6 +2103,67 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            ms(st.total_vacuum_ms), ms(st.total_autovacuum_ms), ms(st.total_analyze_ms),
                            ms(st.total_autoanalyze_ms), when(st.stats_reset)});
         }
+    }
+    else if (name == "pg_stat_database")
+    {
+        // What the databases count; what nothing counts here (temporary files, session times) is 0, as Postgres shows
+        // it with that tracking off.  The row of datid 0 is the shared catalogs', none of which this runtime has.
+        const std::vector<database_activity> all = cx.databases ? cx.databases() : std::vector<database_activity>{};
+        const std::vector<backend_activity> sessions = cx.backends ? cx.backends() : std::vector<backend_activity>{};
+        const auto u = [](uint64_t v) { return n(static_cast<int64_t>(v)); };
+        const auto row = [&](oid id, const std::string* d) {
+            static const database_activity none{};
+            const database_activity* a = &none;
+            int64_t backends = 0;
+            if (d)
+            {
+                for (const database_activity& x : all)
+                    if (x.name == *d)
+                        a = &x;
+                for (const backend_activity& s : sessions)
+                    backends += s.database == *d;
+            }
+            const cell z = t("0");
+            out.push_back({n(id), d ? t(*d) : null, n(backends), u(a->xact_commit), u(a->xact_rollback),
+                           u(a->blks_read), u(a->blks_hit), u(a->tup_returned), u(a->tup_fetched), u(a->tup_inserted),
+                           u(a->tup_updated), u(a->tup_deleted), z, z, z, u(a->deadlocks), z, null, z, z, z, z, z, z,
+                           z, z, z, z, z, null});
+        };
+        row(0, nullptr);
+        if (!cx.global)
+            row(16384, &db);
+        else
+            for (const database_desc& d : cx.global->databases())
+                if (!d.part_of)
+                    row(d.id, &d.name);
+    }
+    else if (name == "pg_locks")
+    {
+        if (cx.lock_rows)
+            out = cx.lock_rows();
+    }
+    else if (name == "pg_stat_archiver")
+    {
+        // archive_mode is off: nothing archived and nothing failed.
+        out.push_back({t("0"), null, null, t("0"), null, null, null});
+    }
+    else if (name == "pg_stat_bgwriter" || name == "pg_stat_checkpointer")
+    {
+        // No background writer: the checkpoint writes the dirty pages, and the pages read are the buffers allocated.
+        uint64_t read = 0, checkpoints = 0;
+        if (cx.databases)
+            for (const database_activity& a : cx.databases())
+            {
+                read += a.blks_read;
+                checkpoints += a.checkpoints;
+            }
+        const cell z = t("0");
+        if (name == "pg_stat_bgwriter")
+            out.push_back({z, z, n(static_cast<int64_t>(read)), null});
+        else
+            // A checkpoint begins when the log since the last one reaches its bound, as max_wal_size requests one.
+            out.push_back({z, n(static_cast<int64_t>(checkpoints)), n(static_cast<int64_t>(checkpoints)), z, z, z, z, z,
+                           z, z, null});
     }
     else if (name == "pg_stat_database_conflicts")
     {
@@ -2928,6 +3000,12 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t(writable ? "YES" : "NO"), t(writable ? "YES" : "NO"), t("NO"), t("NO"), t("NO")});
             }
     }
+    else if (name == "innodb_cmp" || name == "innodb_cmpmem")
+    {
+        // A row per compressed page size (innodb_cmpmem's of buffer pool 0), every count 0: no page is compressed here.
+        for (const int64_t size : {1024, 2048, 4096, 8192, 16384})
+            out.push_back({n(size), t("0"), t("0"), t("0"), t("0"), t("0")});
+    }
     else if (name == "table_privileges")
     {
         // Each right of a table's or a view's ACL (its default while it has none) shown to whom granted it or holds
@@ -3165,6 +3243,63 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
 std::string constraint_definition(const catalog_view& cat, const relation_desc& r, const constraint_desc& c)
 {
     return constraint_def(cat, r, c, {});
+}
+
+database_activity activity_of(std::string name, db_engine& e)
+{
+    database_activity a;
+    a.name = std::move(name);
+    a.xact_commit = e.xact_commit();
+    a.xact_rollback = e.xact_rollback();
+    if (const disk_store* s = e.store_if())
+    {
+        a.blks_read = s->pool().reads();
+        a.blks_hit = s->pool().hits();
+        a.checkpoints = s->checkpoints();
+    }
+    if (const lock_manager* l = e.locks_if())
+        a.deadlocks = l->deadlocks();
+    // As Postgres sums them: rows a scan returned and index entries read, rows fetched through an index.
+    for (const auto& [tree, st] : e.rel_stats().tables)
+    {
+        a.tup_returned += st.seq_tup_read;
+        a.tup_fetched += st.idx_tup_fetch;
+        a.tup_inserted += st.n_tup_ins;
+        a.tup_updated += st.n_tup_upd;
+        a.tup_deleted += st.n_tup_del;
+    }
+    for (const auto& [tree, st] : e.rel_stats().indexes)
+        a.tup_returned += st.idx_tup_read;
+    return a;
+}
+
+void lock_rows_of(db_engine& e, oid id, const std::unordered_map<uint64_t, uint32_t>& pid_of,
+                  std::vector<system_row>& out)
+{
+    const lock_manager* lm = e.locks_if();
+    if (!lm || e.mirror())
+        return;
+    static constexpr const char* table_modes[] = {"AccessShareLock", "RowShareLock", "RowExclusiveLock",
+                                                  "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock",
+                                                  "ExclusiveLock", "AccessExclusiveLock"};
+    // A row lock in the mode Postgres takes its tuple lock in (tupleLockExtraInfo).
+    static constexpr const char* row_modes[] = {"AccessShareLock", "RowShareLock", "ExclusiveLock",
+                                                "AccessExclusiveLock"};
+    static constexpr const char* advisory_modes[] = {"ShareLock", "ExclusiveLock"};
+    const auto cat = e.catalog_now();
+    for (const lock_manager::held_lock& l : lm->list())
+    {
+        const relation_desc* r = l.kind != lock_kind::advisory && cat ? cat->by_tree(l.tree) : nullptr;
+        const auto who = pid_of.find(l.owner);
+        const uint32_t pid = who == pid_of.end() ? 0 : who->second;
+        const char* type = l.kind == lock_kind::row ? "tuple" : l.kind == lock_kind::table ? "relation" : "advisory";
+        const char* mode = l.kind == lock_kind::row     ? (l.mode < 4 ? row_modes[l.mode] : "?")
+                           : l.kind == lock_kind::table ? (l.mode < 8 ? table_modes[l.mode] : "?")
+                                                        : (l.mode < 2 ? advisory_modes[l.mode] : "?");
+        out.push_back({t(type), n(id), r ? n(r->id) : null, null, null, null, null, null, null, null,
+                       t(std::to_string(pid) + "/" + std::to_string(l.owner)), pid ? n(pid) : null, t(mode),
+                       b(l.granted), b(false), null});
+    }
 }
 
 }   // namespace socketley::sql::db

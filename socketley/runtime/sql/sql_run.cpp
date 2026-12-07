@@ -1662,6 +1662,30 @@ std::vector<db::backend_activity> sql_run::backends() const
     return out;
 }
 
+std::vector<db::database_activity> sql_run::database_stats() const
+{
+    std::vector<db::database_activity> out;
+    for (const auto& [name, e] : m_dbs)
+        out.push_back(db::activity_of(name, *e));
+    return out;
+}
+
+std::vector<db::system_row> sql_run::lock_rows() const
+{
+    std::vector<db::system_row> out;
+    const auto g = global_view();
+    for (const auto& [name, e] : m_dbs)
+    {
+        std::unordered_map<uint64_t, uint32_t> pid_of;
+        for (const auto& [id, c] : m_clients)
+            if (c->exec && c->database == name)
+                pid_of[c->exec->database().id()] = id;
+        const db::database_desc* d = g ? g->database(name) : nullptr;
+        db::lock_rows_of(*e, d ? d->id : 16384, pid_of, out);
+    }
+    return out;
+}
+
 int sql_run::signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser)
 {
     const auto it = m_clients.find(pid);

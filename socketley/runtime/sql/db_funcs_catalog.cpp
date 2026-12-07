@@ -95,6 +95,7 @@ CATALOG_FN(f_current_wal_insert_lsn, "pg_current_wal_insert_lsn", pg_lsn)
 CATALOG_FN(f_current_wal_flush_lsn, "pg_current_wal_flush_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_receive_lsn, "pg_last_wal_receive_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_replay_lsn, "pg_last_wal_replay_lsn", pg_lsn)
+CATALOG_FN(f_last_xact_replay_timestamp, "pg_last_xact_replay_timestamp", timestamptz)
 CATALOG_FN(f_acldefault, "acldefault", aclitem_array)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_function_visible, "pg_function_is_visible", bool_)
@@ -283,6 +284,13 @@ void register_catalog(registry& g)
     add_fn(g, "pg_current_wal_flush_lsn", {}, pg_lsn, f_current_wal_flush_lsn, true, volatility::volatile_);
     add_fn(g, "pg_last_wal_receive_lsn", {}, pg_lsn, f_last_wal_receive_lsn, true, volatility::volatile_);
     add_fn(g, "pg_last_wal_replay_lsn", {}, pg_lsn, f_last_wal_replay_lsn, true, volatility::volatile_);
+    add_fn(g, "pg_last_xact_replay_timestamp", {}, timestamptz, f_last_xact_replay_timestamp, true, volatility::volatile_);
+    add_srf(g, "pg_ls_waldir", {}, record);
+    {
+        auto& f = const_cast<func_info&>(*g.by_name["pg_ls_waldir"].back());
+        f.vol = volatility::volatile_;
+        f.out_columns = {{"name", text}, {"size", int8}, {"modification", timestamptz}};
+    }
     add_fn(g, "acldefault", {char_, oid}, aclitem_array, f_acldefault, true, volatility::immutable);
     add_srf(g, "aclexplode", {aclitem_array}, record);
     const_cast<func_info&>(*g.by_name["aclexplode"].back()).out_columns = {

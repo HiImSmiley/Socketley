@@ -2372,6 +2372,16 @@ private:
         }
         else if (accept("processlist"))
             w.k = K::processlist;
+        // SHOW REPLICA STATUS, its older name, and MariaDB's SHOW ALL SLAVES STATUS: this server replicates from no
+        // source, so the answer has the columns and no row, as MySQL's on a server that is no replica.
+        else if (at("replica") || at("slave") || (at("all") && word(m_p + 1, "slaves")))
+        {
+            m_p += at("all") ? 2 : 1;
+            if (!accept("status"))
+                return syntax(m_p);
+            w.k = K::replica_status;
+            return m_p == m_end || syntax(m_p);
+        }
         else if (accept("engines") || (accept("storage") && accept("engines")))
             w.k = K::engines;
         else if (accept("collation"))

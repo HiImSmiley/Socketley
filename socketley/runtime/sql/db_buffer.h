@@ -95,6 +95,8 @@ public:
     size_t dirty_count() const { return m_dirty; }
     size_t frames_bound() const { return m_bound; }
     uint64_t reads() const { return m_reads; }
+    // Pages found in memory when asked for (pg_stat_database's blks_hit).
+    uint64_t hits() const { return m_hits; }
     // Pages whose read is on its way or waits for one, each with what waits for it.
     size_t loading() const { return m_loading.size(); }
     // At most this many page reads are in the ring at once, each in a frame of its own; a page asked past them waits
@@ -178,7 +180,7 @@ private:
     std::unordered_map<page_no, std::deque<std::function<void()>>> m_page_after;
     std::vector<std::function<void()>> m_held;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
-    uint64_t m_reads{0}, m_evictions{0};
+    uint64_t m_reads{0}, m_evictions{0}, m_hits{0};
     shared_pages* m_shared{nullptr};
     std::deque<std::pair<uint32_t, uint64_t>> m_retired;   // shared frames and the epoch they wait out
     uint32_t m_next_frame{0};

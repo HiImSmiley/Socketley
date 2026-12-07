@@ -62,6 +62,9 @@ public:
     virtual void refs_changed(const std::string& database, std::function<void()> done) = 0;
     // This shard's signed-in sessions, for pg_stat_activity.
     virtual std::vector<backend_activity> backends() const = 0;
+    // This shard's databases' counters (pg_stat_database) and their locks with their sessions' numbers (pg_locks).
+    virtual std::vector<database_activity> database_stats() const = 0;
+    virtual std::vector<system_row> lock_rows() const = 0;
     // A cancel or an end of session `pid` asked by `user`: 1 done, 0 no such session, -1 not allowed.
     virtual int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) = 0;
     // The other shards a split of a query on `database` may run its ranges on (0: none).

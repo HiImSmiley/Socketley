@@ -366,6 +366,7 @@ void db_engine::cache_plan(std::string key, std::shared_ptr<const catalog_view> 
 
 void db_engine::count_tuples(const std::unordered_map<tree_id, txn::tup_counts>& tups, bool committed)
 {
+    ++(committed ? m_xact_commit : m_xact_rollback);
     for (const auto& [t, c] : tups)
     {
         auto& s = m_rel_stats.tables[t];

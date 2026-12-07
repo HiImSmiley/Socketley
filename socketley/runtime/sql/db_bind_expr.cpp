@@ -2980,6 +2980,15 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             }
         }
     }
+    // A type's name applied to one literal of no type yet is a cast to that type before any function of the name, as
+    // func_get_detail tries the coercion ahead of its candidates: pg_lsn('0/0') reads the text, not a numeric.
+    if (!m_cx.mysql && args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && !calling && !named && !user_fn &&
+        !variadic_array && is_unknown(*args[0]))
+        if (const type_info* ct = type_by_name(name); ct && ct->cat != category::composite)
+        {
+            out = std::move(args[0]);
+            return coerce(out, {ct->oid, -1}, cast_context::explicit_, f.loc);
+        }
     resolved r;
     db_error e;
     const std::string lookup = f.agg_star ? name : name;

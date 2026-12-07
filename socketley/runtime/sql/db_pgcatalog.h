@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "db_acl.h"
@@ -19,6 +20,7 @@ namespace socketley::sql::db
 
 // A cursor as pg_cursors shows it; its creation in µs since 2000-01-01 UTC.
 class lock_manager;
+class db_engine;
 
 struct cursor_activity
 {
@@ -45,6 +47,15 @@ struct sender_activity
     int64_t backend_start{0}, reply_time{0};   // Postgres' epoch, µs; 0 for none
     bool catchup{false};
     uint64_t sent{0}, write{0}, flush{0}, apply{0};
+};
+
+// A database's counters as pg_stat_database and pg_stat_checkpointer show them, since the process began.
+struct database_activity
+{
+    std::string name;
+    uint64_t xact_commit{0}, xact_rollback{0}, blks_read{0}, blks_hit{0};
+    uint64_t tup_returned{0}, tup_fetched{0}, tup_inserted{0}, tup_updated{0}, tup_deleted{0};
+    uint64_t deadlocks{0}, checkpoints{0};
 };
 
 struct system_context
@@ -79,6 +90,10 @@ struct system_context
     // pg_stat_replication_slots' rows, and the database's walsenders for pg_stat_replication.
     std::function<std::vector<std::vector<std::optional<std::string>>>()> slot_stats;
     std::function<std::vector<sender_activity>()> senders;
+    // pg_stat_database's counters of this shard's databases, as pg_stat_activity is this shard's sessions.
+    std::function<std::vector<database_activity>()> databases;
+    // pg_locks' rows: every lock held or waited for in this shard's databases.
+    std::function<std::vector<std::vector<std::optional<std::string>>>()> lock_rows;
     // A stored expression of `rel` as ruleutils prints it (index expressions, predicates, a domain's CHECK over its
     // VALUE), none where it cannot.
     std::function<std::optional<std::string>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,
@@ -100,6 +115,11 @@ using system_row = std::vector<std::optional<std::string>>;
 // The rows of system relation `relation` (db_catalog's system_relation), its columns in order; false for one that
 // is none.
 bool system_rows(uint32_t relation, const catalog_view& cat, const system_context& cx, std::vector<system_row>& out);
+// A database's counters, read off its engine.
+database_activity activity_of(std::string name, db_engine& e);
+// pg_locks' rows of database `id`'s engine, each owner's session numbered by `pid_of` (NULL where it has none).
+void lock_rows_of(db_engine& e, oid id, const std::unordered_map<uint64_t, uint32_t>& pid_of,
+                  std::vector<system_row>& out);
 // pg_get_publication_tables(names): per publication and table it publishes, pubid, relid, attrs (int2vector text) and
 // qual (its row filter, NULL for none), as Postgres 18 answers it; false with 42704 for a publication that is not.
 bool publication_tables(const catalog_view& cat, const std::vector<std::string>& names, std::vector<system_row>& out,

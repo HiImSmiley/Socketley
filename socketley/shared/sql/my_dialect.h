@@ -85,7 +85,7 @@ struct show_what
     {
         databases, tables, columns, index, create_table, create_database, variables, status, warnings, errors,
         table_status, processlist, engines, collation, charset, grants, triggers, create_view, count_warnings,
-        count_errors,
+        count_errors, replica_status,
     } k{kind::tables};
     bool full{false};
     bool global{false};
