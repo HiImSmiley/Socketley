@@ -57,6 +57,8 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
     a->settings_json = text;
     api_index* out = a.get();
     m_indexes[uid] = std::move(a);
+    // On the lane before the batch that made it is built, so no answer of that batch comes before indexes.json names it.
+    save_meta();
     return out;
 }
 
@@ -771,8 +773,12 @@ void search_run::run_batch(std::vector<task*> batch)
             run_partitioned(std::move(batch), {}, head.primary_key, false, nullptr, std::nullopt, {}, fail_all, done_all);
             return;
         }
-        finish(head, {}, {});
-        done_all(batch);
+        // Said done once the lane wrote indexes.json, which make_index queued.
+        auto b = std::make_shared<std::vector<task*>>(batch);
+        m_lane.submit(0, [] {}, [this, b, done_all]() mutable {
+            finish(*b->front(), {}, {});
+            done_all(*b);
+        });
         return;
     }
     if (head.type == "indexDeletion")
