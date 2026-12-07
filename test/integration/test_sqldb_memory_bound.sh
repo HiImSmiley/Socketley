@@ -30,6 +30,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
+# Every statement here moves pages past the cache, and its bound is memory, not time: on a disk other tests keep busy
+# a load of 200k rows passed psql's 30 s.
+export SQL_PSQL_TIMEOUT=${SQL_PSQL_TIMEOUT:-180}
 
 [ -n "$(psql_bin)" ] || { echo "  SKIP: psql is required"; exit 0; }
 
@@ -152,8 +155,10 @@ ok "${ended:-none}" none "each of the sixteen sessions ends without an error"
 echo "    RSS ${rss} MB after 16 sessions loaded 4.8M rows of each table at --cache 256M"
 ok "$([ "$rss" -lt $((256 + 192)) ] && echo within || echo "${rss} MB")" within \
    "sessions loading five times the cache leave the worker within the cache and 192 MB"
+t0=$SECONDS
 ok "$(sql_psql "$((P + 2))" app app-pw postgres "SELECT (SELECT count(*) FROM s) || ' ' || (SELECT count(*) FROM o)")" \
    "4800000 4800000" "every row of the sixteen sessions is there"
+echo "    the two counts over 9.6M rows: $((SECONDS - t0)) s"
 
 # One UPDATE of 200k rows over a table four times the cache: applied a span of keys at a time, each span's pages read
 # then changed, it ends in seconds and the pool stays near its bound.
