@@ -535,6 +535,9 @@ void node::handle_heartbeat(const message& m)
     commit_to(m.commit);
     message r = make(msg_type::heartbeat_resp, m.from);
     r.context = m.context;
+    // The last entry held, written or not, by which the leader tells a window still being written from a lost one.
+    r.hint_index = last_index();
+    r.hint_term  = last_term();
     send(std::move(r));
 }
 
@@ -707,8 +710,11 @@ void node::handle_heartbeat_resp(const message& m)
 
     if (p.state != progress_state::snapshot && p.match < last_index())
     {
-        // Two heartbeats with no progress in between mean the optimistic window was lost.
-        if (p.state == progress_state::replicate && p.match == p.match_at_heartbeat)
+        // Two heartbeats with no progress in between mean the optimistic window was lost, unless the follower holds
+        // all of it and only its write is still running.
+        const bool holds_sent = m.hint_index + 1 >= p.next && m.hint_index <= last_index() &&
+                                term_at(m.hint_index) == m.hint_term;
+        if (p.state == progress_state::replicate && p.match == p.match_at_heartbeat && !holds_sent)
             p.next = p.match + 1;
         p.match_at_heartbeat = p.match;
         send_append(m.from, p);
@@ -836,7 +842,9 @@ void node::send(message m)
     // A leader's message needs nothing of a write in flight: it counts itself only through write_done(), and its term
     // and vote are on disk (a lone voter wins its election before its vote is).
     const hard_state hs{m_term, RAFT_FAULT(fault_forget_vote) ? no_node : m_vote};
-    if (m_opts.async_writes && !(m_role == role::leader && m_durable_hard == hs) && !RAFT_FAULT(fault_send_before_write))
+    // A heartbeat's answer claims no entry, only the term on disk: it does not wait behind a follower's write of entries.
+    const bool now = (m_role == role::leader || m.type == msg_type::heartbeat_resp) && m_durable_hard == hs;
+    if (m_opts.async_writes && !now && !RAFT_FAULT(fault_send_before_write))
         m_msgs_after.push_back(std::move(m));
     else
         m_msgs.push_back(std::move(m));

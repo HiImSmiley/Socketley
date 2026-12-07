@@ -1362,6 +1362,9 @@ void hunt(const planted& d, int voters, uint64_t budget)
 
 }   // namespace
 
+// Counting the leader's own unwritten entries is driven directly ("a leader counts its own entries only once they
+// are written"): the sweep caught it at seed 3735 of 5000 only while followers' heartbeat answers waited for their
+// writes, which made leaders step down often.
 TEST_CASE("every planted safety defect is caught by the sweep")
 {
     const planted defects[] = {
@@ -1375,7 +1378,6 @@ TEST_CASE("every planted safety defect is caught by the sweep")
         {"count a learner's log toward the commit",     raft::fault_learner_in_quorum,   true},
         {"count a learner's vote toward an election",   raft::fault_learner_votes,       true},
         {"grant a handed-over vote a second time",      raft::fault_transfer_revotes,    true},
-        {"count the leader's own unwritten entries",   raft::fault_count_unstable_self, true,  true},
         {"answer before the write is durable",           raft::fault_send_before_write,   true,  true},
         {"answer before the write is durable",           raft::fault_send_before_write,   false, true},
         {"apply above a restore not yet written",        raft::fault_apply_over_restore,  true,  true},
@@ -1445,7 +1447,81 @@ bool isolated_leader_stays(uint32_t faults)
     return c.node(l)->current_role() == raft::role::leader;
 }
 
+// Whether a leader of three whose write of a new entry is still running commits it on one follower's answer alone.
+bool commits_on_own_unwritten(uint32_t faults)
+{
+    raft::options o;
+    o.id           = 1;
+    o.async_writes = true;
+    o.faults       = faults;
+    raft::persisted p;
+    p.hard.term   = 1;
+    p.snap.voters = {1, 2, 3};
+    raft::node n(o, std::move(p));
+    // Node 2 grants every vote; every write of node 1 becomes durable at once until the entry below.
+    const auto answer = [&](const std::vector<raft::message>& msgs) {
+        for (const raft::message& m : msgs)
+        {
+            if (m.to != 2 || (m.type != raft::msg_type::pre_vote && m.type != raft::msg_type::vote))
+                continue;
+            raft::message r;
+            r.type = m.type == raft::msg_type::pre_vote ? raft::msg_type::pre_vote_resp : raft::msg_type::vote_resp;
+            r.from = 2;
+            r.to   = 1;
+            r.term = m.term;
+            n.step(r);
+        }
+    };
+    const auto settle = [&] {
+        while (n.has_now() || n.has_write())
+        {
+            if (n.has_now())
+                answer(n.take_now().messages);
+            if (n.has_write())
+            {
+                const raft::ready w = n.take_write();
+                n.write_done(w);
+                answer(w.messages);
+            }
+        }
+    };
+    for (int i = 0; i < 100 && n.current_role() != raft::role::leader; ++i)
+    {
+        n.tick();
+        settle();
+    }
+    REQUIRE(n.current_role() == raft::role::leader);
+    const raft::index_t before = n.last_index();
+    raft::message ack;
+    ack.type       = raft::msg_type::append_resp;
+    ack.from       = 2;
+    ack.to         = 1;
+    ack.term       = n.term();
+    ack.hint_index = before;
+    n.step(ack);
+    settle();
+    REQUIRE(n.commit_index() == before);
+    REQUIRE(n.propose("x").status == raft::propose_status::ok);
+    while (n.has_now())
+        n.take_now();
+    REQUIRE(n.has_write());
+    const raft::ready w = n.take_write();
+    ack.hint_index = before + 1;
+    n.step(ack);
+    while (n.has_now())
+        n.take_now();
+    const bool committed = n.commit_index() > before;
+    n.write_done(w);
+    return committed;
+}
+
 }   // namespace
+
+TEST_CASE("a leader counts its own entries only once they are written")
+{
+    CHECK_FALSE(commits_on_own_unwritten(0));
+    CHECK(commits_on_own_unwritten(raft::fault_count_unstable_self));
+}
 
 TEST_CASE("pre-vote keeps a rejoining node from deposing a healthy leader")
 {
@@ -1622,6 +1698,48 @@ TEST_CASE("a follower takes the read index its leader answers from a term it has
     CHECK(answered);
     CHECK(n.term() == 4);
     CHECK(n.leader() == 1);
+}
+
+TEST_CASE("a follower answers a heartbeat while its write of entries is still in flight")
+{
+    raft::options o;
+    o.id           = 2;
+    o.async_writes = true;
+    raft::persisted p;
+    p.hard.term   = 3;
+    p.snap.voters = {1, 2, 3};
+    raft::node n(o, std::move(p));
+    raft::message app;
+    app.type = raft::msg_type::append;
+    app.from = 1;
+    app.to   = 2;
+    app.term = 3;
+    app.entries.push_back(raft::entry{3, 1, raft::entry_type::normal, std::string(1 << 20, 'x')});
+    n.step(app);
+    while (n.has_now())
+        n.take_now();
+    REQUIRE(n.has_write());
+    const raft::ready w = n.take_write();
+    // The append's answer waits for that write; the heartbeat's does not, or a leader whose follower writes a large
+    // bundle for longer than an election timeout hears from nobody and steps down.
+    raft::message hb;
+    hb.type = raft::msg_type::heartbeat;
+    hb.from = 1;
+    hb.to   = 2;
+    hb.term = 3;
+    n.step(hb);
+    bool answered = false;
+    while (n.has_now())
+        for (const raft::message& m : n.take_now().messages)
+            if (m.type == raft::msg_type::heartbeat_resp && m.to == 1)
+            {
+                answered = true;
+                // It holds the entry, so the leader does not send the window again as lost.
+                CHECK(m.hint_index == 1);
+                CHECK(m.hint_term == 3);
+            }
+    CHECK(answered);
+    n.write_done(w);
 }
 
 TEST_CASE("a member's name or address with a control character is no frame")
