@@ -65,6 +65,7 @@ leader_write_sure() {
         [ "$s" = succeeded ] && { echo "$t"; return 0; }
         echo "    (task $t taken at $l ended ${s:-unread}: written again)" >&2
     done
+    echo "    (a write taken nowhere in 100 tries: the last leader found was $l)" >&2
     return 1
 }
 

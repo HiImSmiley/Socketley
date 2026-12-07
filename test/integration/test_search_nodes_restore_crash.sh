@@ -49,11 +49,23 @@ F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
 # Many writes, a batch of documents each, so the copy the node takes back is more than an instant's work.
 for i in $(seq 1 120); do
     docs=$(python3 -c "import json,sys; i=int(sys.argv[1]); print(json.dumps([{'id': i*100+k, 't': 'w %d %d ' % (i, k) + 'x' * 2000} for k in range(50)]))" $i)
-    tl=$(leader_write_sure /indexes/books/documents "$docs")
+    tl=$(leader_write_sure /indexes/books/documents "$docs") || echo "    (batch $i was taken by no node)"
+    echo "$i ${tl:--}" >> "$T/batches"
 done
 # The leader read once it is known again: under load one can be elected just now.
 L=none; for _ in $(seq 1 150); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
-same "the writes while it is away succeed" "$(wait_task "${PORT[$L]}" "$tl") $(wait_docs "${PORT[$L]}" books 6001 300)" "succeeded 6001"
+got=$(wait_docs "${PORT[$L]}" books 6001 300)
+same "the writes while it is away succeed" "$(wait_task "${PORT[$L]}" "$tl") $got" "succeeded 6001"
+# A short count names the batches missing on the leader, what their tasks say there, and what the runtimes warned of.
+if [ "$got" != 6001 ]; then
+    api "${PORT[$L]}" GET '/indexes/books/documents?limit=20000&fields=id' > "$T/ids.json"
+    while read -r i t; do
+        n=$(jq_py "print(sum(1 for r in d.get('results',[]) if $i*100 <= int(r['id']) < $i*100+50))" < "$T/ids.json")
+        [ "$n" = 50 ] || [ "$t" = - ] || echo "    (batch $i, task $t at $L: $n of 50 held; $(api "${PORT[$L]}" GET "/tasks/$t" | head -c 400))"
+    done < "$T/batches"
+    for n in a b c; do [ $n = "$F" ] || echo "    ($n holds $(wait_docs "${PORT[$n]}" books 6001 1))"; done
+    grep -E 'WARN|ERROR' "$SOCKETLEY_DLOG" | grep -v 'killed by signal' | tail -20 | sed 's/^/    /'
+fi
 # A snapshot past the first (snap-<index>-<term>, index 0 the one the log was made with).
 compacted() { ls "$T/$L/raft" 2>/dev/null | grep '^snap-' | grep -v -c '^snap-0000000000000000-'; }
 for _ in $(seq 1 150); do [ "$(compacted)" -ge 1 ] && break; sleep 0.1; done
