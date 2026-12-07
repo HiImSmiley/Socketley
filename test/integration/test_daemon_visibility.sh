@@ -246,7 +246,8 @@ RC=0
 SOCKETLEY_SOCKET="$A_SOCK" timeout 10 "$BIN" daemon stop </dev/null >/dev/null 2>&1 || RC=$?
 if [ "$RC" -eq 0 ]; then ok; else bad "daemon stop is accepted" "exit $RC"; fi
 
-for _ in $(seq 1 60); do kill -0 "$A_PID" 2>/dev/null || break; sleep 0.1; done
+# Its runtimes stop first, which on a loaded machine takes seconds; one that never exits stays red.
+for _ in $(seq 1 300); do kill -0 "$A_PID" 2>/dev/null || break; sleep 0.1; done
 if ! kill -0 "$A_PID" 2>/dev/null; then ok; else
     bad "and the daemon actually exits" "pid $A_PID is still running"
 fi

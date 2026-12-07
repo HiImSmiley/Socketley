@@ -104,7 +104,11 @@ case "$(http_get "$P_BROKEN")" in *FROM-THE-SCRIPT*) ok ;;
 # ─── The script goes, the daemon restarts ───────────────────────────────────
 printf 'function on_http_request(req)\n  return {\nend\n' > "$LUA_BROKEN"
 daemon_restart
-sleep 2
+# The restore is through once it refused the one and the other answers again; the checks below then read what it left.
+for _ in $(seq 1 300); do
+    grep -qi "did not load" "$SOCKETLEY_DLOG" && case "$(http_get "$P_OK")" in *STILL-HERE*) true ;; *) false ;; esac && break
+    sleep 0.1
+done
 
 # ─── 1. It is not up ────────────────────────────────────────────────────────
 STATE=$(state rb_broken)

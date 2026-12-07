@@ -57,16 +57,17 @@ leader_write() {
 # A write leader_write's way, then its task read on the node that took it and the write sent again when it ended failed
 # (that node lost the leadership before a majority held it), as a client reading its task does. Prints the task uid.
 leader_write_sure() {
-    local path=$1 data=$2 l a t s
+    local path=$1 data=$2 l a t s rc
     for _ in $(seq 1 100); do
         l=$(leader); [ "$l" = none ] && { sleep 0.1; continue; }
-        a=$(api "${PORT[$l]}" POST "$path" --data "$data"); t=$(task_of <<<"$a")
-        [ -z "$t" ] && { echo "    (a write refused at $l: ${a:0:160})" >&2; sleep 0.1; continue; }
+        a=$(api "${PORT[$l]}" POST "$path" --data "$data"); rc=$?; t=$(task_of <<<"$a")
+        [ -z "$t" ] && { echo "    (a write refused at $l, curl exit $rc: ${a:0:160})" >&2; sleep 0.1; continue; }
         s=$(wait_task "${PORT[$l]}" "$t")
         [ "$s" = succeeded ] && { echo "$t"; return 0; }
         echo "    (task $t taken at $l ended ${s:-unread}: written again)" >&2
     done
     echo "    (a write taken nowhere in 100 tries: the last leader found was $l)" >&2
+    { "$BIN" ps -a; tail -20 "$SOCKETLEY_DLOG"; } 2>&1 | sed 's/^/    | /' >&2
     return 1
 }
 
