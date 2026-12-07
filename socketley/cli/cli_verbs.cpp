@@ -381,10 +381,10 @@ int stream_rounds(const std::string& name, int argc, char** argv, int first)
         if (!cursor.empty())
             ipc_frame::append_arg(command += " --resume ", cursor);
         std::string reply;
-        if (const int rc = ipc_send(command, reply); rc != 0)
+        if (const int rc = ipc_send(command, reply, socketley::long_answer_s); rc != 0)
         {
             std::cout << reply;
-            return rc < 0 ? ipc_report_failure(rc) : rc;
+            return rc < 0 ? ipc_report_failure(rc, socketley::long_answer_s) : rc;
         }
         cursor.clear();
         for (std::string_view rest = reply; !rest.empty();)
@@ -473,7 +473,7 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
                 command += " --batch ";
                 command += socketley::base64::encode(w.take() + records);
                 std::string reply;
-                const int rc = ipc_send(command, reply);
+                const int rc = ipc_send(command, reply, socketley::stream::answer_s);
                 if (rc == 0)
                     break;
                 constexpr std::string_view unwritten = "\nunwritten ";
@@ -482,7 +482,7 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
                     std::chrono::steady_clock::now() >= until)
                 {
                     std::cerr << reply;
-                    return rc < 0 ? ipc_report_failure(rc) : rc;
+                    return rc < 0 ? ipc_report_failure(rc, socketley::stream::answer_s) : rc;
                 }
                 std::string again;
                 std::vector<size_t> again_starts;
@@ -581,7 +581,7 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
         if (const int rc = cli_produce_send(command, reply); rc != 0)
         {
             std::cerr << reply;
-            return rc < 0 ? ipc_report_failure(rc) : rc;
+            return rc < 0 ? ipc_report_failure(rc, socketley::stream::answer_s) : rc;
         }
         ++sent;
     }

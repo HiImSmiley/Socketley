@@ -12,7 +12,7 @@
 
 namespace socketley {
 
-int daemon_connect(const std::string& socket_path)
+int daemon_connect(const std::string& socket_path, int wait_s)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
@@ -38,7 +38,7 @@ int daemon_connect(const std::string& socket_path)
     // Five seconds to answer, and a command that waits on a worker can spend
     // longer than that -- so what this deadline means to the caller is the
     // whole of ipc_report_failure() below.
-    struct timeval tv{5, 0};
+    struct timeval tv{wait_s, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return fd;
 }
@@ -185,9 +185,9 @@ int daemon_exchange(int fd, std::string_view command, std::string& data, bool& s
     return exit_code;
 }
 
-int daemon_request(const std::string& socket_path, std::string_view command, std::string& data)
+int daemon_request(const std::string& socket_path, std::string_view command, std::string& data, int wait_s)
 {
-    const int fd = daemon_connect(socket_path);
+    const int fd = daemon_connect(socket_path, wait_s);
     if (fd < 0)
         return fd;
     bool sent = false;
@@ -196,19 +196,19 @@ int daemon_request(const std::string& socket_path, std::string_view command, std
     return rc;
 }
 
-int daemon_request_failure(const std::string& socket_path, int rc)
+int daemon_request_failure(const std::string& socket_path, int rc, int wait_s)
 {
     if (rc == ipc_no_answer)
     {
         std::fprintf(stderr,
-                     "the daemon at %s took the command and has not answered in 5s\n"
+                     "the daemon at %s took the command and has not answered in %ds\n"
                      "  It is busy, not gone.  A start, a reload or a cache verb "
                      "that waits on a\n"
                      "  worker holds the daemon while it waits, and this command's "
                      "answer is lost\n"
                      "  when it comes.  `socketley ls` says what happened, once "
                      "the daemon is free.\n",
-                     socket_path.c_str());
+                     socket_path.c_str(), wait_s);
         return 2;
     }
 

@@ -1,6 +1,7 @@
 #pragma once
 // The words the daemon, a sibling shard and other runtimes send a stream's worker over the request channel: a frame
 // opening with command_prefix, a verb byte, then its fields as socketley::bytes writes them.
+#include "daemon_request.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -164,6 +165,10 @@ inline std::string publish_request(std::string_view topic, std::string_view key,
         w.flag(true);
     return w.take();
 }
+
+// How long the daemon waits on a stream's worker for a verb, and a CLI that sends one waits for its answer a little longer.
+constexpr int ask_s = long_ask_s;
+constexpr int answer_s = long_answer_s;
 
 // A record for a partition moving between directories is answered this at once, nothing written, and sent again by
 // its sender: the daemon waits on each ask, so one held through the move held every command behind it.

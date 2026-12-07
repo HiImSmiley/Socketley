@@ -1021,11 +1021,13 @@ int cli_forward(int argc, char** argv)
     }
 
     std::string data;
-    int exit_code = verb == "stream" && argc >= 4 && std::string_view(argv[3]) == "produce" ? cli_produce_send(command, data)
-                                                                                           : ipc_send(command, data);
+    const bool produce = verb == "stream" && argc >= 4 && std::string_view(argv[3]) == "produce";
+    // A stream's verbs and a metrics query are asked of their worker for long_ask_s.
+    const int wait_s = verb == "stream" || verb == "metrics" ? socketley::long_answer_s : socketley::answer_wait_s;
+    int exit_code = produce ? cli_produce_send(command, data) : ipc_send(command, data, wait_s);
 
     if (exit_code < 0)
-        return ipc_report_failure(exit_code);
+        return ipc_report_failure(exit_code, wait_s);
     if (verb == "start" || verb == "create")
         exit_code = settle_startup(exit_code, data);
 
@@ -1041,7 +1043,7 @@ int cli_produce_send(const std::string& command, std::string& reply)
     const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
     for (;;)
     {
-        const int rc = ipc_send(command, reply);
+        const int rc = ipc_send(command, reply, socketley::stream::answer_s);
         if (rc <= 0 || reply.find(socketley::stream::dir_moving_reply) == std::string::npos ||
             std::chrono::steady_clock::now() >= until)
             return rc;

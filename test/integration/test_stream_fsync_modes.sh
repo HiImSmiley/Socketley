@@ -38,7 +38,7 @@ daemon_start "$BIN"
 for p in "$PA" "$PI" "$PN"; do
     for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$p " && break; sleep 0.1; done
 done
-for s in sa si sn; do "$BIN" "$s" topic create t --partitions 1 >/dev/null 2>&1 || bad "topic t on $s" ""; done
+for s in sa si sn; do out=$("$BIN" "$s" topic create t --partitions 1 2>&1) || bad "topic t on $s" "$out"; done
 
 p0=$((PASS + FAIL))
 tally_to_end < <(timeout 240 python3 -u - "$PA" "$PI" "$PN" "$HERE" "$BIN" 2>&1 <<'PY'

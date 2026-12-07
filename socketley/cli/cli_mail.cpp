@@ -89,7 +89,7 @@ int deliver(const char* runtime, const socketley::mail::compose& c, std::string&
     if (payload.size() <= (4u << 20))
     {
         cmd += socketley::base64::encode(payload);
-        return ipc_send(cmd, reply);
+        return ipc_send(cmd, reply, socketley::long_answer_s);
     }
     const std::string dir = mail_outbox_dir(runtime);
     std::error_code ec;
@@ -108,7 +108,7 @@ int deliver(const char* runtime, const socketley::mail::compose& c, std::string&
         return 0;
     }
     cmd += socketley::base64::encode(socketley::mail::command_text(socketley::mail::verb::send_file, file));
-    const int rc = ipc_send(cmd, reply);
+    const int rc = ipc_send(cmd, reply, socketley::long_answer_s);
     // Taken away by the runtime once read; one the runtime never came for is not left behind.
     ::unlink(path.c_str());
     return rc;
@@ -434,7 +434,7 @@ int cli_mail_send(int argc, char** argv)
         std::string reply;
         const int rc = deliver(argv[2], c, reply);
         if (rc < 0)
-            return ipc_report_failure(rc);
+            return ipc_report_failure(rc, socketley::long_answer_s);
         cli_print_line(reply);
         return rc != 0 || reply.starts_with("error") ? 1 : 0;
     }
@@ -659,7 +659,7 @@ int cli_mail_send(int argc, char** argv)
         std::string reply;
         const int rc = deliver(argv[2], m, reply);
         if (rc < 0)
-            return ipc_report_failure(rc);
+            return ipc_report_failure(rc, socketley::long_answer_s);
         cli_print_line(reply);
         return rc != 0 || !reply.starts_with("queued") ? 1 : 0;
     }
@@ -698,7 +698,7 @@ int cli_mail_send(int argc, char** argv)
         std::string reply;
         const int rc = deliver(argv[2], m, reply);
         if (rc < 0)
-            return ipc_report_failure(rc);
+            return ipc_report_failure(rc, socketley::long_answer_s);
         while (!reply.empty() && reply.back() == '\n')
             reply.pop_back();
         if (rc == 0 && reply.starts_with("queued"))

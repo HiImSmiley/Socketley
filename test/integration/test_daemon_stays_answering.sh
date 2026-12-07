@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
-expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '${2:0:300}', want '$3'"; fi; }
+expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '${2:0:300}', want '$3'${4:+; $4}"; fi; }
 
 echo "=== Integration: a command answers in a round, whatever the task or the topic ==="
 daemon_isolate stays
@@ -76,9 +76,10 @@ expect "search-drop waits as before: the index is gone" "$out $rc $("$BIN" searc
 # ─── stream: a round a command ──────────────────────────────────────────────
 "$BIN" create stream q -p $((P+10)) --anonymous --dir "$T/q" -s >/dev/null 2>&1 || bad "a stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for n in t t2 t3 x.dlq; do "$BIN" q topic create "$n" --partitions 1 >/dev/null 2>&1; done
-seq 1 4500 | sed 's/^/rec-/' | "$BIN" q produce t >/dev/null 2>&1
+seq 1 4500 | sed 's/^/rec-/' | "$BIN" q produce t >"$T/produce.out" 2>&1; prc=$?
 seq 1 2500 | sed 's/^/dead-/' | "$BIN" q produce x.dlq >/dev/null 2>&1
-expect "4500 records are in the topic" "$("$BIN" q consume t --count 6000 | wc -l | tr -d ' ')" "4500"
+expect "4500 records are in the topic" "$("$BIN" q consume t --count 6000 | wc -l | tr -d ' ')" "4500" \
+    "the produce: rc $prc, $(head -c 300 "$T/produce.out")"
 
 out=$(raw "stream q replay t --from earliest --into t2")
 expect "one replay copies a round, and says where it stopped" \

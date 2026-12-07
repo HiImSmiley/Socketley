@@ -3676,7 +3676,7 @@ int daemon_handler::cmd_mail(ipc_connection* conn, const parsed_args& pa)
             conn->write_buf = "the message did not arrive whole\n";
             return 1;
         }
-        if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(30)))
+        if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(socketley::long_ask_s)))
             return 1;
         conn->write_buf = reply + (reply.ends_with('\n') ? "" : "\n");
         return reply.starts_with("error") ? 1 : 0;
@@ -4498,7 +4498,7 @@ int daemon_handler::cmd_metrics(ipc_connection* conn, const parsed_args& pa)
     payload += json ? "json\n" : "text\n";
     payload += path + "\n" + form;
     std::string reply;
-    if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(30)))
+    if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(socketley::long_ask_s)))
         return 2;
     const size_t nl = reply.find('\n');
     const std::string_view status = std::string_view(reply).substr(0, nl);
@@ -4728,7 +4728,7 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         return w;
     };
     const auto ask = [&](size_t shard, std::string payload, std::string& reply) {
-        return ask_worker(conn, name, payload, reply, std::chrono::seconds(30), shard);
+        return ask_worker(conn, name, payload, reply, std::chrono::seconds(socketley::stream::ask_s), shard);
     };
     const auto told = [&](std::string reply) {
         if (!reply.empty() && reply.back() != '\n')
