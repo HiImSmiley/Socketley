@@ -200,6 +200,8 @@ if sudo -n true 2>/dev/null; then
     for _ in $(seq 1 10); do sudo -n ss -K "( sport = :$((PORT[$X] + 5)) or dport = :$((PORT[$X] + 5)) )" >/dev/null 2>&1; sleep 0.3; done
 fi
 sleep 2
+# Progress, not speed: the load goes on past the cuts until fifty are answered, which a loaded machine takes longer for.
+for _ in $(seq 1 600); do [ "$(sort -u "$T/acked" 2>/dev/null | wc -l)" -ge 50 ] && break; sleep 0.1; done
 kill "$LOAD" 2>/dev/null; wait "$LOAD" 2>/dev/null; LOAD=""
 
 n=$(sort -u "$T/acked" | wc -l)

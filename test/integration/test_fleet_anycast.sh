@@ -172,9 +172,11 @@ check "its route is withdrawn: the router keeps two" 'until_ok 300 "[ \"\$(paths
 check "and another machine answers at 10.53.53.53" \
     'until_ok 100 "a=\$(ask); [ -n \"\$a\" ] && [ \"\$a\" != \"$first\" ]"' "answer '$(ask)' (the drained one gave $first)"
 
-cli n1 cluster undrain "$which" >/dev/null 2>&1
-check "undrained, its replica is back and up" \
-    'until_ok 600 "[ \"\$(head -n1 \"${HF[$which]}\" 2>/dev/null)\" = up ]"' "$(head -3 "${HF[$which]}" 2>&1)"
+undrained=$(cli n1 cluster undrain "$which" 2>&1; echo "exit $?")
+# Waited for first, so the failure says where it stands after the wait, not before it.
+until_ok 600 "[ \"\$(head -n1 \"${HF[$which]}\" 2>/dev/null)\" = up ]"; back=$?
+check "undrained, its replica is back and up" '[ "$back" = 0 ]' \
+    "$(head -3 "${HF[$which]}" 2>&1); undrain: $undrained; $(cli n1 cluster placement 2>&1 | grep fleetdns); $(cli n1 cluster nodes 2>&1 | tr '\n' '|')"
 check "and announced again: the router has three" 'until_ok 300 "[ \"\$(paths)\" = 3 ]"' \
     "$("$BIRDC" -s "$ROUTER/bird.ctl" show route 10.53.53.53/32 2>&1)"
 check "and 10.53.53.53 answers all along" '[ -n "$(ask)" ]' "$(ip route show 10.53.53.53)"

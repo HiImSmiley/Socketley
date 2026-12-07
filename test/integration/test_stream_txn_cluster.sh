@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# suite: quiet -- times commits, produces and offset commits against 200 ms, which a loaded machine stretches
 # Transactions in a cluster, as librdkafka runs them: three nodes (stream runtimes of this daemon on loopback, one
 # shard each), twelve transactional ids, so their coordinators lie on every node, each committing to six partitions
 # led across the nodes; one more transaction aborted. A read_committed consumer then reads every committed record

@@ -185,7 +185,10 @@ check "--interface is not: the edit says a restart takes it" '[ "$rc" -ne 0 ] &&
 K3=$("$BIN" home key create --preapproved 2>&1)
 "$BIN" create mesh m3 --mode node --to "http://127.0.0.1:$PC" --join "$K3" --hostname third -p 41683 -s >/dev/null 2>&1
 running m3
-for _ in $(seq 1 50); do grep -q "default-route sl-m3 false" "$T/resolvectl.log" 2>/dev/null && break; sleep 0.1; done
+# It tells resolved once it is up and has its peers, which a parallel suite's load puts past five seconds.
+for _ in $(seq 1 300); do grep -q "default-route sl-m3 false" "$T/resolvectl.log" 2>/dev/null && break; sleep 0.1; done
+check "a node with DNS tells resolved its routing" 'grep -q "default-route sl-m3 false" "$T/resolvectl.log" 2>/dev/null' \
+    "$(cat "$T/resolvectl.log" 2>&1 | tr '\n' '|'); $("$BIN" stats m3 2>&1 | grep -E '^(state|resolved)')"
 out=$("$BIN" edit m3 --no-dns 2>&1); rc=$?
 back=""
 for _ in $(seq 1 50); do grep -qx "revert sl-m3" "$T/resolvectl.log" 2>/dev/null && back=1 && break; sleep 0.1; done

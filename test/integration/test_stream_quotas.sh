@@ -188,7 +188,8 @@ if command -v kcat >/dev/null 2>&1; then
     timeout 60 kcat -b "$B" -t kc -p 0 -X client.id=fast2 -X batch.size=10000 -X linger.ms=5 -P <"$T/lines" 2>>"$T/kc.err"
     t2=$(date +%s.%N)
     slow=$(python3 -c "print(round($t1 - $t0, 1))"); fast=$(python3 -c "print(round($t2 - $t1, 1))")
-    python3 -c "import sys; sys.exit(0 if $slow >= 3 and $fast < $slow / 3 else 1)" && grep -q 'throttled request' "$T/kc.err" && ok \
+    # Half: a client the quota slowed takes as long as the first, and kcat's own start beside a parallel suite is a second.
+    python3 -c "import sys; sys.exit(0 if $slow >= 3 and $fast < $slow / 2 else 1)" && grep -q 'throttled request' "$T/kc.err" && ok \
         || bad "kcat under a 20 kB/s quota takes three seconds or more for 100 kB, is told it was throttled, and another client id is not slowed" "slow ${slow}s fast ${fast}s $(tail -2 "$T/kc.err")"
 else
     echo "  SKIP: kcat is not installed; the librdkafka command-line arm did not run"

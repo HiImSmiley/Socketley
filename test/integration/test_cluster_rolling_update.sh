@@ -70,7 +70,9 @@ BIN=$T/old
 start() {  # name ip port [join]
     local how=(--raft-init)
     [ -n "${4:-}" ] && how=(--raft-join "$4")
-    node_start "$1" --raft-listen "$2:$3" "${how[@]}" --raft-insecure --raft-name "$1" --raft-gate 2s
+    # A lease is three quarters of --raft-down-after: four seconds gave three, which an election beside a parallel suite
+    # outlasted, and every node then stopped its replicas at once.  Nothing here waits for a node to be found down.
+    node_start "$1" --raft-listen "$2:$3" "${how[@]}" --raft-insecure --raft-name "$1" --raft-gate 2s --raft-down-after 10s
 }
 start a 127.0.0.1 $PB
 start b 127.0.0.2 $((PB+1)) 127.0.0.1:$PB
@@ -120,7 +122,14 @@ sleep 1
 touch "$T/stop"; wait "$LOAD" 2>/dev/null || true; LOAD=""
 read -r total lost < "$T/load.out"
 echo "  $total requests through the update, $lost lost"
-if [ "$total" -gt 20 ] && [ "$lost" = 0 ]; then ok; else bad "$lost of $total requests found no replica during the update: $(head -3 "$T/load.err" 2>/dev/null)"; fi
+if [ "$total" -gt 20 ] && [ "$lost" = 0 ]; then ok; else
+    bad "$lost of $total requests found no replica during the update: $(head -3 "$T/load.err" 2>/dev/null); last: $(tail -1 "$T/load.err" 2>/dev/null)"
+    # What each node did about its leases, its leader and its replicas around then.
+    for n in a b c; do
+        echo "  --- $n"
+        grep -E 'lease|this node is|replica|drained|takes replicas' "$T/$n.log" 2>/dev/null | tail -25 | sed 's/^/    /'
+    done
+fi
 if [ "$(where | wc -w)" = 2 ]; then ok; else bad "svc has $(where | wc -w) replicas after the update"; fi
 
 # ─── a binary that is not the one the update started with halts it ─────────

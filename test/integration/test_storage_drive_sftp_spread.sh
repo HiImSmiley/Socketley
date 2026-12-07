@@ -35,6 +35,10 @@ for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PF") 2>/dev/null && brea
 s3 "$KA:$SA" -o /dev/null -X PUT "$U/fotos"
 O=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR -o IdentitiesOnly=yes -i "$T/id")
 for _ in $(seq 1 60); do echo "ls -1 /" | sftp -q -P "$PF" "${O[@]}" -b - ann@127.0.0.1 2>/dev/null | grep -qx fotos && break; sleep 0.5; done
+# Every shard listening, and so its mailbox open: a connection for a shard still starting stays where it landed.
+for _ in $(seq 1 300); do
+    [ "$(ss -ltnpH "sport = :$PF" 2>/dev/null | grep -o 'pid=[0-9]*' | sort -u | wc -l)" -ge 4 ] && break; sleep 0.1
+done
 # Eight sessions held open: counted on the shards while they are, then each lists the shares and ends.
 for i in $(seq 1 8); do
     mkfifo "$T/in$i"
@@ -49,6 +53,7 @@ for _ in $(seq 1 50); do
     [ "$shards" -ge 4 ] && break; sleep 0.2
 done
 check "eight connections are spread over all four shards" "$shards" 4
+[ "$shards" = 4 ] || echo "  connections: $(ss -tnpH "sport = :$PF" 2>/dev/null | grep -o 'pid=[0-9]*' | sort | uniq -c | tr -s ' \n' ' ')"
 for i in $(seq 1 8); do eval "fd=\$w$i"; printf 'ls -1 /\nbye\n' >&$fd; exec {fd}>&-; done
 for p in "${HELD[@]}"; do for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; done
 HELD=()
