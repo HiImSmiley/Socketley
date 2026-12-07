@@ -304,7 +304,8 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 21: return delete_records(c, v, corr, r);
         case 22: return init_producer_id(c, v, corr, r);
         case 23: return offset_for_leader_epoch(c, v, corr, r);
-        case 29: return describe_acls(c, v, corr, r);
+        // Shard 0 writes these tables and tells the others on a later turn: a describe reads the file's newest first.
+        case 29: return load_meta(), describe_acls(c, v, corr, r);
         case 30: return create_acls(c, v, corr, r);
         case 31: return delete_acls(c, v, corr, r);
         case 32: return describe_configs(c, v, corr, r);
@@ -316,9 +317,9 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 44: return alter_configs(c, v, corr, r, true);
         case 47: return offset_delete(c, v, corr, r);
         case 60: return describe_cluster(c, v, corr, r);
-        case 48: return describe_client_quotas(c, v, corr, r);
+        case 48: return load_meta(), describe_client_quotas(c, v, corr, r);
         case 49: return alter_client_quotas(c, v, corr, r);
-        case 50: return describe_scram(c, v, corr, r);
+        case 50: return load_meta(), describe_scram(c, v, corr, r);
         case 51: return alter_scram(c, v, corr, r);
         case 61: return describe_producers(c, v, corr, r);
         case 68: return consumer_group_heartbeat(c, v, corr, r);
@@ -352,7 +353,7 @@ bool stream_run::handle(const std::shared_ptr<kconn>& c, std::string_view frame)
         case 89: return streams_group_describe(c, v, corr, r);
         case 39: return renew_token(c, v, corr, r, false);
         case 40: return renew_token(c, v, corr, r, true);
-        case 41: return describe_tokens(c, v, corr, r);
+        case 41: return load_meta(), describe_tokens(c, v, corr, r);
         default: break;
     }
     if (!c->forwarded)
