@@ -200,11 +200,12 @@ void register_lua_table(runtime_instance* owner, sol::state& lua, sol::table& se
             t.def.input_schema = no_arguments;
         if (!schema_of(def[std::string("output")], false, t.def.output_schema, why))
             return fail("mcp.tool " + t.def.name + ": output " + why);
-        t.def.read_only = def.get_or("read_only", false);
-        t.def.destructive = def.get_or("destructive", !t.def.read_only);
-        t.def.idempotent = def.get_or("idempotent", t.def.read_only);
-        t.def.open_world = def.get_or("open_world", true);
-        t.def.admin_only = def.get_or("admin", false);
+        // Keys as strings: char arrays of several lengths in one function made GCC see one read past another.
+        t.def.read_only = def.get_or(std::string("read_only"), false);
+        t.def.destructive = def.get_or(std::string("destructive"), !t.def.read_only);
+        t.def.idempotent = def.get_or(std::string("idempotent"), t.def.read_only);
+        t.def.open_world = def.get_or(std::string("open_world"), true);
+        t.def.admin_only = def.get_or(std::string("admin"), false);
         sol::optional<sol::protected_function> fn = def[std::string("handler")];
         if (!fn)
             return fail("mcp.tool " + t.def.name + " needs a handler function");
