@@ -156,6 +156,9 @@ public:
     virtual void wrote(const std::shared_ptr<server_conn>&, size_t /*n*/) {}
     // Whether a connection stays open with nothing left to write and no keep-alive, as a stream does.
     virtual bool keeps_open(const server_conn&) const { return false; }
+    // Whether the answers queued wait for the rest of theirs, which the runtime then flushes itself, as Postgres
+    // sends a statement's answers at ReadyForQuery; a write already begun is never held.
+    virtual bool holds_output(const server_conn&) const { return false; }
     // Whether a connection quiet for the idle time is closed; by default one that keeps_open stays.
     virtual bool closes_idle(const server_conn& c) const { return !keeps_open(c); }
     // What a connection waiting on its requests may read beside the bytes they hold (in_side, or `in` past none held)
@@ -299,6 +302,8 @@ public:
 
     // What `out` holds sent, and a connection whose answers are done closed unless it is kept alive.
     void flush(const std::shared_ptr<server_conn>& c);
+    // Whether the runtime holds what it queued (conn_hooks::holds_output) and nothing of an earlier write is left.
+    bool holds(const server_conn& c) const;
     // Whether a runtime's serve() takes the next request: not after one that closes the connection, nor while the
     // client owes reading more than out_max of the answers.
     static bool takes_more(const server_conn& c)

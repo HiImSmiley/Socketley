@@ -666,8 +666,14 @@ void conn_server::serve(const std::shared_ptr<server_conn>& c)
         front_moved(*c, had);
         count_unfinished(c);
     }
-    flush(c);
+    if (!holds(*c))
+        flush(c);
     after_serve(c);
+}
+
+bool conn_server::holds(const server_conn& c) const
+{
+    return c.sent >= c.sending.size() && c.tls_out.empty() && m_hooks.holds_output(c);
 }
 
 void conn_server::uncount_address(server_conn& c)
@@ -1110,7 +1116,8 @@ void conn_server::write_done(const std::shared_ptr<server_conn>& c, int res)
         serve(c);
         return;
     }
-    flush(c);
+    if (!holds(*c))
+        flush(c);
 }
 
 void conn_server::give_away(const std::shared_ptr<server_conn>& c)

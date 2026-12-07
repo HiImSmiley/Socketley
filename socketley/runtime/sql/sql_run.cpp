@@ -108,6 +108,8 @@ void client_link::send(std::string_view bytes)
     }
     else
         out.append(bytes);
+    if (bytes[0] == 'N' || bytes[0] == 'A' || bytes[0] == 'E')
+        urgent = true;
     run.flush_later(*this);
 }
 
@@ -760,6 +762,9 @@ void client_link::wake()
 {
     if (auto me = run.shared_of(*this))
         run.m_resume.push_back(me);
+    // Its statement ended or it waits on the client: what send() held goes out.
+    if (!out.empty())
+        run.flush_later(*this);
 }
 
 void client_link::close()
@@ -1806,8 +1811,11 @@ void sql_run::flush_later(client_link& c)
         if (auto x = w.lock())
         {
             x->flush_queued = false;
-            if (!x->dead)
+            if (!x->dead && !x->holds_output())
+            {
+                x->urgent = false;
                 m_front.flush(x);
+            }
         }
     });
 }

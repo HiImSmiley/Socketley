@@ -61,6 +61,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     sql_session* exec{nullptr};   // the session's executor when it is the database's, not the console's
     std::unique_ptr<pg::executor> opening;   // signed in, its database's catalog still being read
     bool flush_queued{false};
+    bool urgent{false};           // a notice, notification or error is queued, which Postgres flushes at once
     bool ending{false};           // closes once what is queued is sent
     bool tls_asked{false};        // start_tls() was asked inside feed(), begun once its bytes are consumed
     std::string tls_plain;
@@ -111,6 +112,13 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     size_t silent_left{0};
     char tx_at_start{'I'};   // the transaction status the pipeline began in
     static constexpr size_t held_max = 256u << 10;
+    // A statement still running, or input still to be fed after one, answers in one write, as Postgres flushes at
+    // ReadyForQuery, unless this much is queued.
+    static constexpr size_t running_hold_max = 64u << 10;
+    bool holds_output() const
+    {
+        return s && !urgent && out.size() < running_hold_max && (s->busy() || (waiting && in.size() != 0));
+    }
 
     // pg::server_io
     void send(std::string_view bytes) override;
@@ -280,6 +288,10 @@ private:
         bool answers_refusal() const override { return true; }
         void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
         bool keeps_open(const socketley::http::server_conn& c) const override;
+        bool holds_output(const socketley::http::server_conn& c) const override
+        {
+            return static_cast<const client_link&>(c).holds_output();
+        }
         bool closes_idle(const socketley::http::server_conn& c) const override;
         void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
         bool exchange_of(const socketley::http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
