@@ -1062,8 +1062,10 @@ void http_peer::close_socket()
 
 void http_peer::tick(std::chrono::steady_clock::time_point now)
 {
+    // A literal, since a concatenation here made GCC 13's LTO see an overflow of the small-string buffer.
+    static_assert(stall_secs == 10, "the reason below names stall_secs");
     if (m_busy && now >= m_deadline)
-        finish(false, "nothing moved for " + std::to_string(stall_secs) + "s");
+        finish(false, "nothing moved for 10s");
     else if (!m_busy && m_fd >= 0 && now - m_idle_since >= std::chrono::seconds(keep_idle_secs))
         close_socket();
 }
