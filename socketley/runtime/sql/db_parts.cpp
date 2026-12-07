@@ -436,10 +436,23 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
         prepare.emplace_back(s, "PREPARE TRANSACTION " + literal(gid_of(s)));
     shared_pages* sh = m_engine.store_if() ? m_engine.store_if()->shared() : nullptr;
     db_engine* eng = &m_engine;
-    // socketley.debug_part_commit = hold: the decision is written and no COMMIT PREPARED is sent, for a kill to find.
-    const bool hold = setting("socketley.debug_part_commit") == "hold";
+    // socketley.debug_part_commit: where this commit stops for a kill to find (db_session's check of the value).
+    const std::string stop_at = setting("socketley.debug_part_commit");
+    const bool hold = stop_at == "hold", partial = stop_at == "partial";
+    if (stop_at == "prepare")
+    {
+        LOG_INFO(("sql: socketley.debug_part_commit holds " + gid + " prepare").c_str());
+        return;
+    }
+    const bool prepared_only = stop_at == "prepared";
     part_all(cl, db, key, user, std::move(prepare),
-             [t, cl, db, user, key, writers, gid, gid_of, sh, eng, hold, answer = std::move(answer)](db_error e) mutable {
+             [t, cl, db, user, key, writers, gid, gid_of, sh, eng, hold, partial, prepared_only,
+              answer = std::move(answer)](db_error e) mutable {
+        if (prepared_only && e.sqlstate.empty())
+        {
+            LOG_INFO(("sql: socketley.debug_part_commit holds " + gid + " prepared").c_str());
+            return;
+        }
         const auto finish = [cl, db, user, key, writers, gid_of](const char* how, std::function<void(db_error)> then) {
             std::vector<std::pair<uint32_t, std::string>> todo;
             for (const uint32_t s : writers)
@@ -458,7 +471,8 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
             sh->part_commit_begin();
         auto wait = std::make_shared<std::function<void(int)>>();
         std::weak_ptr<std::function<void(int)>> weak_wait = wait;
-        *wait = [t, sh, eng, weak_wait, finish, gid, writers, hold, answer = std::move(answer)](int tries) mutable {
+        *wait = [t, sh, eng, weak_wait, finish, gid, writers, hold, partial, cl, db, user, key, gid_of,
+                 answer = std::move(answer)](int tries) mutable {
             if (sh && !sh->part_quiet())
             {
                 if (auto w = weak_wait.lock(); w && tries < part_quiet_ms && eng->after(1, [w, tries] { (*w)(tries + 1); }))
@@ -488,11 +502,20 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
                     sh->part_commit_done();
                 return answer(pe, 0);
             }
-            t->commit([t, sh, eng, finish, gid, decided, erased, hold, answer](db_error e, uint64_t ts) mutable {
+            t->commit([t, sh, eng, finish, gid, decided, erased, hold, partial, cl, db, user, key, writers, gid_of,
+                       answer](db_error e, uint64_t ts) mutable {
                 const bool ok = e.sqlstate.empty() && !t->rolled_back();
                 if (ok && hold)
                 {
                     LOG_INFO(("sql: socketley.debug_part_commit holds " + gid + " after its decision").c_str());
+                    return;
+                }
+                if (ok && partial)
+                {
+                    part_all(cl, db, key, user, {{writers.front(), "COMMIT PREPARED " + literal(gid_of(writers.front()))}},
+                             [gid](db_error) {
+                                 LOG_INFO(("sql: socketley.debug_part_commit holds " + gid + " partial").c_str());
+                             });
                     return;
                 }
                 if (!ok)

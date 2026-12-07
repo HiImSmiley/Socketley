@@ -4495,9 +4495,10 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     }
     else if (name == "socketley.debug_part_commit")
     {
-        // hold: a commit over shards writes its decision and leaves its participants prepared.
+        // Where a commit over shards stops for a kill to find: before PREPARE, after it, after the decision (hold), or
+        // after the first participant's COMMIT PREPARED.
         value = lower(value);
-        if (value != "none" && value != "hold")
+        if (value != "none" && value != "prepare" && value != "prepared" && value != "hold" && value != "partial")
             return db_error{"22023", "invalid value for parameter \"socketley.debug_part_commit\": \"" + value + "\""};
     }
     else if (name == "debug_parallel_query")
