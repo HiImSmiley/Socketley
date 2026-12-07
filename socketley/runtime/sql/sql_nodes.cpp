@@ -43,6 +43,7 @@ constexpr int64_t abandon_after_ms = 5000;
 // A copy of the leader's checkpoint asked again after a refusal or with no leader known, and when no piece came.
 constexpr int64_t copy_retry_ms = 1000;
 constexpr int64_t copy_stall_ms = 10000;
+constexpr uint64_t copy_writeback_piece = 4u << 20;
 constexpr int64_t handover_retry_ms = 1000;
 // A read round the leader did not answer in two election timeouts: lost with a link, or no leader any more.
 constexpr int64_t read_wait_ms = 2000;
@@ -928,6 +929,15 @@ void sql_nodes::take_copy(uint64_t key, uint64_t cookie, uint8_t part, uint64_t 
             at += static_cast<size_t>(n);
         }
         c.offset += bytes.size();
+        // Written back as it comes, as the segment log's pieces: a journal commit (the raft log's fsync beside it) or the
+        // last sync that met the whole copy dirty held the node's writes seconds.
+        if (c.offset - c.written_back >= copy_writeback_piece)
+        {
+            const uint64_t len = c.offset - c.written_back;
+            if (!m_run.fio().sync_range(c.fd, c.written_back, static_cast<uint32_t>(len), SYNC_FILE_RANGE_WRITE, [](int64_t) {}))
+                ::sync_file_range(c.fd, static_cast<off64_t>(c.written_back), static_cast<off64_t>(len), SYNC_FILE_RANGE_WRITE);
+            c.written_back = c.offset;
+        }
         return;
     }
     if (part == 1)

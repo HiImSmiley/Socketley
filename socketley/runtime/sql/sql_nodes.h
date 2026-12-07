@@ -202,6 +202,8 @@ private:
         uint64_t offset{0};
         std::string control;
         int64_t moved_ms{0};
+        // Bytes up to which its writeback was begun.
+        uint64_t written_back{0};
         // Received whole, being synced and put in place.
         bool installing{false};
     };
