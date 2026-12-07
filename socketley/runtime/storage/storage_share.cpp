@@ -192,6 +192,43 @@ bool valid_id(std::string_view id)
     return true;
 }
 
+// A link revoked leaves .shares/gone/<id>, kept for good: an id is never made twice, and a node back after any absence,
+// or a download's count that crossed the revoke, must not bring it back.
+static std::string gone_mark(const std::string& root, const std::string& id)
+{
+    return root + "/.shares/gone/" + id;
+}
+
+// Ends link `id` under `root` under its lock, as a count or a take holds it: marked gone first, then its file removed.
+static bool end_link_at(const std::string& root, const std::string& id)
+{
+    const std::string path = root + "/.shares/" + id + ".json";
+    // A node that never held a link has no .shares yet, and is marked all the same.
+    if (::mkdir((root + "/.shares").c_str(), 0700) < 0 && errno != EEXIST)
+        return false;
+    const int fd = ::open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0 || ::flock(fd, LOCK_EX) < 0)
+    {
+        if (fd >= 0)
+            ::close(fd);
+        return false;
+    }
+    bool ok = ::mkdir((root + "/.shares/gone").c_str(), 0700) == 0 || errno == EEXIST;
+    if (ok)
+    {
+        const int m = ::open(gone_mark(root, id).c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        ok = m >= 0;
+        if (m >= 0)
+            ::close(m);
+    }
+    if (ok && ::unlink(path.c_str()) < 0 && errno != ENOENT)
+        ok = false;
+    ::flock(fd, LOCK_UN);
+    ::close(fd);
+    ::unlink((path + ".lock").c_str());
+    return ok;
+}
+
 std::string pw_hash(std::string_view salt, std::string_view password)
 {
     return sha256_hex(std::string(salt) + std::string(password));
@@ -549,7 +586,34 @@ void storage_run::op_share(const std::shared_ptr<conn>& c)
                 share_tell(s.notify, "deleted", s.bucket, s.key, s.downloads, s.max_downloads, s.expires_ms, true);
         }
         else
-            ::unlink(path.c_str());
+        {
+            // Off the loop, as a count is: it waits for the link's lock, which a count holds through two syncs.
+            auto ended = std::make_shared<bool>(false);
+            const auto finish = [this, id, ended, weak = std::weak_ptr<conn>(c)]
+            {
+                auto cc = weak.lock();
+                if (!*ended)
+                {
+                    if (cc && !cc->dead)
+                        app_reply(cc, 500, "The link could not be ended.\n");
+                    return;
+                }
+                share_sent(id, {}, [this, weak]()
+                {
+                    if (auto c2 = weak.lock(); c2 && !c2->dead)
+                        app_reply(c2, 204);
+                });
+            };
+            auto work = [ended, root = m_store.options().dir, id] { *ended = end_link_at(root, id); };
+            if (!m_hash.enabled())
+            {
+                work();
+                finish();
+            }
+            else
+                m_hash.submit(m_hash.next_lane(), std::move(work), finish);
+            return;
+        }
         ::unlink((path + ".lock").c_str());
         share_sent(id, {}, [this, weak = std::weak_ptr<conn>(c)]()
         {
@@ -1078,6 +1142,14 @@ std::vector<std::string> storage_run::share_records()
         }
         ::closedir(d);
     }
+    // And the revoked ones, as revokes, for a node that was away when they were.
+    if (DIR* d = ::opendir((dir + "/gone").c_str()))
+    {
+        while (dirent* e = ::readdir(d))
+            if (valid_id(e->d_name))
+                out.push_back(encode_cluster_record({'h', e->d_name, 0, {}, {}}));
+        ::closedir(d);
+    }
     return out;
 }
 
@@ -1116,11 +1188,7 @@ static st take_share_at(const std::string& root, const std::string& id, const st
     const std::string dir  = root + "/.shares";
     const std::string path = dir + "/" + id + ".json";
     if (json.empty())
-    {
-        ::unlink(path.c_str());
-        ::unlink((path + ".lock").c_str());
-        return st::ok;
-    }
+        return end_link_at(root, id) ? st::ok : st::io_error;
     share_link in;
     if (!parse_share(json, in) || in.id != id)
         return st::invalid_bucket_name;
@@ -1134,6 +1202,13 @@ static st take_share_at(const std::string& root, const std::string& id, const st
         if (fd >= 0)
             ::close(fd);
         return st::io_error;
+    }
+    // A link revoked here is not made again by a record that crossed the revoke.
+    if (::access(gone_mark(root, id).c_str(), F_OK) == 0)
+    {
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+        return st::ok;
     }
     // Each node's count only grows, and the downloads are their sum.
     std::string text;

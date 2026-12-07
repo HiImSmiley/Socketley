@@ -115,7 +115,7 @@ run_lib() {   # label mode node...
     PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))
     [ "$rc" -ne 0 ] && [ "$f" -eq 0 ] && bad "$label" "exit $rc: $out"
 }
-HW=45 run_lib "the cluster half ran" main "cla:$PA" "clb:$PB" "clc:$PC"
+HW=49 run_lib "the cluster half ran" main "cla:$PA" "clb:$PB" "clc:$PC"
 
 # ── a fourth node joins, and a node begins again empty ─────────────────────
 HW=1 run_lib "the data for the join was written" keep "cla:$PA" "clb:$PB" "clc:$PC"

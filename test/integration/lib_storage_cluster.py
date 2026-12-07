@@ -378,6 +378,26 @@ def main():
     check("a link revoked on one node", share(NODES[2][1], "DELETE", "/" + lid) == 204)
     check("is gone from every other", wait_for(lambda: all(fetch(p, "/~share/" + lid) == 404 for _, p in NODES)),
           [(n, fetch(p, "/~share/" + lid, "HEAD")) for n, p in NODES])
+    # A download's count that crosses the revoke: B counts while C is down and is stopped itself, so its count reaches C
+    # only after C has taken A's revoke; queued in B's outbox, it is sent once B is back.
+    l2 = share(NODES[0][1], "POST", body={"bucket": P, "key": "shared.txt", "max_downloads": 5})
+    l2id = l2.get("id") if isinstance(l2, dict) else None
+    check("a second link opens on every node",
+          l2id and wait_for(lambda: all(fetch(p, "/~share/" + l2id, "HEAD") == 200 for _, p in NODES)), l2)
+    runtime(C, "stop")
+    fetch(NODES[1][1], "/~share/" + l2id)
+    wait_for(lambda: [x.get("downloads") for x in (share(NODES[0][1], "GET") or []) if x.get("id") == l2id] == [1])
+    runtime(B, "stop")
+    check("revoked while the two other nodes are down", share(NODES[0][1], "DELETE", "/" + l2id) == 204)
+    runtime(C, "start")
+    check("the node back first takes the revoke", wait_for(lambda: fetch(NODES[2][1], "/~share/" + l2id, "HEAD") == 404),
+          fetch(NODES[2][1], "/~share/" + l2id, "HEAD"))
+    runtime(B, "start")
+    # Once A's revoke has reached B and B's count has reached C, nothing is on its way: then it is read, not waited for.
+    wait_for(lambda: stats(A).get("cluster_pending", 1) == 0 and stats(B).get("cluster_pending", 1) == 0)
+    check("and a count sent after it makes the link on no node again",
+          all(fetch(p, "/~share/" + l2id, "HEAD") == 404 for _, p in NODES),
+          [(n, fetch(p, "/~share/" + l2id, "HEAD")) for n, p in NODES])
 
     # ── the IAM API's users ─────────────────────────────────────────────────────
     iam(NODES[0][1]).create_user(UserName="cl-user")
