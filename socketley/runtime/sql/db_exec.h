@@ -123,6 +123,7 @@ struct instruction
 {
     opcode op{opcode::copy};
     reg a{0};
+    // subplans: d's bit 0 ALL, bit 1 run again per row, bits 8 up the stack Postgres spends on the level (pg_depth)
     uint32_t b{0}, c{0}, d{0};
     const resolved* func{nullptr};        // call, any_op, all_op
     const cast_info* cast{nullptr};       // cast
@@ -135,6 +136,13 @@ struct instruction
 };
 
 struct domain_program;
+
+// The stack a Postgres backend spends per nested level, in 2^-24 of max_stack_depth (2 MB), measured on Postgres 19's
+// deepest sumto, psum, (SELECT ...) and FROM calls: 54001 comes at the depth it comes there.
+namespace pg_depth
+{
+constexpr uint32_t budget = 1u << 24, query = 5780, sql_call = 2443, pl_call = 23383, in_from = 511;
+}
 
 // A compiled expression: its constants, its registers' types, its steps, and the register that holds the result.
 struct program

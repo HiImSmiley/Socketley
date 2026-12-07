@@ -2337,6 +2337,7 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
         // The body's subplan, which the planner has placed by the time it reaches this call.
         auto m = make<bound::sublink>();
         m->again = fn.id;
+        m->level = bound::sublink::frame::inner;
         m->rerun = fn.volatility == 'v';
         m->t = set ? bound::sublink::form::array : bound::sublink::form::scalar;
         m->type = value;
@@ -2459,6 +2460,7 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
         if (!set && !bq->limit)
             bq->limit = typed_constant("1", {types::int8, -1}, loc);
         auto bl = make<bound::sublink>();
+        bl->level = bound::sublink::frame::inner;
         bl->rerun = fn.volatility == 'v';
         bl->t = set ? bound::sublink::form::array : bound::sublink::form::scalar;
         bl->type = value;
@@ -2478,6 +2480,8 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
     r->type = value;
     r->loc = loc;
     r->sub = std::move(rq);
+    r->level = pl ? bound::sublink::frame::pl_call : bound::sublink::frame::sql_call;
+    r->in_from = p == place::function_args;
     // A volatile function, or one of volatile arguments, runs for each row.
     r->rerun = fn.volatility == 'v' || m_volatile_calls != volatile_before;
     m_volatile_calls += fn.volatility == 'v';

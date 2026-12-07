@@ -341,7 +341,8 @@ struct env
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
     // A sublink that suspended, which the operator waits on before it evaluates again.
     sublink_run* pending_sublink{nullptr};
-    uint32_t calls_deep{0};                   // the sublinks being read inside each other, a function's calls of itself among them
+    uint32_t calls_deep{0};
+    uint32_t pg_stack{0};                     // what Postgres' stack would hold for the sublinks being read (pg_depth)                   // the sublinks being read inside each other, a function's calls of itself among them
     // A function that waits on the session (nextval): its `ready` lands here, and the operator arms its wake on it.
     struct host_slot
     {

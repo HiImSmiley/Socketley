@@ -183,6 +183,9 @@ struct sublink final : expr
     oid again{0};
     // The body of LANGUAGE sql function `body_of`, which a call inside it runs again.
     oid body_of{0};
+    // What Postgres' stack holds for this level: a subquery, a function's call (in FROM too), or nothing of its own.
+    enum class frame : uint8_t { query, sql_call, pl_call, inner } level{frame::query};
+    bool in_from{false};
     sublink();
     ~sublink() override;
 };

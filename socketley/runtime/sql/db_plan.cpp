@@ -1908,6 +1908,12 @@ compiler::sublink_fn planner::sublinks()
             i.d |= 2;
             c.prog().volatile_ = true;
         }
+        using frame = bound::sublink::frame;
+        const uint32_t level = s.level == frame::query      ? pg_depth::query
+                               : s.level == frame::sql_call ? pg_depth::sql_call
+                               : s.level == frame::pl_call  ? pg_depth::pl_call
+                                                            : 0;
+        i.d |= (level + (s.in_from ? pg_depth::in_from : 0)) << 8;
         i.type = s.type;
         i.a = c.new_reg(s.type);
         out = c.emit(std::move(i));

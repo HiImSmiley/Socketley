@@ -1,6 +1,9 @@
 // db_exec's program interpreter: a program's instructions over a batch, column at a time, each writing only the rows
 // of the mask on top of the stack (plan sqldb_P61 8.7.3).
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -13,10 +16,33 @@
 namespace socketley::sql::db::exec
 {
 
+namespace
+{
+
+// The main thread's stack grows on demand up to RLIMIT_STACK, and the kernel leaves at least 128 MB below it free:
+// 112 MB holds the deepest recursion Postgres' 2 MB allows (sumto at 6867 levels takes 36 MB in a Dev build).
+void grow_main_stack()
+{
+    if (::getpid() != static_cast<pid_t>(::syscall(SYS_gettid)))
+        return;
+    rlimit r{};
+    if (::getrlimit(RLIMIT_STACK, &r) != 0 || r.rlim_cur == RLIM_INFINITY)
+        return;
+    const rlim_t want = r.rlim_max == RLIM_INFINITY ? rlim_t{112} << 20 : std::min(rlim_t{112} << 20, r.rlim_max);
+    if (r.rlim_cur < want)
+    {
+        r.rlim_cur = want;
+        if (::setrlimit(RLIMIT_STACK, &r) != 0) {}
+    }
+}
+
+}   // namespace
+
 bool stack_short()
 {
-    // The lowest address of this thread's stack, read once.
+    // The lowest address of this thread's stack, read once; the main thread's grows into the gap below it first.
     static thread_local const char* low = [] {
+        grow_main_stack();
         pthread_attr_t a;
         void* addr = nullptr;
         size_t size = 0;
@@ -1238,7 +1264,8 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 std::string key(reinterpret_cast<const char*>(&e.calls_deep), sizeof e.calls_deep);
                 if (!in.args.empty())
                     key += key_of(argrow, p, in);
-                if (stack_short())
+                const uint32_t level = in.d >> 8;
+                if (e.pg_stack + level > pg_depth::budget || stack_short())
                 {
                     err = db_error{"54001", "stack depth limit exceeded"};
                     err.hint = "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after "
@@ -1267,7 +1294,9 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 {
                     const batch* b = nullptr;
                     ++e.calls_deep;
+                    e.pg_stack += level;
                     const bool pulled = s.s.pull(b);
+                    e.pg_stack -= level;
                     --e.calls_deep;
                     if (!pulled)
                     {
