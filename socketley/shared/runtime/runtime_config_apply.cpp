@@ -361,6 +361,8 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_max_tx_bytes(cfg.sql_max_tx_bytes);
     if (asked("max_bytes", cfg.sql_max_bytes > 0))
         sq.set_max_bytes(cfg.sql_max_bytes);
+    if (asked("max_prepared_transactions", cfg.sql_max_prepared > 0))
+        sq.set_max_prepared(cfg.sql_max_prepared);
     if (asked("anonymous", cfg.sql_anonymous))
         sq.set_anonymous(cfg.sql_anonymous);
     if (asked("archive", !cfg.sql_archive.empty()))

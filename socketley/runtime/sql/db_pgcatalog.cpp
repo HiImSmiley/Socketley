@@ -1875,6 +1875,21 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                : acl_text(cat, s.id, acl::object::schema, s.owner)});
         }
     }
+    else if (name == "pg_prepared_xacts")
+    {
+        if (cx.txns)
+            for (const auto& [gid, x] : cx.txns->prepared())
+            {
+                // A shard's participant in another's transaction is no user's prepared transaction.
+                if (!x.holder || txn_manager::is_participant(gid))
+                    continue;
+                datum d{};
+                d.i64 = x.at_us;
+                std::string when;
+                to_text({types::timestamptz, -1}, d, when, nullptr);
+                out.push_back({t(std::to_string(x.txid)), t(gid), t(std::move(when)), t(x.owner), t(cx.database)});
+            }
+    }
     else if (name == "pg_cursors")
     {
         std::vector<cursor_activity> all = cx.cursors ? cx.cursors() : std::vector<cursor_activity>{};

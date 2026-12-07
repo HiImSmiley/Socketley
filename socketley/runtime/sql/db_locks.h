@@ -87,6 +87,9 @@ public:
     void release_session_locks(uint64_t owner);
     // The session's end: everything it holds or waits for.
     void release_session(uint64_t owner);
+    // PREPARE TRANSACTION: every transaction lock of `from` goes to `to`, a holder of its own until COMMIT or ROLLBACK
+    // PREPARED; the session's advisory locks stay with `from`.
+    void hand_over(uint64_t from, uint64_t to);
 
     // Row locks a transaction took out of the table with its write set (db_txn's spilled runs): asked for a row target
     // the table lacks, `owner`, `mode` and `level` of one held there, which then goes into the table as it was.

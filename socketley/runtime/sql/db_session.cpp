@@ -976,6 +976,7 @@ db_session::db_session(db_engine& e, std::string user, std::string database, boo
     m_gucs["is_superuser"] = superuser ? "on" : "off";
     m_gucs["role"] = "none";
     m_gucs["session_authorization"] = m_user;
+    m_gucs["max_prepared_transactions"] = std::to_string(m_engine.options().max_prepared);
     zone_of("UTC", m_zone);
     m_reset = m_gucs;
 }
@@ -1981,6 +1982,13 @@ bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::opt
                              db_error& err)
 {
     auto cat0 = catalog_for_statement();
+    // The prepared transactions are the owner's: a reading shard's session reads them there.
+    if (m_engine.mirror())
+        if (const relation_desc* r = cat0->relation(relation); r && r->name == "pg_prepared_xacts" && r->schema == pg_catalog_namespace)
+        {
+            err = owner_needed("pg_prepared_xacts");
+            return false;
+        }
     const system_context cx = system();
     if (!db::system_rows(relation, *catalog_for_statement(), cx, out))
     {
@@ -2576,6 +2584,8 @@ system_context db_session::system() const
     };
     if (m_cluster)
         cx.global = m_cluster->global_view();
+    if (m_engine.ready() && !m_engine.mirror())
+        cx.txns = &m_engine.txns();
     cx.locks = m_engine.locks_if();
     cx.rel_stats = &m_engine.rel_stats();
     if (m_engine.mirror())
@@ -3754,9 +3764,156 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         m_failed = false;
         return done({}, "ROLLBACK");
     }
-    default:
-        return done(db_error{"0A000", "prepared transactions are not supported"}, {});
+    case T::prepare:
+        return prepare_txn(s.savepoint, std::move(done));
+    case T::commit_prepared:
+    case T::rollback_prepared:
+        return finish_prepared(s.savepoint, s.t == T::commit_prepared, std::move(done));
     }
+    return done(db_error{"0A000", "this transaction statement is not supported"}, {});
+}
+
+namespace
+{
+
+// What a prepared transaction's session leaves for its COMMIT PREPARED's answer: the change feed's part.
+struct prepared_feed
+{
+    std::shared_ptr<const catalog_view> view;
+    std::shared_ptr<logical_log::encoded> enc;
+};
+
+}   // namespace
+
+void db_session::prepare_txn(const std::string& gid, std::function<void(db_error, std::string)> done)
+{
+    if (!m_explicit)
+    {
+        say(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
+        return done({}, "ROLLBACK");
+    }
+    if (m_failed || !m_txn || m_txn->aborted())
+    {
+        restore_gucs_at_begin();
+        drop_txn();
+        return done({}, "ROLLBACK");
+    }
+    // PrepareTransaction's refusals in its order; each ends the transaction as a failed COMMIT does.
+    const auto refuse = [&](db_error e) {
+        restore_gucs_at_begin();
+        drop_txn();
+        done(std::move(e), {});
+    };
+    for (const auto& [name, c] : m_cursors)
+        if (c.hold && c.this_txn)
+            return refuse(db_error{"0A000", "cannot PREPARE a transaction that has created a cursor WITH HOLD"});
+    if (!m_temp_name.empty())
+        if (const auto cat = catalog_for_statement())
+            if (const schema_desc* sc = cat->schema(m_temp_name))
+                for (const auto& r : cat->relations())
+                    if (r->schema == sc->id && r->tree && m_txn->changed(r->tree))
+                        return refuse(db_error{"0A000", "cannot PREPARE a transaction that has operated on temporary objects"});
+    if (!m_notes.empty())
+        return refuse(db_error{"0A000", "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY"});
+    if (gid.size() >= 200)
+        return refuse(db_error{"22023", "transaction identifier \"" + gid + "\" is too long"});
+    if (m_engine.txns().max_prepared() == 0 && !m_participant)
+    {
+        db_error e{"55000", "prepared transactions are disabled"};
+        e.hint = "Set \"max_prepared_transactions\" to a nonzero value.";
+        return refuse(std::move(e));
+    }
+    auto t = m_txn;
+    // The slots' and the change feed's part, as commit_now makes it; its commit carries it when COMMIT PREPARED runs.
+    auto feed = std::make_shared<prepared_feed>();
+    if (m_engine.changes().on() || m_engine.logical().wants() || t->captured_whole())
+        feed->view = catalog_for_statement();
+    if (m_engine.logical().wants())
+    {
+        feed->enc = std::make_shared<logical_log::encoded>();
+        m_engine.logical().encode(*t, feed->view, m_cat_written || t->writes_pages(), *feed->enc);
+        t->set_feed(std::move(feed->enc->feed));
+        if (feed->enc->file && feed->enc->file->fd >= 0 && ::fdatasync(feed->enc->file->fd) != 0)
+            return refuse(db_error{"53100", "could not write the changes the replication slots keep of this transaction"});
+    }
+    // SET LOCAL ends with the block, SET stays, as at COMMIT.
+    m_explicit = false;
+    for (const auto& [k, v] : m_local_saved)
+        if (!set_guc(k, v).sqlstate.empty())
+            continue;
+    m_local_saved.clear();
+    std::weak_ptr<bool> alive = m_alive;
+    const uint64_t written = t->peak_bytes();
+    m_engine.txns().prepare(t, m_participant ? txn_manager::participant_gid(gid) : gid, current_user(), pg_now_us(), feed,
+                            [this, alive, written, done = std::move(done)](db_error e) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty() || !m_txn || !m_txn->is_prepared())
+        {
+            drop_txn();
+            return e.sqlstate.empty() ? done({}, "ROLLBACK") : done(std::move(e), {});
+        }
+        m_notes = notify_pending{};
+        end_cursors(true);
+        m_txn.reset();
+        m_zone.xact_ts = 0;
+        m_gucs["transaction_isolation"] = level_name(m_next_txn);
+        m_failed = false;
+        labels_settle(0);
+        m_cat_changes.clear();
+        m_cat_view.reset();
+        m_savepoints.clear();
+        m_seq_written.clear();
+        give_back(m_engine, written);
+        done({}, "PREPARE TRANSACTION");
+    });
+}
+
+void db_session::finish_prepared(const std::string& gid, bool commit, std::function<void(db_error, std::string)> done)
+{
+    const char* what = commit ? "COMMIT PREPARED" : "ROLLBACK PREPARED";
+    if (m_explicit)
+        return done(db_error{"25001", std::string(what) + " cannot run inside a transaction block"}, {});
+    const auto& all = m_engine.txns().prepared();
+    const std::string key = m_participant ? txn_manager::participant_gid(gid) : gid;
+    const auto it = all.find(key);
+    if (it == all.end() || !it->second.holder)
+        return done(db_error{"42704", "prepared transaction with identifier \"" + gid + "\" does not exist"}, {});
+    if (it->second.owner != current_user() && !m_superuser && !m_participant)
+    {
+        db_error e{"42501", "permission denied to finish prepared transaction"};
+        e.hint = "Must be superuser or the user that prepared the transaction.";
+        return done(std::move(e), {});
+    }
+    std::weak_ptr<bool> alive = m_alive;
+    db_engine* eng = &m_engine;
+    m_engine.txns().finish_prepared(key, commit, [this, alive, eng, commit, what, done = std::move(done)](
+                                                      db_error e, uint64_t ts, txn_manager::prepared_xact x) {
+        // The feed hears the commit in commit order, its session gone or not; a restart's has only its log.
+        if (!e && commit && ts)
+        {
+            auto feed = std::static_pointer_cast<prepared_feed>(x.extra);
+            std::vector<txn::captured> cs;
+            if (x.t)
+                cs = x.t->take_captured();
+            const bool on = eng->changes().on();
+            const uint64_t lsn = x.t ? x.t->commit_lsn() : eng->store().answer_lsn();
+            eng->logical().committed(lsn, x.txid, feed ? feed->enc.get() : nullptr, cs, !on);
+            eng->changes().committed(ts, x.txid, x.t && feed && x.t->captured_whole(), std::move(cs),
+                                     feed ? feed->view : nullptr);
+        }
+        if (alive.expired())
+            return;
+        if (e)
+            return done(std::move(e), {});
+        if (commit && x.schema)
+            return m_engine.catalog_changed([cl = m_cluster, db = m_database, what, done = std::move(done)]() mutable {
+                if (!cl)
+                    return done({}, what);
+                cl->refs_changed(db, [what, done = std::move(done)]() mutable { done({}, what); });
+            });
+        done({}, what);
+    });
 }
 
 void db_session::run_set(const ast::statement& st, std::function<void(db_error, std::string)> done)

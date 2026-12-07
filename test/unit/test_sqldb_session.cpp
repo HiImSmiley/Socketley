@@ -208,6 +208,41 @@ TEST_CASE("BEGIN, COMMIT, ROLLBACK, savepoints and a failed block, with the sess
     CHECK(f.run(s, "INSERT INTO a VALUES (9, 'nine')").state.empty());
 }
 
+TEST_CASE("a shard's participant prepares in its own namespace: no max_prepared_transactions, not in pg_prepared_xacts")
+{
+    fixture f;
+    using rows = std::vector<std::vector<std::string>>;
+    db::db_session user(*f.e, "app", "app", true);
+    REQUIRE(f.run(user, "CREATE TABLE a (id int PRIMARY KEY, v text)").state.empty());
+    // max_prepared_transactions is 0, as Postgres' default: a user's PREPARE is refused.
+    REQUIRE(f.run(user, "BEGIN").state.empty());
+    REQUIRE(f.run(user, "INSERT INTO a VALUES (1, 'user')").state.empty());
+    CHECK(f.run(user, "PREPARE TRANSACTION 'g'").state == "55000");
+    {
+        db::db_session p(*f.e, "app", "app", true);
+        p.participant(true);
+        REQUIRE(f.run(p, "BEGIN").state.empty());
+        REQUIRE(f.run(p, "INSERT INTO a VALUES (2, 'part')").state.empty());
+        CHECK(f.run(p, "PREPARE TRANSACTION 'g'").tags == std::vector<std::string>{"PREPARE TRANSACTION"});
+        // The same gid of a user's names another transaction, and the participant's is listed nowhere a user reads.
+        CHECK(f.run(user, "SELECT count(*) FROM pg_prepared_xacts").rows == rows{{"0"}});
+        CHECK(f.run(user, "COMMIT PREPARED 'g'").state == "42704");
+        CHECK(f.run(user, "SELECT count(*) FROM a").rows == rows{{"0"}});
+    }
+    // Across a restart it is there, still hidden, and a participant's session finishes it.
+    f.e.reset();
+    f.open();
+    CHECK(f.e->txns().prepared().size() == 1);
+    db::db_session again(*f.e, "app", "app", true);
+    db::db_session p(*f.e, "app", "app", true);
+    p.participant(true);
+    CHECK(f.run(again, "SELECT count(*) FROM pg_prepared_xacts").rows == rows{{"0"}});
+    CHECK(f.run(p, "COMMIT PREPARED 'g'").tags == std::vector<std::string>{"COMMIT PREPARED"});
+    CHECK(f.run(again, "SELECT id, v FROM a").rows == rows{{"2", "part"}});
+    CHECK(f.e->txns().prepared().empty());
+    CHECK(f.run(p, "ROLLBACK PREPARED 'g'").state == "42704");
+}
+
 TEST_CASE("what pg_dump 18 and psql's \\d ask: LOCK TABLE, a sequence's row, ruleutils' text, acldefault, name[k]")
 {
     using rows = std::vector<std::vector<std::string>>;

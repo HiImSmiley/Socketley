@@ -1,4 +1,5 @@
 #include "db_engine.h"
+#include "db_twophase.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -49,6 +50,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     txn_manager::options to;
     to.mirror = m_store->mirror();
     to.max_tx_bytes = o.max_tx_bytes;
+    to.max_prepared = o.max_prepared;
     to.now_ms = [] { return static_cast<uint64_t>(socketley::wall::now_ms()); };
     m_txns = std::make_unique<txn_manager>(*m_store, *m_locks, to);
     m_catalog = std::make_unique<catalog>(*m_store);
@@ -82,6 +84,8 @@ void db_engine::close()
     m_plan_lru.clear();
     m_plan_text = 0;
     m_plan_cat = nullptr;
+    m_prep_cur.reset();
+    m_prep_snap = snapshot{};
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();
@@ -93,6 +97,36 @@ void db_engine::close()
         m_store->close();
     m_store.reset();
     m_ready = false;
+    m_prepared_read = false;
+}
+
+bool db_engine::read_prepared()
+{
+    if (m_prepared_read)
+        return true;
+    if (!m_prep_cur)
+    {
+        m_prep_snap = m_store->latest();
+        m_prep_cur = m_store->scan(m_prep_snap, catalog_tree, prepared_key({}), false);
+    }
+    for (;;)
+    {
+        std::string_view key;
+        row_view row;
+        const step st = m_prep_cur->next(key, row);
+        if (st == step::wait)
+        {
+            m_prep_cur->when_ready([this] { later([this] { read_catalog(); }); });
+            return false;
+        }
+        if (st != step::row || !is_prepared_key(key))
+            break;
+        m_txns->recover_prepared(row.bytes);
+    }
+    m_prep_cur.reset();
+    m_prep_snap = snapshot{};
+    m_prepared_read = true;
+    return true;
 }
 
 void db_engine::when_ready(std::function<void()> f)
@@ -188,6 +222,8 @@ void db_engine::read_catalog()
         });
         return;
     }
+    if (!m_ready && !mirror() && !read_prepared())
+        return;
     m_view = std::move(v);
     m_view_gen = m_reading_gen;
     m_txns->set_view_gen(m_reading_schema_gen);

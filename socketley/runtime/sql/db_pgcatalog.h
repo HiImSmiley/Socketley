@@ -67,6 +67,8 @@ struct system_context
     std::function<int(uint32_t pid, bool terminate)> signal;
     // pg_cursors: the session's open cursors.
     std::function<std::vector<cursor_activity>()> cursors;
+    // pg_prepared_xacts: the database's prepared transactions, none outside a database's engine.
+    const txn_manager* txns{nullptr};
     // pg_stat_lock's counts, none outside a database's engine; pg_stat_recovery's row on a mirror, its replayed position.
     const lock_manager* locks{nullptr};
     // pg_stat_*_tables' and _indexes' counters, none outside a database's engine.

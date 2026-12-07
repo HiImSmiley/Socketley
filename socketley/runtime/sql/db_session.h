@@ -117,6 +117,9 @@ public:
     }
     // The database's own ANALYZE runs, counted as autoanalyze's.
     void act_as_autovacuum() { m_autovacuum = true; }
+    // A shard's participant in another shard's transaction: its PREPARE TRANSACTION, COMMIT and ROLLBACK PREPARED use
+    // the participants' own gids, which max_prepared_transactions does not bound and pg_prepared_xacts does not list.
+    void participant(bool on) { m_participant = on; }
     db_session(const db_session&) = delete;
     db_session& operator=(const db_session&) = delete;
 
@@ -402,6 +405,10 @@ private:
     void ddl_effects(std::shared_ptr<const catalog_view> before, std::shared_ptr<ddl_effect> eff,
                      std::function<void(db_error, std::string)> done);
     void run_transaction(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // PREPARE TRANSACTION: the block ends here as at COMMIT, its transaction kept under `gid` (txn_manager::prepare).
+    void prepare_txn(const std::string& gid, std::function<void(db_error, std::string)> done);
+    // COMMIT or ROLLBACK PREPARED.
+    void finish_prepared(const std::string& gid, bool commit, std::function<void(db_error, std::string)> done);
     void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
@@ -478,6 +485,7 @@ private:
     db_engine& m_engine;
     std::string m_user, m_database;
     bool m_superuser{false};
+    bool m_participant{false};
     std::string m_role;                   // SET ROLE, empty for NONE
     std::string m_auth;                   // SET SESSION AUTHORIZATION, empty for who signed in
     std::shared_ptr<const std::vector<std::string>> m_groups;

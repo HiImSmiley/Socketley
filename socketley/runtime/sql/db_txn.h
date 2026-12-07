@@ -131,6 +131,7 @@ public:
         uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes: open write sets past it end with 54000
         std::function<uint64_t()> now_ms;           // the clock lock deadlines are set and checked against
         bool mirror{false};                         // another shard's: it reads, and what writes needs the owner
+        uint32_t max_prepared{0};                   // --max-prepared-transactions
     };
     // Whether new transactions keep their row changes for the database's change feed (db_changes.h).
     // An open transaction that has written nothing yet keeps its changes from now on as well, its feed whole.
@@ -175,6 +176,39 @@ public:
     // The open transactions holding a snapshot.
     size_t snapshots_open() const;
 
+    // ── two-phase commit ─────────────────────────────────────────────────────
+    // A transaction PREPARE TRANSACTION ended: its commit kept, its locks held under a holder of their own, until
+    // COMMIT or ROLLBACK PREPARED, across a restart too (its record in the catalog tree, db_twophase.h).
+    struct prepared_xact
+    {
+        std::string gid;
+        uint64_t txid{0};
+        int64_t at_us{0};            // when it was prepared, microseconds after 2000-01-01
+        std::string owner;           // the role that prepared it
+        uint64_t holder{0};          // its locks' owner in the lock table
+        bool schema{false};          // its commit changes the catalog
+        commit c;
+        std::shared_ptr<txn> t;      // the transaction itself, in the run that prepared it
+        std::shared_ptr<void> extra; // what its session keeps for the commit's answer (the change feed's part)
+        bool finishing{false};       // its COMMIT or ROLLBACK PREPARED is on its way to the disk
+    };
+    uint32_t max_prepared() const { return m_opt.max_prepared; }
+    // A participant's gid: NUL first, which no SQL string holds, so a user's gid never names one.
+    static std::string participant_gid(std::string_view gid) { return std::string(1, '\0') + std::string(gid); }
+    static bool is_participant(std::string_view gid) { return !gid.empty() && gid[0] == '\0'; }
+    // The participants' own bound, as postgres_fdw's transactions do not count against max_prepared_transactions.
+    static constexpr uint32_t participants_max = 65536;
+    const std::map<std::string, prepared_xact, std::less<>>& prepared() const { return m_prepared; }
+    // PREPARE TRANSACTION `gid` of `t`: 42710 for a gid in use, 53200 past --max-prepared-transactions, else the
+    // deferred checks and SERIALIZABLE's, then the record written; `t` is rolled back on any error.
+    void prepare(std::shared_ptr<txn> t, std::string gid, std::string owner, int64_t at_us, std::shared_ptr<void> extra,
+                 std::function<void(db_error)> done);
+    // COMMIT (`commit`) or ROLLBACK PREPARED of a gid prepared_xact() holds; `done` gets the commit's timestamp and
+    // the transaction as it was.
+    void finish_prepared(std::string_view gid, bool commit, std::function<void(db_error, uint64_t, prepared_xact)> done);
+    // A restart: the records of the transactions prepared before it, their locks taken again before any session.
+    void recover_prepared(std::string_view record);
+
 private:
     friend class txn;
     store& m_store;
@@ -196,6 +230,9 @@ private:
     std::string m_spill_dir;
     uint64_t m_spill_seq{0};
     std::unique_ptr<ssi> m_ssi;   // SERIALIZABLE's reads and conflicts
+    std::map<std::string, prepared_xact, std::less<>> m_prepared;
+    uint64_t m_holders{0};
+    uint64_t next_holder() { return (uint64_t{1} << 62) + ++m_holders; }
     // Frees the SERIALIZABLE records no open snapshot overlaps.
     void release_serializable();
 };
@@ -525,6 +562,10 @@ public:
     // Commits; an aborted transaction rolls back instead (rolled_back() says so).  `commit_ts` is 0 when nothing was
     // written.
     void commit(std::function<void(db_error, uint64_t commit_ts)> done);
+    // PREPARE TRANSACTION's half of a commit: the deferred and SERIALIZABLE checks, then the commit built and kept
+    // (its rows on pages read back into it) instead of handed to the store; txn_manager::prepare drives it.
+    void prepare(std::function<void(db_error)> done);
+    bool is_prepared() const { return m_state == state::prepared; }
     void rollback();
     // This transaction's own write under the key: null for none, an empty optional for a delete.
     const std::optional<std::string>* own(tree_id t, std::string_view key) const;
@@ -545,7 +586,7 @@ public:
 private:
     friend class txn_manager;
     friend class txn_cursor;
-    enum class state : uint8_t { active, aborted, committing, committed, rolled_back };
+    enum class state : uint8_t { active, aborted, committing, committed, rolled_back, prepared };
     struct layer
     {
         std::string name;
@@ -720,6 +761,10 @@ private:
     void cut_captured(size_t n);
     size_t captured_count() const { return m_captured.size() + (m_spill ? m_spill->count : 0); }
     std::string m_feed;
+    // PREPARE TRANSACTION: its commit is built and kept, every row in it, the loads read back.
+    bool m_preparing{false}, m_loads_read{false};
+    std::optional<db::commit> m_prepared;
+    void read_loads(std::function<void(db_error, uint64_t)> done);
 };
 
 }   // namespace socketley::sql::db

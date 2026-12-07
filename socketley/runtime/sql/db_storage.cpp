@@ -1,4 +1,5 @@
 #include "db_storage.h"
+#include "db_twophase.h"
 #include "db_slice.h"
 
 #include <fcntl.h>
@@ -1729,7 +1730,7 @@ void disk_store::pump()
             bool cat = false, schema = false;
             for (const db::commit& cm : j->commits)
                 if (std::any_of(cm.changes.begin(), cm.changes.end(),
-                                [](const change& x) { return x.tree == catalog_tree; }))
+                                [](const change& x) { return x.tree == catalog_tree && !is_prepared_key(x.key); }))
                 {
                     cat = true;
                     schema = schema || !cm.statistics_only;
@@ -2184,6 +2185,8 @@ void disk_store::checkpoint(std::function<void(bool)> done, bool paced)
     });
     pace_checkpoint(false);
 }
+
+std::string write_bundle(const std::vector<db::commit>& commits) { return encode_bundle(commits, 0, 0, 0); }
 
 bool read_bundle(std::string_view bundle, std::vector<db::commit>& out, uint64_t* wall_us)
 {

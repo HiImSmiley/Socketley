@@ -57,6 +57,9 @@ public:
     // --max-tx-bytes: the open write sets' memory past it ends with 54000, 0 for half the machine's memory.
     void set_max_tx_bytes(uint64_t b) { m_max_tx_bytes = b; }
     uint64_t get_max_tx_bytes() const { return m_max_tx_bytes; }
+    // --max-prepared-transactions: PREPARE TRANSACTION's slots, 0 (Postgres' default) refusing it with 55000.
+    void set_max_prepared(uint32_t n) { m_max_prepared = n; }
+    uint32_t get_max_prepared() const { return m_max_prepared; }
     // --max-bytes: past it the database's files take no more writes (53100) until deletes free room; 0 for no bound.
     void set_max_bytes(uint64_t b) { m_max_bytes = b; }
     uint64_t get_max_bytes() const { return m_max_bytes; }
@@ -108,6 +111,7 @@ private:
     uint32_t m_slow_ms{1000};
     std::string m_dir, m_fsync{"always"};
     uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
+    uint32_t m_max_prepared{0};
     bool m_anonymous{false};
     std::string m_archive, m_archive_credentials;
     std::string m_nodes;

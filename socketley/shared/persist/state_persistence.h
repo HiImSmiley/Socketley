@@ -389,6 +389,7 @@ struct runtime_config
     uint32_t sql_slow_ms = 1000;
     std::string sql_dir, sql_fsync = "always";
     uint64_t sql_cache = 0, sql_max_tx_bytes = 0, sql_max_bytes = 0;
+    uint32_t sql_max_prepared = 0;
     bool sql_anonymous = false;
     std::string sql_archive, sql_archive_credentials;
     std::string sql_nodes;

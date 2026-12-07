@@ -750,7 +750,7 @@ else
                 ar rcs "$sdk_lib" "${sdk_objs[@]}"
             fi
             want fuzz_sqldb_wal_ops && build fuzz_sqldb_wal_ops \
-                "$ROOT/test/fuzz/fuzz_sqldb_wal_ops.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" \
+                "$ROOT/test/fuzz/fuzz_sqldb_wal_ops.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" "$ROOT/socketley/runtime/sql/db_twophase.cpp" \
                 "$ROOT/socketley/runtime/sql/db_store.cpp" "$ROOT/socketley/runtime/sql/db_buffer.cpp" \
                 "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
                 "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
@@ -776,7 +776,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_bulk.cpp" \
                 "$ROOT/socketley/runtime/sql/db_acl.cpp" "$ROOT/socketley/runtime/sql/db_bind_expr.cpp" \
                 "$ROOT/socketley/runtime/sql/db_plan.cpp" "$ROOT/socketley/runtime/sql/db_plan_expr.cpp" \
-                "$ROOT/socketley/runtime/sql/db_catalog.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" \
+                "$ROOT/socketley/runtime/sql/db_catalog.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" "$ROOT/socketley/runtime/sql/db_twophase.cpp" \
                 "$ROOT/socketley/runtime/sql/db_store.cpp" "$ROOT/socketley/runtime/sql/db_buffer.cpp" \
                 "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
                 "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \

@@ -1255,6 +1255,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC} --idp auth --idp-audience psql: tokens as passwords over TLS   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} --dir /path --fsync always --cache 256M --max-tx-bytes 1G      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} --max-bytes 10G (writes 53100 past it) --anonymous (local)     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --max-prepared-transactions 64 (PREPARE TRANSACTION, 2PC)      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} --rules file --query-timeout 30s --slow 1s --lua hooks.lua     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Console: psql ... dbname=socketley, SHOW SESSIONS|STATS|...    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: query, psql, sessions, kill-session, top, slow,         ${CYAN}│${NC}"

@@ -1060,6 +1060,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.sql_fsync = std::string(sq->get_fsync());
             cfg.sql_cache = sq->get_cache_bytes();
             cfg.sql_max_tx_bytes = sq->get_max_tx_bytes();
+            cfg.sql_max_prepared = sq->get_max_prepared();
             cfg.sql_max_bytes = sq->get_max_bytes();
             cfg.sql_anonymous = sq->get_anonymous();
             cfg.sql_archive = std::string(sq->get_archive());
@@ -1845,6 +1846,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             append_str_field("fsync", cfg.sql_fsync);
             append_int_field("cache", cfg.sql_cache);
             append_int_field("max_tx_bytes", cfg.sql_max_tx_bytes);
+            if (cfg.sql_max_prepared > 0)
+                append_int_field("max_prepared_transactions", cfg.sql_max_prepared);
             if (cfg.sql_max_bytes > 0)
                 append_int_field("max_bytes", cfg.sql_max_bytes);
             if (cfg.sql_anonymous)
@@ -2521,6 +2524,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
                 cfg.sql_fsync = "always";
             cfg.sql_cache = json_get_size(d, "cache", 0);
             cfg.sql_max_tx_bytes = json_get_size(d, "max_tx_bytes", 0);
+            cfg.sql_max_prepared = static_cast<uint32_t>(std::min<uint64_t>(json_get_size(d, "max_prepared_transactions", 0), 262143));
             cfg.sql_max_bytes = json_get_size(d, "max_bytes", 0);
             cfg.sql_anonymous = json_get_bool(d, "anonymous");
             cfg.sql_archive = json_get_string(d, "archive");

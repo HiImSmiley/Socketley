@@ -4413,6 +4413,19 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sq->set_max_tx_bytes(bytes);
             return 0;
         }
+        // Postgres' max_prepared_transactions, which a server takes at its start.
+        case fnv1a("--max-prepared-transactions"):
+        {
+            uint32_t n = 0;
+            if (next.empty() || !socketley::parse_whole(next, n) || n > 262143)
+            {
+                flag_out() << "--max-prepared-transactions requires a count from 0 to 262143\n";
+                return 1;
+            }
+            ++i;
+            sq->set_max_prepared(n);
+            return 0;
+        }
         // The disk the database may take, as stream's and search's --max-bytes bound theirs.
         case fnv1a("--max-bytes"):
         {

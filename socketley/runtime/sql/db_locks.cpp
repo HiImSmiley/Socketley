@@ -415,6 +415,51 @@ void lock_manager::release_transaction(uint64_t owner)
     release_where(owner, [](const holder& h) { return h.session; });
 }
 
+void lock_manager::hand_over(uint64_t from, uint64_t to)
+{
+    // Its fast table locks are all the transaction's, and `to` is new: the list changes hands whole.
+    if (auto f = m_fast.find(from); f != m_fast.end() && !m_fast.contains(to))
+    {
+        auto node = m_fast.extract(f);
+        node.key() = to;
+        m_fast.insert(std::move(node));
+    }
+    const auto o = m_owned.find(from);
+    if (o == m_owned.end())
+        return;
+    std::vector<std::string> names = std::move(o->second);
+    m_owned.erase(o);
+    std::vector<std::string> kept, moved;
+    for (std::string& n : names)
+    {
+        const auto it = m_targets.find(n);
+        if (it == m_targets.end())
+            continue;
+        bool stays = false, goes = false;
+        for (holder& h : it->second.holders)
+            if (h.owner == from && h.session)
+                stays = true;
+            else if (h.owner == from)
+            {
+                h.owner = to;
+                goes = true;
+            }
+        if (stays && goes)
+            kept.push_back(n);
+        if (goes)
+            moved.push_back(std::move(n));
+        else if (stays)
+            kept.push_back(std::move(n));
+    }
+    if (!kept.empty())
+        m_owned[from] = std::move(kept);
+    if (!moved.empty())
+    {
+        auto& to_list = m_owned[to];
+        to_list.insert(to_list.end(), std::make_move_iterator(moved.begin()), std::make_move_iterator(moved.end()));
+    }
+}
+
 void lock_manager::release_from_level(uint64_t owner, uint32_t level)
 {
     release_where(owner, [level](const holder& h) { return h.session || h.level < level; });

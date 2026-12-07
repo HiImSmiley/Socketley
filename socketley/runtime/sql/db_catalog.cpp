@@ -2214,6 +2214,9 @@ const std::vector<system_table>& system_tables()
          {{"schemaname", N}, {"sequencename", N}, {"sequenceowner", N}, {"data_type", types::regtype},
           {"start_value", I8}, {"min_value", I8}, {"max_value", I8}, {"increment_by", I8}, {"cycle", B},
           {"cache_size", I8}}},
+        // transaction is xid in Postgres; text here, as backend_xid.
+        {12389, pc, "pg_prepared_xacts",
+         {{"transaction", T}, {"gid", T}, {"prepared", types::timestamptz}, {"owner", N}, {"database", N}}},
         {12008, pc, "pg_cursors",
          {{"name", T}, {"statement", T}, {"is_holdable", B}, {"is_binary", B}, {"is_scrollable", B},
           {"creation_time", types::timestamptz}}},

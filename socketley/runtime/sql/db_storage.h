@@ -56,6 +56,8 @@ public:
 
 // A bundle of the log (as wal::replay hands it) read back into its commits, their feeds with them.
 bool read_bundle(std::string_view bundle, std::vector<db::commit>& out, uint64_t* wall_us = nullptr);
+// Commits as a bundle of the log holds them, for a record kept beside it (a prepared transaction's).
+std::string write_bundle(const std::vector<db::commit>& commits);
 
 class disk_store final : public store, private load_pages
 {

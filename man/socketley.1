@@ -27981,6 +27981,15 @@ ends with SQLSTATE 54000 instead of ending the runtime.  A statement with a chan
 moved to pages (54000).
 Half the machine's memory unless given.
 .TP
+.BI \-\-max\-prepared\-transactions " n"
+How many transactions PREPARE TRANSACTION may hold at once, as Postgres'
+max_prepared_transactions; 0 unless given, which refuses PREPARE TRANSACTION
+with SQLSTATE 55000.  A prepared transaction keeps its locks and its changes,
+across a restart too, until COMMIT PREPARED or ROLLBACK PREPARED in the same
+database by its role or a superuser; pg_prepared_xacts lists them.  Unlike
+Postgres, a transaction identifier is unique per database rather than per
+runtime, and pg_prepared_xacts lists the current database's.
+.TP
 .BI \-\-max\-bytes " size"
 The disk the database may take, its page file and the log since the last
 checkpoint.

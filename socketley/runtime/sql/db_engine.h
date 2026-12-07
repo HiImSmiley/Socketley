@@ -38,6 +38,7 @@ struct engine_options
     size_t cache_bytes{256u << 20};         // --cache
     bool sync_each_commit{true};            // --fsync always (off: answers do not wait for the disk)
     uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes
+    uint32_t max_prepared{0};               // --max-prepared-transactions
     std::string temp_dir;                   // where sorts and hashes spill
     uint64_t max_bytes{0};                  // --max-bytes: past it writes are refused (53100), 0 for no bound
     uint32_t shared_frames{0};              // the owner's frames other shards read in, 0 for none
@@ -193,6 +194,12 @@ public:
 private:
     std::shared_ptr<const std::vector<account_role>> m_accounts{std::make_shared<const std::vector<account_role>>()};
     void read_catalog();
+    // A restart's prepared transactions taken back from their records, before the first session runs; false while a
+    // page is on its way (read_catalog runs again then).
+    bool read_prepared();
+    snapshot m_prep_snap;
+    std::unique_ptr<cursor> m_prep_cur;
+    bool m_prepared_read{false};
 
     engine_options m_opt;
     socketley::file_io* m_io{nullptr};

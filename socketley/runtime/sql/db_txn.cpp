@@ -2189,8 +2189,9 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             rollback();
             return done(std::move(e), 0);
         }
-    // A log of every row cannot name a run's pages, which no other node and no restore holds: its rows go in.
-    if (m_spilled && !m_runs_read && m_mgr.m_store.logs_rows())
+    // A log of every row cannot name a run's pages, which no other node and no restore holds: its rows go in.  So does a
+    // prepared commit, whose record outlives the pages a restart frees.
+    if (m_spilled && !m_runs_read && (m_mgr.m_store.logs_rows() || m_preparing))
     {
         auto runs = std::make_shared<run_list>();
         for (const layer& l : m_layers)
@@ -2202,6 +2203,8 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     const bool runs_read = std::exchange(m_runs_read, false);
     if ((!m_loads.empty() || (m_spilled && !runs_read)) && !m_loads_ready)
         return seal_loads(std::move(done));
+    if (m_preparing && !m_loads.empty())
+        return read_loads(std::move(done));
     m_loads_ready = false;
     // A transaction that wrote nothing ends here, without building the commit it does not have.
     if (m_layers.size() == 1 && !m_spilled && m_loads.empty() && m_run_rows.empty() && m_feed.empty() &&
@@ -2212,6 +2215,14 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             set_bytes(0);
             m_mgr.m_spilling.erase(this);
             drop_snapshot();
+            if (m_preparing)
+            {
+                m_prepared.emplace();
+                m_prepared->txid = m_id;
+                m_prepared->statistics_only = true;
+                m_state = state::prepared;
+                return done({}, 0);
+            }
             return commit_empty(std::move(done));
         }
     db::commit c;
@@ -2323,13 +2334,23 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             rollback();
             return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
         }
-    m_mgr.m_gone.insert(c.dropped.begin(), c.dropped.end());
+    // A prepared commit's drops are gone once COMMIT PREPARED hands it on.
+    if (!m_preparing)
+        m_mgr.m_gone.insert(c.dropped.begin(), c.dropped.end());
     m_layers.clear();
     m_layers.emplace_back();
     set_bytes(0);
     // The spilled runs answer for their row locks until the commit is published and the locks go.
     m_mgr.m_spilling.erase(this);
     m_spilled = false;
+    // Prepared: the commit waits for COMMIT PREPARED, its rows all in it, its SERIALIZABLE record kept for then.
+    if (m_preparing)
+    {
+        drop_snapshot();
+        m_prepared = std::move(c);
+        m_state = state::prepared;
+        return done({}, 0);
+    }
     if (!runs.empty())
         m_mgr.m_spill_held[m_session] = std::move(runs);
     drop_snapshot();
@@ -2409,10 +2430,75 @@ std::shared_ptr<std::set<std::string, std::less<>>> txn::pending_under(tree_id t
     return keys;
 }
 
+void txn::prepare(std::function<void(db_error)> done)
+{
+    m_preparing = true;
+    std::weak_ptr<txn> self = weak_from_this();
+    commit([self, done = std::move(done)](db_error e, uint64_t) {
+        if (auto p = self.lock(); p && !p->is_prepared())
+            p->m_preparing = false;
+        done(std::move(e));
+    });
+}
+
+void txn::read_loads(std::function<void(db_error, uint64_t)> done)
+{
+    // Each load's rows into the commit as rows, its pages given back: a record cannot keep pages across a restart.
+    auto loads = std::make_shared<run_list>();
+    for (auto& [t, l] : m_loads)
+        loads->emplace_back(t, l.load);
+    m_loads.clear();
+    m_loads_ready = false;
+    struct reader
+    {
+        static void go(std::weak_ptr<txn> self, std::shared_ptr<run_list> loads, size_t i, std::shared_ptr<cursor> cur,
+                       std::function<void(db_error, uint64_t)> done)
+        {
+            auto p = self.lock();
+            if (!p)
+                return;
+            for (; i < loads->size(); ++i, cur.reset())
+            {
+                const auto& [t, load] = (*loads)[i];
+                if (!cur)
+                    cur = p->m_mgr.m_store.scan_at(load->root(), {}, false);
+                auto& rows = p->m_run_rows[t];
+                for (step st = step::row; cur && st != step::end;)
+                {
+                    std::string_view k;
+                    row_view v;
+                    st = cur->next(k, v);
+                    if (st == step::wait)
+                    {
+                        cursor& c = *cur;
+                        return c.when_ready([self, loads, i, cur = std::move(cur), done = std::move(done)]() mutable {
+                            go(std::move(self), std::move(loads), i, std::move(cur), std::move(done));
+                        });
+                    }
+                    if (st == step::error)
+                        cur.reset();
+                    else if (st == step::row)
+                        rows.emplace(std::string(k), std::string(v.bytes));
+                }
+                if (!cur)
+                {
+                    p->m_run_rows.clear();
+                    p->rollback();
+                    return done(err_of("XX000", "could not read the rows this transaction loaded"), 0);
+                }
+            }
+            p->commit_now(std::move(done));
+        }
+    };
+    reader::go(weak_from_this(), std::move(loads), 0, nullptr, std::move(done));
+}
+
 void txn::rollback()
 {
     if (finished() || m_state == state::committing)
         return;
+    m_prepared.reset();
+    m_preparing = false;
     m_loads.clear();
     m_layers.clear();
     m_layers.emplace_back();
