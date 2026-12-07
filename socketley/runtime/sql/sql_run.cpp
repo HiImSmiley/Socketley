@@ -1801,6 +1801,10 @@ void sql_run::stop()
     m_restore.reset();
     m_clients.clear();
     free_closed();
+    // A pinned snapshot goes before the store it pins, which the engines' close takes along.
+    for (auto& c : all)
+        c->carried.reset();
+    m_carried.clear();
     m_calls.clear();
     for (const auto& [ticket, payload] : std::exchange(m_early_calls, {}))
         answer_ticket(ticket, R"({"ok":false,"code":"57P03","message":"the database system is shutting down"})");
@@ -2124,6 +2128,7 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
     // The session goes first, so its executor's running statement is cancelled while the link still stands.
     l->cancel_statement();
     l->exec = nullptr;
+    l->carried.reset();
     if (l->s || l->my)
         run.m_closed.push_back(std::static_pointer_cast<client_link>(c));
     run.m_clients.erase(l->number);
