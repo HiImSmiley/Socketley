@@ -1832,11 +1832,13 @@ std::string raft_host::placement() const
                 }
             if (l.nodes.empty())
                 l.nodes = "-";
-            if (auto f = short_of.find(name); f != short_of.end())
+            // The count on every node, the leader's reason where it is the leader asked.
+            const auto f = short_of.find(name);
+            if (const size_t m = st.missing(name))
+                l.note = std::to_string(m) + (m == 1 ? " replica" : " replicas") + " unplaced: "
+                         + (f != short_of.end() ? f->second : std::string("no more live nodes to hold ") + (m == 1 ? "it" : "them"));
+            else if (f != short_of.end())
                 l.note = f->second;
-            else if (const size_t m = st.missing(name))
-                l.note = std::to_string(m) + (m == 1 ? " replica" : " replicas") + " unplaced: no more live nodes to hold "
-                         + (m == 1 ? "it" : "them");
             if (auto t = tight.find(name); t != tight.end())
                 l.note += (l.note.empty() ? "" : "; ") + std::string("too tight on ") + t->second
                         + ": it runs at its --memory or --cpu";

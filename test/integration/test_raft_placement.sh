@@ -345,9 +345,9 @@ check 'wait_for 20 "[ \$(count_of \"\$(holders api a b c)\") = 1 ]"' "api did no
 out=$(as c cluster scale api 4 2>&1) && rc=0 || rc=$?
 check '[ "$rc" = 0 ]' "cluster scale api 4: exit $rc: $out"
 check 'wait_for 20 "[ \$(count_of \"\$(holders api a b c)\") = 3 ]"' "api did not run on the three nodes there are after scaling to 4"
-# Asked of a, which applies the scale after the leader: waited for as the counts above are.
-short_one() { saw "^api +server +4 +3 .*1 replica unplaced" as a cluster placement; }
-check 'wait_for 20 short_one' "placement does not report the replica there is no node for: $(as a cluster placement 2>&1 | grep '^api')"
+# Asked of every node, the leader too, which says why beside the count: waited for as the counts above are.
+short_one() { local n; for n in a b c; do saw "^api +server +4 +3 .*1 replica unplaced" as $n cluster placement || return 1; done; }
+check 'wait_for 20 short_one' "placement does not report the replica there is no node for on every node: $(for n in a b c; do as $n cluster placement 2>&1 | grep '^api'; done)"
 as a cluster scale api 2 >/dev/null 2>&1 || true
 check 'wait_for 20 "[ \$(count_of \"\$(holders api a b c)\") = 2 ]"' "api did not settle on two nodes after scaling back to 2"
 

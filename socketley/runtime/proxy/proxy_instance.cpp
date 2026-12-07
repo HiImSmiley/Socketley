@@ -3729,6 +3729,10 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
         std::string gathered;
         if (!conn->hello_seen)
         {
+            // Perhaps a runtime that is newer than the table read last, as for an HTTP name no line holds.
+            if (m_entrance && m_entrance_pass.empty() && m_entrance_pass_wild.empty() && m_entrance_pg.empty() &&
+                m_entrance_pg_wild.empty())
+                entrance_load(std::chrono::milliseconds(100));
             if (!m_entrance_pass.empty() || !m_entrance_pass_wild.empty() || !m_entrance_pg.empty() ||
                 !m_entrance_pg_wild.empty())
             {
@@ -6354,9 +6358,17 @@ proxy_instance::pass_verdict proxy_instance::pass_through(proxy_client_connectio
         return nullptr;
     };
     // A Postgres client's direct TLS goes to the name's sql runtime, whatever serves the name's HTTP.
-    entrance_route* r = h.postgresql ? find(m_entrance_pg, m_entrance_pg_wild) : nullptr;
-    if (r == nullptr)
-        r = find(m_entrance_pass, m_entrance_pass_wild);
+    const auto route = [&] {
+        entrance_route* r = h.postgresql ? find(m_entrance_pg, m_entrance_pg_wild) : nullptr;
+        return r != nullptr ? r : find(m_entrance_pass, m_entrance_pass_wild);
+    };
+    entrance_route* r = route();
+    // Perhaps a runtime that is newer than the table read last.
+    if (r == nullptr && m_entrance)
+    {
+        entrance_load(std::chrono::milliseconds(100));
+        r = route();
+    }
     if (r == nullptr || r->idx.empty())
         return pass_verdict::not_ours;
     const uint32_t idx = r->idx[r->next++ % r->idx.size()];

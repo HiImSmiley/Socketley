@@ -44,9 +44,9 @@ daemon_isolate sql_entrance
 T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1939))
 unset SOCKETLEY_CONFIG
-printf '127.0.0.1 localhost ent.example pg.example\n' > "$T/hosts"
+printf '127.0.0.1 localhost ent.example pg.example pg2.example\n' > "$T/hosts"
 mount --bind "$T/hosts" /etc/hosts
-for n in ent pg; do
+for n in ent pg pg2; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=$n.example" \
         -addext "subjectAltName=DNS:$n.example" -keyout "$T/$n.key" -out "$T/$n.pem" >/dev/null 2>&1
     chmod 600 "$T/$n.key"
@@ -73,5 +73,17 @@ ok "$(q "host=pg.example port=443 user=app dbname=postgres sslmode=verify-full s
    "in" "psql with sslnegotiation=direct signs in through 443, verifying the runtime's own certificate"
 ok "$(q "host=pg.example port=$P user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem" "SELECT 'own port'")" \
    "in" "and the runtime's own port answers alike"
+
+# A runtime made after the entrance last read its table is reached at its first connection, not a second later: other
+# clients keep the entrance busy, so it has always looked at its table less than a second ago, the line is watched for
+# every 10 ms, and psql goes at once.
+P2=$((SL_PORT_BASE + 1940))
+( while :; do timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/443' 2>/dev/null; sleep 0.02; done ) & BUSY=$!
+"$BIN" create sql pg2 -p "$P2" --tls --cert "$T/pg2.pem" --key "$T/pg2.key" --domain pg2.example \
+    --users "$T/users" -s >/dev/null 2>&1
+for _ in $(seq 1 1000); do table | grep -q "^postgresql pg2.example " && break; sleep 0.01; done
+ok "$(q "host=pg2.example port=443 user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg2.pem sslnegotiation=direct" "SELECT 'new'")" \
+   "in" "a runtime newer than the table the entrance read last is reached through 443 at once"
+kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]
