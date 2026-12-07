@@ -137,6 +137,11 @@ run_py() {   # port mode [args]   -> counted into the totals
     echo "$out" | grep -E '^  (PASS|FAIL)'
     p=$(echo "$out" | grep -c '^  PASS'); f=$(echo "$out" | grep -c '^  FAIL')
     PASS=$((PASS+p)); FAIL=$((FAIL+f)); TOTAL=$((TOTAL+p+f))
+    # A request left unanswered: what the runtime and the daemon said meanwhile, before the runtime is gone.
+    if grep -q 'ReadTimeoutError' <<<"$out"; then
+        echo "        the runtimes: $("$BIN" ls 2>&1 | tr '\n' '|')"
+        echo "        the daemon's log: $(tail -n 25 "$SOCKETLEY_DLOG" 2>/dev/null | tr '\n' '|')"
+    fi
     if [ "$rc" -ne 0 ] && [ "$f" -eq 0 ]; then bad "the library ran" "exit $rc: $(echo "$out" | tail -5)"
     elif [ "$p" -eq 0 ] && [ "$f" -eq 0 ]; then bad "the library ran" "no PASS or FAIL line: $out"; fi
 }

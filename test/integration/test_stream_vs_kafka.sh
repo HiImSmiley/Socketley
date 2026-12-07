@@ -91,8 +91,10 @@ def scenario(port):
     out["idempotent retry"] = (a, b)
     out["out of order"] = k.produce(c, "vs", 1, k.batch([(None, b"g", [])], producer_id=pid, epoch=0, base_seq=7))[1]
     # A broker just started has no coordinator until its offsets topic is made, and says so (15), then is still loading
-    # the group's partition (14) or names another (16) for a while; clients find it again and retry, as this does.
-    for _ in range(100):
+    # the group's partition (14) or names another (16) for a while; clients find it again and retry, as this does.  A
+    # JVM broker beside a loaded machine takes longer than 20 s to make its offsets topic: the bound is the whole wait.
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
         e, node, host, cp = k.find_coordinator(c, "g1")
         if e == 0:
             cc = k.Conn(cp)

@@ -155,6 +155,14 @@ def transfers(k):
             mark(k, "reconnect", c, type(e).__name__ + ": " + str(e).strip().splitlines()[0][:120])
             c = None
             time.sleep(0.05)
+        except psycopg.errors.ReadOnlySqlTransaction as e:
+            # A node that lost the lead keeps the session and refuses its writes: the client goes to the new leader,
+            # as target_session_attrs chooses only when it connects.
+            mark(k, "reconnect", c, type(e).__name__ + ": " + str(e).strip().splitlines()[0][:120])
+            if c is not None:
+                c.close()
+            c = None
+            time.sleep(0.05)
         except psycopg.Error as e:
             mark(k, "retry", c, type(e).__name__ + ": " + str(e).strip().splitlines()[0][:120])
             time.sleep(0.01)
