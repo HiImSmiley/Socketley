@@ -218,7 +218,7 @@ check "and after 30 MiB written, 70 MiB are free" "$(( (avail * bsize + 524288) 
 check "sessions of a name no runtime has says so" "$("$BIN" verb nodrive sessions 2>&1)" "no runtime named nodrive"
 "$BIN" stop drvadmin >/dev/null 2>&1
 for v in shares sessions opens "disconnect alice"; do
-    check "$v of a stopped storage says it is not running" "$("$BIN" drvadmin $v 2>&1)" "drvadmin is not running"
+    check "$v of a stopped storage says it is not running" "$("$BIN" drvadmin $v 2>&1)" "runtime is not running: drvadmin"
 done
 "$BIN" start drvadmin >/dev/null 2>&1
 drive_done

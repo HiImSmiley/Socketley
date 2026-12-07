@@ -3533,7 +3533,7 @@ runtime_instance* daemon_handler::running_of(ipc_connection* conn, std::string_v
     }
     if (instance->get_state() != runtime_running)
     {
-        conn->write_buf = std::string(name) + " is not running\n";
+        conn->write_buf = "runtime is not running: " + std::string(name) + "\n";
         return nullptr;
     }
     return instance;

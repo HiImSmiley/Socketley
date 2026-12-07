@@ -51,7 +51,7 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 out=$("$BIN" stream nope topics 2>&1); rc=$?
 [ $rc = 1 ] && [ "$out" = "no stream runtime named nope" ] && ok || bad "a verb on no such stream names that" "rc=$rc $out"
 out=$("$BIN" stream off topics 2>&1); rc=$?
-[ $rc = 1 ] && [ "$out" = "off is not running" ] && ok || bad "a verb on a stopped stream says it is not running" "rc=$rc $out"
+[ $rc = 1 ] && [ "$out" = "runtime is not running: off" ] && ok || bad "a verb on a stopped stream says it is not running" "rc=$rc $out"
 out=$("$BIN" create cache c -p $((P + 30)) >/dev/null 2>&1; "$BIN" stream c topics 2>&1); rc=$?
 [ $rc = 1 ] && [ "$out" = "no stream runtime named c" ] && ok || bad "a verb on a cache by the stream's name is refused" "rc=$rc $out"
 
