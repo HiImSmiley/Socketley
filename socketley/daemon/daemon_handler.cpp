@@ -4749,6 +4749,23 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         return true;
     };
     std::string reply;
+    // Copied records go to the worker a batch an ask: one a record, a round of 2000 held the daemon 2000 round trips.
+    const auto publish_all = [&](const std::string& topic, std::vector<sm::batch_record>& batch, uint64_t& done) {
+        if (batch.empty())
+            return -1;
+        if (!ask(0, sm::publish_batch_request(topic, batch), reply))
+            return 2;
+        for (size_t at = 0; at < reply.size();)
+        {
+            const size_t nl = std::min(reply.find('\n', at), reply.size());
+            if (std::string_view(reply).substr(at, nl - at).starts_with("error: "))
+                return told(reply.substr(at, nl - at));
+            at = nl + 1;
+        }
+        done += batch.size();
+        batch.clear();
+        return -1;
+    };
     if (verb == "topics" && pa.count == 3)
     {
         if (!ask(0, start(sm::verb::topics).take(), reply))
@@ -5249,6 +5266,8 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 if (!r.u32(n) || !r.u64(next))
                     return told("error: the records did not arrive whole");
                 read += n;
+                std::vector<sm::batch_record> batch;
+                std::string batch_to;
                 for (uint32_t k = 0; k < n; ++k)
                 {
                     uint64_t off = 0, ts = 0;
@@ -5280,12 +5299,16 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                     if (target.empty())
                         return told("error: the record at " + std::to_string(part) + ":" + std::to_string(off) +
                                     " names no topic it came from; give --to");
-                    if (!ask(0, sm::publish_request(target, key, false, value, kept), reply))
-                        return 2;
-                    if (reply.starts_with("error: "))
-                        return told(reply);
-                    ++sent;
+                    if (target != batch_to)
+                    {
+                        if (const int rc = publish_all(batch_to, batch, sent); rc >= 0)
+                            return rc;
+                        batch_to = target;
+                    }
+                    batch.push_back({std::move(key), std::move(value), std::move(kept), false, false});
                 }
+                if (const int rc = publish_all(batch_to, batch, sent); rc >= 0)
+                    return rc;
                 if (n == 0 || next <= std::strtoull(from == "earliest" ? "0" : from.c_str(), nullptr, 10))
                     break;
                 from = std::to_string(next);
@@ -5725,6 +5748,7 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                 if (n == 0)
                     break;
                 read += n;
+                std::vector<sm::batch_record> batch;
                 for (uint32_t k = 0; k < n && more; ++k)
                 {
                     uint64_t off = 0, ts = 0;
@@ -5746,12 +5770,11 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
                         more = false;
                         break;
                     }
-                    if (!ask(0, sm::publish_request(into, key, key.empty(), value, lines), reply))
-                        return 2;
-                    if (reply.starts_with("error: "))
-                        return told(reply);
-                    ++copied;
+                    const bool key_null = key.empty();
+                    batch.push_back({std::move(key), std::move(value), std::move(lines), key_null, false});
                 }
+                if (const int rc = publish_all(into, batch, copied); rc >= 0)
+                    return rc;
                 pos = std::to_string(next);
             }
         }
@@ -5856,6 +5879,40 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
         conn->write_buf = out + "checked " + std::to_string(segments) + " sealed segments, " + std::to_string(batches) +
                           " batches" + (out.empty() ? ", every CRC good\n" : "\n");
         return out.empty() ? 0 : 1;
+    }
+    // The CLI's lines from stdin, a batch of records it encoded, published in one ask.
+    if (verb == "produce" && pa.count == 6 && pa.args[4] == "--batch")
+    {
+        const std::string topic(pa.args[3]);
+        std::string raw;
+        uint32_t n = 0;
+        if (!socketley::base64::decode(pa.args[5], raw))
+        {
+            conn->write_buf = "produce --batch takes the records the CLI encodes\n";
+            return 1;
+        }
+        socketley::bytes::reader r(raw);
+        if (!r.u32(n) || n == 0 || n > stream_round_records)
+        {
+            conn->write_buf = "produce --batch takes 1 to " + std::to_string(stream_round_records) + " records\n";
+            return 1;
+        }
+        std::vector<sm::batch_record> records(n);
+        for (auto& rec : records)
+        {
+            bool keyed = false;
+            if (!r.flag(keyed) || !r.bytes(rec.key, 1u << 20) || !r.bytes(rec.headers, 1u << 20) ||
+                !r.bytes(rec.value, ipc_frame::max_payload))
+            {
+                conn->write_buf = "produce --batch: the records did not arrive whole\n";
+                return 1;
+            }
+            rec.key_null = !keyed;
+        }
+        uint64_t done = 0;
+        if (const int rc = publish_all(topic, records, done); rc >= 0)
+            return rc;
+        return 0;
     }
     if (verb == "produce" && pa.count >= 5)
     {

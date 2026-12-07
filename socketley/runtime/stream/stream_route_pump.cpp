@@ -6,6 +6,7 @@
 #endif
 
 #include <charconv>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -905,42 +906,63 @@ void stream_run::cdc_next(const std::string& topic)
     }
     if (ct.pending.empty())
         return;
-    const db_change& c = ct.pending.front();
-    std::string key, value;
-    // The db is named by its address in the envelope's source, as Debezium names a server.
-    if (c.rendered)
+    // The changes up to the next marker go in one ask, 500 at most: one ask a change wrote ten a second under load.
+    constexpr size_t most = 500;
+    std::vector<batch_record> batch;
+    size_t n = 0;
+    const int64_t now = wall::now_ms();
+    for (; n < ct.pending.size() && n < most && !ct.pending[n].synced; ++n)
     {
-        key = c.id;
-        value = c.doc;
+        const db_change& c = ct.pending[n];
+        batch_record r;
+        // The db is named by its address in the envelope's source, as Debezium names a server.
+        if (c.rendered)
+        {
+            r.key = c.id;
+            r.value = c.doc;
+        }
+        else
+            debezium_record(c, ct.url, ct.server, ct.collection, now, ct.schemas, r.key, r.value);
+        r.headers = c.rendered ? std::string() : "socketley-db-seq=" + std::to_string(c.seq) + "\n";
+        r.key_null = c.key_null;
+        // After a delete's envelope, its tombstone, so a compacted topic lets the key go.
+        std::optional<batch_record> tombstone;
+        if (c.del)
+            tombstone = batch_record{r.key, {}, r.headers, r.key_null, true};
+        batch.push_back(std::move(r));
+        if (tombstone)
+            batch.push_back(std::move(*tombstone));
     }
-    else
-        debezium_record(c, ct.url, ct.server, ct.collection, wall::now_ms(), ct.schemas, key, value);
-    const std::string lines = c.rendered ? std::string() : "socketley-db-seq=" + std::to_string(c.seq) + "\n";
-    const bool tombstone = ct.tombstone_due;
-    std::string record = tombstone ? publish_request(topic, key, c.key_null, {}, lines, true)
-                                   : publish_request(topic, key, c.key_null, value, lines);
     ct.inflight = true;
-    ask(m_shard, std::move(record), [this, topic, tombstone](bool ok, std::string_view reply) {
+    ask(m_shard, publish_batch_request(topic, batch), [this, alive = m_alive, topic, n](bool ok, std::string_view reply) {
+        if (!*alive)
+            return;
         auto it2 = m_cdc.find(topic);
         if (it2 == m_cdc.end())
             return;
         cdc_topic& t = it2->second;
         t.inflight = false;
-        if (!ok || reply.starts_with("error: ") || t.pending.empty())
+        if (!ok || reply.starts_with("error: "))
             return;
-        // After a delete's envelope, its tombstone, so a compacted topic lets the key go.
-        if (!tombstone && t.pending.front().del)
+        // Each change whose records were taken, up to the first one refused: that one and the rest are asked again.
+        auto taken = [&reply, at = size_t{0}]() mutable {
+            const size_t nl = std::min(reply.find('\n', at), reply.size());
+            const bool good = at < reply.size() && !reply.substr(at, nl - at).starts_with("error: ");
+            at = nl + 1;
+            return good;
+        };
+        for (size_t i = 0; i < n && !t.pending.empty(); ++i)
         {
-            t.tombstone_due = true;
-            cdc_next(topic);
-            return;
+            const db_change& c = t.pending.front();
+            const bool envelope = taken();
+            if (!envelope || (c.del && !taken()))
+                break;
+            if (!c.snapshot && !t.sql)
+                t.written = std::max(t.written, c.seq);
+            t.pending.pop_front();
+            t.dirty = true;
+            ++m_cdc_records;
         }
-        t.tombstone_due = false;
-        if (!t.pending.front().snapshot && !t.sql)
-            t.written = std::max(t.written, t.pending.front().seq);
-        t.pending.pop_front();
-        t.dirty = true;
-        ++m_cdc_records;
         if (!t.pending.empty())
             cdc_next(topic);
     });

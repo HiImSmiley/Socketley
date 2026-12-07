@@ -555,7 +555,6 @@ private:
         std::string state{"starting"};
         std::deque<db_change> pending;
         bool inflight{false};
-        bool tombstone_due{false};
         uint64_t written{0};
         bool dirty{false};
     };

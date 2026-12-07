@@ -22,6 +22,8 @@
 #include "../daemon/ipc_client.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/json/json_doc.h"
+#include "../shared/util/base64.h"
+#include "../shared/util/byte_codec.h"
 
 namespace
 {
@@ -430,6 +432,91 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
         flags.emplace_back(f);
     }
     long long sent = 0;
+    // Lines go a batch a command, the daemon publishing each batch in one ask: a command a line was two asks a record,
+    // and one of them past the answer's five seconds on a busy disk cut the rest off. A --partition keeps a line each.
+    std::string key, headers;
+    bool keyed = false, batchable = true;
+    for (size_t i = 0; i < flags.size(); ++i)
+    {
+        if (flags[i] == "--key" && i + 1 < flags.size())
+        {
+            key = flags[++i];
+            keyed = true;
+        }
+        else if (flags[i] == "--header" && i + 1 < flags.size() && flags[i + 1].find('=') != std::string::npos)
+            headers += flags[++i] + "\n";
+        else
+            batchable = false;
+    }
+    if (batchable)
+    {
+        constexpr uint32_t most = 500;
+        constexpr size_t most_bytes = 1u << 20;
+        std::string records;
+        uint32_t n = 0;
+        const auto send = [&]() {
+            if (n == 0)
+                return 0;
+            socketley::bytes::writer w;
+            w.u32(n);
+            std::string command = "stream";
+            ipc_frame::append_arg(command += ' ', name);
+            command += " produce";
+            ipc_frame::append_arg(command += ' ', topic);
+            command += " --batch ";
+            command += socketley::base64::encode(w.take() + records);
+            std::string reply;
+            if (const int rc = ipc_send(command, reply); rc != 0)
+            {
+                std::cerr << reply;
+                return rc < 0 ? ipc_report_failure(rc) : rc;
+            }
+            sent += n;
+            records.clear();
+            n = 0;
+            return 0;
+        };
+        for (std::string line; std::getline(in, line);)
+        {
+            socketley::bytes::writer r;
+            if (json)
+            {
+                socketley::json::jvalue v;
+                if (!socketley::json::json_reader(line).document(v) || v.k != socketley::json::jvalue::kind::object)
+                {
+                    if (const int rc = send(); rc != 0)
+                        return rc;
+                    std::cerr << "line " << sent + 1 << " is no JSON object\n";
+                    return 1;
+                }
+                // An empty key is a record without one, as export writes a keyless record's key.
+                const auto* k = socketley::json::member(v, "key");
+                const bool has_key = k && k->k == socketley::json::jvalue::kind::string && !k->s.empty();
+                std::string h = headers;
+                if (const auto* hs = socketley::json::member(v, "headers"); hs && hs->k == socketley::json::jvalue::kind::object)
+                    for (const auto& [hk, hv] : hs->members)
+                        if (hk.find_first_of("=\n") == std::string::npos && hv.s.find('\n') == std::string::npos)
+                            h += hk + "=" + hv.s + "\n";
+                const auto* val = socketley::json::member(v, "value");
+                r.flag(has_key);
+                r.bytes(has_key ? std::string_view(k->s) : std::string_view());
+                r.bytes(h);
+                r.bytes(val && val->k == socketley::json::jvalue::kind::string ? std::string_view(val->s) : std::string_view());
+            }
+            else
+            {
+                r.flag(keyed);
+                r.bytes(key);
+                r.bytes(headers);
+                r.bytes(line);
+            }
+            records += r.take();
+            if (++n >= most || records.size() >= most_bytes)
+                if (const int rc = send(); rc != 0)
+                    return rc;
+        }
+        return send();
+    }
     for (std::string line; std::getline(in, line);)
     {
         std::string command = "stream";
