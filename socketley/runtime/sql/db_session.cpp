@@ -2629,6 +2629,89 @@ std::shared_ptr<const catalog_view> db_session::catalog_for_statement()
     return m_cat_view;
 }
 
+std::shared_ptr<const catalog_view> db_session::catalog_for_reading()
+{
+    auto cat = catalog_for_statement();
+    if (m_snap_view && m_txn && m_snap_txid == m_txn->id() && m_snap_cur == cat)
+        return m_snap_view;
+    return cat;
+}
+
+bool db_session::snapshot_catalog_owed()
+{
+    if (!m_txn || !m_cat_changes.empty() || !m_txn->snapshot_before(m_engine.view_schema_gen()))
+        return false;
+    return !m_snap_view || m_snap_txid != m_txn->id() || m_snap_cur != m_engine.catalog_now();
+}
+
+void db_session::read_snapshot_catalog(std::function<void()> then)
+{
+    if (!m_snap_reader)
+        m_snap_reader = std::make_unique<catalog>(m_engine.store());
+    std::shared_ptr<const catalog_view> was;
+    std::weak_ptr<bool> alive = m_alive;
+    const uint64_t id = m_txn->id();
+    const step st = m_snap_reader->view_at(m_txn->snap(), was, [this, alive, id, then] {
+        m_engine.later([this, alive, id, then] {
+            if (alive.expired())
+                return;
+            if (m_txn && m_txn->id() == id)
+                return read_snapshot_catalog(then);
+            then();
+        });
+    });
+    if (st == step::wait)
+        return;
+    const auto cur = m_engine.catalog_now();
+    m_snap_txid = id;
+    m_snap_cur = cur;
+    m_snap_view = cur;
+    std::vector<tree_id> frozen;
+    std::vector<catalog_change> ch;
+    static const std::vector<std::shared_ptr<const relation_desc>> none;
+    for (const auto& rp : st == step::row && was ? cur->relations() : none)
+    {
+        const relation_desc& r = *rp;
+        const relation_desc* o = was->relation(r.id);
+        if (!r.tree || !o || !o->tree || o->k != r.k)
+            continue;
+        // Rows of the same layout in another tree (VACUUM FULL, CLUSTER, TRUNCATE): the snapshot's tree, read alone.
+        const bool moved = o->tree != r.tree && o->columns.size() == r.columns.size() &&
+                           std::ranges::equal(o->columns, r.columns, [](const column_desc& a, const column_desc& b) {
+                               return a.type.oid == b.type.oid && a.type.typmod == b.type.typmod && a.dropped == b.dropped;
+                           });
+        relation_desc m = r;
+        bool changed = false;
+        if (moved)
+        {
+            m.tree = o->tree;
+            for (size_t i = 0; i < m.columns.size(); ++i)
+                if (!m.columns[i].missing_text)
+                    m.columns[i].missing_text = o->columns[i].missing_text;
+            frozen.push_back(o->tree);
+            changed = true;
+        }
+        // An index made or built again after the snapshot holds none of its rows: writes keep it, no plan reads it.
+        for (index_desc& x : m.indexes)
+        {
+            const auto oi = std::ranges::find_if(o->indexes, [&](const index_desc& y) { return y.id == x.id; });
+            if (oi != o->indexes.end() && oi->tree == x.tree)
+                continue;
+            changed = true;
+            if (moved && oi != o->indexes.end())
+                x.tree = oi->tree;
+            else
+                x.valid = false;
+        }
+        if (changed)
+            catalog::put_relation(m, ch);
+    }
+    if (!ch.empty())
+        m_snap_view = catalog::with(*cur, ch);
+    m_txn->freeze(std::move(frozen));
+    then();
+}
+
 std::vector<std::string> db_session::path_as_set() const
 {
     std::vector<std::string> out;
@@ -3608,7 +3691,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
         return done(e, {});
     // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
-    auto cat = catalog_for_statement();
+    auto cat = catalog_for_reading();
     if (p->made_at != cat && p->tree())
     {
         // Columns already described may not change, as Postgres refuses each run of such a statement.
@@ -3714,7 +3797,12 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
                 if (!alive.expired())
                     (*step)(i);
             });
-        if (auto cat = catalog_for_statement(); w.p->made_at != cat && w.p->tree())
+        if (snapshot_catalog_owed())
+            return read_snapshot_catalog([alive, step = weak_step.lock(), i] {
+                if (!alive.expired())
+                    (*step)(i);
+            });
+        if (auto cat = catalog_for_reading(); w.p->made_at != cat && w.p->tree())
         {
             if (db_error e = replanned(w.p, cat, !w.announce); !e.sqlstate.empty())
             {
@@ -6250,6 +6338,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                 m_txn->capture(t, 't', {}, {}, {});
         // The rows a DDL step writes itself (a rewrite, a fill, a view's query) are none a reader of the feed asked for.
         m_txn->hold_capture(true);
+        m_txn->ddl_snapshot(true);
         // The indexes to fill and the constraints to check, one after the other, over the rows the table has.
         auto rewrites = std::make_shared<size_t>(0);
         auto conversions = std::make_shared<size_t>(0);
@@ -6264,6 +6353,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             auto finish = weak_finish.lock();
             auto fail = [this, done](db_error e) {
                 m_txn->hold_capture(false);
+                m_txn->ddl_snapshot(false);
                 m_txn->abort_with(e);
                 done(e, {});
             };
@@ -6321,6 +6411,8 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             }
             if (eff->view_rows)
             {
+                // A view's query reads at the transaction's snapshot, as Postgres' CREATE ... AS and REFRESH do.
+                m_txn->ddl_snapshot(false);
                 const ddl_effect::view_fill f = *eff->view_rows;
                 eff->view_rows.reset();
                 return fill_view(f, [eff, finish, fail](db_error e, uint64_t rows) mutable {
@@ -6337,6 +6429,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                 if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
                     return fail(e);
             m_txn->hold_capture(false);
+            m_txn->ddl_snapshot(false);
             done({}, eff->tag);
         };
         // The participants first: a fill here of a table with leaves there reads them by the new columns.
@@ -6348,6 +6441,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             if (!e.sqlstate.empty())
             {
                 m_txn->hold_capture(false);
+                m_txn->ddl_snapshot(false);
                 m_txn->abort_with(e);
                 return done(e, {});
             }
@@ -7957,7 +8051,7 @@ void db_session::run_plan_portal(std::shared_ptr<portal_state> ps, uint32_t max_
     {
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
-        if (st.made_at == catalog_for_statement())
+        if (st.made_at == catalog_for_reading())
             return m_txn->lock_table(st.point->tree, table_mode::access_share, lock_wait::block,
                                      [this, alive, ps, &out, finish, parked, columns](db_error e) {
                                          if (alive.expired())
@@ -7969,7 +8063,7 @@ void db_session::run_plan_portal(std::shared_ptr<portal_state> ps, uint32_t max_
     {
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
-        if (st.made_at == catalog_for_statement())
+        if (st.made_at == catalog_for_reading())
             return m_txn->lock_table(st.point_change->table, st.point_change->lock, lock_wait::block,
                                      [this, alive, ps, &out, finish, parked, columns](db_error e) {
                                          if (alive.expired())
@@ -7987,7 +8081,7 @@ void db_session::point_rebound(std::shared_ptr<portal_state> ps, pg::result_sink
     // The executor's way, which waits for the catalog the DDL left; the statement, which other sessions may share, is
     // planned again for this run alone.
     auto st = ps->st;
-    if (auto cat = catalog_for_statement(); st->made_at != cat && st->tree())
+    if (auto cat = catalog_for_reading(); st->made_at != cat && st->tree())
         if (db_error e = replanned(st, cat, !columns); !e.sqlstate.empty())
         {
             m_txn->abort_with(e);
@@ -8014,7 +8108,7 @@ void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::
         run_query(ps->st, std::move(params), out, false, 0, finish, parked);
     };
     // A DDL that committed while it waited for its table: the executor's way binds it again.
-    if (m_engine.catalog_behind() || ps->st->made_at != catalog_for_statement())
+    if (m_engine.catalog_behind() || snapshot_catalog_owed() || ps->st->made_at != catalog_for_reading())
         return point_rebound(ps, out, std::move(finish), std::move(parked), columns);
     if (const prepared& st = *ps->st; columns && (st.shape.rows || !st.shape.columns.empty()))
         out.columns(st.shape.columns);
@@ -8067,7 +8161,7 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
         return finish(e, {});
     }
     // A DDL that committed while it waited for its table: the executor's way binds it again.
-    if (m_engine.catalog_behind() || ps->st->made_at != catalog_for_statement())
+    if (m_engine.catalog_behind() || snapshot_catalog_owed() || ps->st->made_at != catalog_for_reading())
         return point_rebound(ps, out, std::move(finish), std::move(parked), columns);
     if (columns)
         out.columns(ps->st->shape.columns);

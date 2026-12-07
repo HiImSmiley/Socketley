@@ -37206,6 +37206,15 @@ result's columns holds its lock, and run after it commits, is refused with 0A000
 DDL's lock at Parse and describes the new columns.
 Over MySQL's protocol each execution describes the columns it sends, as MySQL
 does after it prepares a statement again.
+.IP \(bu 2
+A REPEATABLE READ or SERIALIZABLE transaction whose snapshot is older than
+another session's VACUUM FULL, CLUSTER, TRUNCATE or REINDEX of a table reads the
+rows its snapshot holds, as Postgres' MVCC-safe rewrites keep them (after
+TRUNCATE Postgres reads the table as empty); an index made or built again after
+the snapshot is not used for it. A write to a table whose rows another
+transaction moved so (UPDATE, DELETE, INSERT, SELECT FOR UPDATE) is refused with
+40001 "could not serialize access due to concurrent update", where Postgres goes
+on.
 A session on a shard other than the table's owner does not wait for a DDL's
 lock: until the DDL commits it reads the table as it was before.
 .IP \(bu 2

@@ -69,6 +69,7 @@ public:
     // A mirror whose catalog view is older than the owner's published one: read it again before a statement binds.
     bool mirror_stale() const { return mirror() && m_ready && m_store->published_gen() != m_view_gen; }
     // The owner: a DDL published whose catalog the view does not hold yet, as its read runs after the commit's answer.
+    uint64_t view_schema_gen() const { return m_view_schema_gen; }
     bool catalog_behind() const { return m_ready && !mirror() && m_store->schema_gen() != m_view_schema_gen; }
     // A stale mirror's catalog read now: a mirror reads its pages at once, so the read ends inside this call.
     void mirror_refresh()

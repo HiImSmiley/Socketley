@@ -788,6 +788,8 @@ db_error txn::serial_read(tree_id t, std::string_view lo, std::string_view hi, b
 
 db_error txn::serial_write(tree_id t, std::string_view key, bool record)
 {
+    if (!m_frozen.empty() && std::ranges::find(m_frozen, t) != m_frozen.end())
+        return fail("40001", "could not serialize access due to concurrent update");
     if (!m_sx)
         return {};
     db_error e = m_mgr.m_ssi->write(*m_sx, t, key, record);
@@ -883,6 +885,7 @@ void txn::take_snapshot(bool ranges)
 {
     m_snap = m_mgr.m_store.latest();
     m_snap_ms = m_mgr.now();
+    m_snap_schema = m_mgr.mirror() ? 0 : m_mgr.m_store.schema_gen();
     m_snap_gone = std::make_shared<bool>(false);
     if (ranges && m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
         m_sx = m_mgr.m_ssi->begin(m_snap.at().commit_ts, m_opt.read_only);
@@ -940,6 +943,28 @@ bool txn::shared_state(root& r, uint64_t& version, uint64_t& gen) const
         return version != 0;
     }
     return m_mgr.m_store.shown_at(version, gen);
+}
+
+void txn::ddl_snapshot(bool on)
+{
+    if (m_opt.level == isolation::read_committed || m_mgr.mirror())
+        return;
+    if (on && m_snap.valid() && !m_kept.valid())
+    {
+        m_kept = std::move(m_snap);
+        m_kept_gone = std::move(m_snap_gone);
+        m_kept_ms = m_snap_ms;
+        m_kept_schema = m_snap_schema;
+        take_snapshot(false);
+    }
+    else if (!on && m_kept.valid())
+    {
+        drop_snapshot();
+        m_snap = std::move(m_kept);
+        m_snap_gone = std::move(m_kept_gone);
+        m_snap_ms = m_kept_ms;
+        m_snap_schema = m_kept_schema;
+    }
 }
 
 void txn::drop_snapshot()
@@ -1328,6 +1353,12 @@ void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wai
     {
         out.k = lock_outcome::kind::error;
         out.err = fail(std::string(needs_owner_state), "a row lock");
+        return done(std::move(out));
+    }
+    if (!m_frozen.empty() && std::ranges::find(m_frozen, t) != m_frozen.end())
+    {
+        out.k = lock_outcome::kind::error;
+        out.err = fail("40001", "could not serialize access due to concurrent update");
         return done(std::move(out));
     }
     if (mode >= row_mode::no_key_update && m_opt.read_only && !m_writes_checked)

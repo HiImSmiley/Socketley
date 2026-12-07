@@ -268,6 +268,8 @@ public:
     virtual uint64_t taken_gen() const { return 0; }
     // Of that state, the generation of what binds a statement (the catalog but ANALYZE's statistics).
     virtual uint64_t taken_schema_gen() const { return 0; }
+    // The owner: the schema generation of the state latest() gives now.
+    virtual uint64_t schema_gen() const { return 0; }
     // The owner: whether `version` is the state its readers take now, and its schema generation then.
     virtual bool shown_at(uint64_t /*version*/, uint64_t& /*schema_gen*/) const { return false; }
     // Another shard: the state `r` of `version`, which the shard that took it keeps pinned until this one has it.

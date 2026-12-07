@@ -312,7 +312,7 @@ public:
     uint64_t taken_gen() const override { return m_taken_gen; }
     uint64_t taken_schema_gen() const override { return m_taken_schema_gen; }
     // The owner: the schema generation of the version published last, which latest() takes.
-    uint64_t schema_gen() const { return m_schema_gen; }
+    uint64_t schema_gen() const override { return m_schema_gen; }
     // A mirror: the generation the owner has published now, without pinning anything.
     uint64_t published_gen() const { return m_shared ? m_shared->read_root().catalog_gen : 0; }
     std::vector<page_no> take_warm() { return m_reader ? m_reader->take_warm() : std::vector<page_no>{}; }

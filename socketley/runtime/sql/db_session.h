@@ -521,6 +521,12 @@ private:
     void labels_settle(size_t keep);
     // The catalog this statement sees: the last committed one with the transaction's own DDL on it.
     std::shared_ptr<const catalog_view> catalog_for_statement();
+    // A query's catalog: catalog_for_statement(), with the trees a REPEATABLE READ snapshot older than a rewrite of a
+    // relation reads it from (Postgres' VACUUM FULL, CLUSTER and REINDEX keep each row's visibility).
+    std::shared_ptr<const catalog_view> catalog_for_reading();
+    // Whether that catalog is still to be read from the transaction's snapshot, which read_snapshot_catalog does.
+    bool snapshot_catalog_owed();
+    void read_snapshot_catalog(std::function<void()> then);
     bind_context binding(const catalog_view& cat, std::vector<type_oid> params = {}) const;
     // search_path as set: $user and pg_temp named, schemas that do not exist kept (they are skipped when searched).
     std::vector<std::string> path_as_set() const;
@@ -644,6 +650,10 @@ private:
     void part_ddl(const catalog_view& before, const catalog_view& after, std::span<const tree_id> truncated,
                   std::function<void(db_error)> done);
     std::shared_ptr<const catalog_view> m_cat_base, m_cat_view;
+    // catalog_for_reading's: the snapshot's catalog reader, and the view it made for transaction m_snap_txid over m_snap_cur.
+    std::unique_ptr<catalog> m_snap_reader;
+    std::shared_ptr<const catalog_view> m_snap_cur, m_snap_view;
+    uint64_t m_snap_txid{0};
     txn_options m_next_txn;              // SET TRANSACTION / BEGIN's options for the next one
     txn_options m_default_txn;           // default_transaction_isolation and read_only
 

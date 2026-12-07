@@ -348,6 +348,17 @@ public:
     // The most its write set held, also of statements undone since.
     uint64_t peak_bytes() const { return m_peak; }
     uint64_t snapshot_ts() const { return m_snap.valid() ? m_snap.at().commit_ts : 0; }
+    const snapshot& snap() const { return m_snap; }
+    // The owner's REPEATABLE READ or SERIALIZABLE snapshot, kept from an older schema generation than `gen`.
+    bool snapshot_before(uint64_t gen) const
+    {
+        return m_opt.level != isolation::read_committed && m_snap.valid() && !m_mgr.mirror() && m_snap_schema < gen;
+    }
+    // Trees a rewrite after its snapshot replaced, which it reads (db_session::catalog_for_reading) and never writes.
+    void freeze(std::vector<tree_id> trees) { m_frozen = std::move(trees); }
+    // A DDL's own reads of a REPEATABLE READ or SERIALIZABLE transaction (rewrites, index fills, checks) see the newest
+    // state, as Postgres' do under their locks; off gives the transaction its snapshot back.
+    void ddl_snapshot(bool on);
     void set_lock_timeout(uint64_t ms) { m_opt.lock_timeout_ms = ms; }
     // Whether a statement has run in it: SET TRANSACTION may change its level until then, as before Postgres' first
     // snapshot.
@@ -766,6 +777,12 @@ private:
     std::optional<db_error> m_ended_by;   // end_with's error, answered while the transaction stays aborted
     mutable db_error m_read_error;
     uint64_t m_snap_gen{0};   // a mirror: the schema generation of m_snap
+    uint64_t m_snap_schema{0};   // the owner: the schema generation of m_snap
+    std::vector<tree_id> m_frozen;
+    // ddl_snapshot(true): the transaction's own snapshot, its flag, time and generation, while the DDL reads the newest.
+    snapshot m_kept;
+    std::shared_ptr<bool> m_kept_gone;
+    uint64_t m_kept_ms{0}, m_kept_schema{0};
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
     uint64_t m_snap_ms{0};   // when m_snap was taken, by the manager's clock
