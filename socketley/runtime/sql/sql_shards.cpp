@@ -1460,7 +1460,7 @@ uint64_t sql_run::split_range(const db::fragment_ask& a, uint32_t nth, std::func
     const std::vector<uint32_t> to = far_shards(a.database);
     if (to.empty())
     {
-        done(false, {});
+        done(false, "no other shard reads the database");
         return 0;
     }
     const uint32_t s = to[nth % to.size()];
@@ -1477,9 +1477,9 @@ uint64_t sql_run::split_range(const db::fragment_ask& a, uint32_t nth, std::func
         reader r(reply);
         bool ran = false;
         std::string rows;
-        if (ok && r.flag(ran) && ran && r.bytes(rows, most_range))
-            return done(true, std::move(rows));
-        done(false, {});
+        if (!ok || !r.flag(ran) || !r.bytes(rows, most_range))
+            return done(false, ok ? "the shard's answer did not decode" : "the shard did not answer");
+        done(ran, std::move(rows));
     });
     return id;
 }
@@ -1505,7 +1505,11 @@ void sql_run::run_range(std::shared_ptr<db::fragment_ask> a, uint32_t from, uint
         if (const auto g = m_stopped ? nullptr : global_view())
             if (const db::database_desc* d = g->database(a->database); d && owner_of(*d) != m_shard)
                 ask_mirror(*d);
-        return answer_ticket(ticket, {});
+        writer w;
+        w.flag(false);
+        w.bytes(m_stopped ? "the shard stops" : it == m_mirrors.end() ? "the shard reads no mirror of the database yet"
+                                                                       : "the shard's mirror of the database is not ready yet");
+        return answer_ticket(ticket, w.take());
     }
     auto s = std::make_shared<db::db_session>(*it->second, a->user, a->database, a->superuser);
     s->set_cluster(this);
@@ -1516,8 +1520,7 @@ void sql_run::run_range(std::shared_ptr<db::fragment_ask> a, uint32_t from, uint
         writer w;
         const bool ran = e.sqlstate.empty() && rows.size() <= most_range;
         w.flag(ran);
-        if (ran)
-            w.bytes(rows);
+        w.bytes(ran ? rows : e.sqlstate.empty() ? std::string("its rows are past a range's bound") : e.message);
         answer_ticket(ticket, w.take());
         // The session goes on a later turn, not inside its own call.
         after(0, [this, from, id] { m_ranges.erase({from, id}); });

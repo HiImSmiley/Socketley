@@ -8000,7 +8000,7 @@ stream split_op(const node& top, env& e, const row_ref* outer)
                 guard.r->run(ix, print, lo_of(i), hi_of(i), [fr, i](bool ok, std::string rows) {
                     if (fr->got[i])
                         return;
-                    fr->got[i] = ok ? 1 : 2;
+                    fr->got[i] = ok ? 1 : 3;
                     fr->rows[i] = std::move(rows);
                     if (--fr->open == 0 && fr->wake)
                         std::exchange(fr->wake, nullptr)();
@@ -8019,6 +8019,11 @@ stream split_op(const node& top, env& e, const row_ref* outer)
                     }};
                 if (e.failed())
                     SQL_FAIL();
+                if (fr->got[i] == 3)
+                {
+                    ++g_ranges_refused;
+                    g_ranges_refused_why = fr->rows[i];
+                }
                 if (fr->got[i] == 1)
                 {
                     ++g_ranges_elsewhere;
@@ -8090,7 +8095,8 @@ stream split_op(const node& top, env& e, const row_ref* outer)
 
 }   // namespace
 
-uint64_t g_ranges_elsewhere = 0, g_ranges_for_others = 0, g_splits = 0;
+uint64_t g_ranges_elsewhere = 0, g_ranges_for_others = 0, g_splits = 0, g_ranges_refused = 0;
+std::string g_ranges_refused_why;
 
 bool split_steady(const node& n)
 {
@@ -8266,6 +8272,8 @@ namespace socketley::sql::db
 uint64_t ranges_run_for_others() { return exec::g_ranges_for_others; }
 uint64_t ranges_run_elsewhere() { return exec::g_ranges_elsewhere; }
 uint64_t splits_run() { return exec::g_splits; }
+uint64_t ranges_refused() { return exec::g_ranges_refused; }
+const std::string& ranges_refused_why() { return exec::g_ranges_refused_why; }
 
 uint64_t plan_print(const node& root, const node* top, uint32_t& index)
 {

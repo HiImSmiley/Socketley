@@ -910,6 +910,10 @@ uint64_t ranges_run_for_others();
 uint64_t ranges_run_elsewhere();
 // The statements this process cut into ranges: a scan the planner expected large and that read more than a few leaves.
 uint64_t splits_run();
+// The ranges sent to another shard that it did not run, run here instead (no mirror ready, another plan, ...).
+uint64_t ranges_refused();
+// Why the last of them was not run there, as the other shard said it.
+const std::string& ranges_refused_why();
 // Whether a run of `p` may cut a scan the planner expects at least `min_rows` rows of into ranges: a plan that writes
 // nothing, with an aggregate or a top-n over one scan.  The session asks the other shards for no other plan.
 bool plan_splits(const plan& p, bool analyze, double min_rows);

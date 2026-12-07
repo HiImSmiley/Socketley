@@ -2685,6 +2685,12 @@ std::string sql_run::stats() const
         for (const auto& [name, e] : m_dbs)
             owns.append(owns.back() == ' ' ? "" : ",").append(name);
         o += "owns:" + owns + "\n";
+        // The databases this shard reads on a ready mirror, which another shard's split can send its ranges to.
+        std::string reads = std::to_string(m_shard) + " ";
+        for (const auto& [name, e] : m_mirrors)
+            if (e->ready())
+                reads.append(reads.back() == ' ' ? "" : ",").append(name);
+        o += "mirrors_ready:" + reads + "\n";
         uint64_t file_reads = 0;
         for (const auto& [name, e] : m_mirrors)
             if (e->store_if() && e->store_if()->reader())
@@ -2792,6 +2798,9 @@ std::string sql_run::stats() const
         line(o, "db_ranges_run_elsewhere", db::ranges_run_elsewhere());
         line(o, "db_ranges_run_for_others", db::ranges_run_for_others());
         line(o, "db_splits", db::splits_run());
+        line(o, "db_ranges_refused", db::ranges_refused());
+        if (!db::ranges_refused_why().empty())
+            o.append("db_ranges_refused_last:").append(db::ranges_refused_why()).append("\n");
         line(o, "db_plan_cache_text_bytes", plan_text);
         line(o, "db_wal_bytes", wal);
         line(o, "db_file_pages", file_pages);

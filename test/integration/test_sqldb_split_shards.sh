@@ -15,6 +15,8 @@
 #   * a statement after another in one query string kept home, or sent with the whole string's text
 #   * a cancel (statement_timeout) that leaves the shards' ranges running or the runtime unable to answer
 #   * the whole tree cut for a range of a few leaves (a prepared BETWEEN $1 AND $2): db_splits counts it
+#   * a far shard that prepares a range against its mirror's older catalog: the range is refused (relation does not
+#     exist, or a catalog changed meanwhile) and the asking shard runs it itself
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -128,9 +130,23 @@ ok "$(stat_sum db_ranges_run_elsewhere)" "$e0" "none of it runs on another shard
 ok "$small" "$(qx 0 $SMALL)" "its answers are the unsplit ones"
 ok "$(echo "$small" | sed -n 1p)" "100|$(q "SELECT sum(b) FROM gb WHERE id BETWEEN 150000 AND 150099")" \
    "the first range counts its 100 rows"
+# Every shard reads the database, as its owner or on a ready mirror: a range a shard refuses asks for its mirror.
+reading() {
+    "$BIN" stats sp 2>/dev/null | awk -F'[: ]' '($1 == "owns" || $1 == "mirrors_ready") && $3 ~ /(^|,)r(,|$)/ && !($2 in s) { s[$2] = 1; n++ }
+                                               END { print n + 0 }'
+}
+for _ in $(seq 1 20); do [ "$(reading)" = 4 ] && break; qx 3 1 300000 >/dev/null; done
+ok "$(reading)" 4 "every shard reads the database"
+# A catalog change just before: no session runs on the far shards after it, so their mirrors read the older catalog
+# until a range comes, which reads the owner's as a session's statement does.
+q "CREATE TABLE gc (x int)" >/dev/null
+s0=$(stat_sum db_splits); e0=$(stat_sum db_ranges_run_elsewhere); r0=$(stat_sum db_ranges_refused)
 WHOLE="1 300000 100001 300000 1 300000 100001 300000"
 whole=$(qx 3 $WHOLE)
 ok "$(stat_sum db_splits)" "$((s0 + 4))" "the same statement over the whole table is cut into ranges, each run"
+refused=$(($(stat_sum db_ranges_refused) - r0))
+[ "$refused" = 0 ] || refused="$refused ($("$BIN" stats sp 2>/dev/null | grep -m1 '^db_ranges_refused_last'))"
+ok "$refused" 0 "no shard refuses a range for a catalog older than the asking snapshot's"
 ok "$([ "$(stat_sum db_ranges_run_elsewhere)" -gt "$e0" ] && echo yes || echo no)" yes \
    "and its ranges run on the other shards"
 ok "$whole" "$(qx 0 $WHOLE)" "its answers are the unsplit ones"

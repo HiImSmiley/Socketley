@@ -904,7 +904,7 @@ void db_session::split_far(const work& w, const std::vector<std::pair<datum, boo
             if (!m_txn->shared_state(base->at, base->version, base->gen))
             {
                 f->none = true;
-                return done(false, {});
+                return done(false, "the asking shard's snapshot is not one the others read");
             }
             base->database = m_database;
             base->user = m_user;
@@ -962,6 +962,10 @@ void db_session::fragment(const fragment_ask& a, std::function<void(db_error, st
         m_fragment->error(to_pg(e));
         m_fragment->finished();
     };
+    // A mirror's catalog read up to the owner's, as a regular session's statement does before it binds.
+    m_engine.mirror_refresh();
+    if (m_engine.mirror_stale())
+        return fail(db_error{std::string(needs_owner_state), "the shard's catalog is still being read"});
     m_next_txn.level = isolation::repeatable_read;
     m_next_txn.read_only = true;
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
