@@ -142,12 +142,14 @@ lab_wait 127.0.0.1 53 || { echo "  FATAL: rs never bound"; exit 2; }
 sleep 1
 q() { dig +tries=1 +time=8 @127.0.0.1 "$@" +short 2>&1 | tail -1; }
 st() { "$BIN" stats "$1" 2>/dev/null | awk -F: -v k="$2" '$1==k {s+=$2} END {print s+0}'; }
+# A count a runtime's stats show once it has moved, waited for up to five seconds rather than slept.
+st_moved() { local v=0; for _ in $(seq 1 50); do v=$(st "$1" "$2"); [ "$v" -ge 1 ] && break; sleep 0.1; done; echo "$v"; }
 
 # ── our own ─────────────────────────────────────────────────────────────────
 expect "quic:// to our own --doq: the answer" "$(q www.example.lab A)" "198.18.0.1"
 sleep 0.6
-if [ "$(st rs upstream_doq_sent)" -ge 1 ]; then ok "sent over DoQ ($(st rs upstream_doq_sent))"; else bad "sent over DoQ" "upstream_doq_sent 0"; fi
-if [ "$(st up doq_queries)" -ge 1 ]; then ok "and taken by the --doq end ($(st up doq_queries))"; else bad "taken by --doq" "doq_queries 0"; fi
+if [ "$(st_moved rs upstream_doq_sent)" -ge 1 ]; then ok "sent over DoQ ($(st rs upstream_doq_sent))"; else bad "sent over DoQ" "upstream_doq_sent 0"; fi
+if [ "$(st_moved up doq_queries)" -ge 1 ]; then ok "and taken by the --doq end ($(st up doq_queries))"; else bad "taken by --doq" "doq_queries 0"; fi
 names=$(for i in $(seq 1 10); do echo "n$i.many.example.lab"; done)
 got=$(python3 - $names <<'PY'
 import socket, struct, sys, time
@@ -170,12 +172,14 @@ sleep 0.6
 expect "on one QUIC connection" "$(st rs upstream_quic_connects)" 1
 expect "h3:// to our own entrance: the answer" "$(q www.other.lab A)" "198.18.1.7"
 sleep 0.6
-if [ "$(st rs upstream_h3_sent)" -ge 1 ]; then ok "sent over HTTP/3 ($(st rs upstream_h3_sent))"; else bad "sent over HTTP/3" "upstream_h3_sent 0"; fi
-if [ "$(st up doh_post)" -ge 1 ]; then ok "and taken by the --doh behind the entrance ($(st up doh_post))"; else bad "taken by --doh" "doh_post 0"; fi
+if [ "$(st_moved rs upstream_h3_sent)" -ge 1 ]; then ok "sent over HTTP/3 ($(st rs upstream_h3_sent))"; else bad "sent over HTTP/3" "upstream_h3_sent 0"; fi
+if [ "$(st_moved up doh_post)" -ge 1 ]; then ok "and taken by the --doh behind the entrance ($(st up doh_post))"; else bad "taken by --doh" "doh_post 0"; fi
 
 # ── foreign ─────────────────────────────────────────────────────────────────
-expect "quic:// to aioquic's DoQ server" "$(q a.fq.test A)" "198.18.0.99"
-expect "h3:// to aioquic's HTTP/3 server" "$(q a.fh.test A)" "198.18.0.99"
+# aioquic's handshake is Python's, seconds under load: a question it did not answer in time is asked again, as a stub does.
+q3() { local got="" _; for _ in 1 2 3; do got=$(q "$@"); [ -n "$got" ] && [ "${got#;;}" = "$got" ] && break; done; echo "$got"; }
+expect "quic:// to aioquic's DoQ server" "$(q3 a.fq.test A)" "198.18.0.99"
+expect "h3:// to aioquic's HTTP/3 server" "$(q3 a.fh.test A)" "198.18.0.99"
 expect "each asked by name" "$(tr A-Z a-z < "$T/foreign.asked" 2>/dev/null | sort -u | tr '\n' ' ')" "a.fh.test. a.fq.test. "
 expect "a quic:// forwarder offering QUIC v2 is moved to it by a server that prefers it" \
     "$(sort -u "$T/foreign.asked.versions" 2>/dev/null | tr '\n' ' ')" "v2 "

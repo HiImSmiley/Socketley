@@ -99,6 +99,10 @@ while time.time() < end:
         d = stuck.recv(1 << 20)
     except socket.timeout:
         break
+    except ConnectionResetError:
+        # Let go with its window still full: the kernel ends it with a reset rather than an end of stream.
+        gone = True
+        break
     if not d:
         gone = True
         break

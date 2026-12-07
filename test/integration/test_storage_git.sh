@@ -340,6 +340,8 @@ st=$(waitrun "$mig" "$((at1 + 1))")
 expect "goes to its owner's own library at the next start" "$(echo "$st" | j "d['state']['ok'], d['bucket']")" "(True, 'git-alice')"
 expect "with its files" "$(s3 "http://127.0.0.1:$ST/git-alice/mig/README.md")" "hello again"
 expect "and the backup it had" "$(s3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ST/git-alice/$OLDB")" 200
+# Let go after the move, which the run's state may name a moment before.
+for _ in $(seq 1 100); do [ "$(s3 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$ST/git")" = 404 ] && break; sleep 0.1; done
 expect "and the old library, which held nothing else, is gone" "$(s3 -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$ST/git")" 404
 # Known once the run's process is reaped, a moment after its state is written.
 for _ in $(seq 1 25); do [ -e "$T/st/.ui/git/$mig/moved-from" ] || break; sleep 0.2; done
