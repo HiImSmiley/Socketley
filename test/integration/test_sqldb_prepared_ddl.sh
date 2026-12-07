@@ -11,6 +11,7 @@
 #     field count in D message") where Postgres refuses 0A000 "cached plan must not change result type"
 #   * one described before ALTER COLUMN TYPE that sends values of the new type under the old description
 #   * a bind error of a statement planned again (a column dropped since) without its position, where Postgres has one
+#   * ALTER COLUMN ... SET STATISTICS or SET STORAGE (pg_dump writes them) refused as a CLUSTER's index name
 #   * MySQL: an execution that describes the columns as they were prepared and sends rows of the table as it is now
 #     (a bigint read by the client as the int it was described as, a dropped column's name and type kept)
 set -uo pipefail
@@ -101,6 +102,9 @@ TRUNCATE p_old;
 SELECT count(*) FROM p_old WHERE id = $1 \parse s6
 \bind_named s6 1 \g
 INSERT INTO p_old (id, zz) VALUES (1, 2);
+ALTER TABLE p_old ALTER COLUMN aa SET STATISTICS 200;
+ALTER TABLE p_old ALTER COLUMN aa SET STORAGE plain;
+ALTER TABLE p_old ALTER COLUMN nope SET STATISTICS 5;
 SQL
 run() { "$PSQL" -X -a "$(dsn "$1")" -f "$T/prep.sql" 2>&1 | sed 's/^psql:[^:]*:[0-9]*: //'; }
 run "$PGP" > "$T/pg.out"

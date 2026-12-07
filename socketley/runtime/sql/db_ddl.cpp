@@ -6700,6 +6700,9 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
             break;
         case T::set_statistics:
         case T::set_storage:
+            if (!column(c.name, false, col))
+                return false;
+            break;
         case T::cluster_on:
             if (!cluster_index_of(r, c.name, r.cluster_index))
                 return false;
