@@ -716,6 +716,17 @@ bool txn::get_captured(std::string_view in, size_t& at, captured& c)
 
 void txn::cut_captured(size_t n)
 {
+    // A run of changes cut short keeps its catalog for what is left of it.
+    while (!m_capture_views.empty() && m_capture_views.back().first > n)
+    {
+        const uint64_t from = m_capture_views.size() > 1 ? m_capture_views[m_capture_views.size() - 2].first : 0;
+        if (n > from)
+        {
+            m_capture_views.back().first = n;
+            break;
+        }
+        m_capture_views.pop_back();
+    }
     const size_t spilled = m_spill ? m_spill->count : 0;
     if (n >= spilled)
     {

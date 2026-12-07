@@ -408,12 +408,22 @@ void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view
     }
     out.at_us = now_us();
     out.feed.assign(1, feed_v3);
-    const auto table = [&](tree_id tree) -> std::shared_ptr<const logical_rel> {
-        const relation_desc* r = view->by_tree(tree);
+    // Changes made before a DDL of the transaction take the shapes of the catalog they were made at, as Postgres'
+    // decoding reads each at its own place in the log; a tree a rewrite replaced is found only there.
+    const auto& views = t.capture_views();
+    const auto table_at = [&](tree_id tree, const std::shared_ptr<const catalog_view>& v) -> std::shared_ptr<const logical_rel> {
+        const relation_desc* r = v->by_tree(tree);
         // Temporary tables are a session's own, as Postgres' logical decoding leaves them out.
         if (!r || r->k != relation_desc::kind::table || r->temporary)
             return nullptr;
-        return shape_of(*r, view);
+        return shape_of(*r, v);
+    };
+    // A spilled change is named by its tree alone: the newest catalog that holds the tree describes it.
+    const auto table = [&](tree_id tree) -> std::shared_ptr<const logical_rel> {
+        auto rel = table_at(tree, view);
+        for (size_t k = views.size(); !rel && k-- > 0;)
+            rel = table_at(tree, views[k].second);
+        return rel;
     };
     if (t.capture_file())
     {
@@ -461,11 +471,15 @@ void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view
     }
     size_t n = 0;
     std::string body;
+    const uint64_t spilled = out.spill ? out.spill->count : 0;
+    size_t run = 0;
     for (size_t i = 0; i < cs.size(); ++i)
     {
         txn::captured& c = cs[i];
         c.ref = false;
-        out.rels[i] = table(c.tree);
+        while (run < views.size() && views[run].first <= spilled + i)
+            ++run;
+        out.rels[i] = table_at(c.tree, run < views.size() ? views[run].second : view);
         if (!out.rels[i])
             continue;
         ++n;

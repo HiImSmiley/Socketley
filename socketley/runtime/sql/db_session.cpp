@@ -2469,7 +2469,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
             auto cs = t->take_captured();
             const bool feed = eng->changes().on();
             eng->logical().committed(t->commit_lsn(), t->id(), enc.get(), cs, !feed);
-            eng->changes().committed(ts, t->id(), t->captured_whole(), std::move(cs), feed_view);
+            eng->changes().committed(ts, t->id(), t->captured_whole(), std::move(cs), feed_view, &t->capture_views());
         }
         if (alive.expired())
             return;
@@ -4092,7 +4092,7 @@ void db_session::finish_prepared(const std::string& gid, bool commit, std::funct
             const uint64_t lsn = x.t ? x.t->commit_lsn() : eng->store().answer_lsn();
             eng->logical().committed(lsn, x.txid, feed ? feed->enc.get() : nullptr, cs, !on);
             eng->changes().committed(ts, x.txid, x.t && feed && x.t->captured_whole(), std::move(cs),
-                                     feed ? feed->view : nullptr);
+                                     feed ? feed->view : nullptr, x.t ? &x.t->capture_views() : nullptr);
         }
         if (alive.expired())
             return;
@@ -6236,6 +6236,8 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                         enum_label_pending(type, label, this, true);
                     }
         const auto before = m_track_counts && !eff->changes.empty() ? catalog_for_statement() : nullptr;
+        if (!eff->changes.empty())
+            m_txn->capture_view(before ? before : catalog_for_statement());
         m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();

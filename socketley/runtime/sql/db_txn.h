@@ -29,6 +29,7 @@ enum class isolation : uint8_t { read_committed, repeatable_read, serializable }
 
 class ssi;
 struct ssi_txn;
+class catalog_view;
 
 // An error as the client sees it: a SQLSTATE and its message; empty for none.
 // The hint of a write refused on a node that follows: where the leader is, for target_session_attrs=read-write.
@@ -537,6 +538,18 @@ public:
     // Every change it committed is in the spill file, then in captured(): a slot's whole transaction.
     bool captured_kept() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
+    // A DDL of this transaction changes the catalog next: the changes captured until now keep `before`'s shapes.
+    void capture_view(std::shared_ptr<const catalog_view> before)
+    {
+        const uint64_t n = captured_count();
+        if (m_capture && n > (m_capture_views.empty() ? 0 : m_capture_views.back().first))
+            m_capture_views.emplace_back(n, std::move(before));
+    }
+    // (the changes before a DDL, the catalog they were made at), oldest first; later ones are the commit's catalog's.
+    const std::vector<std::pair<uint64_t, std::shared_ptr<const catalog_view>>>& capture_views() const
+    {
+        return m_capture_views;
+    }
     // The rows it inserted, updated and deleted per table, savepoints rolled back included, as Postgres counts them.
     struct tup_counts
     {
@@ -789,6 +802,7 @@ private:
     tup_counts* m_tups_at{nullptr};
     uint64_t m_captured_bytes{0};
     std::unique_ptr<capture_spill> m_spill;
+    std::vector<std::pair<uint64_t, std::shared_ptr<const catalog_view>>> m_capture_views;
     uint64_t m_commit_lsn{0};
     // The captured changes cut back to the first `n` (a savepoint's or a failed statement's undo).
     void cut_captured(size_t n);

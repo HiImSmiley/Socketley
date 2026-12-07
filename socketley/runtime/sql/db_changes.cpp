@@ -329,7 +329,8 @@ bool change_feed::values_of(const shape& s, std::string_view row, std::vector<st
 }
 
 void change_feed::committed(uint64_t ts, uint64_t xid, bool whole, std::vector<txn::captured> cs,
-                            std::shared_ptr<const catalog_view> view)
+                            std::shared_ptr<const catalog_view> view,
+                            const std::vector<std::pair<uint64_t, std::shared_ptr<const catalog_view>>>* views)
 {
     if (!m_on || !ts)
         return;
@@ -341,13 +342,18 @@ void change_feed::committed(uint64_t ts, uint64_t xid, bool whole, std::vector<t
     }
     const int64_t now = wall_us();
     const size_t first = m_ring.size();
-    for (txn::captured& c : cs)
+    size_t run = 0;
+    for (size_t i = 0; i < cs.size(); ++i)
     {
-        const relation_desc* r = view->by_tree(c.tree);
+        txn::captured& c = cs[i];
+        while (views && run < views->size() && (*views)[run].first <= i)
+            ++run;
+        const std::shared_ptr<const catalog_view>& at = views && run < views->size() ? (*views)[run].second : view;
+        const relation_desc* r = at->by_tree(c.tree);
         // Temporary tables are a session's own, as Postgres' logical decoding leaves them out.
         if (!r || r->k != relation_desc::kind::table || r->temporary)
             continue;
-        shape* s = shape_of(*r, view);
+        shape* s = shape_of(*r, at);
         feed_change f;
         f.ts = ts;
         f.xid = xid;

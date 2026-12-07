@@ -99,9 +99,11 @@ public:
     uint64_t resets() const { return m_resets; }
 
     // A transaction committed at `ts` in commit order: its changes rendered against `view` (its own catalog then),
-    // or, when it did not keep them whole, a gap no reader's place crosses.
+    // those before one of its DDLs against the catalog they were made at (txn::capture_views), or, when it did not
+    // keep them whole, a gap no reader's place crosses.
     void committed(uint64_t ts, uint64_t xid, bool whole, std::vector<txn::captured> cs,
-                   std::shared_ptr<const catalog_view> view);
+                   std::shared_ptr<const catalog_view> view,
+                   const std::vector<std::pair<uint64_t, std::shared_ptr<const catalog_view>>>* views = nullptr);
 
     // One page for a reader; `done` may run inside the call or later, when the copy's pages come from the disk.
     void page(feed_query q, std::function<void(feed_page)> done);
