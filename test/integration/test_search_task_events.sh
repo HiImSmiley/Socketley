@@ -30,13 +30,15 @@ daemon_start "$BIN"
 search_keys "$T/keys"
 "$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_health "$P"
-curl -s -N -H "Authorization: Bearer $SKEY" --max-time 14 "http://127.0.0.1:$P/tasks/events" > "$T/stream" &
+curl -s -N -H "Authorization: Bearer $SKEY" --max-time 40 "http://127.0.0.1:$P/tasks/events" > "$T/stream" &
 CP=$!
 sleep 0.5
 api "$P" POST /indexes/x/documents --data '[{"id":1}]' >/dev/null
+# Eleven quiet seconds for the keepalive, then the second task, its event waited for rather than a second slept.
 sleep 11
 api "$P" POST /indexes/x/documents --data '[{"id":2}]' >/dev/null
-sleep 1
+for _ in $(seq 1 200); do [ "$(grep -c '^event: succeeded' "$T/stream")" -ge 2 ] && break; sleep 0.1; done
+kill "$CP" 2>/dev/null
 same "each task's end is an event named by its status" "$(grep -c '^event: succeeded' "$T/stream")" "2"
 same "with its number as the id" "$(grep '^id:' "$T/stream" | tr '\n' ' ')" "id: 1 id: 2 "
 same "a quiet stream is kept alive" "$([ "$(grep -c '^: ping' "$T/stream")" -ge 1 ] && echo yes)" "yes"

@@ -134,23 +134,31 @@ for _ in range(200):
     if json.loads(c.getresponse().read()).get("status") in ("succeeded", "failed"):
         break
     time.sleep(0.05)
-s.settimeout(10)
-swaps, deadline = 0, time.time() + 30
+# The 64 MiB of zz first, read beside other tests' load: up to two minutes, each chunk looked at once, not the whole.
+s.settimeout(30)
+buf = bytearray(buf)
+swapped, synced, deadline = False, False, time.time() + 120
 try:
-    while time.time() < deadline and not (b"event: synced" in buf and swaps):
+    while time.time() < deadline and not (synced and swapped):
         d = s.recv(1 << 20)
         if not d:
             break
+        seen = bytes(buf[-64:]) + d
         buf += d
-        swaps = buf.count(b'"type":"indexSwap"')
+        swapped = swapped or b'"type":"indexSwap"' in seen
+        synced = synced or b"event: synced" in seen
 except socket.timeout:
     pass
-text = buf.decode(errors="replace")
+swaps = bytes(buf).count(b'"type":"indexSwap"')
+text = bytes(buf).decode(errors="replace")
 held = {}
 for ev in text.split("\n\n"):
     lines = dict(l.split(": ", 1) for l in ev.split("\n") if ": " in l)
     if lines.get("event") == "docs":
-        d = json.loads(lines["data"])
+        try:
+            d = json.loads(lines["data"])
+        except ValueError:
+            continue  # the last event, cut where the read stopped
         if d["uid"] in ("a", "b"):
             held[d["uid"]] = d["docs"][0]["from"]
 # As it stood before the swap, with the swap's task after: the replica ends as the source is.

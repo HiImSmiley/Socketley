@@ -93,8 +93,10 @@ wait_health "${PORT[$F]}"
 same "the node back holds every document but the deleted one" "$(wait_docs "${PORT[$F]}" books 59 300)" "59"
 wait_restored "$F" "by the [0-9]+ writes after task" 1
 same "by a snapshot" "$([ "$(restored "$F" "")" -ge 1 ] && echo yes)" "yes"
+# How many it takes is where the leader's snapshot fell among the writes, at a five-second check: under load after a
+# few of them. At least one, and no copy.
 same "taking the writes after its last task, no copy of the index" \
-    "$(restored "$F" "by a copy") $([ "$(taken "$F")" -ge 20 ] && echo tasks)" "0 tasks"
+    "$(restored "$F" "by a copy") $([ "$(taken "$F")" -ge 1 ] && echo tasks)" "0 tasks"
 # The count passes 59 once books 1-59 are in, before book 60 and the deletion after it: the deletion waited for itself.
 for _ in $(seq 1 300); do [ "$(api "${PORT[$F]}" GET /indexes/books/documents/5 -o /dev/null -w '%{http_code}')" = 404 ] && break; sleep 0.1; done
 same "the deleted document is gone there" "$(api "${PORT[$F]}" GET /indexes/books/documents/5 -o /dev/null -w '%{http_code}')" "404"

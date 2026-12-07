@@ -57,6 +57,8 @@ open(path, "w", encoding="utf-8").write("".join(keep))
 PY
 }
 status() { api "$P" GET "/tasks/$1" | jq_py 'print(d.get("status"))'; }
+# The changes are let go once the partitions said they hold them, which may come a little after the task's status.
+gone_of() { for _ in $(seq 1 100); do [ -e "$T/s/indexes/$1/edition.todo" ] || return 0; sleep 0.1; done; }
 # wait_task gives up after ten seconds, which thirty thousand documents may pass.
 wait_long() { local s="" i; for i in 1 2 3 4 5 6 7 8 9; do s=$(wait_task "$P" "$1"); [ "$s" = succeeded ] || [ "$s" = failed ] || [ "$s" = canceled ] && break; done; echo "$s"; }
 api "$P" PATCH /experimental-features --data '{"editDocumentsByFunction":true}' >/dev/null
@@ -70,6 +72,7 @@ same "an edition raises each counter" "$(wait_task "$P" "$t") $(sum n)" "succeed
 killed; unfinish "$t"; again
 same "named: killed before the edition's last line, each counter was raised once" "$(sum n)" "40 8240"
 same "and the edition's task is done" "$(status "$t")" "succeeded"
+gone_of n
 [ ! -e "$T/s/indexes/n/edition.todo" ] && ok "gone: no changes are kept beside the index after its edition" || bad "gone" "edition.todo is still beside the index"
 
 # ---- kept: the changes were made and kept, partitions were taking them ----
@@ -101,6 +104,7 @@ if [ -s "$T/todo.copy" ]; then
     again
     same "kept: killed while partitions took the changes, each counter was raised once" "$(sum m)" "30000 60000"
     same "and the edition's task is done" "$(status "$t")" "succeeded"
+    gone_of m
     [ ! -e "$T/s/indexes/m/edition.todo" ] && ok "gone: and the kept changes are let go" || bad "gone" "edition.todo is still beside the index"
     t2=$(api "$P" POST /indexes/m/documents/edit --data '{"function":"doc.count = doc.count + 1"}' | task_of)
     same "a later edition edits again" "$(wait_long "$t2") $(sum m)" "succeeded 30000 90000"
