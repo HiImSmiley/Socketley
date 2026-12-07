@@ -12576,7 +12576,7 @@ int daemon_handler::cmd_cluster_drained(ipc_connection* conn, const parsed_args&
         conn->write_buf = raft_needed;
         return 1;
     }
-    if (pa.count != 2)
+    if (pa.count != 2 && pa.count != 3)
         return 1;
     const auto id = m_raft->find_node(std::string(pa.args[1]));
     const auto& st = m_raft->cluster();
@@ -12584,6 +12584,15 @@ int daemon_handler::cmd_cluster_drained(ipc_connection* conn, const parsed_args&
     {
         conn->write_buf = "no node of this cluster is named " + std::string(pa.args[1]) + "\n";
         return 2;
+    }
+    // `drain`, `force` or `undrain`: whether this node has applied that mark, whatever the node still holds.
+    if (pa.count == 3)
+    {
+        const auto it = st.nodes.find(id);
+        const bool drained = st.drained(id), forced = drained && it != st.nodes.end() && it->second.force;
+        if (pa.args[2] == "undrain")
+            return drained ? 1 : 0;
+        return drained && forced == (pa.args[2] == "force") ? 0 : 1;
     }
     // The drain just asked for is in the log once this node has applied it.
     if (!st.drained(id))

@@ -136,6 +136,22 @@ check '! grep -q "invalid port" <<<"$out"' "a founder named 8 before its record 
 check '[ "$rc" = 0 ] && [ -z "$out" ]' "the create sent again for want of a leader did not go through once the founder was elected: exit $rc, said: $out"
 kill -9 "$(cat "$T/8.pid")" 2>/dev/null || true; daemon_sweep "$(sock 8)"
 
+# ─── a declaration passed on to a leader that loses its place is sent again ──
+# A follower passes `cluster undrain` to the leader it knows; frozen the moment after, that leader holds it unsent while
+# the other two elect, so only a copy the CLI sends again lands, and it must while the old leader is still frozen.
+F1=""; F2=""
+for n in a b c; do [ "$n" != "$L" ] && { [ -z "$F1" ] && F1=$n || F2=$n; }; done
+drained_on() { as "$1" cluster nodes 2>/dev/null | grep -qiE "^$2 .*drain"; }
+check 'as "$F1" cluster drain "$F2" >/dev/null 2>&1 && wait_for 10 "drained_on $F1 $F2"' "$F2 was not drained"
+kill -STOP "$(cat "$T/$L.pid")"
+t0=$(mono_ns)
+out=$(as "$F1" cluster undrain "$F2" 2>&1) && rc=0 || rc=$?
+check '[ "$rc" = 0 ] && ! drained_on "$F1" "$F2"' \
+      "an undrain from $F1 passed to the frozen leader $L: exit $rc after $(ms_since "$t0") ms, said: $out; $(as "$F1" cluster nodes 2>&1 | grep -iE "^$F2 ")"
+kill -CONT "$(cat "$T/$L.pid")"
+check 'wait_for 20 formed' "the three did not agree on one leader again after $L was let go"
+L=$(leader_of a b c || true)
+
 # ─── kill -9 the leader: a new one within the bound ────────────────────────
 old_id=$(myid "$L")
 old_term=$(field "$L" term)

@@ -365,20 +365,48 @@ int cluster_send(const std::string& command, std::string& data)
     }
 }
 
-// Asks the daemon until it has applied what was just sent, since the command travels through the log and the leader before this node sees it.
-int wait_applied(const std::string& question)
+// Sends a declaration until this node has applied it: one a follower passed on is gone if the leader it went to lost
+// its place before committing it, and a second copy changes nothing, since applying any of them twice is a no-op.
+int declare(const std::string& command, const std::string& applied)
 {
-    for (int i = 0; i < 100; ++i)
+    using clock = std::chrono::steady_clock;
+    const auto until = clock::now() + std::chrono::seconds(10);
+    for (bool again = false;; again = true)
     {
         std::string data;
-        const int rc = ipc_send(question, data);
+        const int rc = cluster_send(command, data);
         if (rc < 0)
             return ipc_report_failure(rc);
-        if (rc == 0)
-            return 0;
-        usleep(50 * 1000);
+        if (rc != 0)
+        {
+            // A copy sent again and refused because the first is in place already.
+            std::string ignored;
+            if (again && ipc_send(applied, ignored) == 0)
+                return 0;
+            if (!data.empty())
+                cli_print(data);
+            return rc;
+        }
+        if (!again && !data.empty())
+            cli_print(data);
+        // Two seconds for the commit and the leader's next message, several heartbeats on a loaded machine.
+        const auto resend = std::min(until, clock::now() + std::chrono::seconds(2));
+        for (;;)
+        {
+            std::string ignored;
+            const int r = ipc_send(applied, ignored);
+            if (r < 0)
+                return ipc_report_failure(r);
+            if (r == 0)
+                return 0;
+            if (clock::now() >= resend)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (clock::now() >= until)
+            break;
     }
-    std::cout << "the cluster accepted the command but this node has not applied it after 5 s\n"
+    std::cout << "the cluster accepted the command but this node has not applied it after 10 s\n"
                  "  `socketley cluster raft-status` says whether the cluster has a leader and a quorum\n";
     return 2;
 }
@@ -464,12 +492,8 @@ int cluster_raft_verb(int argc, char** argv)
             return 1;
         }
         command = std::string(sub == "drain" ? "cluster-drain " : "cluster-undrain ") + argv[3] + (force ? " --force" : "");
-        std::string data;
-        const int rc = cluster_send(command, data);
-        if (rc < 0)
-            return ipc_report_failure(rc);
-        if (!data.empty())
-            cli_print(data);
+        const int rc = declare(command, std::string("cluster-drained ") + argv[3] +
+                                            (sub == "undrain" ? " undrain" : force ? " force" : " drain"));
         if (rc != 0 || !wait)
             return rc;
         // Until the node holds nothing, saying what is left each time that changes.
@@ -539,15 +563,15 @@ int cluster_raft_verb(int argc, char** argv)
         applied = std::string("cluster-has ") + argv[3] + " " + argv[4];
     }
 
+    if (!applied.empty())
+        return declare(command, applied);
     std::string data;
     const int rc = cluster_send(command, data);
     if (rc < 0)
         return ipc_report_failure(rc);
     if (!data.empty())
         cli_print(data);
-    if (rc != 0 || applied.empty())
-        return rc;
-    return wait_applied(applied);
+    return rc;
 }
 
 } // namespace
