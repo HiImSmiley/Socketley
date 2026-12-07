@@ -886,48 +886,51 @@ void db_session::split_far(const work& w, const std::vector<std::pair<datum, boo
         bool none{false};
         uint32_t next{0};
         std::vector<uint64_t> open;
+        std::vector<std::pair<datum, bool>> params;   // alive while the statement runs, which is when ranges are sent
     };
     auto f = std::make_shared<far>();
-    // The statement as the other shards take it: its text, its parameters' text, the settings that differ.
-    auto base = std::make_shared<fragment_ask>();
-    base->database = m_database;
-    base->user = m_user;
-    base->superuser = m_superuser;
-    if (m_groups)
-        base->groups = *m_groups;
-    base->sql = text;
-    const auto& defaults = default_gucs();
-    for (const auto& [k, v] : m_gucs)
-        if (k.rfind("transaction_", 0) != 0 && k != "is_superuser" && k != "session_authorization")
-            if (const auto it = defaults.find(k); it == defaults.end() || it->second != v)
-                base->gucs.emplace_back(k, v);
-    const std::vector<type_ref>& types = w.keep->params;
-    for (size_t i = 0; i < params.size(); ++i)
-    {
-        base->param_types.push_back(i < types.size() ? types[i].oid : 0);
-        if (params[i].second || i >= types.size())
-        {
-            base->params.emplace_back();
-            continue;
-        }
-        std::string s;
-        to_text(types[i], params[i].first, s, &m_zone);
-        base->params.emplace_back(std::move(s));
-    }
+    f->params = params;
     o.remote = std::make_shared<exec_options::remote_ranges>();
     std::weak_ptr<bool> alive = m_alive;
-    o.remote->run = [this, alive, f, base, ways](uint32_t top, uint64_t print, std::string lo, std::string hi,
-                                                 std::function<void(bool, std::string)> done) {
+    // The statement as the other shards take it is gathered at its first range sent: most splits cut nothing.
+    o.remote->run = [this, alive, f, ways, p = w.p, keep = w.keep](uint32_t top, uint64_t print, std::string lo,
+                                                                    std::string hi,
+                                                                    std::function<void(bool, std::string)> done) {
         if (alive.expired() || !m_txn || f->none)
             return done(false, {});
         if (!f->ask)
         {
+            auto base = std::make_shared<fragment_ask>();
             if (!m_txn->shared_state(base->at, base->version, base->gen))
             {
                 f->none = true;
                 return done(false, {});
             }
-            f->ask = base;
+            base->database = m_database;
+            base->user = m_user;
+            base->superuser = m_superuser;
+            if (m_groups)
+                base->groups = *m_groups;
+            base->sql = p->sql;
+            const auto& defaults = default_gucs();
+            for (const auto& [k, v] : m_gucs)
+                if (k.rfind("transaction_", 0) != 0 && k != "is_superuser" && k != "session_authorization")
+                    if (const auto it = defaults.find(k); it == defaults.end() || it->second != v)
+                        base->gucs.emplace_back(k, v);
+            const std::vector<type_ref>& types = keep->params;
+            for (size_t i = 0; i < f->params.size(); ++i)
+            {
+                base->param_types.push_back(i < types.size() ? types[i].oid : 0);
+                if (f->params[i].second || i >= types.size())
+                {
+                    base->params.emplace_back();
+                    continue;
+                }
+                std::string s;
+                to_text(types[i], f->params[i].first, s, &m_zone);
+                base->params.emplace_back(std::move(s));
+            }
+            f->ask = std::move(base);
         }
         fragment_ask a = *f->ask;
         a.top = top;

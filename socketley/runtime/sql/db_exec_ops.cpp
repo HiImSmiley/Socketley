@@ -7943,8 +7943,23 @@ stream split_op(const node& top, env& e, const row_ref* outer)
                     s->wake = std::move(cb);
             }};
         }
-        if (!keys.empty())
-            ++g_splits;
+        if (keys.empty())
+        {
+            // Nothing cut: the statement runs as it does unsplit, with no merge of one range's rows.
+            stream run = build(top, e, outer);
+            for (;;)
+            {
+                const batch* b = co_await run.next();
+                if (e.failed())
+                    SQL_FAIL();
+                if (!b)
+                    break;
+                co_yield b;
+            }
+            for (;;)
+                co_yield nullptr;
+        }
+        ++g_splits;
         split_merge m(top);
         m.rows.types = m.types;
         const size_t n = keys.size() + 1;
