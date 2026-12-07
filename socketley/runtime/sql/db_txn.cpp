@@ -1780,6 +1780,7 @@ bool txn::spill()
             std::string why;
             load->seal([&why](std::string w, std::optional<bulk_load::duplicate>) { why = std::move(w); });
             st->runs.push_back(std::move(load));
+            ++m_mgr.m_spill_runs;
             st->add(std::move(d));
             if (!why.empty())
             {

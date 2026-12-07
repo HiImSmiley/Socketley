@@ -17,8 +17,8 @@
 #   * a spilled run's pages that recovery does not read, or hands out again (the values after kill -9)
 #   * a row lock that went to disk with its row and that another session then takes (55P03 under lock_timeout)
 #   * a ROLLBACK of a spilled transaction that leaves any of its rows
-#   * a write set that spills again every few hundred rows once its keys alone pass --max-tx-bytes / 8: its scans
-#     pass over a thousand runs (15x the committed scan before the fix, 1.7x after; the bound is 5x)
+#   * a write set that spills again every few hundred rows once its keys alone pass --max-tx-bytes / 8: over a
+#     thousand runs, each passed over by its scans (db_spill_runs counts them: 96 after the fix, the bound is 200)
 #   * a change in WITH over spilled rows refused with 54000, or whose other parts read the rows as it left them
 #     instead of as they were when the statement began (w1-w5, by key, by index and by scan)
 set -uo pipefail
@@ -148,31 +148,25 @@ ok "$(q "SELECT v FROM t WHERE id = 7")" 8 "a reader sees the committed row mean
 wait "$A"
 ok "$(q "UPDATE t SET v = v + 100 WHERE id = 7 RETURNING v")" 109 "once it committed the row is free, its change there"
 ok "$(q "SELECT count(*), sum(v) FROM t")" "399002|119999048611" "the spilled commit's change and the waiting one's both there"
-# The keys of an UPDATE of every row outgrow --max-tx-bytes / 8 by themselves; the runs stay few, so its scan costs
-# about what the committed one does (~4x measured). Each scan is timed three times and the best taken, as a lone
-# scan beside other tests' load can take twice its time.
-ms() { echo "$1" | grep -o 'Time: [0-9.]*' | cut -d' ' -f2 | sed -n "$2" | sort -g | head -1; }
+# The keys of an UPDATE of every row outgrow --max-tx-bytes / 8 by themselves; the next spill still waits for that much
+# more, so the runs stay few (a spill every few hundred rows wrote over a thousand, and the scan passed over each).
+spill_runs() { "$BIN" stats db 2>/dev/null | sed -n 's/^db_spill_runs://p'; }
+r0=$(spill_runs)
 out=$(run <<'SQL'
 BEGIN;
 UPDATE t SET v = v + 1, s = s || 'z';
-\timing on
 SELECT 'r1', count(*), sum(v) FROM t;
-SELECT 'r1', count(*), sum(v) FROM t;
-SELECT 'r1', count(*), sum(v) FROM t;
-\timing off
 ROLLBACK;
-\timing on
-SELECT 'r2', count(*), sum(v) FROM t;
-SELECT 'r2', count(*), sum(v) FROM t;
 SELECT 'r2', count(*), sum(v) FROM t;
 SQL
 )
-ok "$(line "$out" r1 | sort -u)" "r1|399002|119999447613" "a scan over an UPDATE's spilled runs"
-ok "$(line "$out" r2 | sort -u)" "r2|399002|119999048611" "and its ROLLBACK"
-a=$(ms "$out" 1,3p); b=$(ms "$out" 4,6p)
-echo "    the scan over the spilled runs: ${a} ms, the committed scan: ${b} ms"
-ok "$(awk -v a="$a" -v b="$b" 'BEGIN { print (a != "" && b != "" && a < 5 * b) ? "few runs" : a " ms against " b " ms" }')" \
-   "few runs" "the scan over the spilled runs takes less than five times the committed scan"
+r1=$(spill_runs)
+ok "$(line "$out" r1)" "r1|399002|119999447613" "a scan over an UPDATE's spilled runs"
+ok "$(line "$out" r2)" "r2|399002|119999048611" "and its ROLLBACK"
+runs=$(( ${r1:-0} - ${r0:-0} ))
+echo "    the UPDATE of every row wrote $runs runs"
+ok "$( [ -n "$r0" ] && [ "$runs" -ge 1 ] && [ "$runs" -le 200 ] && echo few || echo "$runs runs ($r0 before)")" few \
+   "the UPDATE of every row spills, to at most 200 runs"
 
 # A change in WITH over rows the transaction spilled: the statement's other parts read them as they were before it.
 out=$(run <<'SQL'

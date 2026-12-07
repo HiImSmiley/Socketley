@@ -178,6 +178,8 @@ public:
     uint64_t next_id() const { return m_next; }
     uint64_t oldest_live() const { return m_live.empty() ? m_next : m_live.begin()->first; }
     uint64_t snapshots_ended() const { return m_ended; }
+    // The runs write sets have moved to pages since the start, as Postgres counts temp_files.
+    uint64_t spill_runs() const { return m_spill_runs; }
     // The open transactions holding a snapshot.
     size_t snapshots_open() const;
 
@@ -222,6 +224,7 @@ private:
     uint64_t m_view_gen{0};
     uint64_t m_next{1};
     uint64_t m_ended{0};
+    uint64_t m_spill_runs{0};
     std::map<uint64_t, txn*> m_live;
     std::unordered_set<tree_id> m_gone;   // trees a commit handed to the store has dropped; tree numbers are never reused
     // The transactions holding spilled runs, and the runs of commits on their way, whose row locks the lock table asks

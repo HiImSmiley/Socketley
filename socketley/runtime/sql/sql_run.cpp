@@ -2703,10 +2703,11 @@ std::string sql_run::stats() const
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
              hits = 0, plans = 0, plan_text = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0,
              lock_wait_us = 0, file_pages = 0, free_pages = 0, retained = 0, ended = 0, pins = 0, open_snaps = 0, queued = 0,
-             not_durable = 0, apply_waiting = 0, wal_syncing = 0, backlog_peak = 0;
+             not_durable = 0, apply_waiting = 0, wal_syncing = 0, backlog_peak = 0, spill_runs = 0;
     db::disk_store::timing ct{};
     std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
+        spill_runs += e.txns().spill_runs();
         if (const db::lock_manager* lm = e.locks_if())
         {
             lock_waits += lm->waits();
@@ -2769,6 +2770,7 @@ std::string sql_run::stats() const
         line(o, "db_apply_waits", ct.apply_waits);
         line(o, "db_apply_tries", ct.apply_tries);
         line(o, "db_apply_backlog_peak", backlog_peak);
+        line(o, "db_spill_runs", spill_runs);
         line(o, "db_wal_syncs", ct.syncs);
         line(o, "db_wal_sync_us", ct.sync_us);
         line(o, "db_lock_waits", lock_waits);
