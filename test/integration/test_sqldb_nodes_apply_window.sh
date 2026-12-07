@@ -80,6 +80,11 @@ sudo -n dmsetup suspend --nolockfs "${PC_TOP[$S]}" &&
     sudo -n dmsetup reload "${PC_TOP[$S]}" --table "0 ${PC_SECTORS[$S]} delay $f 0 0 $f 0 1 $f 0 0" &&
     sudo -n dmsetup resume "${PC_TOP[$S]}" && sudo -n mount -o remount,sync "${PC_MNT[$S]}" ||
     { bad "follower $S slowed" "dmsetup or remount"; exit 1; }
+# The device's time for one write, which each page the slow follower builds waits for: 1 ms meant, 42 ms on a VM's disk.
+t0=$(date +%s%N); sudo -n dd if=/dev/zero of="${PC_MNT[$S]}/probe" bs=8k count=100 2>/dev/null; sudo -n rm -f "${PC_MNT[$S]}/probe"
+per_write_us=$(( ($(date +%s%N) - t0) / 1000 / 100 ))
+# The table's pages (about 26k for the 800k rows) three times over, five minutes at least: its wait for the last rows.
+SLOW_S=$(( 800000 / 30 * per_write_us * 3 / 1000000 + 300 ))
 "$BIN" start "$S" >/dev/null 2>&1
 sql_ready "${PORT[$S]}" >/dev/null 2>&1 || bad "follower $S answers again" "no answer"
 for _ in $(seq 1 150); do [ "$(q "$S" "SELECT count(*) FROM t")" = 0 ] && break; sleep 0.2; done
@@ -92,9 +97,14 @@ s0=$(date +%s)
 same "the leader commits $ROWS rows (170 MB) whose write set moved to pages" \
      "$(q "$L" "INSERT INTO t SELECT g, repeat('x', 200) FROM generate_series(1, $ROWS) g" shop 1200)" ""
 echo "    the commit took $(( $(date +%s) - s0 )) s with follower $S's pages slowed"
+echo "    the slow follower's device: ${per_write_us} us a write, its rows awaited ${SLOW_S} s"
 for n in "$F" "$S"; do
-    got=""; for _ in $(seq 1 600); do got=$(q "$n" "SELECT count(*), count(DISTINCT a), max(a) FROM t" shop 60); [ "$got" = "$ROWS|$ROWS|$ROWS" ] && break; sleep 0.5; done
+    lim=300; [ "$n" = "$S" ] && lim=$SLOW_S; s1=$(date +%s); end=$(( s1 + lim )); got=""
+    while [ "$(date +%s)" -lt "$end" ]; do
+        got=$(q "$n" "SELECT count(*), count(DISTINCT a), max(a) FROM t" shop 60); [ "$got" = "$ROWS|$ROWS|$ROWS" ] && break; sleep 0.5
+    done
     same "follower $n shows every row once" "$got" "$ROWS|$ROWS|$ROWS"
+    echo "    follower $n had every row $(( $(date +%s) - s1 )) s after the commit"
 done
 kill "$WATCH" 2>/dev/null
 echo "    the slow follower each second:"; sed 's/^/      /' "$T/slow.log" | head -40
