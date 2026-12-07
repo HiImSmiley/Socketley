@@ -518,6 +518,14 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
                              });
                     return;
                 }
+                if (!ok && eng->closing())
+                {
+                    // The decision may be on the disk all the same: the participants stay in doubt and settle from it.
+                    if (sh)
+                        sh->part_commit_done();
+                    return answer({"57P01", "terminating connection due to administrator command",
+                                   "the commit over several shards is decided when the database starts again"}, 0);
+                }
                 if (!ok)
                     eng->part_decided().insert(eng->part_decided().end(), erased.begin(), erased.end());
                 finish(ok ? "COMMIT" : "ROLLBACK", [sh, eng, decided, e, ts, ok, answer](db_error pe) mutable {

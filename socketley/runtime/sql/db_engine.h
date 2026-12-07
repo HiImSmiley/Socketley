@@ -64,6 +64,8 @@ public:
     bool open(const engine_options& o, socketley::file_io* io, std::string& why);
     void close();
     bool ready() const { return m_ready; }
+    // Inside close(): a commit answered as failed now may still be on the disk.
+    bool closing() const { return m_closing; }
     // Another shard's view of a database: it reads the owner's published pages and writes nothing (plan 13.x).
     bool mirror() const { return m_store && m_store->mirror(); }
     // A mirror whose catalog view is older than the owner's published one: read it again before a statement binds.
@@ -228,6 +230,7 @@ private:
     uint64_t m_reading_schema_gen{0};          // and m_reading's schema generation
     uint64_t m_view_schema_gen{0};             // the schema generation of m_view
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
+    bool m_closing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
     bool m_told_broken{false}, m_told_full{false};

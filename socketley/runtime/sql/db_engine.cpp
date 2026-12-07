@@ -84,6 +84,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
 
 void db_engine::close()
 {
+    m_closing = true;
     // What it holds goes first: a session of its own still uses the transactions and the store.
     auto held = std::move(m_held);
     m_held.clear();
@@ -117,6 +118,7 @@ void db_engine::close()
     m_store.reset();
     m_ready = false;
     m_prepared_read = false;
+    m_closing = false;
 }
 
 bool db_engine::read_prepared()
