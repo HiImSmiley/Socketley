@@ -659,6 +659,9 @@ private:
     };
     std::shared_ptr<std::vector<retired_db>> m_retired{std::make_shared<std::vector<retired_db>>()};
     void free_retired();
+    // Links closed from inside their session's own calls (a refused sign-in, a Terminate): the session freed the same way.
+    std::vector<std::shared_ptr<client_link>> m_closed;
+    void free_closed();
     // --nodes: copies of a leader's checkpoint waiting for their database's engine to go, by its directory.
     struct copy_install
     {

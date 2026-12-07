@@ -1195,6 +1195,18 @@ void sql_run::refs_changed(const std::string& database, std::function<void()> do
     count_refs(d->id, std::move(done));
 }
 
+void sql_run::free_closed()
+{
+    // Moved out first: a session's end can close another link, which adds to them.
+    auto gone = std::move(m_closed);
+    m_closed.clear();
+    for (const auto& l : gone)
+    {
+        l->s.reset();
+        l->my.reset();
+    }
+}
+
 void sql_run::free_retired()
 {
     auto gone = std::move(*m_retired);
@@ -1788,6 +1800,7 @@ void sql_run::stop()
         m_archive->stop();
     m_restore.reset();
     m_clients.clear();
+    free_closed();
     m_calls.clear();
     for (const auto& [ticket, payload] : std::exchange(m_early_calls, {}))
         answer_ticket(ticket, R"({"ok":false,"code":"57P03","message":"the database system is shutting down"})");
@@ -1810,6 +1823,7 @@ bool sql_run::drained() const
 
 void sql_run::on_loop_turn()
 {
+    free_closed();
     each_engine([](db::db_engine& e) { e.run_later(); });
     if (!m_retired->empty())
         free_retired();
@@ -2110,8 +2124,8 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
     // The session goes first, so its executor's running statement is cancelled while the link still stands.
     l->cancel_statement();
     l->exec = nullptr;
-    l->s.reset();
-    l->my.reset();
+    if (l->s || l->my)
+        run.m_closed.push_back(std::static_pointer_cast<client_link>(c));
     run.m_clients.erase(l->number);
     if (std::exchange(l->placed, false))
         run.placed_add(run.m_shard, -1);
