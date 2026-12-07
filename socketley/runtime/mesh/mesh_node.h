@@ -312,6 +312,10 @@ private:
     uint64_t m_pass_gen{0};
     int64_t m_pass_began{0};
     bool m_pass_again{false};
+    // A pass the kernel refused, begun again at m_retry_at, a second after the first refusal and twice as long after
+    // each next one up to 30 s.
+    int64_t m_retry_at{0};
+    int64_t m_retry_s{0};
     int m_step{0};
     std::vector<netlink::message> m_pending_sets;
     wg::device m_device;

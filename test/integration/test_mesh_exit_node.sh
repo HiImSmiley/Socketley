@@ -176,7 +176,7 @@ check "the network's own addresses are reached as before" 'inl ping -c 1 -W 3 "$
 out=$(lcli edit laptop --exit-node none 2>&1); rc=$?
 until_seen 198.51.100.7 192.168.50.2; r=$?
 check "an edit to none lets the exit node go: the site sees the laptop's own address again" '[ "$rc" -eq 0 ] && [ $r -eq 0 ]' \
-    "rc $rc: $out; the site saw $(seen 198.51.100.7); $(exit_of)"
+    "rc $rc: $out; the site saw $(seen 198.51.100.7); $(exit_of); $(lcli stats laptop 2>&1 | grep -E '^(passes|netlink_errors):' | tr '\n' ' ')$(grep -E 'kernel (refused|answered nothing)' "$TL/daemon.log" | tail -2 | tr '\n' ' ')"
 check "and the rules for it are gone" '! inl ip rule | grep -q fwmark && ! inl ip -6 rule | grep -q fwmark' "$(inl ip rule 2>&1)"
 out=$(lcli edit laptop --exit-node home 2>&1); rc=$?
 until_seen 198.51.100.7 192.168.60.2; r=$?

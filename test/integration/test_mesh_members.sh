@@ -128,7 +128,8 @@ printf '#!/bin/sh\necho "$*" >> "%s/resolvconf.log"; [ "$1" = -a ] && cat >> "%s
 chmod +x "$T/bin/resolvconf"
 inm env PATH="$T/bin:$PATH" bash "$WGQ" up "$T/phone/wgm.conf" >"$T/phone/up.out" 2>&1
 check "wg-quick brings the member up" 'inm wg show wgm >/dev/null 2>&1' "$(cat "$T/phone/up.out")"
-hubpeer() { for _ in $(seq 1 100); do "$BIN" h peers 2>/dev/null | grep -q "$AM.*member" && return 0; sleep 0.1; done; return 1; }
+# The member's line by its name and address; its PATH is "member" until it shakes hands, then the way it came.
+hubpeer() { for _ in $(seq 1 100); do "$BIN" h peers 2>/dev/null | awk -F'\t' -v a="$AM" '$1 == "phone" && $2 == a {f = 1} END {exit !f}' && return 0; sleep 0.1; done; return 1; }
 hubpeer; r=$?; check "the hub's netmap holds the member" '[ $r -eq 0 ]' "$("$BIN" h peers 2>&1)"
 check "the member reaches the hub's address" 'inm ping -c 3 -W 2 "$AH" >/dev/null 2>&1' "$(inm ping -c 1 -W 2 "$AH" 2>&1 | tail -2)"
 check "and WireGuard says it shook hands" '[ -n "$(inm wg show wgm latest-handshakes | awk "{print \$2}" | grep -v "^0$")" ]'

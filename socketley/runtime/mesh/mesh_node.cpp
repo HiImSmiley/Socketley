@@ -587,16 +587,22 @@ void node_run::tick()
     if (m_rekey_at && now >= m_rekey_at && m_link && m_state == state::running && !m_passing)
         rekey();
     choose_exit(now);
-    // An edit's --exit-node, taken with the next pass.
-    if ((m_exit_seen != m_owner.get_exit_node() || m_exit_lan_seen != m_owner.get_exit_node_lan()) && !m_passing)
+    // An edit's --exit-node, taken with the next pass: one running is asked to run again, as passes come back to back
+    // under load and a tick between two may never come.
+    if (m_exit_seen != m_owner.get_exit_node() || m_exit_lan_seen != m_owner.get_exit_node_lan())
     {
         m_exit_seen = std::string(m_owner.get_exit_node());
         m_exit_lan_seen = m_owner.get_exit_node_lan();
         reconcile();
     }
     // An edit's --mtu, set on the interface that is there.
-    if (m_ifindex && m_mtu_set && m_mtu_set != m_owner.get_mtu() && !m_passing)
+    if (m_ifindex && m_mtu_set && m_mtu_set != m_owner.get_mtu())
         reconcile();
+    if (m_retry_at && now >= m_retry_at && !m_passing)
+    {
+        m_retry_at = 0;
+        reconcile();
+    }
     for (auto vp = m_verb_pings.begin(); vp != m_verb_pings.end();)
         if (mono_us() - vp->sent_us > 3'000'000)
         {
@@ -1130,7 +1136,7 @@ std::string node_run::exit_text() const
         return "offered";
     const std::string want(m_owner.get_exit_node());
     if (want.empty() || want == "none")
-        return "-";
+        return m_exit_on ? "- (its rules still set)" : "-";
     const peer_info* p = exit_peer();
     const std::string name = p && want.find(',') != std::string::npos ? p->name : want;
     return name + (m_exit_on ? "" : p ? " (not yet set)" : " (not approved as one, or not of this network)");
@@ -1264,7 +1270,11 @@ void node_run::pass_done(bool ok, const std::string& why)
     {
         ++m_c.netlink_errors;
         LOG_WARN(("mesh " + std::string(m_owner.get_name()) + ": the kernel refused: " + why).c_str());
+        m_retry_s = std::min<int64_t>(30, m_retry_s ? m_retry_s * 2 : 1);
+        m_retry_at = wall::now_sec() + m_retry_s;
     }
+    else
+        m_retry_at = m_retry_s = 0;
     if (m_pass_again && !m_stopped)
         reconcile();
 }
