@@ -155,6 +155,12 @@ std::string iso_ms(int64_t ms)
     return buf;
 }
 
+// The until= of a --for: the next whole second on, so a rule is in force for `secs` at least.
+int64_t until_after(uint64_t secs)
+{
+    return (wall::now_ms() + 999) / 1000 + static_cast<int64_t>(secs);
+}
+
 // How long until `until` (unix seconds), as people say it.
 std::string remaining(int64_t until, int64_t now)
 {
@@ -723,7 +729,7 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
             uint64_t secs = 0;
             if (remove || parse_duration_seconds(a.get("--for"), 366ull * 86400, secs) != duration_parse::ok || secs == 0)
                 return refuse("--for is a duration such as 1h"), true;
-            until = wall::now_sec() + static_cast<int64_t>(secs);
+            until = until_after(secs);
         }
         off_loop(
             [policy_path, kw, name, group, until, remove](bool& changed) {
@@ -778,7 +784,7 @@ bool resolve_role::run_verb(const wp::verb_call& call, verb_done done)
             uint64_t secs = 0;
             if (off || parse_duration_seconds(a.get("--for"), 366ull * 86400, secs) != duration_parse::ok || secs == 0)
                 return refuse("--for is a duration such as 5m"), true;
-            until = wall::now_sec() + static_cast<int64_t>(secs);
+            until = until_after(secs);
         }
         off_loop(
             [policy_path, group, until, off](bool& changed) {
