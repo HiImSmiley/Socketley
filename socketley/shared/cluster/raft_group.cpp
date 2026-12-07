@@ -274,7 +274,7 @@ void raft_group::stop()
     if (m_wal)
     {
         if (m_node)
-            m_wal->note_commit(*m_node);
+            m_wal->note_commit(*m_node, true);
         m_wal->retire();
     }
 }

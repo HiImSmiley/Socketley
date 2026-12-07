@@ -96,7 +96,9 @@ public:
 
     // Writes `n`'s commit index into the page cache, unsynced, when it moved without entries to ride on and nothing is
     // in flight: a process killed after it knows its commits, and a power cut loses only a hint (etcd's commit-only ready).
-    void note_commit(const node& n);
+    // `last`, at the group's stop: written behind a plain chain still in flight, where that chain's completion would
+    // have put it, since no tick comes after.
+    void note_commit(const node& n, bool last = false);
 
     // The bytes of entry `index` of `term` read back from the segment it was written to; false when it is not there.
     bool load(index_t index, term_t term, std::string& out) const;

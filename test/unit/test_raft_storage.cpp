@@ -625,6 +625,59 @@ TEST_CASE("a node that persists its commit index applies what it knew committed 
     }
 }
 
+TEST_CASE("a follower stopped while its append is on the ring keeps the commit it learned meanwhile")
+{
+    tmpdir d;
+    std::string err;
+    REQUIRE(st::initialize(d.path, fresh({1, 2, 3}), err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+
+    harness h;
+    REQUIRE(h.loop.init());
+    REQUIRE(h.w.open(h.loop, d.path, rec, err));
+    raft::options o;
+    o.id = 2;
+    o.persist_commit = true;
+    h.n  = std::make_unique<raft::node>(o, rec.state);
+
+    raft::message app;
+    app.type    = raft::msg_type::append;
+    app.from    = 1;
+    app.to      = 2;
+    app.term    = 1;
+    app.entries = {raft::entry{1, 1, raft::entry_type::normal, "a"}, raft::entry{1, 2, raft::entry_type::normal, "b"}};
+    h.n->step(app);
+    REQUIRE(h.n->has_ready());
+    raft::ready r = h.n->take_ready();
+    bool called = false;
+    REQUIRE(h.w.persist(r, *h.n, [&](bool) { called = true; }));
+    REQUIRE(h.w.busy());
+
+    // The leader's next message says both committed while the append is still being written.
+    raft::message hb;
+    hb.type   = raft::msg_type::heartbeat;
+    hb.from   = 1;
+    hb.to     = 2;
+    hb.term   = 1;
+    hb.commit = 2;
+    h.n->step(hb);
+    REQUIRE(h.n->commit_index() == 2);
+
+    // The group's stop: no tick comes after it, and the append lands on its own.
+    h.w.note_commit(*h.n, true);
+    h.drain();
+    CHECK(called);
+    h.w.retire();
+    h.loop.shutdown_ring();
+
+    st::recovery back;
+    REQUIRE(st::recover(d.path, back, err));
+    CHECK(back.notes.empty());
+    REQUIRE(back.state.log.size() == 2);
+    CHECK(back.state.commit == 2);
+}
+
 TEST_CASE("a ring with no room at the moment defers a ready rather than ending the WAL, and the same ready lands after")
 {
     // A full submission queue is a moment's (completions not yet reaped under load), and a WAL that took it for a

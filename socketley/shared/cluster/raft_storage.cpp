@@ -973,18 +973,25 @@ bool wal::load(index_t index, term_t term, std::string& out) const
     return true;
 }
 
-void wal::note_commit(const node& n)
+void wal::note_commit(const node& n, bool last)
 {
-    if (!n.persists_commit() || n.commit_index() <= m_commit_written || m_failed || busy() || m_fd < 0)
+    if (!n.persists_commit() || n.commit_index() <= m_commit_written || m_failed || m_fd < 0)
         return;
+    // A chain that does not land leaves a gap before the record, where recovery stops: the hint is lost, nothing more.
+    const bool behind = busy() && last && !m_initial && !m_rotating && m_inflight > 0 && m_write_len > 0;
+    if (busy() && !behind)
+        return;
+    const uint64_t at = behind ? m_off + m_write_len : m_off;
     std::string rec;
     append_commit(rec, n.commit_index());
     // A short or failed write is overwritten by the next chain, which starts at the same offset.
-    if (::pwrite(m_fd, rec.data(), rec.size(), static_cast<off_t>(m_off)) != static_cast<ssize_t>(rec.size()))
+    if (::pwrite(m_fd, rec.data(), rec.size(), static_cast<off_t>(at)) != static_cast<ssize_t>(rec.size()))
         return;
-    m_off            += rec.size();
-    m_bytes          += rec.size();
-    m_commit_written  = n.commit_index();
+    m_commit_written = n.commit_index();
+    if (behind)
+        return;
+    m_off   += rec.size();
+    m_bytes += rec.size();
 }
 
 void wal::on_cqe(struct io_uring_cqe* cqe)
