@@ -11608,6 +11608,9 @@ void daemon_handler::report_stop_exit(const std::string& runtime, uint32_t shard
         what += "exited with status " + std::to_string(WEXITSTATUS(status));
     else if (killed && WTERMSIG(status) == SIGKILL)
         what += "was killed when it did not exit on SIGTERM";
+    // The worker's own alarm, armed at SIGTERM: its unwind outlasted the bound it gives itself.
+    else if (WTERMSIG(status) == SIGALRM)
+        what += "did not end within its exit bound";
     else
         what += "was killed by signal " + std::to_string(WTERMSIG(status)) + " (" + strsignal(WTERMSIG(status)) + ")";
     // A worker shutdown() found already gone ended before the stop, and a SIGKILL the daemon did not send came from
