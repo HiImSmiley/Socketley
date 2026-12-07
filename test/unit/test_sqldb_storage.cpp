@@ -594,10 +594,16 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     {
         event_loop loop{64};
         std::unique_ptr<socketley::file_io> io;
+        bool hold = false;
+        std::vector<io_uring_cqe> held;
         void on_cqe(struct io_uring_cqe* cqe) override
         {
             auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
-            if (req && socketley::file_io::owns_type(req->type))
+            if (!req || !socketley::file_io::owns_type(req->type))
+                return;
+            if (hold && req->type == op_file_write)
+                held.push_back(*cqe);
+            else
                 io->on_cqe(cqe);
         }
     } r;
@@ -610,11 +616,24 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     o.cache_bytes = 256u << 20;
     o.checkpoint_bytes = 1ull << 40;
     o.checkpoint_dirty_share = 0;
-    // Answers without the disk: each commit is applied and published inside the call, between the checkpoint's writes.
+    // Answers without the disk; the checkpoint's writes are held back while the rewrites below are applied.
     o.sync_each_commit = false;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
     const db::tree_id t = s->new_tree();
+    // A large apply gives the loop back between its spans, so its answer comes in a later turn.
+    const auto put = [&](db::commit c) {
+        bool ok = false, called = false;
+        std::vector<db::commit> v;
+        v.push_back(std::move(c));
+        s->commit(std::move(v), [&](bool x, std::vector<uint64_t>) {
+            ok = x;
+            called = true;
+        });
+        for (int i = 0; i < 20000 && !called; ++i)
+            r.loop.poll_completions(1);
+        return called && ok;
+    };
     std::map<std::string, std::string> want;
     {
         db::commit c;
@@ -624,7 +643,7 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
             c.changes.push_back({t, key(i), std::string(400, 'a')});
             want[key(i)] = std::string(400, 'a');
         }
-        REQUIRE(commit(*s, std::move(c)));
+        REQUIRE(put(std::move(c)));
     }
     bool written = false, ok = false;
     s->checkpoint([&](bool r2) {
@@ -633,6 +652,7 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     });
     // Every other row rewritten twice while the checkpoint's writes wait in the ring: the second rewrite takes the
     // pages the first one freed, when it frees them.  The rows left alone come from the checkpoint's pages alone.
+    r.hold = true;
     for (const char v : {'b', 'c'})
     {
         db::commit c;
@@ -641,8 +661,13 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
             c.changes.push_back({t, key(i), std::string(300, v)});
             want[key(i)] = std::string(300, v);
         }
-        REQUIRE(commit(*s, std::move(c)));
+        REQUIRE(put(std::move(c)));
     }
+    CHECK_FALSE(written);
+    r.hold = false;
+    auto held = std::move(r.held);
+    for (auto& c : held)
+        r.io->on_cqe(&c);
     for (int i = 0; i < 20000 && !written; ++i)
         r.loop.poll_completions(1);
     REQUIRE(written);
@@ -797,6 +822,97 @@ std::unique_ptr<db::disk_store> open_replicated(const std::string& dir, fake_log
 }
 
 }   // namespace
+
+// A commit of a million rows held the loop 200 ms putting each key into the map of rows on their way (W14, 2026-12-07);
+// one of many changes in key order is looked up in its job instead.
+TEST_CASE("the rows of a large commit on their way are found by key and by prefix, a later commit's where both hold a key")
+{
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = d.path;
+    o.cache_bytes = 64u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.checkpoint_dirty_share = 0;
+    // Each commit waits for its sync on the ring, so both below are on their way together.
+    o.sync_each_commit = true;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    const db::tree_id t = s->new_tree();
+    int answered = 0;
+    const auto put = [&](db::commit c) {
+        std::vector<db::commit> v;
+        v.push_back(std::move(c));
+        s->commit(std::move(v), [&answered](bool ok, std::vector<uint64_t>) { answered += ok ? 1 : 100; });
+    };
+    db::commit big;
+    big.created = {t};
+    for (int i = 0; i < 2000; ++i)
+        big.changes.push_back({t, key(i), std::string("a")});
+    put(std::move(big));
+    db::commit small;
+    small.changes.push_back({t, key(5), std::string("b")});
+    small.changes.push_back({t, key(3000), std::nullopt});
+    put(std::move(small));
+    REQUIRE(answered == 0);
+    uint64_t big_ts = 0, small_ts = 0, ts = 0;
+    REQUIRE(s->newest_ts(t, key(1999), big_ts, nullptr) == db::step::row);
+    REQUIRE(s->newest_ts(t, key(5), small_ts, nullptr) == db::step::row);
+    CHECK(big_ts != 0);
+    CHECK(small_ts > big_ts);
+    REQUIRE(s->newest_ts(t, key(3000), ts, nullptr) == db::step::row);
+    CHECK(ts == small_ts);
+    std::map<std::string, std::optional<std::string>> seen;
+    size_t calls = 0;
+    s->pending(t, {}, false, [&](const db::store::pending_row& p) {
+        ++calls;
+        seen[std::string(p.key)] = *p.row;
+        return true;
+    });
+    CHECK(calls == 2001);
+    CHECK(seen.size() == 2001);
+    CHECK(seen[key(5)] == std::optional<std::string>("b"));
+    CHECK(seen[key(6)] == std::optional<std::string>("a"));
+    CHECK(seen[key(3000)] == std::nullopt);
+    std::vector<std::string> exact;
+    s->pending(t, key(5), true, [&](const db::store::pending_row& p) {
+        exact.push_back(p.row->value_or("-"));
+        CHECK(p.commit_ts == small_ts);
+        return true;
+    });
+    CHECK(exact == std::vector<std::string>{"b"});
+    exact.clear();
+    s->pending(t, key(2500), true, [&](const db::store::pending_row& p) {
+        exact.push_back(p.row->value_or("-"));
+        return true;
+    });
+    CHECK(exact.empty());
+    for (int i = 0; i < 20000 && answered < 2; ++i)
+        r.loop.poll_completions(1);
+    REQUIRE(answered == 2);
+    calls = 0;
+    s->pending(t, {}, false, [&](const db::store::pending_row&) {
+        ++calls;
+        return true;
+    });
+    CHECK(calls == 0);
+    REQUIRE(s->newest_ts(t, key(7), ts, nullptr) == db::step::row);
+    CHECK(ts == big_ts);
+    CHECK(scan(*s, s->latest(), t).size() == 2000);
+}
 
 TEST_CASE("a proposal whose index the log holds with another leader's entry is refused 40001 and that entry applied")
 {

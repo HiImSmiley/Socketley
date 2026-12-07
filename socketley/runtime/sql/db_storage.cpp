@@ -1,4 +1,5 @@
 #include "db_storage.h"
+#include "db_slice.h"
 
 #include <fcntl.h>
 #include <malloc.h>
@@ -233,6 +234,18 @@ std::string inflight_key(tree_id t, std::string_view key)
     socketley::bytes::append_be32(k, t);
     k += key;
     return k;
+}
+
+bool change_before(const change& a, tree_id t, std::string_view key)
+{
+    return a.tree != t ? a.tree < t : std::string_view(a.key) < key;
+}
+
+// The first change of `changes` at or after (t, key), which are in (tree, key) order.
+std::vector<change>::const_iterator change_at(const std::vector<change>& changes, tree_id t, std::string_view key)
+{
+    return std::lower_bound(changes.begin(), changes.end(), key,
+                            [t](const change& a, std::string_view k) { return change_before(a, t, k); });
 }
 
 }   // namespace
@@ -757,9 +770,18 @@ step disk_store::newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts,
 {
     if (m_reader)
         return step::error;   // a writer's question, which no mirror is asked
+    uint64_t newest = 0;
     if (const auto it = m_inflight.find(inflight_key(t, key)); it != m_inflight.end())
+        newest = it->second.commit_ts;
+    for (const inflight_run& r : m_inflight_runs)
     {
-        commit_ts = it->second.commit_ts;
+        const auto& ch = r.j->commits[r.i].changes;
+        if (const auto x = change_at(ch, t, key); x != ch.end() && x->tree == t && x->key == key)
+            newest = std::max(newest, r.j->ts[r.i]);
+    }
+    if (newest)
+    {
+        commit_ts = newest;
         return step::row;
     }
     const root& at = m_versions->current();
@@ -820,19 +842,14 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     {
         // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
         // Views into the commits, which outlive the apply: a load of millions of rows is not copied once more.
-        struct one
-        {
-            const std::optional<std::string>* row;
-            uint64_t ts;
-        };
-        std::map<tree_id, std::map<std::string_view, one>> by_tree;
+        std::map<tree_id, std::vector<tree_change>> by_tree;
         m_partial = std::make_unique<partial>();
         m_partial->lsn = lsn;
         m_partial->base_catalog = catalog;
         for (size_t i = 0; i < commits.size(); ++i)
         {
             for (const change& x : commits[i]->changes)
-                by_tree[x.tree][x.key] = one{&x.row, ts[i]};
+                by_tree[x.tree].push_back({x.key, x.row ? &*x.row : nullptr, ts[i]});
             m_partial->created.insert(commits[i]->created.begin(), commits[i]->created.end());
             m_partial->dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
             for (const loaded_tree& l : commits[i]->loaded)
@@ -848,12 +865,27 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         for (const tree_id t : m_partial->dropped)
             if (t != catalog_tree)
                 by_tree.erase(t);
-        for (auto& [t, m] : by_tree)
+        // A load's or a rewrite's changes come in key order already: sorted only when they do not.
+        for (auto& [t, v] : by_tree)
         {
-            auto& v = m_partial->changes[t];
-            v.reserve(m.size());
-            for (auto& [k, o] : m)
-                v.push_back({k, *o.row ? &**o.row : nullptr, o.ts});
+            const auto before = [](const tree_change& a, const tree_change& b) { return a.key < b.key; };
+            if (std::adjacent_find(v.begin(), v.end(), [](const tree_change& a, const tree_change& b) {
+                    return !(a.key < b.key);
+                }) != v.end())
+            {
+                std::stable_sort(v.begin(), v.end(), before);
+                // Of a key's changes the last, the latest commit's.
+                size_t w = 0;
+                for (size_t r = 0; r < v.size(); ++r)
+                {
+                    if (w && v[w - 1].key == v[r].key)
+                        v[w - 1] = v[r];
+                    else
+                        v[w++] = v[r];
+                }
+                v.resize(w);
+            }
+            m_partial->changes[t] = std::move(v);
         }
         // A tree made in the batch starts empty: nothing to read.
         for (const tree_id t : m_partial->created)
@@ -884,6 +916,9 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     const auto over_bound = [&] {
         return m_io && !m_pause_off && m_pool->resident() > bound + bound / 4 && m_pool->trim() > bound / 8;
     };
+    // A running store also stops between spans past the turn's budget: raft's heartbeats and the sessions go between.
+    const turn_slice slice;
+    const auto over_budget = [&] { return m_io && slice.over() && (m_apply_yield = true); };
     for (auto& [t, v] : ps.changes)
     {
         if (t == catalog_tree)
@@ -910,7 +945,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
             bool stop = false;
             while (at < d->second.size() && !stop)
             {
-                if (over_bound())
+                if (over_bound() || over_budget())
                 {
                     paused = true;
                     break;
@@ -987,7 +1022,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         size_t& done = ps.done[t];
         while (done < v.size())
         {
-            if (over_bound())
+            if (over_bound() || over_budget())
             {
                 paused = true;
                 break;
@@ -1155,8 +1190,18 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     }
     j->commits = std::move(commits);
     for (size_t i = 0; i < j->commits.size(); ++i)
-        for (const change& x : j->commits[i].changes)
+    {
+        const std::vector<change>& ch = j->commits[i].changes;
+        if (ch.size() >= inflight_run_min && std::adjacent_find(ch.begin(), ch.end(), [](const change& a, const change& b) {
+                                                 return !change_before(a, b.tree, b.key);
+                                             }) == ch.end())
+        {
+            m_inflight_runs.push_back(inflight_run{j.get(), i});
+            continue;
+        }
+        for (const change& x : ch)
             m_inflight[inflight_key(x.tree, x.key)] = inflight{j->ts[i], j->lsn, &x.row};
+    }
     j->done = std::move(done);
     m_jobs.push_back(j);
     if (m_opts.replicated) {}
@@ -1182,12 +1227,56 @@ void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
                          const std::function<bool(const pending_row&)>& each)
 {
     const std::string from = inflight_key(t, prefix);
+    const auto in = [&](std::string_view k) { return exact ? k == prefix : k.starts_with(prefix); };
+    if (m_inflight_runs.empty())
+    {
+        for (auto it = m_inflight.lower_bound(from); it != m_inflight.end(); ++it)
+        {
+            if (exact ? it->first.size() != from.size() || it->first != from : !it->first.starts_with(from))
+                break;
+            if (!each(pending_row{std::string_view(it->first).substr(4), it->second.row, it->second.commit_ts, it->second.lsn}))
+                break;
+        }
+        return;
+    }
+    // Beside a large commit's changes: each key once, at its newest commit, in key order.
+    std::map<std::string_view, pending_row> rows;
+    const auto add = [&](const pending_row& r) {
+        auto [it, fresh] = rows.try_emplace(r.key, r);
+        if (!fresh && r.commit_ts > it->second.commit_ts)
+            it->second = r;
+    };
     for (auto it = m_inflight.lower_bound(from); it != m_inflight.end(); ++it)
     {
         if (exact ? it->first.size() != from.size() || it->first != from : !it->first.starts_with(from))
             break;
-        if (!each(pending_row{std::string_view(it->first).substr(4), it->second.row, it->second.commit_ts, it->second.lsn}))
+        add(pending_row{std::string_view(it->first).substr(4), it->second.row, it->second.commit_ts, it->second.lsn});
+    }
+    for (const inflight_run& r : m_inflight_runs)
+    {
+        const auto& ch = r.j->commits[r.i].changes;
+        for (auto x = change_at(ch, t, prefix); x != ch.end() && x->tree == t && in(x->key); ++x)
+            add(pending_row{x->key, &x->row, r.j->ts[r.i], r.j->lsn});
+    }
+    for (const auto& [k, r] : rows)
+        if (!each(r))
             break;
+}
+
+void disk_store::drop_inflight(const job& j)
+{
+    for (size_t i = 0; i < j.commits.size(); ++i)
+    {
+        if (const auto r = std::find_if(m_inflight_runs.begin(), m_inflight_runs.end(),
+                                        [&](const inflight_run& x) { return x.j == &j && x.i == i; });
+            r != m_inflight_runs.end())
+        {
+            m_inflight_runs.erase(r);
+            continue;
+        }
+        for (const change& x : j.commits[i].changes)
+            if (const auto it = m_inflight.find(inflight_key(x.tree, x.key)); it != m_inflight.end() && it->second.commit_ts == j.ts[i])
+                m_inflight.erase(it);
     }
 }
 
@@ -1393,11 +1482,7 @@ void disk_store::fail_own_from(size_t from, const char* sqlstate, const std::str
     for (const auto& j : gone)
     {
         m_failed_own.insert(j->lsn);
-        for (size_t i = 0; i < j->commits.size(); ++i)
-            for (const change& x : j->commits[i].changes)
-                if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
-                    it != m_inflight.end() && it->second.commit_ts == j->ts[i])
-                    m_inflight.erase(it);
+        drop_inflight(*j);
     }
     std::vector<std::function<void(bool)>> waits;
     for (auto it = m_durable_waits.lower_bound(first); it != m_durable_waits.end();)
@@ -1529,6 +1614,18 @@ void disk_store::pump()
                     fail_all(why);
                     return;
                 }
+                if (missing.empty() && std::exchange(m_apply_yield, false))
+                {
+                    m_apply_reading = true;
+                    m_io->after(std::chrono::nanoseconds(0), [this, alive = std::weak_ptr<bool>(m_alive)](int64_t) {
+                        if (!alive.lock())
+                            return;
+                        m_apply_reading = false;
+                        pump();
+                    });
+                    return;
+                }
+                m_apply_yield = false;
                 if (!j->waited)
                     ++m_apply_waits;
                 ++m_apply_tries;
@@ -1633,11 +1730,7 @@ void disk_store::pump()
             m_catalog_gen += cat;
             m_schema_gen += schema;
             foreign_catalog = foreign_catalog || (cat && m_opts.replicated && !j->term);
-            for (size_t i = 0; i < j->commits.size(); ++i)
-                for (const change& x : j->commits[i].changes)
-                    if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
-                        it != m_inflight.end() && it->second.commit_ts == j->ts[i])
-                        m_inflight.erase(it);
+            drop_inflight(*j);
             m_commits += j->commits.size();
             ++m_bundles;
             m_log_to_answer_us += now_us() - j->logged_us;

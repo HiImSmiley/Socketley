@@ -299,6 +299,16 @@ private:
         const std::optional<std::string>* row{nullptr};
     };
     std::map<std::string, inflight, std::less<>> m_inflight;
+    // A commit of many changes in (tree, key) order is looked up in its job instead of copied key by key above.
+    struct inflight_run
+    {
+        const job* j{nullptr};
+        size_t i{0};
+    };
+    static constexpr size_t inflight_run_min = 1024;
+    std::vector<inflight_run> m_inflight_runs;
+    // Takes job `j`'s changes out of the rows on their way, once it is applied or failed.
+    void drop_inflight(const job& j);
     // Pages made since the last checkpoint and the version that made them, for the free list `control` records.
     std::unordered_map<page_no, uint64_t> m_born;
     uint64_t m_ckpt_lsn{0};
@@ -316,7 +326,8 @@ private:
     uint64_t m_apply_tries{0};             // applies that stopped for pages to read, each try counted
     bool m_apply_reading{false};           // an apply's pages (or its early writes) are on their way: only their end tries it again
     uint64_t m_heap_owed{0};               // heap frames evicted since the last malloc_trim
-    bool m_pause_off{false};               // an early write of a paused apply failed: it goes on over the bound
+    bool m_pause_off{false};
+    bool m_apply_yield{false};             // an apply stopped between spans past the turn's budget, to go on next turn               // an early write of a paused apply failed: it goes on over the bound
     // A dropped tree's pages found so far, by its root, kept across the tries its reads take (btree::gather).
     struct drop_walk
     {
