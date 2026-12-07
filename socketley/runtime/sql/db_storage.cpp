@@ -2653,6 +2653,13 @@ void disk_store::pump()
             if (on_published)
                 for (size_t i = 0; i < j->commits.size() && i < j->ts.size(); ++i)
                     on_published(j->commits[i], j->ts[i]);
+            // The leader's PREPARE and COMMIT or ROLLBACK PREPARED, so this node holds what it would lead with.
+            if (on_foreign_prepared && m_opts.replicated && !j->own)
+                for (const db::commit& cm : j->commits)
+                    for (auto it = cm.in_order ? change_at(cm.changes, catalog_tree, {}) : cm.changes.begin();
+                         it != cm.changes.end() && (!cm.in_order || it->tree == catalog_tree); ++it)
+                        if (it->tree == catalog_tree && is_prepared_key(it->key))
+                            on_foreign_prepared(it->key, it->row);
             // A bundle applied with later ones is published with the last of them.
             if (!j->merged)
                 m_versions->publish(j->after, std::move(j->replaced), std::move(young));

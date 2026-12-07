@@ -69,6 +69,13 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
         });
     };
     m_store->on_published = [this](const commit& c, uint64_t ts) { m_vectors.published(c, ts); };
+    // A follower's prepared transactions are the leader's, with their locks, should it lead next.
+    m_store->on_foreign_prepared = [this](std::string_view key, const std::optional<std::string>& row) {
+        if (row)
+            m_txns->recover_prepared(*row);
+        else
+            m_txns->forget_prepared(gid_of(key));
+    };
     m_vectors.attach(*m_store, io, [this](std::function<void()> f) { later(std::move(f)); }, o.searches);
     m_read_queued = true;
     read_catalog();

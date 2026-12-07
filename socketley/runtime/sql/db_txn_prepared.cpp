@@ -167,6 +167,19 @@ void txn_manager::finish_prepared(std::string_view gid, bool commit_it,
     });
 }
 
+void txn_manager::forget_prepared(std::string_view gid)
+{
+    const auto it = m_prepared.find(gid);
+    // One whose own COMMIT or ROLLBACK PREPARED is on its way here ends with it.
+    if (it == m_prepared.end() || it->second.finishing)
+        return;
+    // Prepared here while this node led: its rows come with the other node's commit, not from this transaction.
+    if (it->second.t)
+        it->second.t->rollback();
+    m_locks.release_transaction(it->second.holder);
+    m_prepared.erase(it);
+}
+
 void txn_manager::recover_prepared(std::string_view record)
 {
     prepared_record rec;

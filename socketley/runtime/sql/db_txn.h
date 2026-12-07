@@ -218,6 +218,8 @@ public:
     void finish_prepared(std::string_view gid, bool commit, std::function<void(db_error, uint64_t, prepared_xact)> done);
     // A restart: the records of the transactions prepared before it, their locks taken again before any session.
     void recover_prepared(std::string_view record);
+    // Another node's COMMIT or ROLLBACK PREPARED of `gid`, which this one holds as recover_prepared() took it.
+    void forget_prepared(std::string_view gid);
 
 private:
     friend class txn;

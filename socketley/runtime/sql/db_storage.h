@@ -234,6 +234,8 @@ public:
     std::function<void()> on_foreign_catalog;
     // Each commit as it is published, with its commit_ts: what an index kept in memory follows (db_hnsw.h).
     std::function<void(const db::commit&, uint64_t commit_ts)> on_published;
+    // Each record of a prepared transaction another node's bundle wrote (its row) or removed (none), as published.
+    std::function<void(std::string_view key, const std::optional<std::string>& row)> on_foreign_prepared;
     uint64_t checkpoint_index() const { return m_ckpt_lsn; }
 
     // ── upkeep, on the owner's loop turns ────────────────────────────────────
