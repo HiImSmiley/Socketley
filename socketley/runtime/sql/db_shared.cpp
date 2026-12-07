@@ -1,5 +1,7 @@
 #include "db_shared.h"
 
+#include "../../shared/runtime/process_identity.h"
+
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -37,9 +39,21 @@ bool shared_pages::create(uint32_t frames, std::string& why)
     m_head = new (m_base) header{};
     m_head->magic = magic_v1;
     m_head->frames = frames;
+    m_head->owner_pid = static_cast<int32_t>(::getpid());
+    const std::string me = process_identity(::getpid());
+    std::memcpy(m_head->owner_identity, me.data(), std::min(me.size(), sizeof m_head->owner_identity - 1));
     // Epoch 0 is a slot's "reads nothing".
     m_head->epoch.store(1, std::memory_order_relaxed);
     return true;
+}
+
+int shared_pages::open_owner() const
+{
+    if (!m_head)
+        return -1;
+    const std::string_view id(m_head->owner_identity, ::strnlen(m_head->owner_identity, sizeof m_head->owner_identity));
+    // With no identity read at create(), a pid alone could name a later process: such a region is taken as ended.
+    return id.empty() ? -1 : open_process(m_head->owner_pid, id);
 }
 
 bool shared_pages::attach(int fd, std::string& why)

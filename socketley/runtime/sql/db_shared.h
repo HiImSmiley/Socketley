@@ -47,6 +47,8 @@ public:
     bool attach(int fd, std::string& why);
     int fd() const { return m_fd; }
     bool ready() const { return m_head != nullptr; }
+    // A pidfd on the owner that made the region, -1 once that process has ended: nothing publishes to it after.
+    int open_owner() const;
     uint32_t frames() const { return m_frames; }
 
     // ── the owner ────────────────────────────────────────────────────────────
@@ -129,6 +131,8 @@ private:
     {
         uint64_t magic;
         uint32_t frames;
+        int32_t owner_pid;
+        char owner_identity[96];   // process_identity() of owner_pid
         std::atomic<uint64_t> seq;
         std::atomic<uint64_t> catalog_page, commit_ts, lsn, version, catalog_gen, schema_gen;
         std::atomic<uint64_t> epoch;
@@ -141,7 +145,7 @@ private:
             n += (s.*f).load(std::memory_order_seq_cst);
         return n;
     }
-    static constexpr uint64_t magic_v1 = 0x32474150534c4b53ull;   // "SKLSPAG2"
+    static constexpr uint64_t magic_v1 = 0x33474150534c4b53ull;   // "SKLSPAG3"
     static constexpr size_t head_bytes = 64u << 10;
     static size_t bytes_for(uint32_t frames)
     {

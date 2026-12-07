@@ -1241,11 +1241,48 @@ void sql_run::open_mirror(int fd, std::string_view rest)
         mirror_settled(name);
         return;
     }
+    const int owner = e->store().open_owner();
+    if (owner < 0)
+    {
+        e->close();
+        mirror_settled(name);
+        return;
+    }
+    const bool watched = m_fio.poll(owner, POLLIN, [this, alive = m_alive, name, owner,
+                                                    we = std::weak_ptr<db::db_engine>(e)](int64_t) {
+        ::close(owner);
+        if (*alive)
+            mirror_owner_ended(name, we.lock());
+    });
+    if (!watched)
+    {
+        ::close(owner);
+        e->close();
+        mirror_settled(name);
+        return;
+    }
     m_mirrors[name] = e;
     e->when_ready([this, alive = m_alive, name] {
         if (*alive)
             mirror_settled(name);
     });
+}
+
+void sql_run::mirror_owner_ended(const std::string& name, const std::shared_ptr<db::db_engine>& e)
+{
+    const auto it = m_mirrors.find(name);
+    if (!e || it == m_mirrors.end() || it->second != e)
+        return;
+    LOG_WARN(("the shard that writes database " + name + " ended, so its readers here end and the next ones read its "
+              "new pages").c_str());
+    // Postgres ends every session when a backend crashes; these could only go on reading the state before it.
+    bool asker = false;
+    for (client_link* c : sessions_on(name, 0, asker))
+        if (c->s || c->my)
+            c->terminate(refusal("57P02", "terminating connection because the shard that writes database \"" + name +
+                                              "\" ended"));
+    m_mirrors.erase(it);
+    m_mirror_asked.erase(name);
 }
 
 void sql_run::search_at_owner(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,

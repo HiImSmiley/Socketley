@@ -412,6 +412,8 @@ private:
     void start_mysql(const std::shared_ptr<client_link>& l, const std::string* moved = nullptr);
     static constexpr uint64_t mirror_wait_ms = 500;
     void open_mirror(int fd, std::string_view rest);
+    // The shard whose pages mirror `e` of `name` ended: a restart of it publishes to new pages, never to these.
+    void mirror_owner_ended(const std::string& name, const std::shared_ptr<db::db_engine>& e);
     // The owner: database `name`'s shared pages given to shard `to`, once its engine is ready.
     void give_pages(const std::string& name, uint32_t to, uint64_t ticket);
     // A mirror session's connection to the owner with its state, once what it answered before is out.

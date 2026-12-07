@@ -317,6 +317,8 @@ public:
     uint64_t published_gen() const { return m_shared ? m_shared->read_root().catalog_gen : 0; }
     std::vector<page_no> take_warm() { return m_reader ? m_reader->take_warm() : std::vector<page_no>{}; }
     const shared_reader* reader() const { return m_reader.get(); }
+    // A mirror's: a pidfd on the shard whose pages it maps, -1 once that one has ended.
+    int open_owner() const { return m_reader && m_shared ? m_shared->open_owner() : -1; }
 
 private:
     std::shared_ptr<bulk_load> new_load(bool ascending);
