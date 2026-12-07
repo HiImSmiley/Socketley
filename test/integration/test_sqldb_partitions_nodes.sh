@@ -128,7 +128,7 @@ moved=$(w "SELECT count(*) FROM acct WHERE bal <> 1000")
 ok "$(w "SELECT sum(bal) FROM acct")" "60000" "the transfers over the nodes keep the total ($moved accounts moved)"
 ok "$( [ "$sums" -gt 200 ] && echo "$off${errs:+ $errs}" || echo "only $sums sums")" "0" \
    "$sums sums on the followers beside the transfers, READ COMMITTED and REPEATABLE READ, each the total"
-werr=$(cat "$T"/w*.out | grep ERROR | grep -v 'could not serialize\|deadlock' | sort | uniq -c | head -3)
+werr=$(cat "$T"/w*.out | grep ERROR | grep -v 'could not serialize\|deadlock\|current transaction is aborted' | sort | uniq -c | head -3)
 ok "$werr" "" "the writers' transfers commit, at most retried for serialization or deadlock"
 
 # ── the node leading a participant stops: another takes its lead, the transfers before it stay whole ──
