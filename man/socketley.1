@@ -37200,10 +37200,12 @@ REINDEX builds the indexes it names again from their table's rows, with
 CONCURRENTLY as without it; a primary key is the table's own tree, which
 VACUUM FULL rebuilds, and VERBOSE prints no INFO lines.
 .IP \(bu 2
-A statement parsed with the extended protocol before a DDL that changes its
-result's column types commits, and run after it, is refused with 0A000
+A statement parsed with the extended protocol while a DDL that changes its
+result's columns holds its lock, and run after it commits, is refused with 0A000
 "cached plan must not change result type"; Postgres already waits for the
-DDL's lock at Parse and describes the new types.
+DDL's lock at Parse and describes the new columns.
+Over MySQL's protocol each execution describes the columns it sends, as MySQL
+does after it prepares a statement again.
 A session on a shard other than the table's owner does not wait for a DDL's
 lock: until the DDL commits it reads the table as it was before.
 .IP \(bu 2

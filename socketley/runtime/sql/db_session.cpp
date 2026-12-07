@@ -3610,8 +3610,16 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
     auto cat = catalog_for_statement();
     if (p->made_at != cat && p->tree())
-        if (db_error e = replan(*p, cat); !e.sqlstate.empty())
+    {
+        // Columns already described may not change, as Postgres refuses each run of such a statement.
+        auto np = p;
+        if (db_error e = replanned(np, cat, !send_columns); !e.sqlstate.empty())
             return done(e, {});
+        p->q = std::move(np->q);
+        p->p = std::move(np->p);
+        p->made_at = std::move(np->made_at);
+        p->shape = std::move(np->shape);
+    }
     if (p->q && (p->q->cmd == query::command::insert || p->q->cmd == query::command::update))
         if (db_error e = room_to_write(); !e.sqlstate.empty())
         {
@@ -7926,7 +7934,8 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         out.suspended();
         out.finished();
     };
-    run_plan_portal(std::move(ps), max_rows, out, alive, std::move(finish), std::move(parked), false);
+    // MySQL's binary result describes its columns with each run, so they come from the plan the run settles on.
+    run_plan_portal(std::move(ps), max_rows, out, alive, std::move(finish), std::move(parked), m_mysql);
 }
 
 // The lambdas stay themselves to the lock's callback: a std::function each would be one allocation more per Execute.
