@@ -108,8 +108,12 @@ fi
 if have "$GRAFANA"; then
     run -e GF_SERVER_HTTP_PORT="$GP" -e GF_SECURITY_ADMIN_PASSWORD=grafanatest "$GRAFANA"
     G="http://admin:grafanatest@127.0.0.1:$GP"
-    # Ready when its database is: before that the port answers, and a data source posted then is lost.
-    for _ in $(seq 1 240); do curl -sf "$G/api/health" 2>/dev/null | grep -q '"database": *"ok"' && break; sleep 0.5; done
+    # Ready when its database is: before that the port answers, and a data source posted then is lost.  Its first start
+    # migrates its database, which beside a parallel suite took minutes.
+    gh=""; g0=$SECONDS
+    for _ in $(seq 1 600); do gh=$(curl -sf "$G/api/health" 2>/dev/null); grep -q '"database": *"ok"' <<<"$gh" && break; sleep 0.5; done
+    grep -q '"database": *"ok"' <<<"$gh" && ok "Grafana is ready within five minutes" || bad "Grafana is ready within five minutes" \
+        "after $((SECONDS - g0)) s its health says '$gh'; $(docker logs --tail 5 "$(docker ps -q --filter label="$TAG" --filter ancestor="$GRAFANA" | head -1)" 2>&1 | tr '\n' '|' | cut -c1-400)"
     curl -s -u "admin:$SKEY" -X PUT "http://127.0.0.1:$P/metrics-1" -H 'Content-Type: application/json' \
         --data '{"mappings":{"properties":{"@timestamp":{"type":"date"},"v":{"type":"long"}}}}' >/dev/null
     curl -s -u "admin:$SKEY" -X POST "http://127.0.0.1:$P/metrics-1/_doc?refresh=wait_for" -H 'Content-Type: application/json' \

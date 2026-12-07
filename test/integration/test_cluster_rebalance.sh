@@ -62,7 +62,9 @@ out=$(as a cluster rebalance 2>&1) && rc=0 || rc=$?
 if [ "$rc" = 0 ] && grep -q "^moving w[12] off a$" <<<"$out" && [ "$(wc -l <<<"$out")" = 1 ]; then ok
 else bad "cluster rebalance: exit $rc, said: $out"; fi
 moved=$(awk '{ print $2 }' <<<"$out")
-if wait_for 15 '[ "$(holders "$moved")" = b ]'; then ok; else bad "$moved did not move to b: $(holders "$moved")"; fi
+# What the leader and the two nodes said, for a move that did not come.
+why_not() { echo "placement: $(as a cluster placement 2>&1 | tr '\n' '|')"; for n in a b; do echo "$n: $(grep -E 'raft|cluster' "$T/$n.log" | tail -6 | tr '\n' '|')"; done; }
+if wait_for 15 '[ "$(holders "$moved")" = b ]'; then ok; else bad "$moved did not move to b: $(holders "$moved"); $(why_not)"; fi
 if wait_for 5 'curl -s -m 2 "http://127.0.0.2:$( [ "$moved" = w1 ] && echo $((PB+10)) || echo $((PB+11)))/a.txt" | has served'; then ok
 else bad "$moved does not answer on b after the move"; fi
 out=$(as a cluster rebalance 2>&1) && rc=0 || rc=$?

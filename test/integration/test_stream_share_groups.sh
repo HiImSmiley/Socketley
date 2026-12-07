@@ -44,8 +44,8 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
     --add-config share.record.lock.duration.ms=5000,share.auto.offset.reset=earliest >/dev/null 2>&1 \
     && ok || bad "the group's settings are set with kafka-configs" ""
 
-share() {  # <out file> [seconds]: one share consumer of group sg, its records a line each
-    timeout "${2:-25}" "$SC" --bootstrap-server "127.0.0.1:$P" --topic q --group sg --command-property max.poll.records=10 >"$1" 2>"$1.err" &
+share() {  # <out file> [seconds]: one share consumer of group sg, its records a line each, until killed or the seconds pass
+    timeout "${2:-120}" "$SC" --bootstrap-server "127.0.0.1:$P" --topic q --group sg --command-property max.poll.records=10 >"$1" 2>"$1.err" &
     PIDS="${PIDS:-} $!"
 }
 seq 1 200 | sed 's/^/r/' | "$BIN" s produce q >/dev/null 2>&1
@@ -53,7 +53,8 @@ share "$T/a"; share "$T/b"
 sleep 3
 # One record a batch while both wait, so neither can take them all at once (a fetch takes whole batches).
 for i in $(seq 201 400); do "$BIN" s produce q "r$i" >/dev/null 2>&1; done
-for _ in $(seq 1 200); do [ "$(cat "$T/a" "$T/b" | sort -u | wc -l)" -ge 400 ] && break; sleep 0.1; done
+# A JVM's start and 200 commands of one record each take their time beside a parallel suite.
+for _ in $(seq 1 600); do [ "$(cat "$T/a" "$T/b" | sort -u | wc -l)" -ge 400 ] && break; sleep 0.1; done
 all=$(cat "$T/a" "$T/b" | sort)
 [ "$(sort -u <<<"$all" | wc -l)" = 400 ] && ok || bad "every record reaches one of the two" "$(sort -u <<<"$all" | wc -l) of 400; $(tail -3 "$T/a.err")"
 [ "$(wc -l <<<"$all")" = 400 ] && ok || bad "and none reaches both" "$(wc -l <<<"$all") lines, $(sort <<<"$all" | uniq -d | head -3 | tr '\n' ' ')"
@@ -70,8 +71,8 @@ for p in $PIDS; do kill "$p" 2>/dev/null; done; for p in $PIDS; do wait "$p" 2>/
 seq 401 450 | sed 's/^/r/' | "$BIN" s produce q >/dev/null 2>&1
 timeout -s KILL 6 "$SC" --bootstrap-server "127.0.0.1:$P" --topic q --group sg --consumer-property max.poll.records=50 \
     --max-messages 1 >"$T/dead" 2>/dev/null
-share "$T/c" 30
-for _ in $(seq 1 250); do [ "$(sort -u "$T/c" | grep -c '^r4[0-5][0-9]$')" -ge 49 ] && break; sleep 0.1; done
+share "$T/c"
+for _ in $(seq 1 600); do [ "$(sort -u "$T/c" | grep -c '^r4[0-5][0-9]$')" -ge 49 ] && break; sleep 0.1; done
 got=$( { cat "$T/dead"; cat "$T/c"; } | grep -cE '^r(4[0-4][0-9]|450)$' )
 [ "$(sort -u "$T/c" | grep -cE '^r(40[1-9]|4[1-4][0-9]|450)$')" -ge 49 ] && ok || bad "a dead consumer's records come again once their locks expire" "$(sort -u "$T/c" | wc -l) $(tail -2 "$T/c.err")"
 for p in $PIDS; do kill "$p" 2>/dev/null; done; for p in $PIDS; do wait "$p" 2>/dev/null; done; PIDS=""
@@ -82,8 +83,8 @@ for _ in $(seq 1 40); do "$SG" --bootstrap-server "127.0.0.1:$P" --command-confi
     | grep -q 'no active members' && break; sleep 2; done
 out=$("$SG" --bootstrap-server "127.0.0.1:$P" --command-config "$T/admin.props" --reset-offsets --group sg --topic q --to-earliest --execute 2>&1); rc=$?
 [ $rc = 0 ] && grep -qE '^sg +q +0 +0' <<<"$out" && ok || bad "a reset of the empty group is taken" "rc=$rc $out"
-share "$T/again" 30
-for _ in $(seq 1 250); do [ "$(sort -u "$T/again" | wc -l)" -ge 450 ] && break; sleep 0.1; done
+share "$T/again"
+for _ in $(seq 1 600); do [ "$(sort -u "$T/again" | wc -l)" -ge 450 ] && break; sleep 0.1; done
 [ "$(sort -u "$T/again" | wc -l)" = 450 ] && ok || bad "after the reset every record is delivered again" "$(sort -u "$T/again" | wc -l) of 450"
 for p in $PIDS; do kill "$p" 2>/dev/null; done; for p in $PIDS; do wait "$p" 2>/dev/null; done; PIDS=""
 sleep 2
@@ -91,11 +92,12 @@ sleep 2
 # A restart keeps what was acknowledged: nothing comes again, the next record does.
 "$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
-share "$T/e" 20
+share "$T/e"
 sleep 4
 "$BIN" s produce q r-after-restart >/dev/null 2>&1
-for _ in $(seq 1 150); do grep -q 'r-after-restart' "$T/e" && break; sleep 0.1; done
+for _ in $(seq 1 600); do grep -q 'r-after-restart' "$T/e" && break; sleep 0.1; done
 [ "$(cat "$T/e")" = r-after-restart ] && ok || bad "after a restart only the new record is delivered" "$(wc -l < "$T/e") lines: $(head -3 "$T/e")"
+for p in $PIDS; do kill "$p" 2>/dev/null; done; for p in $PIDS; do wait "$p" 2>/dev/null; done; PIDS=""
 
 # ShareFetch v1 (KIP-932's stable version, Kafka 4.1-4.3's clients) spoken raw: its MaxRecords holds.
 "$BIN" s topic create q1 --partitions 1 >/dev/null 2>&1

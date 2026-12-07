@@ -93,6 +93,8 @@ for _ in range(900):
                  CreateOptions.FILE_NON_DIRECTORY_FILE)
         o.close()
     except Exception as e:
+        if start is None and os.path.exists(os.environ["T"] + "/revoked"):
+            start = time.monotonic()
         print("ended %s after %.1f s: %s" % ("revoked" if start else "early", time.monotonic() - (start or 0),
               type(e).__name__), flush=True)
         break
@@ -102,8 +104,9 @@ else:
 PYTHON
 py=$!
 for _ in $(seq 1 100); do [ -f "$T/held" ] && break; sleep 0.1; done
-"$BIN" idp-user auth drive-password alice revoke laptop >/dev/null 2>&1
+# Marked before the revoke is sent: a session it ends before the command returns ended revoked, not early.
 touch "$T/revoked"
+"$BIN" idp-user auth drive-password alice revoke laptop >/dev/null 2>&1
 wait $py
 sed 's/^/  /' "$T/held.out" | head -3
 check "a revoked device's open session ends within the minute" \

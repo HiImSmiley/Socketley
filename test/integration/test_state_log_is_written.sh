@@ -185,11 +185,15 @@ check "before the reboot" "created,running" "$(states "$LR")"
 # file to say so, or inside the full suite the restore found a runtime that had
 # never been recorded as running and only recreated it.
 STATE_DIR=$(sed -n 's/.*state directory: \(.*\)$/\1/p' "$SOCKETLEY_DLOG" | tail -1)
-for _ in $(seq 1 100); do
+# The writer syncs each file, which a parallel suite's disk stretches to seconds: sl_srv's, edited after the restart,
+# is waited for as well.
+recorded() {
     grep -l '"name": *"sl_rst"' "$STATE_DIR"/*.json 2>/dev/null \
-        | xargs -r grep -lq '"was_running": *true' 2>/dev/null && break
-    sleep 0.05
-done
+        | xargs -r grep -lq '"was_running": *true' 2>/dev/null &&
+        grep -lq '"name": *"sl_srv"' "$STATE_DIR"/*.json 2>/dev/null
+}
+for _ in $(seq 1 400); do recorded && break; sleep 0.05; done
+check "the state files say sl_rst runs before the kill" "0" "$(recorded; echo $?)"
 
 daemon_restart
 if await_lines "$LR" 4; then ok; else

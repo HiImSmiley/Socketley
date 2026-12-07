@@ -317,4 +317,5 @@ wg_dump() {
 }
 
 # A test under set -e that a failing command ends says which; it ended with no line at all before.
-case $- in *e*) trap 'echo "  FATAL: line $LINENO: \`$BASH_COMMAND\` ended the test (exit $?)"' ERR ;; esac
+# Said only while errexit is on: a test that turned it off for a refusal goes on past the failing command.
+trap 'rc=$?; case $- in *e*) echo "  FATAL: line $LINENO: \`$BASH_COMMAND\` ended the test (exit $rc)" ;; esac' ERR

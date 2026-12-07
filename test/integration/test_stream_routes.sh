@@ -280,8 +280,10 @@ else
     echo "  SKIP: after a restart the webhook gets the one new record -- kcat is not installed to send it"
     NEW=0
 fi
-# And the cache's rule, which read from the earliest, sends nothing again but the new record.
-n=$(python3 - "$PK" "$HERE" <<'PY'
+# And the cache's rule, which read from the earliest, sends nothing again but the new record.  A rule of its own, it
+# takes the new record in its own time, after the webhook's, so the count is read until it is there; one sent again
+# would still show as one too many.
+cached() { python3 - "$PK" "$HERE" <<'PY'
 import sys, time
 sys.path.insert(0, sys.argv[2])
 from lib_mqtt import line_client, read_until
@@ -291,7 +293,9 @@ for p in range(4):
     total += out.count(b'"order"')
 print(total)
 PY
-)
+}
+for _ in $(seq 1 30); do n=$(cached); [ "$n" -ge $((N + NEW)) ] 2>/dev/null && break; sleep 0.5; done
+sleep 0.5; [ "$n" = $((N + NEW)) ] && n=$(cached)
 [ "$n" = $((N + NEW)) ] && ok || bad "the cache stream holds every record once after the restart, none sent again" "$n of $((N + NEW))"
 if [ $((N + NEW)) -eq 0 ]; then
     echo "  SKIP: stats count what the routes delivered -- no Kafka client is installed, so nothing was routed"

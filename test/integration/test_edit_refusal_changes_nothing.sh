@@ -132,9 +132,10 @@ check "one more refusal, for the file" "1" "$RC"
 # the edit.
 WANT=$(f er_srv max_connections)
 ON_DISK=""
-for _ in $(seq 1 40); do
+# The file may not be written at all yet under load, which set -e must not take for the end of the test.
+for _ in $(seq 1 200); do
     ON_DISK=$(sed -n 's/^ *"max_connections": *\([0-9]*\).*$/\1/p' \
-              "$STATE_DIR/er_srv.json" 2>/dev/null | head -1)
+              "$STATE_DIR/er_srv.json" 2>/dev/null | head -1) || ON_DISK=""
     [ "$ON_DISK" = "$WANT" ] && break
     sleep 0.1
 done

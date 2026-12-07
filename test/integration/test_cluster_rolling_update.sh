@@ -84,12 +84,13 @@ as a cluster create server svc -p $((PB+10)) --bind "{node.addr}" --http "$T/www
 where() { as a cluster placement 2>/dev/null | awk '$1 == "svc" { for (i = 6; i <= NF && $i !~ /^\(/; i++) printf "%s ", $i }'; }
 if wait_for 15 '[ "$(where | wc -w)" = 2 ]'; then ok; else bad "svc never got its two replicas"; fi
 
-# A client of both replicas, as one with two servers asks the second when the first does not answer.
+# A client of both replicas, as one with two servers asks the second when the first does not answer.  Five seconds
+# each: a replica that is gone refuses at once, and one second counted a slow answer beside a parallel suite as none.
 ( n=0; lost=0
   while [ ! -f "$T/stop" ]; do
       n=$((n+1)); got=""
       for ip in 127.0.0.1 127.0.0.2 127.0.0.3; do
-          got=$(curl -s -m 1 "http://$ip:$((PB+10))/a.txt" || true)
+          got=$(curl -s -m 5 "http://$ip:$((PB+10))/a.txt" || true)
           [ "$got" = served ] && break
       done
       [ "$got" = served ] || { lost=$((lost+1)); echo "request $n at $(date +%T.%N)" >> "$T/load.err"; }
@@ -141,7 +142,8 @@ if as a cluster update --status | has "not the .* the update was started with"; 
 # The halted update named the fleet's binary of before as its way back, which every node already runs.
 out=$(as a cluster update --rollback 2>&1) && rc=0 || rc=$?
 if [ "$rc" = 0 ] && [ -z "$out" ]; then ok; else bad "--rollback of a halted update: exit $rc, $out"; fi
-if wait_for 60 'as a cluster update --status 2>/dev/null | has "update to $NEW.*done"'; then ok
+# As long as the update itself: the same drain, node after node.
+if wait_for 150 'as a cluster update --status 2>/dev/null | has "update to $NEW.*done"'; then ok
 else bad "the rollback to $NEW did not finish: $(as a cluster update --status 2>&1)"; fi
 for n in a b c; do
     if as a cluster nodes | grep -E "^$n " | has " $NEW "; then ok; else bad "$n left $NEW in the rollback: $(as a cluster nodes | grep -E "^$n ")"; fi

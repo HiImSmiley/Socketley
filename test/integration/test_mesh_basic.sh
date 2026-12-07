@@ -158,6 +158,8 @@ nft add rule inet blockudp in iifname vb0 udp dport 41641 drop
 inb nft add table inet blockudp
 inb nft add chain inet blockudp in '{ type filter hook input priority 0 ; }'
 inb nft add rule inet blockudp in iifname vb1 udp dport 41642 drop
+# The relay is taken once the direct handshake has failed, which beside a parallel suite outlasts three pings.
+for _ in $(seq 1 15); do ping -c 1 -W 2 -I "$AA" "$AB" >/dev/null 2>&1 && break; done
 check "a ping from a to b goes through the relay" 'ping -c 3 -W 2 -I "$AA" "$AB" >/dev/null 2>&1' \
     "$(ping -c 1 -W 2 -I "$AA" "$AB" 2>&1 | tail -2); $("$BIN" a peers 2>&1)"
 check "and from b to a" 'inb ping -c 3 -W 2 -I "$AB" "$AA" >/dev/null 2>&1'

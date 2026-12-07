@@ -291,8 +291,11 @@ for n in a b c; do same "node $n has the $want rows after a restart of all" "$(w
 out=$(w "INSERT INTO acct VALUES (600, 1)")
 same "writes after a restart of all" "$out" ""
 
-# A node started alone, no leader anywhere: it reads what it knew committed, the last write included.
-sleep 0.5
+# A node started alone, no leader anywhere: it reads what it knew committed, the last write included.  It knows the
+# write committed once the leader's next message says so: waited for on its commit index, not for half a second.
+commit_on() { "$BIN" "$1" nodes 2>/dev/null | awk -F'\t' '$1 == "shop" {print $5}'; }
+top=0; for n in a b c; do c=$(commit_on $n); [ "${c:-0}" -gt "$top" ] && top=$c; done
+for _ in $(seq 1 100); do [ "$(commit_on a)" -ge "$top" ] 2>/dev/null && break; sleep 0.1; done
 for n in a b c; do "$BIN" stop $n >/dev/null 2>&1; done
 "$BIN" start a >/dev/null 2>&1
 sql_ready "$PA"

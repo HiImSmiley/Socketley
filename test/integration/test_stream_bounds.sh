@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
+# suite: quiet -- times two hundred heartbeats against a second and waits ten seconds on a regex over 2000 topics, which a loaded machine stretches
 # What a client's request may cost the shard's loop: a Produce request's compressed batches open to at most 256 times the
 # bytes of records it sent, at least 1 MiB and at most 64 MiB, together (R12-S8); a KIP-848 regex is matched within a
 # budget of its program's size times the topics' names, and not again at every heartbeat (R12-S15).

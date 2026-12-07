@@ -165,8 +165,14 @@ time.sleep(0.5)
 e, _ = produce12(pid, epoch, 2, b"late")
 check("a late produce at the old epoch is fenced", e == INVALID_PRODUCER_EPOCH, e)
 
-# The commit's answer lost: asked again with the old epoch, it is answered as the end it repeats.
-err, rpid, repoch = end_txn(pid, epoch, True)
+# The commit's answer lost: asked again with the old epoch, it is answered as the end it repeats -- after
+# CONCURRENT_TRANSACTIONS (51) while the commit's markers are still being written, which a client retries, as Kafka's.
+deadline = time.time() + 10
+while True:
+    err, rpid, repoch = end_txn(pid, epoch, True)
+    if err != 51 or time.time() > deadline:
+        break
+    time.sleep(0.1)
 check("a retried EndTxn is answered with the raised epoch", err == 0 and rpid == pid and repoch == epoch + 1, (err, rpid, repoch))
 err, _, _ = end_txn(pid, epoch, False)
 check("a retry that asks the other outcome is refused", err == INVALID_TXN_STATE, err)

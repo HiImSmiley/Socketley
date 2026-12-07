@@ -376,7 +376,8 @@ def main():
     check("and every node adds up the downloads all of them counted",
           wait_for(lambda: all(counted(p) == [3] for _, p in NODES)), [counted(p) for _, p in NODES])
     check("a link revoked on one node", share(NODES[2][1], "DELETE", "/" + lid) == 204)
-    check("is gone from every other", wait_for(lambda: all(fetch(p, "/~share/" + lid) == 404 for _, p in NODES)))
+    check("is gone from every other", wait_for(lambda: all(fetch(p, "/~share/" + lid) == 404 for _, p in NODES)),
+          [(n, fetch(p, "/~share/" + lid, "HEAD")) for n, p in NODES])
 
     # ── the IAM API's users ─────────────────────────────────────────────────────
     iam(NODES[0][1]).create_user(UserName="cl-user")

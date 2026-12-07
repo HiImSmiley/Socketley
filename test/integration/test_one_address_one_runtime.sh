@@ -306,10 +306,18 @@ gone_too() {
     done
     return 0
 }
-for _ in $(seq 1 200); do
-    grep -lq '"name": *"oa_b2"' "$STATE_DIR"/*.json 2>/dev/null && gone_too && break
+# The pair reuses the names of the path servers removed above: their files are the new ones once they name the port,
+# and oa_b1's says it runs. A file of the old pair, its removal still queued, took the plant under load.
+pair_written() {
+    grep -q "\"port\": *$P_BOOT\b" "$STATE_DIR/oa_b2.json" 2>/dev/null &&
+        grep -q "\"port\": *$P_BOOT\b" "$STATE_DIR/oa_b1.json" 2>/dev/null &&
+        grep -q '"was_running": *true' "$STATE_DIR/oa_b1.json" 2>/dev/null
+}
+for _ in $(seq 1 600); do
+    pair_written && gone_too && break
     sleep 0.05
 done
+check "the pair's state files are written before the kill" "0" "$(pair_written && gone_too; echo $?)"
 daemon_kill
 PLANTED=0
 for f in "$STATE_DIR"/*.json; do
