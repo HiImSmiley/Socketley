@@ -1,5 +1,6 @@
 #include "db_txn.h"
 
+#include "db_pages.h"
 #include "db_ssi.h"
 
 #include <algorithm>
@@ -568,6 +569,21 @@ bool txn_cursor::next_cells(cell_run& out, size_t max, step& st)
         return false;
     if (st == step::end)
         m_store_end = true;
+    if (!m_serial)
+        return true;
+    // SERIALIZABLE notes the whole run as read, as next_run does, even where the reader takes fewer of its cells.
+    if (st == step::row && out.n)
+    {
+        m_last.assign(page_view(out.page).key(out.last()));
+        m_read_any = true;
+    }
+    else if (st == step::end || st == step::wait)
+        if (db_error e = note_read(st == step::end))
+        {
+            if (auto p = m_txn.lock())
+                p->m_read_error = p->fail_with(std::move(e));
+            st = step::error;
+        }
     return true;
 }
 
