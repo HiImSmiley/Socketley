@@ -161,6 +161,7 @@ bool runtime_instance::start(event_loop& loop)
     if (current != runtime_created && current != runtime_stopped &&
         current != runtime_failed)
         return false;
+    m_start_failure.clear();
 
     // Before every early return below, because the ring was created before the
     // state file was read, so a daemon restarted without the setting a
@@ -169,6 +170,7 @@ bool runtime_instance::start(event_loop& loop)
     if (const std::string msg = ring_policy_refusal(loop); !msg.empty())
     {
         LOG_ERROR(msg.c_str());
+        m_start_failure = msg;
         store_state(runtime_failed);
         return false;
     }
@@ -181,6 +183,7 @@ bool runtime_instance::start(event_loop& loop)
         !msg.empty())
     {
         LOG_ERROR(msg.c_str());
+        m_start_failure = msg;
         store_state(runtime_failed);
         return false;
     }
@@ -191,12 +194,14 @@ bool runtime_instance::start(event_loop& loop)
     if (const std::string msg = config_refusal(); !msg.empty())
     {
         LOG_ERROR(msg.c_str());
+        m_start_failure = msg;
         store_state(runtime_failed);
         return false;
     }
     if (const std::string msg = bind_refusal(); !msg.empty())
     {
         LOG_ERROR(msg.c_str());
+        m_start_failure = msg;
         store_state(runtime_failed);
         return false;
     }
@@ -206,6 +211,7 @@ bool runtime_instance::start(event_loop& loop)
         if (const std::string msg = limits_refusal(); !msg.empty())
         {
             LOG_ERROR((std::string(get_name()) + ": " + msg).c_str());
+            m_start_failure = std::string(get_name()) + ": " + msg;
             store_state(runtime_failed);
             return false;
         }
@@ -308,6 +314,7 @@ bool runtime_instance::start(event_loop& loop)
         !msg.empty())
     {
         LOG_ERROR(msg.c_str());
+        m_start_failure = msg;
         store_state(runtime_failed);
         return false;
     }

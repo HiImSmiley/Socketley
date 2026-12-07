@@ -28,6 +28,7 @@ public:
         if (!run->start(why))
         {
             LOG_ERROR((std::string(kind) + " " + std::string(owner.get_name()) + ": " + why).c_str());
+            owner.note_start_failure(std::string(kind) + " " + std::string(owner.get_name()) + ": " + why);
             m_graveyard.retire(std::move(run));
             return false;
         }

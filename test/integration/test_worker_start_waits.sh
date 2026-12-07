@@ -219,6 +219,35 @@ if [ "$(state wks_rl)" = "Failed" ]; then pass; else
          "ls says '$(state wks_rl)', wanted 'Failed'"
 fi
 
+# ── A start the worker cannot make says its own reason ─────────────────────
+# The configuration is accepted, and the worker's listen then fails on a port a
+# client socket in TIME_WAIT holds -- which refused a benchmark's start for a
+# minute after a test's connections, on a port inside a widened
+# ip_local_port_range: `create -s` answers with that listen's reason, not with
+# "did not accept its configuration (the reason is in the daemon log)".
+PORT_HELD=$((PB + 4))
+python3 -c 'import socket, sys
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen()
+c = socket.socket(); c.bind(("127.0.0.1", int(sys.argv[1]))); c.connect(s.getsockname()); a, _ = s.accept()
+c.close(); a.close()' "$PORT_HELD"
+printf 'app-pw\n' | "$BIN" stream passwd "$SOCKETLEY_TMPD/held.users" app >/dev/null 2>&1
+chmod 600 "$SOCKETLEY_TMPD/held.users"
+set +e
+held_out=$("$BIN" create sql wks_held -p "$PORT_HELD" --bind 127.0.0.1 --users "$SOCKETLEY_TMPD/held.users" \
+    --dir "$SOCKETLEY_TMPD/held.db" -s 2>&1)
+held_rc=$?
+set -e
+TOTAL=$((TOTAL+1))
+if [ "$held_rc" = 1 ] && [[ "$held_out" == *"could not start: sql wks_held: "*"$PORT_HELD"*"in use"* ]] && \
+   [[ "$held_out" != *"did not accept its configuration"* ]]; then
+    PASS=$((PASS+1))
+else
+    FAIL=$((FAIL+1))
+    echo "  FAIL [a start the worker cannot make]: exit $held_rc, wanted 1 with the listen's reason"
+    echo "        $held_out"
+fi
+"$BIN" remove wks_held >/dev/null 2>&1 || true
+
 # ── The daemon survived all of that ────────────────────────────────────────
 TOTAL=$((TOTAL+1))
 if kill -0 "$SOCKETLEY_DPID" 2>/dev/null && daemon_alive "$SOCKETLEY_SOCKET"; then

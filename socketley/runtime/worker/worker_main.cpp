@@ -2863,7 +2863,12 @@ private:
         }
 
         if (!m_rt->start(m_loop))
+        {
             LOG_ERROR("proxy worker: proxy failed to start");
+            // Before the state that ends the daemon's wait, so the command that started it says why.
+            if (const std::string& why = m_rt->start_failure(); !why.empty())
+                if (!m_writer.write(worker_proto::frame(worker_proto::frame_type::start_err, why))) {}
+        }
 
         // A raise in on_start does not stop this runtime serving, but `create
         // -s` is holding the operator's terminal, so the reason is written

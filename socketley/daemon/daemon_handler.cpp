@@ -11476,20 +11476,37 @@ int daemon_handler::await_worker_startup(std::string_view name, std::string& out
             // different things reach this verdict and only one is a refusal in
             // the narrow sense -- exit 1 for both, because both are the
             // configuration that was handed in.
-            out += "runtime ";
-            out += name;
-            out += " could not start: the worker did not accept its "
-                   "configuration";
-
             // The child's own reason when it managed to send one, read from
             // the first shard that has one, because a configuration refusal is
             // the same for every shard.
-            std::string why;
+            std::string why, failed;
             if (auto wit = m_proxy_workers.find(std::string(name));
                 wit != m_proxy_workers.end())
                 for (auto& sup : wit->second)
-                    if (why = sup->take_config_error(); !why.empty())
-                        break;
+                {
+                    std::string f = sup->take_start_error();
+                    if (failed.empty())
+                        failed = std::move(f);
+                    if (why.empty())
+                        why = sup->take_config_error();
+                }
+
+            out += "runtime ";
+            out += name;
+            // A configuration the worker accepted and a start that still failed (an address taken, a directory it
+            // cannot make) is said as that start's own reason, not as a refused configuration.
+            if (why.empty() && !failed.empty())
+            {
+                out += " could not start: ";
+                out += failed;
+                if (out.back() != '\n')
+                    out += "\n";
+                if (m_persistence)
+                    m_persistence->set_was_running(name, false);
+                return 1;
+            }
+            out += " could not start: the worker did not accept its "
+                   "configuration";
 
             if (!why.empty())
             {

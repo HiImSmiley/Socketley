@@ -67,6 +67,10 @@ public:
     // may not fail on a raise but may still say.
     const std::string& last_on_start_error() const;
 
+    // Why the most recent start() did not start, cleared at its top: a worker sends it to the command that started it.
+    const std::string& start_failure() const { return m_start_failure; }
+    void note_start_failure(std::string why) { m_start_failure = std::move(why); }
+
     std::string_view get_name() const;
     void set_name(std::string_view name);
     std::string_view get_id() const;
@@ -1106,6 +1110,7 @@ private:
     bool m_armed_io = false;
     // See last_on_start_error().  Empty unless the most recent on_start raised.
     std::string m_on_start_error;
+    std::string m_start_failure;
     // Atomic, as m_tls is, because the metrics thread reads both while edit sets them.
     std::atomic<uint16_t> m_port{0};
     std::string m_listen_path;
