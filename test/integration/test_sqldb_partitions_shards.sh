@@ -302,54 +302,60 @@ got=$(printf '%s\n' "BEGIN;" "UPDATE acct SET bal = bal WHERE id <= 16;" "PREPAR
 
 # The runtime killed while transfers commit over its shards: a participant left prepared in doubt learns the outcome
 # from the database's decision once the runtime is back, so no transfer is kept on one side only and no lock stays.
-# One shard is stopped before the kill, so a COMMIT PREPARED sent to it after its decision stays unread: a participant
-# in doubt whose transaction committed. The kills go on until one was settled so.
+# One transfer over two shards is held after its decision is written (socketley.debug_part_commit), so the kill finds
+# its participants prepared and its transaction committed; the other clients' transfers run beside it.
 for w in 5 6 7 8; do
     awk -v seed=$w 'BEGIN { srand(seed); for (i = 0; i < 4000; i++) { a = 1 + int(rand() * 64); b = 1 + int(rand() * 64);
         if (a == b) continue; x = 1 + int(rand() * 50);
         printf "BEGIN; UPDATE acct SET bal = bal - %d WHERE id = %d; UPDATE acct SET bal = bal + %d WHERE id = %d; COMMIT;\n", x, a, x, b } }' \
         > "$T/w$w.sql"
 done
-crashes=0; settled=0; free=""
 seen0=$(grep -c 'sql: participant .* after a restart' "$SOCKETLEY_DLOG")
-committed0=$(grep -c 'sql: participant .* committed after a restart' "$SOCKETLEY_DLOG")
-for attempt in $(seq 1 12); do
-    pids=""
-    for w in 1 2 3 4 5 6 7 8; do
-        ( PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X -q -v ON_ERROR_STOP=0 \
-              "host=127.0.0.1 port=$P8 user=postgres dbname=postgres sslmode=disable" -f "$T/w$w.sql" > /dev/null 2>&1 ) &
-        pids="$pids $!"
-    done
-    sleep 2
-    wp=$("$BIN" stats s8 2>/dev/null | sed -n 's/^shard_pids://p' | tr ',' ' ')
-    if [ -n "$wp" ]; then
-        kill -STOP ${wp##* }
-        sleep 0.3
-        kill -9 $wp
-    fi
-    wait $pids
-    crashes=$((crashes + 1))
-    "$BIN" stop s8 >/dev/null 2>&1
-    "$BIN" start s8 >/dev/null 2>&1
-    sql_ready $P8 || { bad "8 shards: the runtime answers after kill -9" "no answer"; break; }
-    # The participants wait 30 s for their coordinator before they ask; every row is free once all have settled.
-    free=""
-    for _ in $(seq 1 120); do
-        free=$(printf '%s\n' "SET lock_timeout = '300ms';" "UPDATE acct SET bal = bal;" | qf $P8)
-        [ "$free" = "SET UPDATE 64 " ] && break
-        sleep 1
-    done
-    [ "$free" = "SET UPDATE 64 " ] || break
-    [ "$(grep -c 'sql: participant .* committed after a restart' "$SOCKETLEY_DLOG")" -gt "$committed0" ] && break
+held0=$(grep -c 'socketley.debug_part_commit holds' "$SOCKETLEY_DLOG")
+a=$(q $P8 "SELECT min(id) FROM acct1"); b=$(q $P8 "SELECT min(id) FROM acct2")
+pids=""
+for w in 1 2 3 4 5 6 7 8; do
+    ( PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X -q -v ON_ERROR_STOP=0 \
+          "host=127.0.0.1 port=$P8 user=postgres dbname=postgres sslmode=disable" -f "$T/w$w.sql" > /dev/null 2>&1 ) &
+    pids="$pids $!"
+done
+sleep 1
+( printf '%s\n' "SET socketley.debug_part_commit = hold;" "BEGIN;" "UPDATE acct SET bal = bal - 7 WHERE id = $a;" \
+      "UPDATE acct SET bal = bal + 7 WHERE id = $b;" "COMMIT;" | PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X -q \
+      "host=127.0.0.1 port=$P8 user=postgres dbname=postgres sslmode=disable" -f - > /dev/null 2>&1 ) &
+pids="$pids $!"
+hgid=""
+for _ in $(seq 1 100); do
+    [ "$(grep -c 'socketley.debug_part_commit holds' "$SOCKETLEY_DLOG")" -gt "$held0" ] &&
+        hgid=$(grep -o 'socketley.debug_part_commit holds [a-z0-9_]*' "$SOCKETLEY_DLOG" | tail -1 | awk '{ print $3 }') && break
+    sleep 0.1
+done
+[ -n "$hgid" ] && ok "8 shards: a transfer over two shards is held after its decision" ||
+    bad "8 shards: a transfer over two shards is held after its decision" "no hold in the log"
+wp=$("$BIN" stats s8 2>/dev/null | sed -n 's/^shard_pids://p' | tr ',' ' ')
+[ -n "$wp" ] && kill -9 $wp
+wait $pids
+"$BIN" stop s8 >/dev/null 2>&1
+"$BIN" start s8 >/dev/null 2>&1
+sql_ready $P8 || bad "8 shards: the runtime answers after kill -9" "no answer"
+# The participants wait 30 s for their coordinator before they ask; every row is free once all have settled.
+free=""
+for _ in $(seq 1 120); do
+    free=$(printf '%s\n' "SET lock_timeout = '300ms';" "UPDATE acct SET bal = bal;" | qf $P8)
+    [ "$free" = "SET UPDATE 64 " ] && [ -z "$hgid" ] && break
+    [ "$free" = "SET UPDATE 64 " ] && grep -q "sql: participant ${hgid}_[0-9]* .* after a restart" "$SOCKETLEY_DLOG" && break
+    sleep 1
 done
 settled=$(( $(grep -c 'sql: participant .* after a restart' "$SOCKETLEY_DLOG") - seen0 ))
 total=$(q $P8 "SELECT sum(bal) FROM acct")
 how=$(grep -o 'sql: participant .* after a restart' "$SOCKETLEY_DLOG" | grep -o 'committed\|rolled back' | sort | uniq -c |
     tr -s ' \n' ' ')
-committed=$(( $(grep -c 'sql: participant .* committed after a restart' "$SOCKETLEY_DLOG") - committed0 ))
-[ "$committed" -gt 0 ] && ok "8 shards: $crashes kills left $settled participants in doubt, settled from the decision ($how)" ||
-    bad "8 shards: kill -9 left participants in doubt, settled from the decision, one of them committed" \
-        "$crashes kills, $settled settled ($how); rows: $free"
+hc=$(grep -c "sql: participant ${hgid:-none}_[0-9]* committed after a restart" "$SOCKETLEY_DLOG")
+hr=$(grep -c "sql: participant ${hgid:-none}_[0-9]* rolled back after a restart" "$SOCKETLEY_DLOG")
+[ -n "$hgid" ] && [ "$hc" -gt 0 ] && [ "$hr" = 0 ] &&
+    ok "8 shards: the held transfer's participants in doubt committed from its decision ($settled settled: $how)" ||
+    bad "8 shards: the held transfer's participants in doubt committed from its decision" \
+        "$hgid: $hc committed, $hr rolled back; $settled settled ($how); rows: $free"
 [ "$free" = "SET UPDATE 64 " ] && ok "8 shards: no row stays locked by a participant after the restart" ||
     bad "8 shards: no row stays locked by a participant after the restart" "$free"
 [ "$total" = 64000 ] && ok "8 shards: no transfer is kept on one shard and lost on another across kill -9" ||

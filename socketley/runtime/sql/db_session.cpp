@@ -246,6 +246,7 @@ const std::map<std::string, std::string, std::less<>>& default_gucs()
         {"max_parallel_workers_per_gather", "2"},
         {"debug_parallel_query", "off"},
         {"socketley.debug_move", "none"},
+        {"socketley.debug_part_commit", "none"},
     };
     return d;
 }
@@ -4273,6 +4274,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         value = lower(value);
         if (value != "none" && value != "reads" && value != "reads_stale" && value != "reads_lost")
             return db_error{"22023", "invalid value for parameter \"socketley.debug_move\": \"" + value + "\""};
+    }
+    else if (name == "socketley.debug_part_commit")
+    {
+        // hold: a commit over shards writes its decision and leaves its participants prepared.
+        value = lower(value);
+        if (value != "none" && value != "hold")
+            return db_error{"22023", "invalid value for parameter \"socketley.debug_part_commit\": \"" + value + "\""};
     }
     else if (name == "debug_parallel_query")
     {
