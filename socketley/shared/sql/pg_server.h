@@ -150,7 +150,7 @@ struct account
     bool password_hash{false};   // a cleartext password can be checked (scrypt line, idp token)
     bool trust{false};           // signed in by the name alone (Postgres' trust method)
     bool oauth{false};           // no password here, an idp's token by OAUTHBEARER instead
-    std::string ed25519;         // MySQL clients: MariaDB's client_ed25519 key (32 bytes), the plugin they sign in by
+    std::string ed25519{};       // MySQL clients: MariaDB's client_ed25519 key (32 bytes), the plugin they sign in by
 };
 
 // The connection a session runs on and the runtime around it.
