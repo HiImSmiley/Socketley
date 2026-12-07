@@ -18,9 +18,10 @@ namespace socketley::sql::db
 
 struct pl_stmt
 {
-    enum class kind : uint8_t { sql, perform, assign, if_, return_, raise, select_into, assert_ } k{kind::sql};
+    enum class kind : uint8_t { sql, perform, assign, if_, return_, raise, select_into, assert_, return_next,
+                                return_query } k{kind::sql};
     // sql: one statement without its semicolon; perform: its query as a SELECT; assign: the value's expression;
-    // return_: the expression, empty for none; select_into: the statement with its INTO clause taken out;
+    // return_, return_next: the expression, empty for none; return_query: the query; select_into: the statement with its INTO clause taken out;
     // assert_: the condition.
     std::string text;
     // assign: the variable or field (new.x) set; select_into: the targets in order.

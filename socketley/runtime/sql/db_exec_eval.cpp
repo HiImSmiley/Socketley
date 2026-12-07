@@ -1,5 +1,6 @@
 // db_exec's program interpreter: a program's instructions over a batch, column at a time, each writing only the rows
 // of the mask on top of the stack (plan sqldb_P61 8.7.3).
+#include <pthread.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -11,6 +12,24 @@
 
 namespace socketley::sql::db::exec
 {
+
+bool stack_short()
+{
+    // The lowest address of this thread's stack, read once.
+    static thread_local const char* low = [] {
+        pthread_attr_t a;
+        void* addr = nullptr;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &a) != 0)
+            return static_cast<const char*>(nullptr);
+        pthread_attr_getstack(&a, &addr, &size);
+        pthread_attr_destroy(&a);
+        return static_cast<const char*>(addr);
+    }();
+    const char here = 0;
+    return low && reinterpret_cast<uintptr_t>(&here) - reinterpret_cast<uintptr_t>(low) < 512 * 1024;
+}
+
 
 namespace
 {
@@ -1215,7 +1234,18 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                     argrow.values.push_back(ev.regs[r].values[i]);
                     argrow.nulls.push_back(ev.regs[r].null(i));
                 }
-                const std::string key = in.args.empty() ? std::string() : key_of(argrow, p, in);
+                // A function's call of itself runs again at each depth, however alike its arguments.
+                std::string key(reinterpret_cast<const char*>(&e.calls_deep), sizeof e.calls_deep);
+                if (!in.args.empty())
+                    key += key_of(argrow, p, in);
+                if (stack_short())
+                {
+                    err = db_error{"54001", "stack depth limit exceeded"};
+                    err.hint = "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after "
+                               "ensuring the platform's stack depth limit is adequate.";
+                    failed = true;
+                    return;
+                }
                 auto& slot = e.sublinks[{&in, key}];
                 if (!slot)
                 {
@@ -1236,7 +1266,10 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 while (!s.done && s.values.size() < enough)
                 {
                     const batch* b = nullptr;
-                    if (!s.s.pull(b))
+                    ++e.calls_deep;
+                    const bool pulled = s.s.pull(b);
+                    --e.calls_deep;
+                    if (!pulled)
                     {
                         e.pending_sublink = &s;
                         waiting = true;

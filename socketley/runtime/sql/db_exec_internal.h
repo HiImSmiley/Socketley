@@ -269,6 +269,9 @@ struct sublink_run
     bool done{false};
 };
 
+// Whether the thread's stack has less left than a nested call may take, where Postgres' check_stack_depth refuses.
+bool stack_short();
+
 struct env
 {
     const plan* p{nullptr};
@@ -330,6 +333,7 @@ struct env
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
     // A sublink that suspended, which the operator waits on before it evaluates again.
     sublink_run* pending_sublink{nullptr};
+    uint32_t calls_deep{0};                   // the sublinks being read inside each other, a function's calls of itself among them
     // A function that waits on the session (nextval): its `ready` lands here, and the operator arms its wake on it.
     struct host_slot
     {

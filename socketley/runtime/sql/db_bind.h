@@ -179,6 +179,10 @@ struct sublink final : expr
     // A volatile function's call (LANGUAGE sql or plpgsql, which `sub` runs): each row runs it again rather than
     // reusing a run of the same arguments.
     bool rerun{false};
+    // A LANGUAGE sql function's call of itself, inside its body: `sub` is empty and the call runs the body's subplan.
+    oid again{0};
+    // The body of LANGUAGE sql function `body_of`, which a call inside it runs again.
+    oid body_of{0};
     sublink();
     ~sublink() override;
 };
@@ -266,6 +270,9 @@ struct range_entry
     bool expand_row{false};       // function: its one value is a record whose fields are the columns
     std::vector<std::string> routine_names;   // function: a CREATE FUNCTION one's columns by its own names
     bool lateral{false};
+    // function: a LANGUAGE sql or plpgsql call, its one value the row (or, of a set, its array the rows)
+    bool routine_value{false}, routine_set{false};
+    std::string function_name;               // function: that call's, for EXPLAIN
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
     bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id
     bool proposed{false};                    // ON CONFLICT's EXCLUDED: a row not stored, without system columns

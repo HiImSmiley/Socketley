@@ -6489,7 +6489,32 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         };
         const std::string_view f = n.func ? n.func->name : std::string_view();
         const bool strict_null = std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; });
-        if (n.func && n.func->routine)
+        if (n.value)
+        {
+            // A LANGUAGE sql or plpgsql call: its value is the row, or its array's elements the rows.
+            datum d{};
+            bool null = false;
+            SQL_TRY_EVAL(run_scalar(*n.value, outer, e, ev, d, null));
+            if (!n.elements)
+                emit({{d, null}});
+            else if (!null)
+            {
+                arena held;
+                array_value v;
+                array_read(d.s, held, v);
+                for (size_t k = 0; k < v.items.size(); ++k)
+                {
+                    emit({{v.items[k], static_cast<bool>(v.nulls[k])}});
+                    if (out.rows == batch_rows)
+                    {
+                        co_yield &out;
+                        shape(out, n.out);
+                        co_await checkpoint_awaiter{e};
+                    }
+                }
+            }
+        }
+        else if (n.func && n.func->routine)
         {
             // A function CREATE FUNCTION made: the session runs it and hands its rows, a value per column each.
             std::vector<datum> vals;

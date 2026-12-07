@@ -1,5 +1,6 @@
 #pragma once
 // The binder's working parts, shared by db_bind.cpp (statements, FROM, clauses) and db_bind_expr.cpp (expressions).
+#include <set>
 #include <string>
 #include <vector>
 
@@ -242,6 +243,15 @@ public:
     const scope* m_param_frame{nullptr};
     size_t m_param_count{0};
     std::vector<oid> m_routines;             // the functions whose bodies are being bound, inside each other
+    std::set<oid> m_recursed;                // of those, the ones whose body calls itself
+    // The calls of LANGUAGE sql or plpgsql functions bound in FROM's item: the expression, its function, a set or not.
+    struct from_routine
+    {
+        const bound::expr* e;
+        const function_desc* f;
+        bool set;
+    };
+    std::vector<from_routine> m_from_routines;
     bool m_rerun_sublinks{false};            // binding a volatile function's body: its sublinks run again per call
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };

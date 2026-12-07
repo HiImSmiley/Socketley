@@ -1609,10 +1609,19 @@ std::string datum_text(type_ref t, const datum& d)
 
 // Where a PL/pgSQL body's frame is: a trigger's in the statement's parameters, read as them, a function's in a row of
 // its own, read as the programs' outer row.
+// A set-returning function's rows so far, from RETURN NEXT and RETURN QUERY.
+struct pl_rows
+{
+    arena a;
+    std::vector<datum> items;
+    std::vector<bool> nulls;
+};
+
 struct pl_place
 {
     row_ref& slots;
     const row_ref* outer;
+    pl_rows* rows{nullptr};
 };
 
 // A value into the frame's slot `at`, its bytes into `a`.
@@ -1840,6 +1849,42 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
             ret = 4;
             break;
         }
+        case K::return_next:
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            if (!f.rows)
+                break;
+            datum kept{};
+            if (!null)
+                copy_value(st.value.type, d, f.rows->a, kept);
+            f.rows->items.push_back(kept);
+            f.rows->nulls.push_back(null);
+            break;
+        }
+        case K::return_query:
+        {
+            // The query's rows, an array of them, appended; FOUND says whether there were any.
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            array_value v;
+            if (!null && f.rows)
+                array_read(d.s, f.rows->a, v);
+            if (f.rows)
+                for (size_t k = 0; k < v.items.size(); ++k)
+                {
+                    f.rows->items.push_back(v.items[k]);
+                    f.rows->nulls.push_back(v.nulls[k]);
+                }
+            datum fd{};
+            fd.b = !v.items.empty();
+            set_slot(e, t, f, found, fd, false, a);
+            break;
+        }
         }
     }
     co_return true;
@@ -2047,10 +2092,9 @@ task<bool> queue_after(env& e, const modify_node& n, uint16_t op, const table_ro
 }
 
 // A PL/pgSQL function's body over its frame: the variables' initial values, then the steps.
-task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, int& ret, const pl_step*& at)
+task<bool> run_routine(env& e, const pl_body& t, row_ref& frame, arena& a, int& ret, const pl_step*& at, pl_rows* rows)
 {
-    const pl_body& t = n.pl;
-    const pl_place f{frame, &frame};
+    const pl_place f{frame, &frame, rows};
     for (size_t i = 0; i < t.var_init.size(); ++i)
         if (t.var_init[i])
         {
@@ -2073,7 +2117,7 @@ task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, 
 stream build_routine(const routine_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
-    const pl_body& t = n.pl;
+    const pl_body& t = n.same ? n.same->pl : n.pl;
     row_ref frame;
     arena a;
     batch out;
@@ -2105,28 +2149,47 @@ stream build_routine(const routine_node& n, env& e, const row_ref* outer)
         {
             int ret = 0;
             const pl_step* at = nullptr;
-            if (!co_await run_routine(e, n, frame, a, ret, at))
+            pl_rows rows;
+            if (!co_await run_routine(e, t, frame, a, ret, at, t.set ? &rows : nullptr))
             {
                 // The step it failed at, or none while its variables took their initial values.
-                if (e.failed() && !(at ? at->folds : n.pl.init_folds).empty())
-                    pl_add_line(e.err, at ? at->folds : n.pl.init_folds);
+                if (e.failed() && !(at ? at->folds : t.init_folds).empty())
+                    pl_add_line(e.err, at ? at->folds : t.init_folds);
                 if (e.failed())
-                    pl_add_context(e.err, n.pl.label, at ? at->line : n.pl.line,
+                    pl_add_context(e.err, t.label, at ? at->line : t.line,
                                    at ? at->what : "during statement block local variable initialization",
                                    at ? std::string_view(at->query) : std::string_view());
                 SQL_FAIL();
             }
-            if (!ret && n.out[0].oid != void_type_oid)
+            if (!ret && !t.set && n.out[0].oid != void_type_oid)
             {
                 e.fail("2F005", "control reached end of function without RETURN");
                 SQL_FAIL();
             }
             out.reset(1);
             out.cols[0].type = n.out[0];
-            const bool null = ret != 4 || frame.nulls.back();
-            out.cols[0].set_null(0, null);
-            if (!null)
-                copy_value(n.out[0], frame.values.back(), out.values, out.cols[0].values[0]);
+            if (t.set)
+            {
+                // A set's rows as the array its call takes apart.
+                array_value v;
+                v.elem = t.elem.oid;
+                v.items = std::move(rows.items);
+                v.nulls = std::move(rows.nulls);
+                if (!v.items.empty())
+                {
+                    v.dims = {static_cast<int32_t>(v.items.size())};
+                    v.lbounds = {1};
+                }
+                out.cols[0].set_null(0, false);
+                out.cols[0].values[0].s = array_write(v, out.values);
+            }
+            else
+            {
+                const bool null = ret != 4 || frame.nulls.back();
+                out.cols[0].set_null(0, null);
+                if (!null)
+                    copy_value(n.out[0], frame.values.back(), out.values, out.cols[0].values[0]);
+            }
             out.rows = 1;
             co_yield &out;
         }

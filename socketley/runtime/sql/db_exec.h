@@ -337,6 +337,9 @@ struct function_scan_node final : node
     bool expand_row{false};                  // the function's one value is a record, its fields the columns
     std::vector<std::shared_ptr<const domain_program>> domains;   // json_populate_recordset's, as a call's
     type_oid result_domain{0};
+    // A LANGUAGE sql or plpgsql call: its value over the outer row is the row, or with `elements` its array the rows.
+    std::optional<program> value;
+    bool elements{false};
     function_scan_node() : node(node_kind::function_scan) {}
 };
 
@@ -708,9 +711,10 @@ struct target_table
 struct pl_step
 {
     enum class kind : uint8_t { assign, if_, return_new, return_old, return_null, raise, assert_, perform, into,
-                                return_value } k{kind::assign};
+                                return_value, return_next, return_query } k{kind::assign};
     uint32_t slot{0};                     // assign: the frame's slot it sets
-    // assign: the value; if_, assert_: unused; perform: the rows' count; return_value: a function's result
+    // assign: the value; if_, assert_: unused; perform: the rows' count; return_value: a function's result;
+    // return_next: a row of a set; return_query: the array of a query's rows
     program value;
     std::vector<std::pair<program, std::vector<pl_step>>> branches;   // if_: condition, steps
     std::vector<pl_step> otherwise;
@@ -743,6 +747,9 @@ struct pl_body
     std::string label;                    // CONTEXT's name of the function, f(integer)
     uint32_t line{0};                     // its outer block's line
     std::string init_folds;               // pl_step::folds of the first initial value with one
+    // A set-returning function's: its RETURN NEXT and RETURN QUERY rows are `elem` values, its result their array.
+    bool set{false};
+    type_ref elem{};
 };
 
 // A trigger as a change runs it; a BEFORE ROW one's body reads its frame as the statement's parameters.
@@ -780,6 +787,7 @@ struct trigger_event
 struct routine_node final : node
 {
     pl_body pl;
+    const routine_node* same{nullptr};    // a call inside the function's own body, which runs that body's `pl`
     std::string name;                     // for 2F005's message
     routine_node() : node(node_kind::routine) {}
 };

@@ -50,8 +50,8 @@ private:
     bool unsupported(const std::string& what)
     {
         m_err = db_error{"0A000", "PL/pgSQL's " + what + " is not supported"};
-        m_err.hint = "Functions and DO blocks run DECLARE, assignments, IF, RETURN, RAISE, ASSERT, PERFORM, SELECT ... "
-                     "INTO, CALL, COMMIT, ROLLBACK and SQL statements here.";
+        m_err.hint = "Functions and DO blocks run DECLARE, assignments, IF, RETURN [NEXT | QUERY], RAISE, ASSERT, "
+                     "PERFORM, SELECT ... INTO, CALL, COMMIT, ROLLBACK and SQL statements here.";
         return false;
     }
 
@@ -769,10 +769,16 @@ private:
             {
                 m_i += 6;
                 skip();
-                if (word() == "next" || word() == "query")
-                    return unsupported("RETURN " + upper(word()));
                 pl_stmt st;
                 st.k = pl_stmt::kind::return_;
+                if (word() == "next" || word() == "query")
+                {
+                    st.k = word() == "next" ? pl_stmt::kind::return_next : pl_stmt::kind::return_query;
+                    m_i += word().size();
+                    skip();
+                    if (st.k == pl_stmt::kind::return_query && word() == "execute")
+                        return unsupported("RETURN QUERY EXECUTE");
+                }
                 if (!text(st.text))
                     return false;
                 st.line = line;
@@ -866,6 +872,8 @@ std::string_view pl_stmt_name(pl_stmt::kind k)
     case K::assign: return "assignment";
     case K::if_: return "IF";
     case K::return_: return "RETURN";
+    case K::return_next: return "RETURN NEXT";
+    case K::return_query: return "RETURN QUERY";
     case K::raise: return "RAISE";
     case K::assert_: return "ASSERT";
     case K::perform: return "PERFORM";

@@ -8137,6 +8137,11 @@ void db_session::pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::func
     case K::raise:
     case K::assert_:
         return pl_raise(r, &st, std::move(done));
+    case K::return_next:
+    case K::return_query:
+        // A block or a procedure returns no set, as Postgres' compiler refuses it there.
+        return done(db_error{"42804", std::string("cannot use RETURN ") + (st.k == K::return_next ? "NEXT" : "QUERY") +
+                                          " in a non-SETOF function"}, false);
     }
     done({}, false);
 }

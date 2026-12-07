@@ -1082,7 +1082,14 @@ private:
     // A PL/pgSQL function's call: `q` (its frame's row) below a routine node that runs the body.
     bool plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows);
     const query* m_routine_frame{nullptr};                     // the call's query, planned plainly as its frame
-    std::vector<oid> m_routines;                               // the functions whose bodies are being planned
+    std::map<oid, routine_node*> m_routines;                   // the PL/pgSQL functions whose bodies are being planned
+    // The LANGUAGE sql bodies being planned that call themselves: their subplan's place and what it reads outside.
+    struct body_plan
+    {
+        uint32_t at{0};
+        std::map<outer_key, type_ref> refs;
+    };
+    std::map<oid, body_plan> m_bodies;
     // The PL/pgSQL body being planned: CONTEXT's name of it, whether a failing step has named itself, and where an
     // expression that folds to an error is noted.
     struct pl_planning
@@ -1090,7 +1097,14 @@ private:
         std::string label;
         bool placed{false};
         std::string* folds{nullptr};
+        // A set-returning function's row type, null for another; the value of its OUT parameters, empty for none.
+        const type_ref* elem{nullptr};
+        std::string out{};
+        std::vector<type_ref> out_types{};
     } m_pl;
+    // RETURN QUERY's step: the query's rows as an array of the set's row type, refused where their columns differ.
+    bool return_query(const std::string& text, const bind_context& cx, const std::string& where, pl_step& x,
+                      const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind);
     // A step that does not plan: its line in the error's CONTEXT, its expression as the QUERY the position counts in.
     // A body's expression: one whose constant part fails is left to the run, where Postgres meets it once the
     // statement runs, and noted for the step's CONTEXT.
@@ -1809,7 +1823,14 @@ compiler::sublink_fn planner::sublinks()
     // arguments, which the subplan reads as its outer row.
     return [this](const bound::sublink& s, compiler& c, reg& out) {
         std::map<outer_key, type_ref> refs;
-        outer_refs(*s.sub, 1, refs);
+        // A function's call of itself hands its frame to the subplan of the body around it, already placed.
+        const auto body = s.again ? m_bodies.find(s.again) : m_bodies.end();
+        if (s.again && body == m_bodies.end())
+            return fail("XX000", "a function's call of itself outside its body");
+        if (s.again)
+            refs = body->second.refs;
+        else
+            outer_refs(*s.sub, 1, refs);
         layout inner;
         std::vector<reg> args;
         for (const auto& [k, t] : refs)
@@ -1829,11 +1850,41 @@ compiler::sublink_fn planner::sublinks()
         reg test{0};
         if (s.test && !c.expr(*s.test, test))
             return false;
-        node_ptr sub;
-        double rows = 0;
-        if (!plan_query(*s.sub, inner, sub, rows))
-            return false;
-        m_root.subplans.push_back(std::move(sub));
+        uint32_t at = 0;
+        if (s.again)
+            at = body->second.at;
+        else
+        {
+            // A body that calls itself has its place before it is planned, which its calls run.
+            std::optional<body_plan> was;
+            if (s.body_of)
+            {
+                if (const auto it = m_bodies.find(s.body_of); it != m_bodies.end())
+                    was = it->second;
+                m_bodies[s.body_of] = {static_cast<uint32_t>(m_root.subplans.size()), refs};
+                m_root.subplans.emplace_back();
+            }
+            node_ptr sub;
+            double rows = 0;
+            const bool planned = plan_query(*s.sub, inner, sub, rows);
+            if (s.body_of)
+            {
+                at = m_bodies[s.body_of].at;
+                if (was)
+                    m_bodies[s.body_of] = *was;
+                else
+                    m_bodies.erase(s.body_of);
+            }
+            if (!planned)
+                return false;
+            if (s.body_of)
+                m_root.subplans[at] = std::move(sub);
+            else
+            {
+                m_root.subplans.push_back(std::move(sub));
+                at = static_cast<uint32_t>(m_root.subplans.size() - 1);
+            }
+        }
         instruction i;
         switch (s.t)
         {
@@ -1843,7 +1894,7 @@ compiler::sublink_fn planner::sublinks()
         case bound::sublink::form::any:
         case bound::sublink::form::all: i.op = opcode::subplan_any; break;
         }
-        i.b = static_cast<uint32_t>(m_root.subplans.size() - 1);
+        i.b = at;
         i.args = std::move(args);
         if (s.test)
         {
@@ -2861,6 +2912,23 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     }
     case range_entry::type::function:
     {
+        if (e.routine_value)
+        {
+            // A LANGUAGE sql or plpgsql call: its value the row, or its array's elements the rows.
+            auto f = make<function_scan_node>();
+            if (!compile(*e.functions[0], outer, f->value.emplace()))
+                return false;
+            f->elements = e.routine_set;
+            f->ordinality = e.ordinality;
+            f->out = e.types;
+            f->expand_row = e.expand_row;
+            f->rows = e.routine_set ? default_rows : 1;
+            f->label = " on " + e.function_name + " " + e.alias;
+            out.rows = f->rows;
+            out.n = std::move(f);
+            add_columns(out, rte, e.types);
+            break;
+        }
         for (const auto& fx : e.functions)
             if (fx->k != bound::kind::call)
                 return fail("0A000", "ROWS FROM of something other than a function call is not supported");
@@ -5817,12 +5885,56 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             if (!pl_steps(st.otherwise, frame, cx, bind, x.otherwise, where, returns))
                 return false;
             break;
+        case K::return_next:
+        case K::return_query:
+        {
+            const bool next = st.k == K::return_next;
+            if (!returns || !m_pl.elem)
+                return fail("42804", std::string("cannot use RETURN ") + (next ? "NEXT" : "QUERY") +
+                                         " in a non-SETOF function" + where);
+            const bool given = st.text.find_first_not_of(" \t\r\n") != std::string::npos;
+            if (next)
+            {
+                if (given && !m_pl.out.empty())
+                    return fail("42804", "RETURN NEXT cannot have a parameter in function with OUT parameters" + where);
+                if (!given && m_pl.out.empty())
+                    return fail("42601", "RETURN NEXT must have a parameter" + where);
+                x.k = pl_step::kind::return_next;
+                if (!bind(given ? st.text : m_pl.out, *m_pl.elem, x.value))
+                    return false;
+                break;
+            }
+            if (!return_query(st.text, cx, where, x, bind))
+                return false;
+            break;
+        }
         case K::return_:
         {
             std::string w;
             for (const char c : st.text)
                 if (!std::isspace(static_cast<unsigned char>(c)))
                     w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (returns && m_pl.elem)
+            {
+                // A set's RETURN ends it; its rows came from RETURN NEXT and RETURN QUERY.
+                if (!w.empty())
+                {
+                    fail("42804", "RETURN cannot have a parameter in function returning set" + where);
+                    m_err.hint = "Use RETURN NEXT or RETURN QUERY.";
+                    return false;
+                }
+                x.k = pl_step::kind::return_null;
+                break;
+            }
+            if (returns && !m_pl.out.empty())
+            {
+                if (!w.empty())
+                    return fail("42804", "RETURN cannot have a parameter in function with OUT parameters" + where);
+                x.k = pl_step::kind::return_value;
+                if (!bind(m_pl.out, *returns, x.value))
+                    return false;
+                break;
+            }
             if (returns)
             {
                 // A function's: its value, none in one returning void.
@@ -5918,7 +6030,7 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
         }
         x.line = st.line;
         x.what = pl_stmt_name(st.k);
-        if (st.k == K::perform || st.k == K::select_into)
+        if (st.k == K::perform || st.k == K::select_into || st.k == K::return_query)
             x.query = st.text;
         else if (!folds.empty())
             x.folds = st.k == K::assign ? pl_expr_line("PL/pgSQL assignment", st.lead + folds)
@@ -5934,7 +6046,7 @@ void planner::pl_place(const pl_stmt* st, uint32_t line)
     if (m_pl.label.empty() || std::exchange(m_pl.placed, true))
         return;
     using K = pl_stmt::kind;
-    const bool sql = st && (st->k == K::perform || st->k == K::select_into);
+    const bool sql = st && (st->k == K::perform || st->k == K::select_into || st->k == K::return_query);
     db_error e;
     e.position = m_err.internal_query.empty() ? 0 : m_err.position;
     e.internal_query = e.position ? m_err.internal_query : std::string();
@@ -5960,24 +6072,120 @@ void planner::pl_place(const pl_stmt* st, uint32_t line)
     m_err.context = std::move(e.context);
 }
 
+bool planner::return_query(const std::string& text, const bind_context& cx, const std::string& where, pl_step& x,
+                           const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    std::unique_ptr<query> bq;
+    bind_error be;
+    if (!ast::parse(text, stmts, pe) || stmts.size() != 1)
+        return fail(pe.sqlstate.empty() ? "42601" : pe.sqlstate, pe.message + where);
+    if (!db::bind(*stmts[0], cx, bq, be))
+        return fail(be.sqlstate, be.message + where);
+    std::vector<type_ref> got, want;
+    for (const target_entry& te : bq->targets)
+        if (!te.junk)
+            got.push_back(te.e->type.oid == types::unknown ? type_ref{types::text, -1} : te.e->type);
+    const type_ref elem = *m_pl.elem;
+    const bool row = is_row_type(elem.oid);
+    if (!row)
+        want.push_back(elem);
+    else if (elem.oid == types::record)
+        want = m_pl.out_types;
+    else if (const auto sh = composite_of(elem.oid))
+        want = sh->types;
+    // Postgres' convert_tuples_by_position: the same count of columns, each of the expected type.
+    const auto mismatch = [&](std::string detail) {
+        fail("42804", "structure of query does not match function result type" + where);
+        m_err.detail = std::move(detail);
+        return false;
+    };
+    if (got.size() != want.size())
+        return mismatch("Number of returned columns (" + std::to_string(got.size()) +
+                        ") does not match expected column count (" + std::to_string(want.size()) + ").");
+    for (size_t i = 0; i < got.size(); ++i)
+        if (got[i].oid != want[i].oid)
+            return mismatch("Returned type " + format_type(got[i].oid, -1) + " does not match expected type " +
+                            format_type(want[i].oid, -1) + " in column " + std::to_string(i + 1) + ".");
+    std::string cols, vals;
+    for (size_t i = 1; i <= got.size(); ++i)
+    {
+        cols += (i > 1 ? ", c" : "c") + std::to_string(i);
+        vals += (i > 1 ? ", pl_q.c" : "pl_q.c") + std::to_string(i);
+    }
+    std::string value = vals;
+    if (row && elem.oid == types::record)
+        value = "ROW(" + vals + ")";
+    else if (row)
+        value = "CAST(ROW(" + vals + ") AS " + format_type(*cx.catalog, elem.oid, elem.typmod, cx.search_path) + ")";
+    const type_info* ti = type_of(elem.oid);
+    x.k = pl_step::kind::return_query;
+    return bind("ARRAY(SELECT " + value + " FROM (" + text + ") AS pl_q(" + cols + "))",
+                type_ref{ti ? ti->array : types::text, -1}, x.value);
+}
+
 bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows)
 {
     const function_desc& f = *q.routine;
-    if (std::find(m_routines.begin(), m_routines.end(), f.id) != m_routines.end())
-        return fail("0A000", "function " + f.name + " calls itself, which a query does not run here; use CALL or DO "
-                             "for it");
     node_ptr child;
     m_routine_frame = &q;
     const bool planned = plan_query(q, outer, child, rows);
     m_routine_frame = nullptr;
     if (!planned)
         return false;
+    // A call inside the function's own body runs that body again over its own frame.
+    if (const auto it = m_routines.find(f.id); it != m_routines.end())
+    {
+        auto n = make<routine_node>();
+        n->name = f.name;
+        n->same = it->second;
+        n->out = {q.routine_result};
+        n->rows = 1;
+        n->width = width_of(n->out);
+        n->children.push_back(std::move(child));
+        rows = 1;
+        out = std::move(n);
+        return true;
+    }
     pl_block blk;
     db_error pe;
     if (!parse_plpgsql(f.body, blk, pe))
         return fail(pe.sqlstate, pe.message);
+    // A function of OUT parameters returns them: their one value, or a record of several.
+    std::string out_value;
+    std::vector<type_ref> out_types;
+    size_t outs = 0;
+    for (size_t i = 0, pos = 0; i < f.args.size(); ++i)
+    {
+        const function_desc::arg& a = f.args[i];
+        ++pos;
+        if (a.mode != 'o' && a.mode != 'b' && a.mode != 't')
+            continue;
+        out_value += (outs++ ? ", " : "") + (a.name.empty() ? "$" + std::to_string(pos) : quote_identifier(a.name));
+        out_types.push_back(a.type);
+    }
+    if (outs > 1)
+        out_value = "ROW(" + out_value + ")";
+    // Its set's rows are values of the type its result is an array of.
+    type_ref elem{};
+    if (f.returns_set)
+    {
+        const type_info* ti = type_of(q.routine_result.oid);
+        elem = {ti ? ti->element : types::text, -1};
+    }
+    // Past its last statement a function of OUT parameters returns them, as RETURN alone does.
+    if (outs && !f.returns_set)
+    {
+        pl_stmt end;
+        end.k = pl_stmt::kind::return_;
+        end.line = blk.line;
+        blk.body.push_back(std::move(end));
+    }
     // The frame: the query's columns (the arguments, FOUND, the variables) in order, each read as the outer row's.
     auto n = make<routine_node>();
+    n->pl.set = f.returns_set;
+    n->pl.elem = elem;
     n->name = f.name;
     n->pl.line = blk.line;
     n->pl.label = f.name + "(";
@@ -5997,8 +6205,11 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
     n->pl.vars_first = static_cast<uint32_t>(frame.slots.size() - vars);
     bind_context cx = *m_o.bind;
     cx.frame = &frame;
-    m_routines.push_back(f.id);
+    m_routines[f.id] = n.get();
     const pl_scope body_scope(*this, n->pl.label);
+    const type_ref* elem_was = std::exchange(m_pl.elem, f.returns_set ? &n->pl.elem : nullptr);
+    std::string out_was = std::exchange(m_pl.out, out_value);
+    m_pl.out_types = std::move(out_types);
     const auto bind = [&](const std::string& text, std::optional<type_ref> want, program& p) -> bool {
         bound::expr_ptr e;
         bind_error be;
@@ -6038,7 +6249,9 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
     else if (!init_folds.empty())
         n->pl.init_folds = pl_expr_line("PL/pgSQL expression", init_folds);
     ok = ok && pl_steps(blk.body, frame, cx, bind, n->pl.body, {}, &q.routine_result);
-    m_routines.pop_back();
+    m_pl.elem = elem_was;
+    m_pl.out = std::move(out_was);
+    m_routines.erase(f.id);
     if (!ok)
         return false;
     for (const pl_frame::slot& s : frame.slots)

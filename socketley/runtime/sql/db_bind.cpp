@@ -385,8 +385,50 @@ struct from_binder
             for (const auto& call : fn.funcs)
             {
                 bound::expr_ptr x;
+                b.m_from_routines.clear();
                 if (!b.expr(*call, sc, place::function_args, x))
                     return false;
+                // A function in LANGUAGE sql or plpgsql: its value is the row, its set's array the rows.
+                std::optional<binder::from_routine> rt;
+                for (const binder::from_routine& r : b.m_from_routines)
+                    if (r.e == x.get())
+                        rt = r;
+                    else if (r.set)
+                        return b.fail("0A000", "set-returning functions must appear at top level of FROM", f.loc);
+                b.m_from_routines.clear();
+                if (rt)
+                {
+                    if (fn.funcs.size() != 1)
+                        return b.fail("0A000", "ROWS FROM of a function in language " + rt->f->language +
+                                                   " is not supported", f.loc);
+                    const type_info* ti = rt->set ? type_of(x->type.oid) : nullptr;
+                    const type_ref elem = rt->set ? type_ref{ti ? ti->element : types::text, -1} : x->type;
+                    std::vector<std::pair<std::string, type_ref>> cols;
+                    for (const function_desc::arg& a : rt->f->args)
+                        if (a.mode == 'o' || a.mode == 'b' || a.mode == 't')
+                            cols.emplace_back(a.name.empty() ? "column" + std::to_string(cols.size() + 1) : a.name, a.type);
+                    if (cols.size() > 1)
+                    {
+                        for (auto& [cn, ct] : cols)
+                        {
+                            e.names.push_back(cn);
+                            e.types.push_back(ct);
+                        }
+                        e.expand_row = true;
+                        named_out = true;
+                    }
+                    else
+                    {
+                        e.names.push_back(cols.size() == 1 && !rt->f->args.empty() ? cols[0].first : binder::column_name(*call));
+                        e.types.push_back(elem);
+                        named_out = cols.size() == 1;
+                    }
+                    e.routine_value = true;
+                    e.routine_set = rt->set;
+                    e.function_name = rt->f->name;
+                    e.functions.push_back(std::move(x));
+                    continue;
+                }
                 // A function of several output columns (json_each's key and value) gives each as a column.
                 const func_info* fi = x->k == bound::kind::call ? static_cast<const bound::call&>(*x).func : nullptr;
                 if (fi && !fi->out_columns.empty())

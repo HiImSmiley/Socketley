@@ -714,6 +714,14 @@ bool binder::fields_of(const bound::expr& b, const scope& sc, std::vector<std::p
         return composite_fields(b.type.oid, out);
     if (b.k == bound::kind::column)
         return record_fields(static_cast<const bound::column&>(b), sc, out);
+    // A PL/pgSQL function's call: its OUT parameters.
+    if (b.k == bound::kind::sublink && static_cast<const bound::sublink&>(b).sub->routine)
+    {
+        for (const function_desc::arg& a : static_cast<const bound::sublink&>(b).sub->routine->args)
+            if (a.mode == 'o' || a.mode == 'b' || a.mode == 't')
+                out.emplace_back(a.name.empty() ? "column" + std::to_string(out.size() + 1) : a.name, a.type);
+        return out.size() > 1;
+    }
     // A function's call that a sub-select runs: its one column's fields.
     if (b.k == bound::kind::sublink && static_cast<const bound::sublink&>(b).t == bound::sublink::form::scalar)
         for (const target_entry& t : static_cast<const bound::sublink&>(b).sub->targets)
@@ -2226,26 +2234,48 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
     const std::string what = "function " + fn.name + " in language " + fn.language;
     if (const char* where = catalog_place(p))
         return fail("0A000", what + " cannot be called in a " + where + " here", loc);
-    if (fn.returns_set)
-        return fail("0A000", what + " returns a set, which a query does not take from it here; use LANGUAGE lua for "
-                                    "a set-returning function", loc);
-    if (std::find(m_routines.begin(), m_routines.end(), fn.id) != m_routines.end())
-        return fail("0A000", "function " + fn.name + " calls itself, which a query does not run here; use CALL or DO "
-                             "for it", loc);
     const bool pl = fn.language == "plpgsql";
-    // The frame's columns: the input parameters ($n for one without a name), and for PL/pgSQL FOUND and the variables.
-    std::vector<std::string> names, values = args_sql;
-    size_t k = 0;
+    // A set's rows are the elements of an array the call gives, which FROM reads one by one and a select list unnests.
+    const bool set = fn.returns_set;
+    type_ref value = result;
+    if (set)
+    {
+        const type_info* ti = type_of(result.oid);
+        if (!ti || !ti->array)
+            return fail("0A000", what + " returns a set of a type without an array type, which a query does not take "
+                                        "here", loc);
+        value = {ti->array, -1};
+    }
+    // A LANGUAGE sql function's call inside its own body runs the body's subplan again.
+    const bool again = !pl && std::find(m_routines.begin(), m_routines.end(), fn.id) != m_routines.end();
+    // The frame's columns: the parameters ($n for one without a name, PL/pgSQL numbering its OUT ones too, each NULL
+    // until set), and for PL/pgSQL FOUND and the variables.
+    std::vector<std::string> names, values;
+    std::vector<type_ref> slot_types;
+    std::vector<size_t> inputs;
+    size_t in = 0, pos = 0;
     for (const function_desc::arg& a : fn.args)
-        if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
+    {
+        const bool input = a.mode == 'i' || a.mode == 'b' || a.mode == 'v';
+        if (!input && !pl)
+            continue;
+        ++pos;
+        names.push_back(a.name.empty() ? "$" + std::to_string(pl ? pos : in + 1) : a.name);
+        if (input && in < args_sql.size())
         {
-            ++k;
-            names.push_back(a.name.empty() ? "$" + std::to_string(k) : a.name);
+            inputs.push_back(names.size() - 1);
+            values.push_back(args_sql[in]);
+            slot_types.push_back(types[in]);
+            ++in;
+            continue;
         }
-    const auto out_param = [](const function_desc::arg& a) { return a.mode == 'o' || a.mode == 'b'; };
-    if (pl && std::any_of(fn.args.begin(), fn.args.end(), out_param))
-        return fail("0A000", what + " has OUT parameters, which a query does not take from it here; use CALL or a "
-                                    "LANGUAGE sql function for them", loc);
+        if (polymorphic_any(a.type.oid) || polymorphic_compatible(a.type.oid))
+            return fail("0A000", what + " has a polymorphic OUT parameter, which a query does not take from it here",
+                        loc);
+        values.push_back("CAST(NULL AS " + format_type(*m_cx.catalog, a.type.oid, a.type.typmod, m_cx.search_path) +
+                         ")");
+        slot_types.push_back(a.type);
+    }
     if (pl)
     {
         pl_block blk;
@@ -2256,7 +2286,7 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
             return fail("0A000", why, loc);
         pl_frame pf;
         for (size_t i = 0; i < names.size(); ++i)
-            pf.slots.push_back({"", names[i], types[i]});
+            pf.slots.push_back({"", names[i], slot_types[i]});
         bind_error be;
         if (!declare_vars(blk, m_cx, pf, be))
         {
@@ -2267,7 +2297,7 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
         values.push_back("false");
         for (size_t i = 0; i < blk.vars.size(); ++i)
         {
-            const type_ref t = pf.slots[types.size() + i].type;
+            const type_ref t = pf.slots[slot_types.size() + i].type;
             names.push_back(blk.vars[i].name);
             values.push_back("CAST(NULL AS " + format_type(*m_cx.catalog, t.oid, t.typmod, m_cx.search_path) + ")");
         }
@@ -2283,8 +2313,8 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
             text += (i ? ", " : "") + quote_identifier(names[i]);
         text += ")";
         // A STRICT function's NULL argument leaves no frame, so no run and a NULL.
-        for (size_t i = 0; fn.strict && i < args_sql.size(); ++i)
-            text += (i ? " AND " : " WHERE ") + quote_identifier(names[i]) + " IS NOT NULL";
+        for (size_t i = 0; fn.strict && i < inputs.size(); ++i)
+            text += (i ? " AND " : " WHERE ") + quote_identifier(names[inputs[i]]) + " IS NOT NULL";
     }
     std::vector<ast::statement_ptr> stmts;
     ast::parse_error pe;
@@ -2300,20 +2330,71 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
     if (pl)
     {
         rq->routine = &fn;
-        rq->routine_result = result;
+        rq->routine_result = value;
+    }
+    else if (again)
+    {
+        // The body's subplan, which the planner has placed by the time it reaches this call.
+        auto m = make<bound::sublink>();
+        m->again = fn.id;
+        m->rerun = fn.volatility == 'v';
+        m->t = set ? bound::sublink::form::array : bound::sublink::form::scalar;
+        m->type = value;
+        m->loc = loc;
+        m->sub = std::make_unique<query>();
+        target_entry te;
+        te.e = typed_constant("", result, loc, true);
+        te.name = fn.name;
+        m->sub->targets.push_back(std::move(te));
+        m_recursed.insert(fn.id);
+        rq->has_sublinks = true;
+        rq->sublinks.push_back(m->sub.get());
+        rq->targets[0].e = std::move(m);
+        rq->targets[0].name = fn.name;
     }
     else
     {
-        // The body: RETURN's expression, or a string's one SELECT, its first row's value the result.
+        // The body: RETURN's expression, or a string's SELECTs, the last one's rows the result.
         std::string body = fn.body;
         if (sql_standard_body(fn))
             body = "SELECT " + body.substr(7);
         std::vector<ast::statement_ptr> bs;
         if (!ast::parse(body, bs, pe))
             return fail(pe.sqlstate.empty() ? "42601" : pe.sqlstate, pe.message, loc);
-        if (bs.size() != 1 || bs[0]->kind != ast::stmt_kind::select)
-            return fail("0A000", what + " runs one SELECT in a query here, not " + std::to_string(bs.size()) +
-                                     " statements or a change; use CALL or DO for it", loc);
+        if (bs.empty())
+            return fail("0A000", what + " has no statement to run in a query here", loc);
+        for (const ast::statement_ptr& st : bs)
+            if (st->kind != ast::stmt_kind::select ||
+                static_cast<const ast::select_statement&>(*st).select->into)
+                return fail("0A000", what + " runs SELECTs in a query: the statement \"" +
+                                         ast::to_sql(*st).substr(0, 60) + "\" is not supported in it; use CALL or DO "
+                                                                         "for it", loc);
+        // Several: each runs to its end before the next, as Postgres runs them, the last one's rows the result.
+        if (bs.size() > 1)
+        {
+            std::string seq = "SELECT socketley_last.* FROM ";
+            for (size_t i = 0; i + 1 < bs.size(); ++i)
+            {
+                const std::string n = "socketley_s" + std::to_string(i + 1);
+                seq += (i ? ", LATERAL (SELECT count(" : "(SELECT count(") + n + "_r.*) AS socketley_n FROM (" +
+                       ast::to_sql(*bs[i]) + ") AS " + n + "_r" +
+                       (i ? " WHERE socketley_s" + std::to_string(i) + ".socketley_n >= 0" : std::string()) + ") AS " + n;
+            }
+            seq += ", LATERAL (SELECT * FROM (" + ast::to_sql(*bs.back()) + ") AS socketley_l WHERE socketley_s" +
+                   std::to_string(bs.size() - 1) + ".socketley_n >= 0) AS socketley_last";
+            bs.clear();
+            if (!ast::parse(seq, bs, pe) || bs.size() != 1)
+                return fail("XX000", "the statements of function " + fn.name + " do not parse in sequence: " + pe.message,
+                            loc);
+        }
+        else if (static_cast<const ast::select_statement&>(*bs[0]).select->t != ast::select_stmt::type::simple)
+        {
+            // A UNION's columns, which a composite result builds its row of, are a plain select's over it.
+            const std::string wrapped = "SELECT * FROM (" + ast::to_sql(*bs[0]) + ") AS socketley_r";
+            bs.clear();
+            if (!ast::parse(wrapped, bs, pe) || bs.size() != 1)
+                return fail("XX000", "the body of function " + fn.name + " does not parse: " + pe.message, loc);
+        }
         scope fsc;
         fsc.q = rq.get();
         if (!names.empty())
@@ -2375,14 +2456,18 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
             return fail("42P13", "return type mismatch in function declared to return " +
                                      format_type(*m_cx.catalog, result.oid, result.typmod, m_cx.search_path), loc);
         }
-        if (!bq->limit)
+        if (!set && !bq->limit)
             bq->limit = typed_constant("1", {types::int8, -1}, loc);
         auto bl = make<bound::sublink>();
         bl->rerun = fn.volatility == 'v';
-        bl->t = bound::sublink::form::scalar;
-        bl->type = result;
+        bl->t = set ? bound::sublink::form::array : bound::sublink::form::scalar;
+        bl->type = value;
         bl->loc = loc;
         bl->sub = std::move(bq);
+        // A body that calls itself is planned before its calls, which run its subplan.
+        if (m_recursed.erase(fn.id) &&
+            std::find(m_routines.begin(), m_routines.end(), fn.id) == m_routines.end())
+            bl->body_of = fn.id;
         rq->has_sublinks = true;
         rq->sublinks.push_back(bl->sub.get());
         rq->targets[0].e = std::move(bl);
@@ -2390,7 +2475,7 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
     }
     auto r = make<bound::sublink>();
     r->t = bound::sublink::form::scalar;
-    r->type = result;
+    r->type = value;
     r->loc = loc;
     r->sub = std::move(rq);
     // A volatile function, or one of volatile arguments, runs for each row.
@@ -2399,7 +2484,18 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
     sc.q->has_sublinks = true;
     sc.q->sublinks.push_back(r->sub.get());
     out = std::move(r);
-    return true;
+    if (p == place::function_args)
+    {
+        // FROM reads the value as its row, or the array as its rows.
+        m_from_routines.push_back({out.get(), &fn, set});
+        return true;
+    }
+    if (!set)
+        return true;
+    // In a select list the rows are the array's elements, as unnest gives them.
+    std::vector<bound::expr_ptr> arg;
+    arg.push_back(std::move(out));
+    return call_of("unnest", std::move(arg), loc, out);
 }
 
 bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out)
@@ -3086,6 +3182,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             }
             if (pick->language != "lua")
             {
+                if (pick->returns_set && !srf_placed())
+                    return false;
                 std::vector<std::string> sql;
                 std::vector<type_ref> types;
                 args_sql(sql, types);
