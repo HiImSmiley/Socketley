@@ -44,6 +44,9 @@ public:
     }
     bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
                  std::string& message) override;
+    bool propose_piece(std::string piece, char kind, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                       std::string& message) override;
+    size_t room() const override;
     void checkpointed(uint64_t index) override;
 
     bool leads() const override;
@@ -53,7 +56,10 @@ public:
 private:
     friend class sql_nodes;
     void applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed);
-    void deliver(uint64_t index, uint64_t term, std::string_view bundle);
+    // A committed entry to the store: its kind byte, then its bytes; empty for one that holds no bundle.
+    void deliver(uint64_t index, uint64_t term, std::string_view data);
+    // Whether this node may propose now; false with the refusal's sqlstate and message.
+    bool may_propose(std::string& sqlstate, std::string& message) const;
 
     sql_nodes& m_nodes;
     uint64_t m_key;
@@ -68,9 +74,6 @@ private:
     int64_t m_copy_asked_ms{0};
     // Until when this node, leading, hands its lead to no other: one it sends a copy to, or one that did not take it.
     int64_t m_hold_lead_ms{0};
-    // A bundle's parts committed so far, the term they were proposed in.
-    std::string m_parts;
-    uint64_t m_parts_term{0};
     bool m_led{false};
     int64_t m_lost_ms{0};
     // The node whose lead this group follows: slot mod nodes for a participant database (plan P3), else no_node for
@@ -85,6 +88,17 @@ private:
         int64_t until_ms{0};
     };
     std::map<uint64_t, read_wait> m_reads;
+    // Leading: each follower's committed bytes not yet read into its pages, the last entry it was handed, and when it
+    // said so (by node index).
+    struct behind_at
+    {
+        uint64_t bytes{0}, seen{0};
+        int64_t at_ms{0};
+    };
+    std::vector<behind_at> m_behind;
+    // Following: the backlog this node last told the leader, and when.
+    uint64_t m_said{0};
+    int64_t m_said_ms{0};
 };
 
 class sql_nodes

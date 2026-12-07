@@ -95,8 +95,12 @@ public:
     size_t dirty_count() const { return m_dirty; }
     size_t frames_bound() const { return m_bound; }
     uint64_t reads() const { return m_reads; }
-    // Pages whose read is on its way, each with what waits for it.
+    // Pages whose read is on its way or waits for one, each with what waits for it.
     size_t loading() const { return m_loading.size(); }
+    // At most this many page reads are in the ring at once, each in a frame of its own; a page asked past them waits
+    // its turn, so a caller that wants many pages at once (an apply's missing leaves) holds no frame per page.
+    static constexpr size_t max_reads = 256;
+    size_t reads_out() const { return m_reads_out; }
     uint64_t evictions() const { return m_evictions; }
     // The bytes of heap frames (those past the region) given back since the last call.
     uint64_t take_heap_freed() { return std::exchange(m_heap_freed, 0); }
@@ -144,6 +148,7 @@ private:
     // A page's frame given back: unmapped, and a shared one reused once no other shard can still be reading it.
     void drop_frame(page_no p, const slot& s);
     bool read_now(page_no p, std::string& why);
+    void start_read(page_no p);
     bool write_now(page_no p);
     void pump_writes();
     void release_held();
@@ -161,6 +166,8 @@ private:
     uint32_t m_file_pages{0};          // pages the file may hold; a fresh page past them extends it
     size_t m_dirty{0};
     std::unordered_map<page_no, std::vector<std::function<void(bool, const std::string&)>>> m_loading;
+    size_t m_reads_out{0};
+    std::deque<page_no> m_read_wait;
     size_t m_writes_out{0};
     bool m_pumping{false};
     std::deque<std::pair<page_no, std::function<void()>>> m_write_wait;

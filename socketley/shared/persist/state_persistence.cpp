@@ -1056,6 +1056,8 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.sql_rules = std::string(sq->get_rules_path());
             cfg.sql_query_timeout_s = sq->get_query_timeout();
             cfg.sql_slow_ms = sq->get_slow_ms();
+            cfg.sql_audit = std::string(sql_instance::audit_name(sq->get_audit()));
+            cfg.sql_notify_targets = std::string(sq->get_notify_targets());
             cfg.sql_dir = std::string(sq->get_dir());
             cfg.sql_fsync = std::string(sq->get_fsync());
             cfg.sql_cache = sq->get_cache_bytes();
@@ -1841,6 +1843,10 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("rules", cfg.sql_rules);
             append_int_field("query_timeout", cfg.sql_query_timeout_s);
             append_int_field("slow", cfg.sql_slow_ms);
+            if (!cfg.sql_audit.empty())
+                append_str_field("audit", cfg.sql_audit);
+            if (!cfg.sql_notify_targets.empty())
+                append_str_field("notify_targets", cfg.sql_notify_targets);
             if (!cfg.sql_dir.empty())
                 append_str_field("dir", cfg.sql_dir);
             append_str_field("fsync", cfg.sql_fsync);
@@ -2518,6 +2524,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.sql_rules = json_get_string(d, "rules");
             cfg.sql_query_timeout_s = json_get_uint32(d, "query_timeout", 0, 86400);
             cfg.sql_slow_ms = json_get_uint32(d, "slow", 1000, 86400000u);
+            cfg.sql_audit = json_get_word(d, "audit", {"all", "refused"});
+            cfg.sql_notify_targets = json_get_string(d, "notify_targets");
             cfg.sql_dir = json_get_string(d, "dir");
             cfg.sql_fsync = json_get_word(d, "fsync", {"always", "interval", "never"});
             if (cfg.sql_fsync.empty())

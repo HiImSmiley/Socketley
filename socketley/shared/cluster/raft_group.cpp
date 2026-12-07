@@ -38,6 +38,8 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
         m_node.reset();
         return false;
     }
+    // A released entry is read back from the WAL the group writes now.
+    m_node->set_loader([this](index_t i, term_t t, std::string& out) { return m_wal->load(i, t, out); });
     return true;
 }
 

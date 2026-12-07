@@ -605,7 +605,9 @@ bool server_session::message(char type, std::string_view body)
         {
         case 'd':
             m_exec->copy_data(body);
-            return true;
+            // The client waits in its socket while the statement works through what it holds.
+            m_copy_paused = m_exec->copy_full();
+            return !m_copy_paused;
         case 'c':
             m_phase = phase::running;
             m_exec->copy_done(false, {});
@@ -1182,8 +1184,15 @@ void server_session::copy_data(std::string_view bytes)
     m_io.send(m_out);
 }
 
+void server_session::copy_drained()
+{
+    if (std::exchange(m_copy_paused, false))
+        m_io.wake();
+}
+
 void server_session::finished()
 {
+    m_copy_paused = false;
     if (m_phase == phase::closed || m_phase == phase::moved)
         return;
     const bool simple = m_simple;

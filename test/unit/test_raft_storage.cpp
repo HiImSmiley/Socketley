@@ -397,7 +397,8 @@ TEST_CASE("the io_uring writer leaves exactly the node's state behind, one fsync
     h.pump();
     CHECK(h.w.fsyncs() == before + 1);
 
-    // A compaction rotates the segment, and the next appends go into the new one.
+    // A compaction rotates the segment, and the next appends go into the new one; the old one keeps the two entries
+    // past the snapshot, so it stays.
     REQUIRE(h.n->compact(h.applied - 2, "sm-state"));
     h.pump();
     for (int i = 0; i < 5; ++i)
@@ -406,10 +407,23 @@ TEST_CASE("the io_uring writer leaves exactly the node's state behind, one fsync
     h.drain();
     for (int i = 0; i < 50; ++i)
         h.loop.poll_completions(1);
+    CHECK(names_in(d.path) == std::vector<std::string>{st::snapshot_name(h.n->current_snapshot().index,
+                                                                         h.n->current_snapshot().term),
+                                                         st::segment_name(1), st::segment_name(2)});
+    const uint64_t rotated = fs::file_size(d.path + "/" + st::segment_name(2));
 
+    // A second one past every entry of segment 1 deletes it, and keeps segment 2 for the entry after its snapshot.
+    REQUIRE(h.n->compact(h.applied - 1, "sm-state"));
+    h.pump();
+    h.drain();
+    for (int i = 0; i < 50; ++i)
+        h.loop.poll_completions(1);
     const raft::index_t snap_index = h.n->current_snapshot().index;
     CHECK(names_in(d.path) == std::vector<std::string>{st::snapshot_name(snap_index, h.n->current_snapshot().term),
-                                                         st::segment_name(2)});
+                                                         st::segment_name(2), st::segment_name(3)});
+    // A rotation writes no entry the log already made durable.
+    CHECK(fs::file_size(d.path + "/" + st::segment_name(3)) < 100);
+    CHECK(rotated > fs::file_size(d.path + "/" + st::segment_name(3)));
 
     st::recovery back;
     REQUIRE(st::recover(d.path, back, err));
@@ -422,7 +436,138 @@ TEST_CASE("the io_uring writer leaves exactly the node's state behind, one fsync
     for (raft::index_t i = snap_index + 1; i <= h.n->last_index(); ++i)
         CHECK(back.state.log[i - snap_index - 1] == *h.n->entry_at(i));
     CHECK(back.segment_len == fs::file_size(back.segment));
+    CHECK(back.segment_seq == 3);
+    REQUIRE(back.older.size() == 1);
+    CHECK(back.older[0].first == 2);
+    CHECK(back.older[0].second == h.n->last_index());
 
+    h.w.retire();
+    h.loop.shutdown_ring();
+}
+
+TEST_CASE("a rotation's truncation undoes what an older segment kept past the snapshot, and only a prefix of segments goes")
+{
+    tmpdir d;
+    std::string err;
+    raft::persisted p = fresh({1, 2, 3});
+    p.hard = raft::hard_state{5, 2};
+    for (raft::index_t i = 1; i <= 8; ++i)
+        p.log.push_back(make_entry(i, 5, "old" + std::to_string(i)));
+    REQUIRE(st::initialize(d.path, p, err));
+
+    // Segment 2: a snapshot at 3 from the leader, the log past it cut, and entries 4..5 of term 6 written.
+    raft::snapshot s;
+    s.index  = 3;
+    s.term   = 5;
+    s.voters = {1, 2, 3};
+    std::string snap;
+    st::append_snapshot(snap, s);
+    spill(d.path + "/" + st::snapshot_name(3, 5), snap);
+    std::string seg;
+    st::append_base(seg, 3, 5);
+    st::append_hard(seg, raft::hard_state{6, 1});
+    st::append_truncate(seg, 4);
+    st::append_entry(seg, make_entry(4, 6, "new4"));
+    st::append_seal(seg);
+    st::append_entry(seg, make_entry(5, 6, "new5"));
+    spill(d.path + "/" + st::segment_name(2), seg);
+
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+    REQUIRE(rec.state.log.size() == 2);
+    CHECK(rec.state.log[0] == make_entry(4, 6, "new4"));
+    CHECK(rec.state.log[1] == make_entry(5, 6, "new5"));
+    CHECK(rec.state.hard == raft::hard_state{6, 1});
+    CHECK(rec.segment_seq == 2);
+    CHECK(rec.segment_max == 5);
+    // Segment 1 holds entries past 3, which segment 2's truncation undoes only while segment 1 is replayed before it.
+    REQUIRE(rec.older.size() == 1);
+    CHECK(rec.older[0] == std::pair<uint64_t, raft::index_t>{1, 8});
+    REQUIRE(rec.offsets.size() == 2);
+    CHECK(rec.offsets[0].first == 2);
+    CHECK(rec.offsets[1].first == 2);
+    CHECK(names_in(d.path) == std::vector<std::string>{st::snapshot_name(3, 5), st::segment_name(1), st::segment_name(2)});
+
+    // A third segment at a snapshot at 5: segment 2's entries are all held by it, but segment 1 before it is not.
+    s.index = 5;
+    s.term  = 6;
+    snap.clear();
+    st::append_snapshot(snap, s);
+    spill(d.path + "/" + st::snapshot_name(5, 6), snap);
+    seg.clear();
+    st::append_base(seg, 5, 6);
+    st::append_hard(seg, raft::hard_state{6, 1});
+    st::append_seal(seg);
+    st::append_entry(seg, make_entry(6, 6, "new6"));
+    spill(d.path + "/" + st::segment_name(3), seg);
+    st::recovery again;
+    REQUIRE(st::recover(d.path, again, err));
+    REQUIRE(again.state.log.size() == 1);
+    CHECK(again.state.log[0] == make_entry(6, 6, "new6"));
+    // Segment 1's max (8) is past the snapshot (5): it is the oldest and stays, and with it segment 2 behind it.
+    CHECK(again.older.size() == 2);
+    CHECK(names_in(d.path) == std::vector<std::string>{st::snapshot_name(5, 6), st::segment_name(1), st::segment_name(2),
+                                                         st::segment_name(3)});
+
+    // A fourth at a snapshot at 9 passes all three, and all three go.
+    s.index = 9;
+    snap.clear();
+    st::append_snapshot(snap, s);
+    spill(d.path + "/" + st::snapshot_name(9, 6), snap);
+    seg.clear();
+    st::append_base(seg, 9, 6);
+    st::append_hard(seg, raft::hard_state{6, 1});
+    st::append_seal(seg);
+    st::append_entry(seg, make_entry(10, 6, "new10"));
+    spill(d.path + "/" + st::segment_name(4), seg);
+    st::recovery last;
+    REQUIRE(st::recover(d.path, last, err));
+    REQUIRE(last.state.log.size() == 1);
+    CHECK(last.state.log[0] == make_entry(10, 6, "new10"));
+    CHECK(last.older.empty());
+    CHECK(names_in(d.path) == std::vector<std::string>{st::snapshot_name(9, 6), st::segment_name(4)});
+}
+
+TEST_CASE("a snapshot from the leader written by the WAL cuts what the older segment holds past it")
+{
+    tmpdir d;
+    std::string err;
+    raft::persisted p = fresh({1, 2, 3});
+    p.hard = raft::hard_state{5, 2};
+    for (raft::index_t i = 1; i <= 8; ++i)
+        p.log.push_back(make_entry(i, 5));
+    REQUIRE(st::initialize(d.path, p, err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+
+    harness h;
+    REQUIRE(h.loop.init());
+    REQUIRE(h.w.open(h.loop, d.path, rec, err));
+    raft::options o;
+    o.id = 1;
+    h.n  = std::make_unique<raft::node>(o, rec.state);
+
+    // What a follower's ready holds for a leader's snapshot at 3 of another history: the snapshot, the log past it cut.
+    auto s   = std::make_shared<raft::snapshot>();
+    s->index  = 3;
+    s->term   = 6;
+    s->voters = {1, 2, 3};
+    s->data   = "leader-state";
+    raft::ready r;
+    r.snap          = s;
+    r.truncate_from = 4;
+    bool ok = false;
+    REQUIRE(h.w.persist(r, *h.n, [&](bool k) { ok = k; }));
+    h.drain();
+    REQUIRE(ok);
+    std::string out;
+    CHECK_FALSE(h.w.load(5, 5, out));
+
+    st::recovery back;
+    REQUIRE(st::recover(d.path, back, err));
+    CHECK(back.state.snap.index == 3);
+    CHECK(back.state.snap.data == "leader-state");
+    CHECK(back.state.log.empty());
     h.w.retire();
     h.loop.shutdown_ring();
 }
@@ -638,4 +783,110 @@ TEST_CASE("a WAL opened on a directory while the last one's rotation is still on
 
     w2.retire();
     h.loop.shutdown_ring();
+}
+
+TEST_CASE("an entry let go of once applied is read back from the WAL, from the older segment after a rotation too")
+{
+    tmpdir d;
+    std::string err;
+    REQUIRE(st::initialize(d.path, fresh({1}), err));
+    st::recovery rec;
+    REQUIRE(st::recover(d.path, rec, err));
+
+    event_loop loop{256};
+    REQUIRE(loop.init());
+    st::wal w;
+    REQUIRE(w.open(loop, d.path, rec, err));
+    raft::options o;
+    o.id = 1;
+    o.async_writes = true;
+    o.release_bytes = 4096;
+    raft::node n(o, rec.state);
+    n.set_loader([&](raft::index_t i, raft::term_t t, std::string& out) { return w.load(i, t, out); });
+    raft::index_t applied = 0;
+    const auto pump = [&] {
+        for (int k = 0; k < 200; ++k)
+        {
+            bool moved = false;
+            if (n.has_now())
+            {
+                for (const raft::entry& e : n.take_now().committed)
+                    applied = e.index;
+                moved = true;
+            }
+            if (!w.busy() && n.has_write())
+            {
+                const raft::ready r = n.take_write();
+                bool ok = false;
+                if (w.persist(r, n, [&](bool k2) { ok = k2; }))
+                {
+                    for (int i = 0; i < 5000 && w.busy(); ++i)
+                        loop.poll_completions(1);
+                    REQUIRE(ok);
+                }
+                REQUIRE_FALSE(w.failed());
+                n.write_done(r);
+                moved = true;
+            }
+            if (!moved)
+                break;
+        }
+    };
+    for (int i = 0; i < 40 && n.current_role() != raft::role::leader; ++i)
+    {
+        n.tick();
+        pump();
+    }
+    REQUIRE(n.current_role() == raft::role::leader);
+
+    // Big entries, each written from where it lies, with small ones between them copied into the write.
+    std::vector<std::string> big;
+    std::vector<raft::index_t> at;
+    for (int i = 0; i < 12; ++i)
+    {
+        std::string b(10000 + i * 37, static_cast<char>('a' + i));
+        b[i] = '\0';
+        big.push_back(b);
+        const raft::proposal p = n.propose(b);
+        REQUIRE(p.status == raft::propose_status::ok);
+        at.push_back(p.index);
+        REQUIRE(n.propose("small" + std::to_string(i)).status == raft::propose_status::ok);
+    }
+    pump();
+    REQUIRE(applied == n.last_index());
+
+    size_t away = 0;
+    for (raft::index_t i = n.first_index(); i <= n.last_index(); ++i)
+        away += n.entry_at(i)->data.away() ? 1 : 0;
+    CHECK(away == big.size());
+    CHECK(n.held_bytes() < 4096);
+    for (size_t k = 0; k < big.size(); ++k)
+    {
+        std::string out;
+        REQUIRE(w.load(at[k], n.entry_at(at[k])->term, out));
+        CHECK(out == big[k]);
+        CHECK_FALSE(w.load(at[k], n.entry_at(at[k])->term + 1, out));
+    }
+
+    // A compaction rotates: the released entries after it stay in the older segment and are read back from there.
+    const raft::index_t keep_from = at[9];
+    REQUIRE(n.compact(keep_from - 1, "sm-state"));
+    pump();
+    for (int i = 0; i < 50; ++i)
+        loop.poll_completions(1);
+    CHECK(fs::file_size(d.path + "/" + st::segment_name(2)) < 100);
+    st::recovery back;
+    REQUIRE(st::recover(d.path, back, err));
+    CHECK(back.notes.empty());
+    REQUIRE(back.state.log.size() == n.last_index() - keep_from + 1);
+    for (size_t k = 9; k < big.size(); ++k)
+    {
+        CHECK(back.state.log[at[k] - keep_from].data == big[k]);
+        std::string out;
+        REQUIRE(w.load(at[k], n.entry_at(at[k])->term, out));
+        CHECK(out == big[k]);
+    }
+
+    w.retire();
+    loop.shutdown_ring();
 }

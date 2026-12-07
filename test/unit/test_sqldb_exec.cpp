@@ -801,6 +801,11 @@ struct refusing_log final : db::replicated_log
         message = "cannot execute nextval() in a read-only transaction";
         return false;
     }
+    bool propose_piece(std::string piece, char, uint64_t& index, uint64_t& term, std::string& state,
+                       std::string& message) override
+    {
+        return propose(std::move(piece), index, term, state, message);
+    }
     void checkpointed(uint64_t) override {}
     bool leads() const override { return false; }
     std::string leader() const override { return {}; }

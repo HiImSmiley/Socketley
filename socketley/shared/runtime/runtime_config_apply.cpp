@@ -351,6 +351,12 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_query_timeout(cfg.sql_query_timeout_s);
     if (asked("slow", cfg.sql_slow_ms != 1000))
         sq.set_slow_ms(cfg.sql_slow_ms);
+    if (asked("audit", !cfg.sql_audit.empty()))
+        sq.set_audit(cfg.sql_audit == "all" ? sql_instance::audit::all
+                     : cfg.sql_audit == "refused" ? sql_instance::audit::refused
+                                                  : sql_instance::audit::none);
+    if (asked("notify_targets", !cfg.sql_notify_targets.empty()))
+        sq.set_notify_targets(cfg.sql_notify_targets);
     if (asked("dir", !cfg.sql_dir.empty()))
         sq.set_dir(cfg.sql_dir);
     if (asked("fsync", cfg.sql_fsync != "always"))

@@ -248,10 +248,12 @@ bool decode(std::string_view payload, frame& out, std::string* why)
         for (entry& e : m.entries)
         {
             uint8_t et = 0;
+            std::string data;
             if (!r.u64(e.term) || !r.u64(e.index) || !r.u8(et) || et > static_cast<uint8_t>(entry_type::config)
-                || !r.bytes(e.data, r.left()))
+                || !r.bytes(data, r.left()))
                 return fail(why, "malformed entry");
             e.type = static_cast<entry_type>(et);
+            e.data = std::move(data);
         }
         bool has_snap = false;
         if (!r.flag(has_snap))

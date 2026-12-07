@@ -70,6 +70,7 @@ public:
     void sync() override;
     void copy_data(std::string_view bytes) override;
     void copy_done(bool fail, std::string_view message) override;
+    bool copy_full() const override;
     char tx_status() const override { return m_db ? m_db->tx_status() : 'I'; }
     void reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const override
     {
@@ -137,11 +138,12 @@ private:
         sql_session* s{nullptr};
         pg::result_sink* to{nullptr};
         clock::time_point since{};
-        uint64_t rows{0};
+        uint64_t rows{0}, tagged{0};   // rows sent, and the count its command tag ends with
         bool failed{false};
+        std::string sqlstate;
         void columns(std::span<const pg::column> cols) override { to->columns(cols); }
         void row(std::span<const pg::text_value> values) override;
-        void complete(std::string_view tag) override { to->complete(tag); }
+        void complete(std::string_view tag) override;
         void suspended() override { to->suspended(); }
         void empty() override { to->empty(); }
         void notice(const pg::sql_error& n) override { to->notice(n); }
@@ -149,6 +151,7 @@ private:
         void copy_in(uint16_t columns, bool binary) override { to->copy_in(columns, binary); }
         void copy_out(uint16_t columns, bool binary) override { to->copy_out(columns, binary); }
         void copy_data(std::string_view bytes) override { to->copy_data(bytes); }
+        void copy_drained() override { to->copy_drained(); }
         void finished() override;
     };
 

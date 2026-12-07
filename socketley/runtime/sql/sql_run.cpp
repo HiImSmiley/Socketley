@@ -340,6 +340,8 @@ pg::account client_link::account_of(std::string_view u)
     a.trust = run.m_owner.get_anonymous() && local;
     if (scram)
         a.scram_sha256 = *scram;
+    if (const std::string* ed = run.m_users.ed25519_of(u))
+        a.ed25519 = *ed;
     // A name with no password here signs in by the idp's token, whether the idp holds it or not, so the answer says
     // nothing of who exists.
     a.oauth = run.m_idp && !a.known && !a.trust;
@@ -952,6 +954,19 @@ bool sql_run::start(std::string& why)
                     db::own_row_types(*e, key);
             });
         };
+    }
+    if (const std::string path(m_owner.get_notify_targets()); !path.empty())
+    {
+        std::vector<socketley::notify_target> targets;
+        if (!socketley::load_notify_targets(path, targets, why))
+            return why = "--notify-targets: " + why, false;
+        for (const auto& t : targets)
+            m_notify_names.push_back(t.name);
+        m_notify = std::make_unique<socketley::notifier>(m_loop, m_fio, this, "sql " + std::string(m_owner.get_name()));
+        m_notify->set_targets(std::move(targets));
+        m_notify->set_runtimes(m_owner.get_runtime_manager(), std::string(m_owner.get_name()));
+        if (!m_notify->open(m_eo.dir, ".notify", m_owner.get_shard_index(), [](std::string_view) { return true; }, why))
+            return why = "--notify-targets: " + why, false;
     }
     if (m_eo.archived && !m_nodes)
     {
@@ -1789,6 +1804,8 @@ void sql_run::stop()
         if ((c->s || c->my) && !c->dead)
             c->terminate(refusal("57P01", "terminating connection due to administrator command"));
     m_front.stop();
+    if (m_notify)
+        m_notify->stop();
     if (m_nodes)
         m_nodes->stop();
     if (m_pumps)
@@ -2561,6 +2578,11 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
         }
         return;
     }
+    if (m_notify && m_notify->owns(req))
+    {
+        m_notify->on_timer();
+        return;
+    }
     if (m_fio.owns(req))
     {
         m_fio.on_cqe(cqe);
@@ -2657,7 +2679,7 @@ std::string sql_run::stats() const
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
              hits = 0, plans = 0, plan_text = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0,
              lock_wait_us = 0, file_pages = 0, free_pages = 0, retained = 0, ended = 0, pins = 0, open_snaps = 0, queued = 0,
-             not_durable = 0, apply_waiting = 0, wal_syncing = 0;
+             not_durable = 0, apply_waiting = 0, wal_syncing = 0, backlog_peak = 0;
     db::disk_store::timing ct{};
     std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
@@ -2683,6 +2705,7 @@ std::string sql_run::stats() const
         not_durable += q.not_durable;
         apply_waiting += q.apply_waiting;
         wal_syncing += q.wal_syncing;
+        backlog_peak = std::max<uint64_t>(backlog_peak, st->apply_backlog_peak());
         cached += st->pool().resident();
         retained += st->retained_bytes();
         ended += e.txns().snapshots_ended();
@@ -2721,6 +2744,7 @@ std::string sql_run::stats() const
         line(o, "db_log_to_answer_us", ct.log_to_answer_us);
         line(o, "db_apply_waits", ct.apply_waits);
         line(o, "db_apply_tries", ct.apply_tries);
+        line(o, "db_apply_backlog_peak", backlog_peak);
         line(o, "db_wal_syncs", ct.syncs);
         line(o, "db_wal_sync_us", ct.sync_us);
         line(o, "db_lock_waits", lock_waits);
@@ -2756,6 +2780,39 @@ std::string sql_run::stats() const
             o += "db_read_only:" + read_only + "\n";
     }
     return o;
+}
+
+bool sql_run::audits(bool refused) const
+{
+    const auto a = m_owner.get_audit();
+    return m_notify && (a == sql_instance::audit::all || (refused && a == sql_instance::audit::refused));
+}
+
+void sql_run::audit(const session_who& w, uint64_t fingerprint, std::string_view statement, std::string_view result,
+                    uint64_t rows, uint64_t took_us)
+{
+    char fp[17];
+    std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(fingerprint));
+    std::string j = "{\"event\":\"statement\",\"sql\":";
+    socketley::json::quote_into(j, m_owner.get_name());
+    j += ",\"at_ms\":" + std::to_string(socketley::wall::now_ms_coarse());
+    j += ",\"user\":";
+    socketley::json::quote_into(j, w.user);
+    j += ",\"database\":";
+    socketley::json::quote_into(j, w.database);
+    j += ",\"application\":";
+    socketley::json::quote_into(j, w.application);
+    j += ",\"client\":";
+    socketley::json::quote_into(j, w.client);
+    j += ",\"fingerprint\":\"";
+    j += fp;
+    j += "\",\"statement\":";
+    socketley::json::quote_into(j, statement);
+    j += ",\"result\":";
+    socketley::json::quote_into(j, result);
+    j += ",\"rows\":" + std::to_string(rows) + ",\"took_us\":" + std::to_string(took_us) + '}';
+    for (const auto& n : m_notify_names)
+        m_notify->add(n, j);
 }
 
 }   // namespace socketley::sql

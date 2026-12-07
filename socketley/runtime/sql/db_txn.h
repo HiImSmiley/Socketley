@@ -75,7 +75,7 @@ struct txn_options
 
 class txn;
 
-// What a layer's write set of one tree moved to pages once the open write sets outgrew --max-tx-bytes / 8: runs, each
+// What a layer's write set of one tree moved to pages once the open write sets outgrew spill_at(): runs, each
 // a tree of its own whose cells are spill_row or spill_deleted and the row, oldest first; and their keys in memory, in
 // directories merged as a binary counter merges (at most log2 of them), each key with the run of its newest cell, what
 // it is, and the row lock taken out of the lock table with it.
@@ -118,8 +118,10 @@ struct spilled_tree
     std::vector<dir> dirs;   // oldest first; a newer one's entry of a key wins
     // The newest entry of `k` that is a cell (not a lock alone): its directory and index.
     bool find(std::string_view k, size_t& d, size_t& i) const;
-    // A directory for runs added last, merged with the older ones while they are no more than twice its size.
+    // A directory for runs added last, merged with the older ones while they are no more than twice its size and
+    // the merge stays within max_merge entries, about 10 ms of one turn whatever the transaction's size.
     void add(dir d);
+    static constexpr size_t max_merge = size_t{1} << 20;
     // Which runs hold a cell of a key in [lo, hi) ([lo, hi] when hi_inclusive); empty for all of them.
     std::vector<bool> runs_between(std::string_view lo, std::string_view hi, bool hi_inclusive) const;
     uint64_t bytes() const;
@@ -634,7 +636,8 @@ private:
     using run_list = std::vector<std::pair<tree_id, std::shared_ptr<bulk_load>>>;
     void read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cursor> cur,
                    std::function<void(db_error, uint64_t)> done);
-    uint64_t spill_at() const { return std::max<uint64_t>(uint64_t{1} << 20, m_mgr.m_opt.max_tx_bytes / 8); }
+    // An eighth of --max-tx-bytes, at most 64 MB, so a large commit holds its keys in memory and not its rows.
+    uint64_t spill_at() const { return std::clamp<uint64_t>(m_mgr.m_opt.max_tx_bytes / 8, uint64_t{1} << 20, uint64_t{64} << 20); }
     std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
     std::map<std::string, bool, std::less<>> m_named_deferred;
     // The checks one after the other; done gets the first error, or none after the last (not called once the txn is gone).
@@ -712,6 +715,19 @@ private:
     // The pending keys under `prefix`, each with whether a row stands there.
     std::shared_ptr<std::set<std::string, std::less<>>> pending_under(tree_id t, std::string_view prefix, size_t& live);
     void commit_now(std::function<void(db_error, uint64_t)> done);
+    // A commit built from the write set a turn's slice at a time, so a load of millions of rows holds no turn.
+    struct commit_build
+    {
+        db::commit c;
+        decltype(layer::rows) flat;
+        std::vector<tree_id> dropped_all;   // every layer's, before a tree made and dropped again cancels out
+        std::vector<tree_id> trees;         // the trees `c.changes` holds, in order
+        std::vector<std::shared_ptr<spilled_tree>> runs;
+        bool runs_read{false};
+    };
+    std::unique_ptr<commit_build> m_build;
+    // The rows of `flat` and m_run_rows moved into the commit's changes, the newer on a tie; false when the slice ended.
+    bool build_changes();
     db_error lock_error(lock_status st, bool row);
     // Ends the transaction from outside (72000): its snapshot goes at once, it cannot come back.
     void end_snapshot();

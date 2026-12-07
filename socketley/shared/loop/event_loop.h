@@ -358,6 +358,9 @@ public:
     // `rw_flags` as pwritev2 takes them (RWF_DONTCACHE for data seldom read again, shared/persist/page_cache.h).
     bool submit_file_write(int fd, const char* buf, uint32_t len, uint64_t offset,
                            io_request* req, bool link, int rw_flags = 0);
+    // The same of `count` pieces, which stay valid until it completes.
+    bool submit_file_writev(int fd, const struct iovec* iovs, uint32_t count, uint64_t offset,
+                            io_request* req, bool link, int rw_flags = 0);
     bool submit_fsync(int fd, bool datasync, io_request* req, bool link);
     // fallocate(2) of `len` bytes at `offset` with `mode` (0, FALLOC_FL_KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE).
     bool submit_fallocate(int fd, int mode, uint64_t offset, uint64_t len, io_request* req);

@@ -22,6 +22,8 @@
 #include "../shared/persist/read_file.h"
 #include "../shared/persist/replaced_file.h"
 #include "../shared/runtime/command_usage.h"
+#include "../shared/sql/my_auth.h"
+#include "../shared/util/base64.h"
 #include "../shared/util/base64.h"
 #include "../shared/util/random_id.h"
 
@@ -187,9 +189,21 @@ int cli_mqtt_sub(int argc, char** argv)
 // A users file as --users reads it, changed here without a daemon: the password from stdin or a terminal, hashed.
 int cli_mqtt_passwd(int argc, char** argv)
 {
-    const bool remove = argc == 5 && std::string_view(argv[4]) == "--delete";
-    const bool make_admin = argc == 5 && std::string_view(argv[4]) == "--admin";
-    if (argc != 4 && !remove && !make_admin)
+    const bool sql = std::string_view(argv[1]) == "sql-passwd";
+    bool remove = false, make_admin = false, ed25519 = false, bad = argc < 4;
+    for (int i = 4; i < argc; ++i)
+    {
+        const std::string_view a = argv[i];
+        if (a == "--delete")
+            remove = true;
+        else if (a == "--admin")
+            make_admin = true;
+        else if (a == "--ed25519" && sql)
+            ed25519 = true;
+        else
+            bad = true;
+    }
+    if (bad || (remove && (make_admin || ed25519)))
     {
         std::cerr << command_usage::line(std::string_view(argv[1]) == "stream-passwd" ? "stream-passwd"
                                          : std::string_view(argv[1]) == "sql-passwd"  ? "sql-passwd"
@@ -225,6 +239,20 @@ int cli_mqtt_passwd(int argc, char** argv)
         {
             std::cout << why << "\n";
             return 2;
+        }
+        // MariaDB's client_ed25519 key of the same password, which a sql runtime's MySQL clients then sign in by.
+        if (ed25519)
+        {
+            std::string key = socketley::sql::my::auth::ed25519_public(pw);
+            if (key.size() != 32)
+            {
+                std::cout << "no ed25519 key could be made\n";
+                return 2;
+            }
+            std::string b64 = socketley::base64::encode(key);
+            while (!b64.empty() && b64.back() == '=')
+                b64.pop_back();
+            line += " ed25519=" + b64;
         }
     }
     if (!socketley::set_user_line(path, user, line, make_admin, why))

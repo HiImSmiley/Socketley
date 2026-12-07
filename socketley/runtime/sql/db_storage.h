@@ -4,6 +4,7 @@
 // log syncs, it is applied copy-on-write in log order, and it is published -- readable by new snapshots and answered
 // -- once the log has it on the disk.  A checkpoint writes the new pages at their places, syncs, writes `control` and
 // drops the log before it; recovery reads `control` and applies the log's bundles after it.
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -34,6 +35,63 @@ namespace socketley::sql::db
 // The wall clock a logged bundle was written at, in microseconds since the epoch; 0 for one logged before it was kept.
 bool bundle_wall_us(std::string_view bundle, uint64_t& wall_us);
 
+class turn_slice;
+
+// A bundle written a piece at a time: the bytes of the whole, cut anywhere.
+class bundle_encoder
+{
+public:
+    bundle_encoder(const std::vector<db::commit>& commits, uint64_t first_ts, uint64_t wall_us)
+        : m_commits(commits), m_first_ts(first_ts), m_wall_us(wall_us) {}
+    // Bytes added to `out` until it holds `want` or the bundle ends (done()); false when the slice ended first.
+    bool fill(std::string& out, size_t want, tree_id next_tree, turn_slice* slice);
+    bool done() const { return m_step == step::end; }
+
+private:
+    enum class step : uint8_t { head, commit, changes, lists, tail, end };
+    const std::vector<db::commit>& m_commits;
+    uint64_t m_first_ts, m_wall_us;
+    step m_step{step::head};
+    size_t m_c{0}, m_x{0};
+};
+
+// A bundle read as its pieces come, a change at a time: a change a piece's end cuts waits for the next piece.
+class bundle_decoder
+{
+public:
+    explicit bundle_decoder(std::vector<db::commit>& out) : m_out(out) {}
+    // The whole bundle `whole`, which outlives this, read without a copy.
+    bundle_decoder(std::vector<db::commit>& out, std::string_view whole) : m_out(out), m_view(whole), m_last(true) {}
+    void add(std::string piece);
+    void last() { m_last = true; }
+    // Bytes added and not yet read.
+    size_t pending() const
+    {
+        size_t n = m_buf.size();
+        for (const std::string& p : m_pieces)
+            n += p.size();
+        return n;
+    }
+    enum class state : uint8_t { more, done, bad };
+    // Read until the pieces so far end or the slice is spent (more), to the bundle's end, or to bytes that do not read.
+    state run(turn_slice* slice);
+    uint64_t first_ts{0};
+    tree_id next_tree{0};
+    uint64_t wall_us{0};
+
+private:
+    enum class step : uint8_t { head, commit, changes, lists, tail, end };
+    // One item at m_at: true and past it, false short of bytes or with m_bad.
+    bool item();
+    std::vector<db::commit>& m_out;
+    std::deque<std::string> m_pieces;
+    std::string m_buf;
+    std::string_view m_view;
+    size_t m_at{0}, m_c{0}, m_n{0};
+    step m_step{step::head};
+    bool m_last{false}, m_bad{false}, m_in_order{true};
+};
+
 // The log a database's bundles go to on a node of a cluster (--nodes), in place of db::wal: its Raft group's
 // (sql_nodes.h), whose index orders a bundle as an LSN does.
 class replicated_log
@@ -43,6 +101,16 @@ public:
     // `bundle` proposed, this node leading its group; false with the sqlstate and message of the refusal.
     virtual bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
                          std::string& message) = 0;
+    // A bundle goes whole in one entry ('B' before its bytes) or in pieces of this size ('F', 'P', 'L' for its
+    // first, middle and last): one bundle's pieces are consecutive entries of one term, membership changes aside.
+    // Before a bundle that names delta trees, 'R' entries of the same term carry their cells, from which every other
+    // node builds the same trees on its own pages.
+    static constexpr size_t piece_bytes = 1u << 20;
+    // One entry of `kind` ('B', 'F', 'P', 'L', 'R') proposed.
+    virtual bool propose_piece(std::string piece, char kind, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                               std::string& message) = 0;
+    // How many more entries the log takes before it waits for commits; 0 holds the next piece back.
+    virtual size_t room() const { return SIZE_MAX; }
     // A checkpoint through `index` is durable: the log up to it may go.
     virtual void checkpointed(uint64_t index) = 0;
     // Whether this node leads the group and takes writes.
@@ -121,6 +189,7 @@ public:
         then();
     }
     bool logs_rows() const override { return m_opts.archived; }
+    bool streams_runs() const override { return m_opts.replicated != nullptr; }
     uint64_t answer_lsn() const override { return m_answer_lsn; }
     step get_at(uint32_t root, std::string_view key, row_view& out, std::function<void()> ready) override;
     std::unique_ptr<cursor> scan_at(uint32_t root, std::string_view from, bool reverse) override;
@@ -128,7 +197,9 @@ public:
     // Pages of loads not yet carried by a checkpoint's root.
     size_t load_pages_open() const;
     // A commit() that returned without answering wrote its bundle to the log, its rows in m_inflight.
-    bool pending_at_log() const override { return !m_reader; }
+    // Not a commit staged (stage()): its rows are on their way before its index is known.
+    bool pending_at_log() const override { return !m_reader && !m_last_staged; }
+    void next_turn(std::function<void()> f) override;
     void when_durable(uint64_t lsn, std::function<void(bool)> then) override;
     // Pages waiting only for the next checkpoint are not the version store: no snapshot ended would free them.
     uint64_t snapshot_pins() const override { return m_versions ? m_versions->pins() : 0; }
@@ -144,7 +215,12 @@ public:
     // A committed entry of the database's log, in order: a bundle this node proposed in that term is durable, another
     // node's is applied as recovery applies one, an entry at or before the checkpoint opened from is passed over.
     // `bundle` empty for an entry that holds none (a leader's no-op, a membership change).
-    void committed(uint64_t index, uint64_t term, std::string_view bundle);
+    // `kind` as replicated_log's entries: 'B', 'F', 'P', 'L', 'R', or 0 for an entry that holds none of them.
+    void committed(uint64_t index, uint64_t term, char kind, std::string_view bytes);
+    void committed(uint64_t index, uint64_t term, std::string_view bundle)
+    {
+        committed(index, term, bundle.empty() ? '\0' : 'B', bundle);
+    }
     // This node's proposals not yet committed, answered 40003 now (its leadership lost, their fate unknown); they
     // stay in line, applied if the log commits them after all.
     void abandon_pending(const std::string& why);
@@ -196,6 +272,11 @@ public:
         return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_apply_tries, m_wal.syncs(), m_wal.sync_us()};
     }
     uint64_t wal_end() const { return m_opts.replicated ? m_seen_index : m_wal.end(); }
+    // Another node's committed entries handed here and not yet read into pages, which a leader paces by; its peak.
+    size_t apply_backlog() const;
+    size_t apply_backlog_peak() const { return m_backlog_peak; }
+    // The leader's pace let the next pieces go again.
+    void room_opened() { stage(); }
     // The commits logged and not yet answered, those of them not yet on the disk, whether an apply waits for pages
     // and whether the log's sync runs or is owed: where a commit that is not answered stands.
     struct queue
@@ -238,6 +319,12 @@ private:
         std::vector<uint64_t> ts;
         uint64_t lsn{0};
         uint64_t term{0};   // --nodes: the term this node proposed it in, 0 for another node's
+        bool own{false};      // --nodes: this node's commit
+        bool staged{false};   // --nodes: not wholly in the log yet, its pieces proposed by stage()
+        uint64_t first_lsn{0}, last_piece{0};   // --nodes: its first entry's index and its last one's proposed so far
+        bool runs_out{false}, bundle_begun{false};   // --nodes, own: its delta trees all in 'R' entries; its bundle begun
+        std::vector<std::shared_ptr<bulk_load>> loads;   // --nodes, another node's: the delta trees built from its 'R' entries
+        uint64_t wall_us{0};
         bool applied{false}, durable{false}, failed{false}, waited{false}, merged{false};
         uint64_t logged_us{0};
         root after{};
@@ -311,9 +398,92 @@ private:
         size_t i{0};
     };
     static constexpr size_t inflight_run_min = 1024;
+    // --nodes: a commit of this many changes goes into the log a piece at a time, a slice of a turn each, and every
+    // commit after it while it does; one this large in key order is also applied alone, from its own changes.
+    static constexpr size_t stage_min_changes = 4096;
+    static bool big(const job& j)
+    {
+        return j.commits.size() == 1 && j.commits[0].in_order && j.commits[0].changes.size() >= stage_min_changes;
+    }
+    void stage();
+    // The first staged job's delta trees into the log as 'R' entries: done, waiting (the window, a page, the next
+    // turn: stage() is called again then) or failed (the job with it).
+    enum class streamed : uint8_t { done, waiting, next_turn, failed };
+    streamed stream_runs(const std::shared_ptr<job>& j, turn_slice& slice);
+    struct run_out
+    {
+        size_t c{0}, d{0};   // the commit and delta tree read now
+        std::unique_ptr<cursor> cur;
+        std::string buf;
+        bool waiting{false};
+    };
+    std::unique_ptr<run_out> m_rout;
+    // Another node's 'R' entries, read a slice at a time into delta trees for the bundle that follows them.
+    struct run_in
+    {
+        uint64_t term{0}, key{0}, gen{0};
+        std::deque<std::string> chunks;
+        size_t at{0};
+        std::shared_ptr<bulk_load> cur;
+        std::vector<std::shared_ptr<bulk_load>> loads;
+        std::vector<tree_id> trees;
+        std::weak_ptr<job> j;   // the bundle naming them, once it began
+        bool bound{false}, decoded{false}, paused{false}, sealing{false};
+    };
+    // Oldest first, each built in turn; only the last is still without its bundle.
+    std::deque<std::unique_ptr<run_in>> m_rins;
+    uint64_t m_rin_gen{0};
+    size_t m_backlog_peak{0};
+    // A bundle in the log not yet applied whole: another node's being read or built, or one of this node's staged.
+    bool log_open() const
+    {
+        return m_in || !m_rins.empty() ||
+               std::any_of(m_jobs.begin(), m_jobs.end(), [](const std::shared_ptr<job>& j) { return j->staged; });
+    }
+    bool m_compact_owed{false};   // a checkpoint whose log was not cut, as a bundle was open
+    std::string m_cell;
+    void read_runs_in();
+    void drop_runs_in(const run_in* r);
+    // The last stream, still without its bundle, given to job `j` that begins in `term`.
+    void bind_open_runs(const std::shared_ptr<job>& j, uint64_t term);
+    void runs_in_written(uint64_t gen, bool ok);
+    // A bundle of another node read whole: false when it names delta trees no 'R' entries before it built, a bundle
+    // its leader gave up; else it waits until they are built.
+    bool bind_runs(const std::shared_ptr<job>& j);
+    void fail_staged(const std::shared_ptr<job>& j, const std::string& sqlstate, const std::string& why);
+    std::unique_ptr<bundle_encoder> m_enc;   // the first staged job's, with what it wrote not yet proposed
+    std::string m_enc_buf;
+    size_t m_enc_off{0};
+    bool m_stage_queued{false}, m_last_staged{false};
+    // The pieces of a bundle this node gave up after proposing some: passed over when the log commits them.
+    struct piece_range
+    {
+        uint64_t term{0}, first{0}, last{0};
+    };
+    piece_range m_dropped_pieces;
+    // Another node's bundle whose pieces are committing, read a slice at a time into its job in m_jobs.
+    struct incoming
+    {
+        uint64_t term{0};
+        std::shared_ptr<job> j;
+        std::unique_ptr<bundle_decoder> dec;
+    };
+    std::unique_ptr<incoming> m_in;
+    bool m_decode_queued{false};
+    void decode_incoming();
+    // Another node's job read whole: its commit stamps from `first_ts`, the next tree number past its trees.
+    void took_foreign(job& j, uint64_t first_ts, tree_id next_tree);
+    void drop_incoming();
+    // Commits whose changes are freed a slice at a time once answered: a million rows' free holds no turn either.
+    std::deque<std::vector<db::commit>> m_graveyard;
+    bool m_burying{false};
+    void bury(std::vector<db::commit> commits);
+    void free_some();
     std::vector<inflight_run> m_inflight_runs;
     // Takes job `j`'s changes out of the rows on their way, once it is applied or failed.
     void drop_inflight(const job& j);
+    // Puts job `j`'s changes among the rows on their way.
+    void hold_inflight(const job& j);
     // Pages made since the last checkpoint and the version that made them, for the free list `control` records.
     std::unordered_map<page_no, uint64_t> m_born;
     uint64_t m_ckpt_lsn{0};
@@ -364,6 +534,10 @@ private:
         std::map<tree_id, std::vector<std::pair<const loaded_tree*, uint64_t>>> deltas;
         std::map<tree_id, size_t> delta_at;
         std::map<tree_id, std::string> delta_from;
+        // A batch of one large commit in key order: each tree's changes are a range of its own, read in place.
+        const db::commit* sole{nullptr};
+        uint64_t sole_ts{0};
+        std::map<tree_id, std::pair<size_t, size_t>> ranges;
     };
     std::unique_ptr<partial> m_partial;
     // The pages of each open load; a commit's are kept by the version that published it until a checkpoint holds

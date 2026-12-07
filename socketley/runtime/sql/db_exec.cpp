@@ -388,6 +388,16 @@ void statement_run::copy_data(std::string_view bytes)
     copy_wake(m->e);
 }
 
+bool statement_run::copy_full() const
+{
+    return m->e.copy.bytes.size() >= std::remove_reference_t<decltype(m->e.copy)>::room;
+}
+
+void statement_run::on_copy_drained(std::function<void()> drained)
+{
+    m->e.copy.drained = std::move(drained);
+}
+
 void statement_run::copy_done()
 {
     m->e.copy.done = true;

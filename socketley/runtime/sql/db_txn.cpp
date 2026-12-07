@@ -1,6 +1,7 @@
 #include "db_txn.h"
 
 #include "db_pages.h"
+#include "db_slice.h"
 #include "db_ssi.h"
 
 #include <algorithm>
@@ -208,7 +209,8 @@ uint64_t spilled_tree::dir::bytes() const
 void spilled_tree::add(dir n)
 {
     dirs.push_back(std::move(n));
-    while (dirs.size() >= 2 && dirs[dirs.size() - 2].size() <= 2 * dirs.back().size())
+    while (dirs.size() >= 2 && dirs[dirs.size() - 2].size() <= 2 * dirs.back().size() &&
+           dirs[dirs.size() - 2].size() + dirs.back().size() <= max_merge)
     {
         dir& a = dirs[dirs.size() - 2];
         dir& b = dirs.back();
@@ -2207,33 +2209,39 @@ void txn::commit_empty(std::function<void(db_error, uint64_t)> done)
 void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
-        return done(usable(), 0);
-    // SERIALIZABLE's last check, after the deferred ones as Postgres makes it.
-    if (m_sx)
-        if (db_error e = m_mgr.m_ssi->precommit(*m_sx))
-        {
-            rollback();
-            return done(std::move(e), 0);
-        }
-    // A log of every row cannot name a run's pages, which no other node and no restore holds: its rows go in.  So does a
-    // prepared commit, whose record outlives the pages a restart frees.
-    if (m_spilled && !m_runs_read && (m_mgr.m_store.logs_rows() || m_preparing))
     {
-        auto runs = std::make_shared<run_list>();
-        for (const layer& l : m_layers)
-            for (const auto& [t, st] : l.spilled)
-                for (const auto& r : st->runs)
-                    runs->emplace_back(t, r);
-        return read_runs(std::move(runs), 0, nullptr, std::move(done));
+        m_build.reset();
+        return done(usable(), 0);
     }
-    const bool runs_read = std::exchange(m_runs_read, false);
-    if ((!m_loads.empty() || (m_spilled && !runs_read)) && !m_loads_ready)
-        return seal_loads(std::move(done));
-    if (m_preparing && !m_loads.empty())
-        return read_loads(std::move(done));
-    m_loads_ready = false;
-    // A transaction that wrote nothing ends here, without building the commit it does not have.
-    if (!wrote())
+    if (!m_build)
+    {
+        // SERIALIZABLE's last check, after the deferred ones as Postgres makes it.
+        if (m_sx)
+            if (db_error e = m_mgr.m_ssi->precommit(*m_sx))
+            {
+                rollback();
+                return done(std::move(e), 0);
+            }
+        // A log of every row cannot name a run's pages, which no restore holds: its rows go in.  A node's log takes
+        // them from the pages itself; a prepared commit's record outlives the pages a restart frees, so it takes rows.
+        if (m_spilled && !m_runs_read &&
+            ((m_mgr.m_store.logs_rows() && !m_mgr.m_store.streams_runs()) || m_preparing))
+        {
+            auto runs = std::make_shared<run_list>();
+            for (const layer& l : m_layers)
+                for (const auto& [t, st] : l.spilled)
+                    for (const auto& r : st->runs)
+                        runs->emplace_back(t, r);
+            return read_runs(std::move(runs), 0, nullptr, std::move(done));
+        }
+        const bool runs_read = std::exchange(m_runs_read, false);
+        if ((!m_loads.empty() || (m_spilled && !runs_read)) && !m_loads_ready)
+            return seal_loads(std::move(done));
+        if (m_preparing && !m_loads.empty())
+            return read_loads(std::move(done));
+        m_loads_ready = false;
+        // A transaction that wrote nothing ends here, without building the commit it does not have.
+        if (!wrote())
         {
             set_bytes(0);
             m_mgr.m_spilling.erase(this);
@@ -2248,64 +2256,67 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             }
             return commit_empty(std::move(done));
         }
-    db::commit c;
-    c.txid = m_id;
-    c.statistics_only = !m_schema_written;
-    c.feed = std::move(m_feed);
-    // A layer's in-memory change of a key a higher layer's spilled run holds is older than the run: it goes, as the
-    // runs are applied before the in-memory changes.
-    if (m_spilled)
-        for (size_t lo = 0; lo + 1 < m_layers.size(); ++lo)
-            for (auto& [t, rows] : m_layers[lo].rows)
-                for (size_t hi = lo + 1; hi < m_layers.size(); ++hi)
-                    if (const auto sp = m_layers[hi].spilled.find(t); sp != m_layers[hi].spilled.end())
-                        std::erase_if(rows, [&](const auto& e) {
-                            size_t d = 0, x = 0;
-                            return sp->second->find(e.first, d, x);
-                        });
-    // The write set moved, not copied: a load of millions of rows holds each key and row once.
-    decltype(layer::rows) flat = std::move(m_layers.front().rows);
-    std::vector<tree_id> created, dropped_trees;
-    std::vector<std::shared_ptr<spilled_tree>> runs;
-    for (layer& l : m_layers)
-    {
-        for (auto& [t, st] : l.spilled)
-            runs.push_back(st);
-        for (auto& [t, rows] : l.rows)
-            for (auto& [k, v] : rows)
-                flat[t][k] = std::move(v);
-        created.insert(created.end(), l.created.begin(), l.created.end());
-        dropped_trees.insert(dropped_trees.end(), l.dropped.begin(), l.dropped.end());
-    }
-    // Every in-memory change left is newer than any run's cell of its key.
-    for (auto& [t, rows] : m_run_rows)
-    {
-        auto& to = flat[t];
-        while (!rows.empty())
-            to.insert(rows.extract(rows.begin()));
-    }
-    m_run_rows.clear();
-    const auto in = [](const std::vector<tree_id>& v, tree_id t) { return std::find(v.begin(), v.end(), t) != v.end(); };
-    for (const tree_id t : created)
-        if (!in(dropped_trees, t))
-            c.created.push_back(t);
-    for (const tree_id t : dropped_trees)
-        if (!in(created, t))
-            c.dropped.push_back(t);
-    size_t total = 0;
-    for (const auto& [t, rows] : flat)
-        total += rows.size();
-    c.changes.reserve(total);
-    for (auto& [t, rows] : flat)
-    {
-        if (in(dropped_trees, t))
-            continue;
-        while (!rows.empty())
+        m_build = std::make_unique<commit_build>();
+        commit_build& b = *m_build;
+        b.runs_read = runs_read;
+        b.c.txid = m_id;
+        b.c.statistics_only = !m_schema_written;
+        b.c.feed = std::move(m_feed);
+        // A layer's in-memory change of a key a higher layer's spilled run holds is older than the run: it goes, as
+        // the runs are applied before the in-memory changes.
+        if (m_spilled)
+            for (size_t lo = 0; lo + 1 < m_layers.size(); ++lo)
+                for (auto& [t, rows] : m_layers[lo].rows)
+                    for (size_t hi = lo + 1; hi < m_layers.size(); ++hi)
+                        if (const auto sp = m_layers[hi].spilled.find(t); sp != m_layers[hi].spilled.end())
+                            std::erase_if(rows, [&](const auto& e) {
+                                size_t d = 0, x = 0;
+                                return sp->second->find(e.first, d, x);
+                            });
+        // The write set moved, not copied: a load of millions of rows holds each key and row once.
+        b.flat = std::move(m_layers.front().rows);
+        m_layers.front().rows.clear();
+        std::vector<tree_id> created;
+        for (layer& l : m_layers)
         {
-            auto node = rows.extract(rows.begin());
-            c.changes.push_back(change{t, std::move(node.key()), std::move(node.mapped())});
+            for (auto& [t, st] : l.spilled)
+                b.runs.push_back(st);
+            for (auto& [t, rows] : l.rows)
+                for (auto& [k, v] : rows)
+                    b.flat[t][k] = std::move(v);
+            l.rows.clear();
+            created.insert(created.end(), l.created.begin(), l.created.end());
+            b.dropped_all.insert(b.dropped_all.end(), l.dropped.begin(), l.dropped.end());
         }
+        const auto in = [](const std::vector<tree_id>& v, tree_id t) { return std::find(v.begin(), v.end(), t) != v.end(); };
+        for (const tree_id t : created)
+            if (!in(b.dropped_all, t))
+                b.c.created.push_back(t);
+        for (const tree_id t : b.dropped_all)
+            if (!in(created, t))
+                b.c.dropped.push_back(t);
+        size_t total = 0;
+        for (const auto& [t, rows] : b.flat)
+            total += rows.size();
+        for (const auto& [t, rows] : m_run_rows)
+            total += rows.size();
+        b.c.changes.reserve(total);
     }
+    if (!build_changes())
+    {
+        std::weak_ptr<txn> self = weak_from_this();
+        return m_mgr.m_store.next_turn([self, done] {
+            if (auto p = self.lock())
+                p->commit_now(done);
+        });
+    }
+    const std::unique_ptr<commit_build> built = std::move(m_build);
+    db::commit c = std::move(built->c);
+    c.in_order = true;
+    const std::vector<tree_id>& dropped_trees = built->dropped_all;
+    std::vector<std::shared_ptr<spilled_tree>>& runs = built->runs;
+    const bool runs_read = built->runs_read;
+    const auto in = [](const std::vector<tree_id>& v, tree_id t) { return std::find(v.begin(), v.end(), t) != v.end(); };
     // The feed's rows named by reference get their places now that the changes are in order (logical_log::encode).
     for (const captured& x : m_captured)
         if (x.ref)
@@ -2336,8 +2347,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     m_loads.clear();
     // A load's rows and a catalog change are not pending ones: a waiter for its locks reads the published state.
     // Nor are a spilled run's rows, which the store reads from their pages only as it applies them.
-    const bool late_locks = !c.loaded.empty() || !c.deltas.empty() ||
-                            std::any_of(c.changes.begin(), c.changes.end(), [](const change& x) { return x.tree == catalog_tree; });
+    const bool late_locks = !c.loaded.empty() || !c.deltas.empty() || in(built->trees, catalog_tree);
     for (const loaded_tree& l : c.loaded)
         if (m_mgr.m_gone.count(l.tree))
         {
@@ -2345,8 +2355,8 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
         }
     // A change of a tree an earlier commit dropped would reach the log and break the store; this commit fails alone.
-    for (const change& x : c.changes)
-        if (m_mgr.m_gone.count(x.tree))
+    for (const tree_id t : built->trees)
+        if (m_mgr.m_gone.count(t))
         {
             rollback();
             return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
@@ -2425,6 +2435,44 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         *early = true;
         locks.release_transaction(session);
     }
+}
+
+bool txn::build_changes()
+{
+    commit_build& b = *m_build;
+    turn_slice slice;
+    while (!b.flat.empty() || !m_run_rows.empty())
+    {
+        const bool f = !b.flat.empty(), r = !m_run_rows.empty();
+        const tree_id t = f && (!r || b.flat.begin()->first <= m_run_rows.begin()->first) ? b.flat.begin()->first
+                                                                                          : m_run_rows.begin()->first;
+        auto* newer = f && b.flat.begin()->first == t ? &b.flat.begin()->second : nullptr;
+        auto* older = r && m_run_rows.begin()->first == t ? &m_run_rows.begin()->second : nullptr;
+        // A dropped tree's rows go with the drop.
+        const bool dropped = std::find(b.dropped_all.begin(), b.dropped_all.end(), t) != b.dropped_all.end();
+        for (;;)
+        {
+            const bool hn = newer && !newer->empty(), ho = older && !older->empty();
+            if (!hn && !ho)
+                break;
+            if (slice.spent())
+                return false;
+            const int cmp = !hn ? 1 : !ho ? -1 : newer->begin()->first.compare(older->begin()->first);
+            auto node = cmp <= 0 ? newer->extract(newer->begin()) : older->extract(older->begin());
+            if (cmp == 0)
+                older->erase(older->begin());
+            if (dropped)
+                continue;
+            if (b.trees.empty() || b.trees.back() != t)
+                b.trees.push_back(t);
+            b.c.changes.push_back(change{t, std::move(node.key()), std::move(node.mapped())});
+        }
+        if (newer)
+            b.flat.erase(b.flat.begin());
+        if (older)
+            m_run_rows.erase(m_run_rows.begin());
+    }
+    return true;
 }
 
 bool txn::pending_row(tree_id t, std::string_view key, std::optional<std::string>& row)
@@ -2525,6 +2573,8 @@ void txn::rollback()
     m_loads.clear();
     m_layers.clear();
     m_layers.emplace_back();
+    m_build.reset();
+    m_run_rows.clear();
     m_spilled = false;
     m_mgr.m_spilling.erase(this);
     m_captured = {};
@@ -2916,6 +2966,7 @@ void txn::finish_load(tree_id t, std::function<void(db_error, std::optional<bulk
 void txn::read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cursor> cur,
                     std::function<void(db_error, uint64_t)> done)
 {
+    turn_slice slice;
     for (; i < runs->size(); ++i, cur.reset())
     {
         if (m_state != state::active)
@@ -2929,6 +2980,15 @@ void txn::read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cu
         auto& rows = m_run_rows[t];
         for (step st = step::row; cur && st != step::end;)
         {
+            // Past the turn's slice the rest goes on in the next turn, as a page still to read would.
+            if (slice.spent())
+            {
+                std::weak_ptr<txn> self = weak_from_this();
+                return m_mgr.m_store.next_turn([self, runs, i, cur, done] {
+                    if (auto p = self.lock())
+                        p->read_runs(runs, i, cur, done);
+                });
+            }
             std::string_view k;
             row_view v;
             st = cur->next(k, v);
@@ -2944,7 +3004,7 @@ void txn::read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cu
             if (st == step::error)
                 cur.reset();
             else if (st == step::row && !v.bytes.empty())
-                rows.insert_or_assign(std::string(k), v.bytes[0] == spill_deleted
+                rows.insert_or_assign(rows.end(), std::string(k), v.bytes[0] == spill_deleted
                                                           ? std::nullopt
                                                           : std::optional<std::string>(v.bytes.substr(1)));
         }

@@ -27,8 +27,17 @@ namespace socketley::sql
 namespace
 {
 constexpr int64_t tick_ms = 100;
-// A bundle's part: under the links' 16 MiB frame with an append's 12 entries of them.
-constexpr size_t part_bytes = 1u << 20;
+// A bundle's piece (replicated_log::piece_bytes) is under the links' 16 MiB frame with an append's 12 entries of them.
+// The pieces of a large commit in the log and not yet committed, past which the next waits for commits.
+constexpr size_t piece_window = 64;
+// The pieces a live follower may lag behind the leader, under raft's release_window (64 MiB) so what it still lacks is
+// sent from memory and never read back from the leader's WAL on its loop.
+constexpr size_t follower_window = 48;
+// The pieces a live follower that holds committed entries not yet in its pages may stand behind the leader's last
+// entry, those handed to it and those still to come, so its memory does not grow with a commit whose pages it writes
+// slower than the leader proposes them; above piece_window, so one that keeps up is never held. Its word counts 1 s.
+constexpr size_t apply_window = 96;
+constexpr int64_t behind_valid_ms = 1000;
 // A leadership lost this long ago leaves its proposals' answers to be: 40003.
 constexpr int64_t abandon_after_ms = 5000;
 // A copy of the leader's checkpoint asked again after a refusal or with no leader known, and when no piece came.
@@ -58,8 +67,7 @@ void sql_group::read_index(std::function<void(bool)> done)
     m_nodes.read_index(m_key, std::move(done));
 }
 
-bool sql_group::propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
-                        std::string& message)
+bool sql_group::may_propose(std::string& sqlstate, std::string& message) const
 {
     if (!m_fatal.empty())
     {
@@ -76,36 +84,66 @@ bool sql_group::propose(std::string bundle, uint64_t& index, uint64_t& term, std
                   m_name + (at.empty() ? "; no leader is known now" : "; its leader is " + at);
         return false;
     }
-    std::vector<std::string> pieces;
-    if (bundle.size() + 1 <= part_bytes)
-        pieces.push_back("B" + bundle);
-    else
-        for (size_t at = 0; at < bundle.size(); at += part_bytes)
-        {
-            const size_t n = std::min(part_bytes, bundle.size() - at);
-            pieces.push_back((at + n == bundle.size() ? "L" : "P") + bundle.substr(at, n));
-        }
-    raft::proposal p;
-    for (auto& piece : pieces)
+    return true;
+}
+
+bool sql_group::propose_piece(std::string piece, char kind, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                              std::string& message)
+{
+    if (!may_propose(sqlstate, message))
+        return false;
+    piece.insert(piece.begin(), kind);
+    const raft::proposal p = m_group.propose(std::move(piece));
+    if (p.status != raft::propose_status::ok)
     {
-        p = m_group.propose(std::move(piece));
-        if (p.status != raft::propose_status::ok)
-        {
-            // Parts already in the log without their last are passed over by every node.
-            sqlstate = p.status == raft::propose_status::not_leader ? "25006" : "40001";
-            message = p.status == raft::propose_status::not_leader
-                          ? "cannot execute a write here: this node no longer leads database " + m_name
-                      : p.status == raft::propose_status::transferring
-                          ? "could not serialize access: database " + m_name +
-                                "'s leadership is moving to another node; try again there"
-                          : "could not serialize access: database " + m_name +
-                                "'s log has too many entries waiting for most nodes; try again";
-            return false;
-        }
+        // Pieces already in the log without their last are passed over by every node.
+        sqlstate = p.status == raft::propose_status::not_leader ? "25006" : "40001";
+        message = p.status == raft::propose_status::not_leader
+                      ? "cannot execute a write here: this node no longer leads database " + m_name
+                  : p.status == raft::propose_status::transferring
+                      ? "could not serialize access: database " + m_name +
+                            "'s leadership is moving to another node; try again there"
+                      : "could not serialize access: database " + m_name +
+                            "'s log has too many entries waiting for most nodes; try again";
+        return false;
     }
     index = p.index;
     term = p.term;
     return true;
+}
+
+bool sql_group::propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                        std::string& message)
+{
+    if (bundle.size() <= piece_bytes)
+        return propose_piece(std::move(bundle), 'B', index, term, sqlstate, message);
+    for (size_t at = 0; at < bundle.size(); at += piece_bytes)
+    {
+        const size_t n = std::min(piece_bytes, bundle.size() - at);
+        if (!propose_piece(bundle.substr(at, n), at == 0 ? 'F' : at + n == bundle.size() ? 'L' : 'P', index, term,
+                           sqlstate, message))
+            return false;
+    }
+    return true;
+}
+
+size_t sql_group::room() const
+{
+    // Not leading: the next piece is proposed, and refused.
+    if (!leads())
+        return SIZE_MAX;
+    const raft::node& c = m_group.core();
+    const uint64_t out = c.last_index() - c.commit_index();
+    const uint64_t lag = c.last_index() - std::min(c.slowest_active_match(), c.last_index());
+    size_t behind = 0;
+    const int64_t now_ms = socketley::wall::now_ms();
+    for (const sql_group::behind_at& b : m_behind)
+        if (b.bytes && now_ms - b.at_ms <= behind_valid_ms)
+            behind = std::max<size_t>(behind, c.last_index() - std::min(b.seen, c.last_index()) +
+                                                  b.bytes / db::replicated_log::piece_bytes);
+    if (out >= piece_window || lag >= follower_window || behind >= apply_window)
+        return 0;
+    return std::min({piece_window - out, follower_window - lag, apply_window - behind});
 }
 
 void sql_group::checkpointed(uint64_t index)
@@ -120,14 +158,18 @@ void sql_group::checkpointed(uint64_t index)
     m_group.compact(index, w.take());
 }
 
-void sql_group::deliver(uint64_t index, uint64_t term, std::string_view bundle)
+void sql_group::deliver(uint64_t index, uint64_t term, std::string_view data)
 {
     if (m_store && !m_copying && m_held.empty())
-        return m_store->committed(index, term, bundle);
+    {
+        const char kind = data.empty() ? '\0' : data.front();
+        const bool known = kind == 'B' || kind == 'F' || kind == 'P' || kind == 'L' || kind == 'R';
+        return m_store->committed(index, term, known ? kind : '\0', known ? data.substr(1) : std::string_view());
+    }
     raft::entry e;
     e.index = index;
     e.term = term;
-    e.data = std::string(bundle);
+    e.data = std::string(data);
     m_held.emplace_back(std::move(e), true);
 }
 
@@ -141,7 +183,6 @@ void sql_group::applied(const std::shared_ptr<const raft::snapshot>& restore, co
         if (!r.u64(ckpt))
             ckpt = restore->index;
         const uint64_t have = m_store ? std::max(m_store->seen_index(), m_store->checkpoint_index()) : 0;
-        m_parts.clear();
         if (ckpt > have)
         {
             m_copying = true;
@@ -150,35 +191,7 @@ void sql_group::applied(const std::shared_ptr<const raft::snapshot>& restore, co
         }
     }
     for (const raft::entry& e : committed)
-    {
-        if (e.type != raft::entry_type::normal || e.data.empty())
-        {
-            m_parts.clear();
-            deliver(e.index, e.term, {});
-            continue;
-        }
-        const char kind = e.data.front();
-        const std::string_view body = std::string_view(e.data).substr(1);
-        if (kind == 'B')
-        {
-            m_parts.clear();
-            deliver(e.index, e.term, body);
-        }
-        else if (kind == 'P' || kind == 'L')
-        {
-            // Parts of one bundle are consecutive entries of one term; a part of another term begins anew.
-            if (!m_parts.empty() && m_parts_term != e.term)
-                m_parts.clear();
-            m_parts_term = e.term;
-            m_parts.append(body);
-            if (kind == 'L')
-            {
-                const std::string whole = std::move(m_parts);
-                m_parts.clear();
-                deliver(e.index, e.term, whole);
-            }
-        }
-    }
+        deliver(e.index, e.term, e.type == raft::entry_type::normal ? std::string_view(e.data) : std::string_view());
 }
 
 // ── the node ────────────────────────────────────────────────────────────────
@@ -272,6 +285,11 @@ sql_group* sql_nodes::open_group(uint64_t key, const std::string& name, const st
     o.election_ticks = 10;
     o.heartbeat_ticks = 1;
     o.max_append_entries = 12;
+    // A large commit's pieces leave memory once applied and replicated; a follower further behind reads them from disk.
+    o.release_bytes = 64u << 10;
+    // A slow follower's link holds at most this much of a large commit, so the catalog's heartbeats on it stay on time.
+    o.max_msg_bytes = 4u << 20;
+    o.max_inflight_bytes = 32u << 20;
     o.seed = socketley::random_u64();
     o.persist_commit = true;
     raft::raft_group::hooks h;
@@ -344,7 +362,7 @@ void sql_nodes::attach(uint64_t key, db::disk_store* store)
     if (!store || g->m_copying)
         return;
     for (auto& [e, ok] : std::exchange(g->m_held, {}))
-        store->committed(e.index, e.term, e.data);
+        g->deliver(e.index, e.term, e.data);
 }
 
 void sql_nodes::close_group(uint64_t key)
@@ -444,6 +462,23 @@ bool sql_nodes::on_frame(uint32_t from, char tag, std::string_view body)
             }
             return true;
         }
+        case 'A':
+        {
+            uint64_t bytes = 0, seen = 0;
+            if (!r.u64(bytes) || !r.u64(seen))
+                return false;
+            sql_group* g = group(key);
+            if (!g || from >= m_nodes.nodes.size())
+                return true;
+            if (g->m_behind.size() < m_nodes.nodes.size())
+                g->m_behind.resize(m_nodes.nodes.size());
+            const uint64_t was = g->m_behind[from].bytes;
+            g->m_behind[from] = {bytes, seen, socketley::wall::now_ms()};
+            // Less unread than it said before: the next pieces may go.
+            if (bytes < was && g->m_store && g->leads())
+                g->m_store->room_opened();
+            return true;
+        }
         case 'G':
         {
             uint64_t cookie = 0;
@@ -520,6 +555,20 @@ void sql_nodes::tick()
     }
     for (auto& [k, g] : m_groups)
     {
+        // A leader whose disk is full takes no commits: it hands the lead to a voter that holds every committed entry.
+        const raft::node& c = g->m_group.core();
+        if (!g->m_store || g->m_store->read_only().empty() || c.current_role() != raft::role::leader ||
+            c.transferee() != raft::no_node || now_ms < g->m_hold_lead_ms)
+            continue;
+        for (const raft::node_id v : c.voters())
+            if (v != c.id() && c.match_index(v) >= c.commit_index() && g->m_group.transfer_leadership(v))
+            {
+                g->m_hold_lead_ms = now_ms + handover_retry_ms;
+                break;
+            }
+    }
+    for (auto& [k, g] : m_groups)
+    {
         if (!g->m_copying)
             continue;
         // A node elected while its store is behind hands the lead to a voter that has the database.
@@ -531,6 +580,24 @@ void sql_nodes::tick()
         const auto c = m_copies.find(k);
         if (c == m_copies.end() ? now_ms - g->m_copy_asked_ms > copy_retry_ms : now_ms - c->second.moved_ms > copy_stall_ms)
             ask_copy(*g);
+    }
+    // Following: what this node has not read into its pages yet, told to the leader each tick while there is any.
+    for (auto& [k, g] : m_groups)
+    {
+        const raft::node& c = g->m_group.core();
+        if (!g->m_store || !g->m_group.is_open() || c.current_role() != raft::role::follower ||
+            c.leader() == raft::no_node || now_ms - g->m_said_ms < tick_ms)
+            continue;
+        const uint64_t b = g->m_store->apply_backlog();
+        if (!b && !g->m_said)
+            continue;
+        socketley::bytes::writer w;
+        w.u64(k);
+        w.u64(b);
+        w.u64(g->m_store->wal_end());
+        m_links.send(static_cast<uint32_t>(c.leader() - 1), 'A', w.take());
+        g->m_said = b;
+        g->m_said_ms = now_ms;
     }
     for (auto& [k, g] : m_groups)
         if (!g->m_led && g->m_lost_ms && now_ms - g->m_lost_ms > abandon_after_ms && g->m_store)
@@ -779,7 +846,7 @@ void sql_nodes::send_copies()
             w.u64(c.cookie);
             if (c.offset < c.size)
             {
-                const size_t n = static_cast<size_t>(std::min<uint64_t>(part_bytes, c.size - c.offset));
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(db::replicated_log::piece_bytes, c.size - c.offset));
                 w.u8(0);
                 w.u64(c.offset);
                 piece = w.take();

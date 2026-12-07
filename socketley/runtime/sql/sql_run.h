@@ -28,6 +28,7 @@
 #include "../../shared/crypto/service_keys.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/http/notifier.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
@@ -203,6 +204,12 @@ public:
     bool drained() const;
     // No new work from here; the ring's completions still owed are taken until drained().
     void stop();
+    // Whether --audit records a statement that ran (`refused` false) or one the rules refused.
+    bool audits(bool refused) const;
+    // A statement as an audit record to every name of --notify-targets: who, when, its fingerprint and normalized
+    // text, its result (ok or the SQLSTATE) and rows.
+    void audit(const session_who& w, uint64_t fingerprint, std::string_view statement, std::string_view result,
+               uint64_t rows, uint64_t took_us);
 
     size_t conn_count() const { return m_clients.size(); }
     std::string stats() const;
@@ -499,6 +506,9 @@ private:
     };
     // --archive: the databases this shard writes, their logs and bases uploaded; a restore asked for, its errors.
     std::unique_ptr<db::archive> m_archive;
+    // --notify-targets: where --audit's records go, each to every name the file gives.
+    std::unique_ptr<socketley::notifier> m_notify;
+    std::vector<std::string> m_notify_names;
     // --nodes: this shard's links and the Raft groups of the databases it owns.
     std::unique_ptr<sql_nodes> m_nodes;
     // On a node of a cluster: the engines whose rows the catalog no longer holds closed, their groups with them.

@@ -4,8 +4,11 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <deque>
 #include <string_view>
 #include <vector>
+
+#include <sys/uio.h>
 
 #include "../loop/event_loop_definitions.h"
 #include "raft.h"
@@ -28,6 +31,9 @@ void append_entry(std::string& out, const entry& e);
 void append_truncate(std::string& out, index_t from);
 void append_commit(std::string& out, index_t commit);
 void append_snapshot(std::string& out, const snapshot& s);
+// A segment's opening image begins with its base snapshot and is whole once its seal follows.
+void append_base(std::string& out, index_t index, term_t term);
+void append_seal(std::string& out);
 
 struct replay_result
 {
@@ -46,10 +52,15 @@ bool decode_snapshot_file(std::string_view bytes, snapshot& out);
 struct recovery
 {
     persisted state;
-    // The segment appends continue in, with its valid length and sequence number.
+    // The segment appends continue in, with its valid length, sequence number and highest entry index.
     std::string segment;
     uint64_t    segment_seq = 0;
     uint64_t    segment_len = 0;
+    index_t     segment_max = 0;
+    // The older segments still holding entries past the snapshot, oldest first: sequence number and highest entry index.
+    std::vector<std::pair<uint64_t, index_t>> older;
+    // Where each entry of state.log was last written (segment, offset), so a released one is read back (wal::load).
+    std::vector<std::pair<uint64_t, uint64_t>> offsets;
     // What recovery threw away, one line each, for the log.
     std::vector<std::string> notes;
 };
@@ -78,12 +89,16 @@ public:
     // False with failed() and deferred() unset means `r` had nothing to write; false with failed() set means nothing
     // may be sent, ever; false with deferred() set means the ring had no room this moment: nothing was written or
     // begun, and the caller asks again with the same `r`, sending nothing of it until then.
-    // A snapshot starts a new segment holding `n`'s whole log, after which the older segments and snapshots are deleted.
+    // A snapshot starts a new segment holding what `r` writes; older segments stay, read-only, until a snapshot passes
+    // every entry in them, and older snapshots are deleted.
     bool persist(const ready& r, const node& n, done_fn done);
 
     // Writes `n`'s commit index into the page cache, unsynced, when it moved without entries to ride on and nothing is
     // in flight: a process killed after it knows its commits, and a power cut loses only a hint (etcd's commit-only ready).
     void note_commit(const node& n);
+
+    // The bytes of entry `index` of `term` read back from the segment it was written to; false when it is not there.
+    bool load(index_t index, term_t term, std::string& out) const;
 
     bool busy() const { return m_inflight > 0 || m_done != nullptr; }
     // Set once a write or fsync failed; nothing more is written after that.
@@ -105,6 +120,20 @@ public:
     uint64_t bytes_written() const { return m_bytes; }
 
 private:
+    // An entry's record: the segment it is in and its offset there.
+    struct loc
+    {
+        uint64_t seq = 0;
+        uint64_t off = 0;
+    };
+    // A segment rotated away from that still holds entries past the snapshot, open for wal::load.
+    struct old_segment
+    {
+        uint64_t seq = 0;
+        int      fd  = -1;
+        index_t  max = 0;
+    };
+
     // A deletion in flight, whose path must live until the kernel reports.
     struct unlink_op
     {
@@ -114,8 +143,15 @@ private:
 
     io_request* chain_req(uint8_t kind);
     bool room(unsigned n);
+    // The records of `entries` into m_buf and m_iov, a big payload as a piece of its own rather than copied; each
+    // record's offset from `base` noted in m_new_offsets.
+    bool add_entries(const std::vector<entry>& entries, uint64_t base);
+    void close_pieces();
     void finish();
-    void sweep_old(uint64_t keep_seq, index_t keep_snap);
+    // The write's truncation and entry offsets, in segment `seq`, onto m_offsets.
+    void note_offsets(uint64_t seq);
+    // Closes and deletes the oldest segments while a snapshot at `snap` holds every entry in them, and old snapshots.
+    void sweep_old(index_t snap);
 
     event_loop* m_loop = nullptr;
     std::string m_dir;
@@ -126,6 +162,23 @@ private:
 
     // The chain in flight, whose buffers and requests outlive the kernel's use of them.
     std::string m_buf;
+    // The write's pieces: spans of m_buf and the payloads written where they are, held until it completes.
+    std::vector<iovec> m_iov;
+    std::vector<std::pair<size_t, size_t>> m_spans;   // m_buf span, or SIZE_MAX and the index into m_payloads
+    std::vector<payload> m_payloads;
+    // Where m_buf's open span begins, and the bytes of the pieces closed before it.
+    size_t   m_mark = 0;
+    uint64_t m_closed_len = 0;
+    uint64_t m_write_len = 0;
+    // The highest entry index written into the current segment.
+    index_t     m_max    = 0;
+    // Older segments, oldest first; the snapshot passing all of the front one's entries deletes it.
+    std::deque<old_segment> m_old;
+    // Each entry's record, from m_offsets_from; the write's own until it is durable.
+    std::deque<loc> m_offsets;
+    index_t m_offsets_from = 1;
+    std::vector<std::pair<index_t, uint64_t>> m_new_offsets;
+    index_t m_new_truncate = 0;
     std::string m_snap_buf;
     std::string m_tmp_path, m_snap_path;
     // <pid>-<n>: this WAL's own in its snapshots' temporary names.

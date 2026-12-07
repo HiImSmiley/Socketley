@@ -35,6 +35,8 @@ uint64_t now_us()
 namespace
 {
 
+bool change_before(const change& a, tree_id t, std::string_view key);
+
 // The catalog tree maps each other tree to its root under a key no encoded column can begin with (keys start 0x01
 // or 0x02), so db_catalog's own rows in that tree never meet these.
 std::string root_key(tree_id t)
@@ -52,36 +54,9 @@ std::string root_row(page_no p)
 }
 
 // A bundle as the log holds it: the first commit_ts, then each commit's txid, changes, created and dropped trees, the
-// next tree number, the loaded trees and the wall clock it was logged at.
-std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts, tree_id next_tree, uint64_t wall_us)
+// next tree number, the loaded trees and the wall clock it was logged at.  What follows the last commit's trees.
+void encode_tail(std::string& out, const std::vector<db::commit>& commits, tree_id next_tree, uint64_t wall_us)
 {
-    std::string out;
-    socketley::bytes::append_uvarint(out, first_ts);
-    socketley::bytes::append_uvarint(out, commits.size());
-    for (const db::commit& c : commits)
-    {
-        socketley::bytes::append_uvarint(out, c.txid);
-        socketley::bytes::append_uvarint(out, c.changes.size());
-        for (const change& x : c.changes)
-        {
-            socketley::bytes::append_uvarint(out, x.tree);
-            socketley::bytes::append_uvarint(out, x.key.size());
-            out += x.key;
-            if (x.row)
-            {
-                socketley::bytes::append_uvarint(out, x.row->size() + 1);
-                out += *x.row;
-            }
-            else
-                socketley::bytes::append_uvarint(out, 0);
-        }
-        socketley::bytes::append_uvarint(out, c.created.size());
-        for (const tree_id t : c.created)
-            socketley::bytes::append_uvarint(out, t);
-        socketley::bytes::append_uvarint(out, c.dropped.size());
-        for (const tree_id t : c.dropped)
-            socketley::bytes::append_uvarint(out, t);
-    }
     // The next tree number, since ids are handed out as object ids too (a database's, a type's) that no commit creates.
     socketley::bytes::append_uvarint(out, next_tree);
     // The trees loaded whole, then after the wall clock the delta trees, each with its commit, root and pages as runs
@@ -125,13 +100,11 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
             socketley::bytes::append_uvarint(out, c.feed.size());
             out += c.feed;
         }
-    return out;
 }
 
-bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts, tree_id& next_tree,
-                   uint64_t* wall_us = nullptr)
+// What follows the last commit's trees, read from `at` to the bundle's end.
+bool decode_tail(std::string_view b, size_t at, std::vector<db::commit>& out, tree_id& next_tree, uint64_t& wall_us)
 {
-    size_t at = 0;
     const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(b.data(), b.size(), at, v); };
     const auto bytes = [&](uint64_t n, std::string& s) {
         if (n > b.size() - at)
@@ -140,45 +113,6 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
         at += n;
         return true;
     };
-    uint64_t n = 0;
-    if (!num(first_ts) || !num(n) || n > b.size())
-        return false;
-    out.resize(n);
-    for (db::commit& c : out)
-    {
-        uint64_t k = 0;
-        if (!num(c.txid) || !num(k) || k > b.size())
-            return false;
-        c.changes.resize(k);
-        for (change& x : c.changes)
-        {
-            uint64_t t = 0, kl = 0, rl = 0;
-            if (!num(t) || t > UINT32_MAX || !num(kl) || !bytes(kl, x.key) || !num(rl))
-                return false;
-            x.tree = static_cast<tree_id>(t);
-            if (rl)
-            {
-                std::string r;
-                if (!bytes(rl - 1, r))
-                    return false;
-                x.row = std::move(r);
-            }
-        }
-        for (std::vector<tree_id>* list : {&c.created, &c.dropped})
-        {
-            uint64_t m = 0;
-            if (!num(m) || m > b.size())
-                return false;
-            list->resize(m);
-            for (tree_id& t : *list)
-            {
-                uint64_t v = 0;
-                if (!num(v) || v > UINT32_MAX)
-                    return false;
-                t = static_cast<tree_id>(v);
-            }
-        }
-    }
     // A bundle written before the next tree number was carried ends here.
     next_tree = 0;
     uint64_t nt = 0;
@@ -216,8 +150,7 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
     uint64_t wall = 0;
     if (at < b.size() && !num(wall))
         return false;
-    if (wall_us)
-        *wall_us = wall;
+    wall_us = wall;
     if (at < b.size() && !trees(&db::commit::deltas))
         return false;
     if (at < b.size())
@@ -228,6 +161,246 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
                 return false;
         }
     return at == b.size();
+}
+
+}   // namespace
+
+bool bundle_encoder::fill(std::string& out, size_t want, tree_id next_tree, turn_slice* slice)
+{
+    using socketley::bytes::append_uvarint;
+    while (out.size() < want && m_step != step::end)
+        switch (m_step)
+        {
+        case step::head:
+            append_uvarint(out, m_first_ts);
+            append_uvarint(out, m_commits.size());
+            m_step = m_commits.empty() ? step::tail : step::commit;
+            break;
+        case step::commit:
+            append_uvarint(out, m_commits[m_c].txid);
+            append_uvarint(out, m_commits[m_c].changes.size());
+            m_x = 0;
+            m_step = step::changes;
+            break;
+        case step::changes:
+        {
+            const std::vector<change>& ch = m_commits[m_c].changes;
+            for (; m_x < ch.size() && out.size() < want; ++m_x)
+            {
+                if (slice && slice->spent())
+                    return false;
+                const change& x = ch[m_x];
+                append_uvarint(out, x.tree);
+                append_uvarint(out, x.key.size());
+                out += x.key;
+                if (x.row)
+                {
+                    append_uvarint(out, x.row->size() + 1);
+                    out += *x.row;
+                }
+                else
+                    append_uvarint(out, 0);
+            }
+            if (m_x == ch.size())
+                m_step = step::lists;
+            break;
+        }
+        case step::lists:
+        {
+            const db::commit& c = m_commits[m_c];
+            append_uvarint(out, c.created.size());
+            for (const tree_id t : c.created)
+                append_uvarint(out, t);
+            append_uvarint(out, c.dropped.size());
+            for (const tree_id t : c.dropped)
+                append_uvarint(out, t);
+            m_step = ++m_c < m_commits.size() ? step::commit : step::tail;
+            break;
+        }
+        case step::tail:
+            encode_tail(out, m_commits, next_tree, m_wall_us);
+            m_step = step::end;
+            break;
+        case step::end:
+            break;
+        }
+    return true;
+}
+
+void bundle_decoder::add(std::string piece)
+{
+    m_pieces.push_back(std::move(piece));
+}
+
+bundle_decoder::state bundle_decoder::run(turn_slice* slice)
+{
+    for (;;)
+    {
+        if (m_step == step::end)
+            return state::done;
+        if (item())
+        {
+            if (slice && slice->spent())
+                return state::more;
+            continue;
+        }
+        if (m_bad)
+            return state::bad;
+        if (m_pieces.empty())
+            return m_last ? state::bad : state::more;
+        // What a piece left unread goes before the next one.
+        if (m_at == m_buf.size())
+            m_buf = std::move(m_pieces.front());
+        else
+        {
+            m_buf.erase(0, m_at);
+            m_buf += m_pieces.front();
+        }
+        m_pieces.pop_front();
+        m_at = 0;
+        m_view = m_buf;
+    }
+}
+
+bool bundle_decoder::item()
+{
+    const std::string_view b = m_view;
+    size_t at = m_at;
+    // Short of bytes while a varint could still be cut by the piece's end; bad once it cannot.
+    const auto num = [&](uint64_t& v) {
+        if (socketley::bytes::load_uvarint(b.data(), b.size(), at, v))
+            return true;
+        m_bad = b.size() - at >= 10;
+        return false;
+    };
+    const auto bad = [&] {
+        m_bad = true;
+        return false;
+    };
+    // A count no bundle of this size could hold: bad when the bytes are all here, reserved up to a bound when not.
+    const bool whole = m_last && m_pieces.empty();
+    switch (m_step)
+    {
+    case step::head:
+    {
+        uint64_t n = 0;
+        if (!num(first_ts) || !num(n))
+            return false;
+        if (n > (whole ? b.size() : uint64_t{1} << 20))
+            return bad();
+        m_out.resize(n);
+        m_step = n ? step::commit : step::tail;
+        break;
+    }
+    case step::commit:
+    {
+        db::commit& c = m_out[m_c];
+        uint64_t k = 0;
+        if (!num(c.txid) || !num(k))
+            return false;
+        if (whole && k > b.size())
+            return bad();
+        c.changes.reserve(static_cast<size_t>(std::min<uint64_t>(k, uint64_t{1} << 24)));
+        m_n = k;
+        m_in_order = true;
+        m_step = k ? step::changes : step::lists;
+        break;
+    }
+    case step::changes:
+    {
+        uint64_t t = 0, kl = 0, rl = 0;
+        if (!num(t) || !num(kl))
+            return false;
+        if (t > UINT32_MAX)
+            return bad();
+        if (kl > b.size() - at)
+            return false;
+        const std::string_view key = b.substr(at, kl);
+        at += kl;
+        if (!num(rl))
+            return false;
+        if (rl && rl - 1 > b.size() - at)
+            return false;
+        std::vector<change>& ch = m_out[m_c].changes;
+        const tree_id tree = static_cast<tree_id>(t);
+        m_in_order = m_in_order && (ch.empty() || change_before(ch.back(), tree, key));
+        change& x = ch.emplace_back();
+        x.tree = tree;
+        x.key.assign(key);
+        if (rl)
+        {
+            x.row.emplace(b.substr(at, rl - 1));
+            at += rl - 1;
+        }
+        if (ch.size() == m_n)
+        {
+            m_out[m_c].in_order = m_in_order;
+            m_step = step::lists;
+        }
+        break;
+    }
+    case step::lists:
+    {
+        db::commit& c = m_out[m_c];
+        for (std::vector<tree_id>* list : {&c.created, &c.dropped})
+        {
+            uint64_t m = 0;
+            if (!num(m))
+                return false;
+            if (m > b.size() - at)
+                return whole ? bad() : false;
+            list->resize(m);
+            for (tree_id& id : *list)
+            {
+                uint64_t v = 0;
+                if (!num(v))
+                    return false;
+                if (v > UINT32_MAX)
+                    return bad();
+                id = static_cast<tree_id>(v);
+            }
+        }
+        m_step = ++m_c < m_out.size() ? step::commit : step::tail;
+        break;
+    }
+    case step::tail:
+        // The trees and feeds after the commits are read once every byte is here.
+        if (!whole)
+            return false;
+        if (!decode_tail(b, at, m_out, next_tree, wall_us))
+            return bad();
+        at = b.size();
+        m_step = step::end;
+        break;
+    case step::end:
+        break;
+    }
+    m_at = at;
+    return true;
+}
+
+namespace
+{
+
+std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts, tree_id next_tree, uint64_t wall_us)
+{
+    std::string out;
+    bundle_encoder e(commits, first_ts, wall_us);
+    e.fill(out, SIZE_MAX, next_tree, nullptr);
+    return out;
+}
+
+bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts, tree_id& next_tree,
+                   uint64_t* wall_us = nullptr)
+{
+    bundle_decoder d(out, b);
+    if (d.run(nullptr) != bundle_decoder::state::done)
+        return false;
+    first_ts = d.first_ts;
+    next_tree = d.next_tree;
+    if (wall_us)
+        *wall_us = d.wall_us;
+    return true;
 }
 
 std::string inflight_key(tree_id t, std::string_view key)
@@ -859,10 +1032,17 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         m_partial = std::make_unique<partial>();
         m_partial->lsn = lsn;
         m_partial->base_catalog = catalog;
+        // One commit in key order is its trees' changes already: each tree's range is found, and read in place.
+        if (commits.size() == 1 && commits[0]->in_order)
+        {
+            m_partial->sole = commits[0];
+            m_partial->sole_ts = ts[0];
+        }
         for (size_t i = 0; i < commits.size(); ++i)
         {
-            for (const change& x : commits[i]->changes)
-                by_tree[x.tree].push_back({x.key, x.row ? &*x.row : nullptr, ts[i]});
+            if (!m_partial->sole)
+                for (const change& x : commits[i]->changes)
+                    by_tree[x.tree].push_back({x.key, x.row ? &*x.row : nullptr, ts[i]});
             m_partial->created.insert(commits[i]->created.begin(), commits[i]->created.end());
             m_partial->dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
             for (const loaded_tree& l : commits[i]->loaded)
@@ -875,6 +1055,23 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         // A tree with delta trees alone is changed all the same: its root row is written.
         for (const auto& [t, d] : m_partial->deltas)
             m_partial->changes[t];
+        if (const db::commit* c = m_partial->sole)
+            for (size_t at = 0; at < c->changes.size();)
+            {
+                const tree_id t = c->changes[at].tree;
+                const auto end = std::partition_point(c->changes.begin() + static_cast<std::ptrdiff_t>(at), c->changes.end(),
+                                                      [t](const change& x) { return x.tree == t; });
+                const size_t e = static_cast<size_t>(end - c->changes.begin());
+                if (t == catalog_tree)
+                    for (size_t k = at; k < e; ++k)
+                        by_tree[t].push_back({c->changes[k].key, c->changes[k].row ? &*c->changes[k].row : nullptr, ts[0]});
+                else if (!m_partial->dropped.count(t))
+                {
+                    m_partial->ranges[t] = {at, e};
+                    m_partial->changes[t];
+                }
+                at = e;
+            }
         for (const tree_id t : m_partial->dropped)
             if (t != catalog_tree)
                 by_tree.erase(t);
@@ -1033,14 +1230,29 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                 continue;
         }
         size_t& done = ps.done[t];
-        while (done < v.size())
+        const auto range = ps.sole ? ps.ranges.find(t) : ps.ranges.end();
+        const size_t total = range != ps.ranges.end() ? range->second.second - range->second.first : v.size();
+        while (done < total)
         {
             if (over_bound() || over_budget())
             {
                 paused = true;
                 break;
             }
-            const std::span<const tree_change> s(v.data() + done, std::min(span, v.size() - done));
+            std::span<const tree_change> s;
+            if (range == ps.ranges.end())
+                s = std::span<const tree_change>(v.data() + done, std::min(span, v.size() - done));
+            else
+            {
+                changes.clear();
+                const size_t from = range->second.first + done;
+                for (size_t k = from; k < from + std::min(span, total - done); ++k)
+                {
+                    const change& x = ps.sole->changes[k];
+                    changes.push_back({x.key, x.row ? &*x.row : nullptr, ps.sole_ts});
+                }
+                s = changes;
+            }
             const size_t before = missing.size();
             btree::missing(*m_pool, ps.roots[t], s, missing);
             if (missing.size() != before)
@@ -1163,6 +1375,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
 
 void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done)
 {
+    m_last_staged = false;
     if (m_reader)
         return done(false, {});
     if (commits.empty())
@@ -1170,6 +1383,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     if (!m_broken.empty() || !m_full.empty())
         return done(false, {});
     auto j = std::make_shared<job>();
+    j->own = true;
     j->ts.resize(commits.size());
     for (uint64_t& t : j->ts)
         t = m_next_ts++;
@@ -1180,6 +1394,28 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
                                           : 0;
     if (m_opts.replicated)
     {
+        size_t changes = 0;
+        bool deltas = false;
+        for (const db::commit& c : commits)
+        {
+            changes += c.changes.size();
+            deltas = deltas || !c.deltas.empty();
+        }
+        // A large commit, one with delta trees, and one behind a commit still being staged go into the log from stage().
+        if (changes >= stage_min_changes || deltas ||
+            std::any_of(m_jobs.rbegin(), m_jobs.rend(), [](const std::shared_ptr<job>& x) { return x->staged; }))
+        {
+            j->staged = true;
+            j->wall_us = wall;
+            j->logged_us = now_us();
+            j->commits = std::move(commits);
+            hold_inflight(*j);
+            j->done = std::move(done);
+            m_jobs.push_back(j);
+            m_last_staged = true;
+            stage();
+            return;
+        }
         // Durable once most nodes hold it: committed() says so, when the group commits it in this term.
         std::string state;
         if (!m_opts.replicated->propose(encode_bundle(commits, j->ts.front(), m_next_tree, wall), j->lsn, j->term, state,
@@ -1191,6 +1427,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
             m_refusal_state.clear();
             return;
         }
+        j->first_lsn = j->last_piece = j->lsn;
     }
     else
         j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree, wall), why);
@@ -1202,19 +1439,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
         return;
     }
     j->commits = std::move(commits);
-    for (size_t i = 0; i < j->commits.size(); ++i)
-    {
-        const std::vector<change>& ch = j->commits[i].changes;
-        if (ch.size() >= inflight_run_min && std::adjacent_find(ch.begin(), ch.end(), [](const change& a, const change& b) {
-                                                 return !change_before(a, b.tree, b.key);
-                                             }) == ch.end())
-        {
-            m_inflight_runs.push_back(inflight_run{j.get(), i});
-            continue;
-        }
-        for (const change& x : ch)
-            m_inflight[inflight_key(x.tree, x.key)] = inflight{j->ts[i], j->lsn, &x.row};
-    }
+    hold_inflight(*j);
     j->done = std::move(done);
     m_jobs.push_back(j);
     if (m_opts.replicated) {}
@@ -1234,6 +1459,309 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
             pump();
         });
     pump();
+}
+
+void disk_store::hold_inflight(const job& j)
+{
+    for (size_t i = 0; i < j.commits.size(); ++i)
+    {
+        const std::vector<change>& ch = j.commits[i].changes;
+        if (ch.size() >= inflight_run_min &&
+            (j.commits[i].in_order || std::adjacent_find(ch.begin(), ch.end(), [](const change& a, const change& b) {
+                                          return !change_before(a, b.tree, b.key);
+                                      }) == ch.end()))
+        {
+            m_inflight_runs.push_back(inflight_run{&j, i});
+            continue;
+        }
+        for (const change& x : ch)
+            m_inflight[inflight_key(x.tree, x.key)] = inflight{j.ts[i], j.lsn, &x.row};
+    }
+}
+
+void disk_store::stage()
+{
+    if (m_stage_queued || !m_opts.replicated || (m_rout && m_rout->waiting))
+        return;
+    turn_slice slice;
+    const auto again = [this] {
+        m_stage_queued = true;
+        next_turn([this] {
+            m_stage_queued = false;
+            stage();
+        });
+    };
+    for (;;)
+    {
+        std::shared_ptr<job> j;
+        for (const auto& x : m_jobs)
+            if (x->staged)
+            {
+                j = x;
+                break;
+            }
+        if (!j)
+            return;
+        if (!j->runs_out)
+            switch (stream_runs(j, slice))
+            {
+            case streamed::done: break;
+            case streamed::waiting: return;
+            case streamed::next_turn: return again();
+            case streamed::failed: continue;
+            }
+        if (!m_enc)
+        {
+            m_enc = std::make_unique<bundle_encoder>(j->commits, j->ts.front(), j->wall_us);
+            m_enc_buf.clear();
+            m_enc_off = 0;
+        }
+        const size_t want = replicated_log::piece_bytes;
+        while (j->staged)
+        {
+            // The log's window full: committed() of this node's pieces goes on.
+            if (m_opts.replicated->room() == 0)
+                return;
+            if (m_enc_buf.size() - m_enc_off < want && !m_enc->done())
+            {
+                m_enc_buf.erase(0, m_enc_off);
+                m_enc_off = 0;
+                if (!m_enc->fill(m_enc_buf, want, m_next_tree, m_io ? &slice : nullptr))
+                    break;
+            }
+            const size_t n = std::min(want, m_enc_buf.size() - m_enc_off);
+            const bool last = m_enc->done() && n == m_enc_buf.size() - m_enc_off;
+            std::string piece;
+            if (m_enc_off == 0 && n == m_enc_buf.size())
+                piece = std::exchange(m_enc_buf, {});
+            else
+            {
+                piece = m_enc_buf.substr(m_enc_off, n);
+                m_enc_off += n;
+            }
+            uint64_t index = 0, term = 0;
+            std::string state, why;
+            const bool first = !j->bundle_begun;
+            if (!m_opts.replicated->propose_piece(std::move(piece), first && last ? 'B' : first ? 'F' : last ? 'L' : 'P',
+                                                  index, term, state, why))
+            {
+                fail_staged(j, state, why);
+                break;
+            }
+            j->bundle_begun = true;
+            if (!j->first_lsn)
+            {
+                j->first_lsn = index;
+                j->term = term;
+            }
+            j->last_piece = index;
+            // Its 'R' entries in an earlier term are another bundle's to every other node: it is given up from here.
+            if (term != j->term)
+            {
+                fail_staged(j, "40001",
+                            "could not serialize access: the database's leader changed while this commit went into its log");
+                break;
+            }
+            if (last)
+            {
+                j->lsn = index;
+                j->staged = false;
+                m_enc.reset();
+                m_enc_buf.clear();
+                m_enc_off = 0;
+                // Its rows on their way take the index it is answered at; a run's are read from the job itself.
+                for (size_t i = 0; i < j->commits.size(); ++i)
+                    if (std::none_of(m_inflight_runs.begin(), m_inflight_runs.end(),
+                                     [&](const inflight_run& r) { return r.j == j.get() && r.i == i; }))
+                        for (const change& x : j->commits[i].changes)
+                            if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
+                                it != m_inflight.end() && it->second.commit_ts == j->ts[i])
+                                it->second.lsn = index;
+            }
+            if (m_io && slice.over())
+                break;
+        }
+        if (m_io && slice.over())
+            return again();
+    }
+}
+
+disk_store::streamed disk_store::stream_runs(const std::shared_ptr<job>& j, turn_slice& slice)
+{
+    using socketley::bytes::append_uvarint;
+    if (std::all_of(j->commits.begin(), j->commits.end(), [](const db::commit& c) { return c.deltas.empty(); }))
+    {
+        j->runs_out = true;
+        return streamed::done;
+    }
+    if (!m_rout)
+    {
+        m_rout = std::make_unique<run_out>();
+        append_uvarint(m_rout->buf, j->ts.front());
+    }
+    run_out& r = *m_rout;
+    std::string head;
+    append_uvarint(head, j->ts.front());
+    const size_t want = replicated_log::piece_bytes;
+    for (;;)
+    {
+        bool ended = r.c >= j->commits.size();
+        // A full entry goes as the log's window has room, and the last one with the trees' end; at least one goes, so
+        // the bundle always follows the stream it names.
+        if (r.buf.size() >= head.size() + want || (ended && (r.buf.size() > head.size() || !j->first_lsn)))
+        {
+            if (m_opts.replicated->room() == 0)
+                return streamed::waiting;
+            std::string piece;
+            if (r.buf.size() <= head.size() + want)
+                piece = std::exchange(r.buf, head);
+            else
+            {
+                piece = r.buf.substr(0, head.size() + want);
+                r.buf.erase(head.size(), want);
+            }
+            uint64_t index = 0, term = 0;
+            std::string state, why;
+            if (!m_opts.replicated->propose_piece(std::move(piece), 'R', index, term, state, why))
+            {
+                fail_staged(j, state, why);
+                return streamed::failed;
+            }
+            if (!j->first_lsn)
+            {
+                j->first_lsn = index;
+                j->term = term;
+            }
+            j->last_piece = index;
+            if (term != j->term)
+            {
+                fail_staged(j, "40001",
+                            "could not serialize access: the database's leader changed while this commit went into its log");
+                return streamed::failed;
+            }
+            continue;
+        }
+        if (ended)
+        {
+            j->runs_out = true;
+            m_rout.reset();
+            return streamed::done;
+        }
+        if (m_io && slice.spent())
+            return streamed::next_turn;
+        const std::vector<loaded_tree>& ds = j->commits[r.c].deltas;
+        if (r.d >= ds.size())
+        {
+            ++r.c;
+            r.d = 0;
+            continue;
+        }
+        if (!r.cur)
+        {
+            r.cur = scan_at(ds[r.d].root, {}, false);
+            append_uvarint(r.buf, 0);
+            append_uvarint(r.buf, ds[r.d].tree);
+        }
+        std::string_view k;
+        row_view v;
+        const step st = r.cur ? r.cur->next(k, v) : step::error;
+        if (st == step::wait)
+        {
+            r.waiting = true;
+            r.cur->when_ready([this, alive = std::weak_ptr<bool>(m_alive)] {
+                if (!alive.lock() || !m_rout)
+                    return;
+                m_rout->waiting = false;
+                stage();
+            });
+            return streamed::waiting;
+        }
+        if (st == step::error)
+        {
+            fail_staged(j, "XX000", "could not read the rows this transaction moved to pages");
+            return streamed::failed;
+        }
+        if (st == step::end)
+        {
+            r.cur.reset();
+            ++r.d;
+            continue;
+        }
+        append_uvarint(r.buf, k.size() + 1);
+        r.buf += k;
+        append_uvarint(r.buf, v.bytes.size());
+        r.buf += v.bytes;
+    }
+}
+
+void disk_store::fail_staged(const std::shared_ptr<job>& j, const std::string& sqlstate, const std::string& why)
+{
+    // Its pieces in the log already are passed over by every node: the next bundle's first piece or term ends them.
+    if (j->first_lsn)
+        m_dropped_pieces = piece_range{j->term, j->first_lsn, j->last_piece};
+    m_rout.reset();
+    m_enc.reset();
+    m_enc_buf.clear();
+    m_enc_off = 0;
+    drop_inflight(*j);
+    if (const auto it = std::find(m_jobs.begin(), m_jobs.end(), j); it != m_jobs.end())
+        m_jobs.erase(it);
+    m_refusal_state = sqlstate.empty() ? "40001" : sqlstate;
+    m_refusal_message = why;
+    if (auto fn = std::exchange(j->done, nullptr))
+        fn(false, {});
+    m_refusal_state.clear();
+    bury(std::move(j->commits));
+}
+
+void disk_store::next_turn(std::function<void()> f)
+{
+    if (!m_io)
+        return f();
+    m_io->after(std::chrono::nanoseconds(0), [f = std::move(f), alive = std::weak_ptr<bool>(m_alive)](int64_t) {
+        if (alive.lock())
+            f();
+    });
+}
+
+void disk_store::bury(std::vector<db::commit> commits)
+{
+    size_t n = 0;
+    for (const db::commit& c : commits)
+        n += c.changes.size();
+    if (!m_io || n < stage_min_changes)
+        return;
+    m_graveyard.push_back(std::move(commits));
+    free_some();
+}
+
+void disk_store::free_some()
+{
+    if (m_burying)
+        return;
+    turn_slice slice;
+    while (!m_graveyard.empty())
+    {
+        std::vector<db::commit>& cs = m_graveyard.front();
+        while (!cs.empty())
+        {
+            std::vector<change>& ch = cs.back().changes;
+            while (!ch.empty())
+            {
+                ch.erase(ch.end() - static_cast<std::ptrdiff_t>(std::min<size_t>(ch.size(), 1024)), ch.end());
+                if (slice.over())
+                {
+                    m_burying = true;
+                    return next_turn([this] {
+                        m_burying = false;
+                        free_some();
+                    });
+                }
+            }
+            cs.pop_back();
+        }
+        m_graveyard.pop_front();
+    }
 }
 
 void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
@@ -1278,6 +1806,8 @@ void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
 
 void disk_store::drop_inflight(const job& j)
 {
+    if (!j.own)
+        return;
     for (size_t i = 0; i < j.commits.size(); ++i)
     {
         if (const auto r = std::find_if(m_inflight_runs.begin(), m_inflight_runs.end(),
@@ -1406,15 +1936,29 @@ bool disk_store::commit_refusal(std::string& sqlstate, std::string& message) con
     return true;
 }
 
-void disk_store::committed(uint64_t index, uint64_t term, std::string_view bundle)
+void disk_store::committed(uint64_t index, uint64_t term, char kind, std::string_view bytes)
 {
     if (!m_opts.replicated || m_reader || index <= m_seen_index)
         return;
     m_seen_index = index;
-    // This node's first proposal still waiting: durable when the log holds it at its index as it was proposed.
+    // Another node's bundle in pieces ends unfinished at an entry of a later term, or where another bundle begins.
+    if (m_in && (term != m_in->term || kind == 'B' || kind == 'F' || kind == 'R'))
+        drop_incoming();
+    // So do delta trees whose bundle has not begun.
+    if (!m_rins.empty() && !m_rins.back()->bound && term != m_rins.back()->term)
+        drop_runs_in(m_rins.back().get());
+    const auto release_waits = [&] {
+        for (auto it = m_durable_waits.begin(); it != m_durable_waits.end() && it->first <= index;)
+        {
+            auto fn = std::move(it->second);
+            it = m_durable_waits.erase(it);
+            fn(true);
+        }
+    };
+    // This node's first proposal still waiting: durable when the log holds its last entry as it was proposed.
     size_t own = m_jobs.size();
     for (size_t i = 0; i < m_jobs.size(); ++i)
-        if (m_jobs[i]->term && !m_jobs[i]->durable)
+        if (m_jobs[i]->own && !m_jobs[i]->durable)
         {
             own = i;
             break;
@@ -1422,67 +1966,395 @@ void disk_store::committed(uint64_t index, uint64_t term, std::string_view bundl
     if (own < m_jobs.size())
     {
         const auto& j = m_jobs[own];
-        if (j->lsn == index && j->term == term && !bundle.empty())
+        if (kind && j->first_lsn && j->term == term && index >= j->first_lsn && index <= j->last_piece)
         {
-            j->durable = true;
-            m_repl_bytes += bundle.size();
-            m_log_to_durable_us += now_us() - j->logged_us;
-            for (auto it = m_durable_waits.begin(); it != m_durable_waits.end() && it->first <= index;)
+            m_repl_bytes += bytes.size();
+            if (index == j->lsn)
             {
-                auto fn = std::move(it->second);
-                it = m_durable_waits.erase(it);
-                fn(true);
+                j->durable = true;
+                m_log_to_durable_us += now_us() - j->logged_us;
+                release_waits();
+                pump();
             }
-            pump();
+            // Its pieces commit: the log's window has room for the next ones.
+            stage();
             return;
         }
         // Another entry at its index: a later leader's log, which holds none of this node's proposals from here on.
-        if (j->lsn <= index)
+        if (j->first_lsn && j->first_lsn <= index)
             fail_own_from(own, "40001",
                           "could not serialize access: the database's leader changed before this commit reached most "
                           "nodes, and nothing of it is committed");
     }
-    for (auto it = m_durable_waits.begin(); it != m_durable_waits.end() && it->first <= index;)
-    {
-        auto fn = std::move(it->second);
-        it = m_durable_waits.erase(it);
-        fn(true);
-    }
-    if (bundle.empty() || !m_broken.empty())
+    release_waits();
+    const bool given_up = m_dropped_pieces.first && term == m_dropped_pieces.term &&
+                          index >= m_dropped_pieces.first && index <= m_dropped_pieces.last;
+    if (!kind || given_up || !m_broken.empty())
     {
         settle_reads();
         return;
     }
-    auto j = std::make_shared<job>();
-    uint64_t first = 0;
-    tree_id next = 0;
-    if (!decode_bundle(bundle, j->commits, first, next))
+    // Before any proposal of this node's still waiting: those come after it in the log, if they are in it at all.
+    const auto insert = [&](std::shared_ptr<job> j) {
+        size_t at = m_jobs.size();
+        for (size_t i = 0; i < m_jobs.size(); ++i)
+            if (m_jobs[i]->own && !m_jobs[i]->durable)
+            {
+                at = i;
+                break;
+            }
+        m_jobs.insert(m_jobs.begin() + static_cast<std::ptrdiff_t>(at), std::move(j));
+    };
+    m_repl_bytes += bytes.size();
+    // Another node's delta trees, built on this node's pages as their cells come, for the bundle that follows.
+    if (kind == 'R')
     {
-        fail_all("the log's entry " + std::to_string(index) + " does not decode");
+        uint64_t key = 0;
+        size_t at = 0;
+        if (!socketley::bytes::load_uvarint(bytes.data(), bytes.size(), at, key))
+        {
+            fail_all("the log's entry " + std::to_string(index) + " does not decode");
+            return;
+        }
+        if (!m_rins.empty() && !m_rins.back()->bound && m_rins.back()->key != key)
+            drop_runs_in(m_rins.back().get());
+        if (m_rins.empty() || m_rins.back()->bound)
+        {
+            auto r = std::make_unique<run_in>();
+            r->term = term;
+            r->key = key;
+            r->gen = ++m_rin_gen;
+            m_rins.push_back(std::move(r));
+        }
+        m_rins.back()->chunks.emplace_back(bytes.substr(at));
+        m_backlog_peak = std::max(m_backlog_peak, apply_backlog());
+        read_runs_in();
+        settle_reads();
         return;
     }
-    j->ts.resize(j->commits.size());
-    for (size_t i = 0; i < j->ts.size(); ++i)
-        j->ts[i] = first + i;
-    m_next_ts = std::max(m_next_ts, j->ts.empty() ? m_next_ts : j->ts.back() + 1);
-    m_next_tree = std::max(m_next_tree, next);
-    for (const db::commit& cm : j->commits)
+    if (kind == 'B')
+    {
+        auto j = std::make_shared<job>();
+        uint64_t first = 0;
+        tree_id next = 0;
+        if (!decode_bundle(bytes, j->commits, first, next))
+        {
+            fail_all("the log's entry " + std::to_string(index) + " does not decode");
+            return;
+        }
+        j->lsn = j->first_lsn = index;
+        took_foreign(*j, first, next);
+        bind_open_runs(j, term);
+        if (!bind_runs(j))
+        {
+            bury(std::move(j->commits));
+            settle_reads();
+            return;
+        }
+        insert(std::move(j));
+        pump();
+        return;
+    }
+    // Another node's bundle in pieces: read as they come, a slice of a turn at a time, applied once all are read.
+    if (kind == 'F' || (kind == 'P' && !m_in))
+    {
+        m_in = std::make_unique<incoming>();
+        m_in->term = term;
+        m_in->j = std::make_shared<job>();
+        m_in->j->lsn = m_in->j->first_lsn = index;
+        m_in->dec = std::make_unique<bundle_decoder>(m_in->j->commits);
+        bind_open_runs(m_in->j, term);
+        insert(m_in->j);
+    }
+    // A piece whose bundle began before what this node holds: there is nothing of it to finish.
+    if (!m_in || (kind != 'F' && kind != 'P' && kind != 'L'))
+    {
+        settle_reads();
+        return;
+    }
+    m_in->dec->add(std::string(bytes));
+    m_backlog_peak = std::max(m_backlog_peak, apply_backlog());
+    if (kind == 'L')
+    {
+        m_in->dec->last();
+        m_in->j->lsn = index;
+    }
+    decode_incoming();
+}
+
+size_t disk_store::apply_backlog() const
+{
+    size_t n = m_in ? m_in->dec->pending() : 0;
+    for (const auto& r : m_rins)
+        for (const std::string& c : r->chunks)
+            n += c.size();
+    if (!m_rins.empty() && !m_rins.front()->chunks.empty())
+        n -= std::min(n, m_rins.front()->at);
+    return n;
+}
+
+void disk_store::took_foreign(job& j, uint64_t first_ts, tree_id next_tree)
+{
+    j.ts.resize(j.commits.size());
+    for (size_t i = 0; i < j.ts.size(); ++i)
+        j.ts[i] = first_ts + i;
+    m_next_ts = std::max(m_next_ts, j.ts.empty() ? m_next_ts : j.ts.back() + 1);
+    m_next_tree = std::max(m_next_tree, next_tree);
+    for (const db::commit& cm : j.commits)
         for (const tree_id t : cm.created)
             m_next_tree = std::max<tree_id>(m_next_tree, t + 1);
-    j->lsn = index;
-    j->durable = true;
-    j->logged_us = now_us();
-    m_repl_bytes += bundle.size();
-    // Before any proposal of this node's still waiting: those come after it in the log, if they are in it at all.
-    size_t at = m_jobs.size();
-    for (size_t i = 0; i < m_jobs.size(); ++i)
-        if (m_jobs[i]->term && !m_jobs[i]->durable)
+    j.durable = true;
+    j.logged_us = now_us();
+}
+
+void disk_store::decode_incoming()
+{
+    if (!m_in || m_decode_queued)
+        return;
+    turn_slice slice;
+    const bundle_decoder::state st = m_in->dec->run(m_io ? &slice : nullptr);
+    if (st == bundle_decoder::state::bad)
+    {
+        fail_all("the log's entry " + std::to_string(m_in->j->lsn) + " does not decode");
+        return;
+    }
+    if (st == bundle_decoder::state::more)
+    {
+        // Past the slice the rest is read in the next turn; else it waits for the next piece.
+        if (m_io && slice.over())
         {
-            at = i;
+            m_decode_queued = true;
+            next_turn([this] {
+                m_decode_queued = false;
+                decode_incoming();
+            });
+        }
+        return;
+    }
+    const std::unique_ptr<incoming> in = std::move(m_in);
+    took_foreign(*in->j, in->dec->first_ts, in->dec->next_tree);
+    if (!bind_runs(in->j))
+    {
+        if (const auto it = std::find(m_jobs.begin(), m_jobs.end(), in->j); it != m_jobs.end())
+            m_jobs.erase(it);
+        bury(std::move(in->j->commits));
+    }
+    pump();
+}
+
+void disk_store::bind_open_runs(const std::shared_ptr<job>& j, uint64_t term)
+{
+    if (m_rins.empty() || m_rins.back()->bound || m_rins.back()->term != term)
+        return;
+    m_rins.back()->bound = true;
+    m_rins.back()->j = j;
+}
+
+bool disk_store::bind_runs(const std::shared_ptr<job>& j)
+{
+    size_t n = 0;
+    for (const db::commit& c : j->commits)
+        n += c.deltas.size();
+    run_in* r = nullptr;
+    for (const auto& x : m_rins)
+        if (x->bound && x->j.lock() == j)
+            r = x.get();
+    if (!n || !r)
+    {
+        if (r)
+            drop_runs_in(r);
+        return !n;
+    }
+    j->durable = false;
+    r->decoded = true;
+    read_runs_in();
+    return true;
+}
+
+void disk_store::drop_runs_in(const run_in* r)
+{
+    const auto it = std::find_if(m_rins.begin(), m_rins.end(), [&](const auto& x) { return x.get() == r; });
+    if (it != m_rins.end())
+        m_rins.erase(it);
+}
+
+void disk_store::read_runs_in()
+{
+    turn_slice slice;
+    const auto bad = [this](const run_in& r) {
+        const auto j = r.j.lock();
+        fail_all("the log's delta trees before entry " + std::to_string(j ? j->first_lsn : 0) + " do not decode");
+    };
+    while (!m_rins.empty())
+    {
+        run_in& r = *m_rins.front();
+        if (r.paused || r.sealing)
+            return;
+        while (!r.chunks.empty())
+        {
+            const auto resume = [this, gen = r.gen] {
+                if (m_rins.empty() || m_rins.front()->gen != gen)
+                    return;
+                m_rins.front()->paused = false;
+                read_runs_in();
+            };
+            // A tree whose page writes stand over their bound waits for them, as a load's writer does.
+            if (r.cur && r.cur->busy())
+            {
+                r.paused = true;
+                r.cur->when_idle(resume);
+                return;
+            }
+            // So do all trees together while the pool's dirty pages stand over its bound, as a spill's writer does:
+            // each run's load is under its own bound, a commit of many runs is not.
+            if (m_pool->held_back())
+            {
+                r.paused = true;
+                m_pool->when_caught_up(resume);
+                return;
+            }
+            if (m_io && slice.spent())
+            {
+                r.paused = true;
+                return next_turn(resume);
+            }
+            std::string& c = r.chunks.front();
+            if (r.at == c.size())
+            {
+                r.chunks.pop_front();
+                r.at = 0;
+                continue;
+            }
+            size_t at = r.at;
+            uint64_t tag = 0, n = 0;
+            bool whole = socketley::bytes::load_uvarint(c.data(), c.size(), at, tag);
+            if (whole && tag == 0)
+            {
+                whole = socketley::bytes::load_uvarint(c.data(), c.size(), at, n);
+                if (whole)
+                {
+                    if (n > UINT32_MAX)
+                        return bad(r);
+                    if (r.cur)
+                    {
+                        std::string why;
+                        r.cur->seal([&why](std::string w, std::optional<bulk_load::duplicate>) { why = std::move(w); });
+                        if (!why.empty())
+                            return fail_all("could not build another node's delta tree: " + why);
+                    }
+                    r.cur = new_load(true);
+                    r.loads.push_back(r.cur);
+                    r.trees.push_back(static_cast<tree_id>(n));
+                }
+            }
+            else if (whole)
+            {
+                const uint64_t klen = tag - 1;
+                whole = klen <= c.size() - at;
+                size_t k = at;
+                if (whole)
+                {
+                    at += klen;
+                    whole = socketley::bytes::load_uvarint(c.data(), c.size(), at, n) && n <= c.size() - at;
+                }
+                if (whole)
+                {
+                    if (!r.cur)
+                        return bad(r);
+                    m_cell.assign(c, at, n);
+                    at += n;
+                    r.cur->add(std::string_view(c).substr(k, klen), &m_cell);
+                }
+            }
+            if (whole)
+            {
+                r.at = at;
+                continue;
+            }
+            // A cell an entry's end cut goes on in the next entry, or the entries ended inside it.
+            if (r.chunks.size() < 2)
+            {
+                if (r.decoded)
+                    return bad(r);
+                break;
+            }
+            std::string rest = c.substr(r.at);
+            r.chunks.pop_front();
+            r.chunks.front().insert(0, rest);
+            r.at = 0;
+        }
+        // Built once its bundle is read whole and every entry before it is: sealed, written, then its bundle goes on.
+        if (!r.decoded || !r.chunks.empty())
+            return;
+        if (r.cur)
+        {
+            std::string why;
+            r.cur->seal([&why](std::string w, std::optional<bulk_load::duplicate>) { why = std::move(w); });
+            if (!why.empty())
+                return fail_all("could not build another node's delta tree: " + why);
+            r.cur.reset();
+        }
+        r.sealing = true;
+        auto left = std::make_shared<size_t>(r.loads.size() + 1);
+        auto good = std::make_shared<bool>(true);
+        const auto all = [this, gen = r.gen, left, good, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
+            *good = *good && ok;
+            if (--*left == 0 && alive.lock())
+                runs_in_written(gen, *good);
+        };
+        for (const auto& l : r.loads)
+            l->when_written(all);
+        return all(true);
+    }
+}
+
+void disk_store::runs_in_written(uint64_t gen, bool ok)
+{
+    if (m_rins.empty() || m_rins.front()->gen != gen)
+        return;
+    std::unique_ptr<run_in> r = std::move(m_rins.front());
+    m_rins.pop_front();
+    if (!ok)
+        return refused("could not write another node's delta trees");
+    if (const auto j = r->j.lock())
+    {
+        size_t k = 0;
+        for (db::commit& cm : j->commits)
+            for (loaded_tree& d : cm.deltas)
+            {
+                if (k >= r->loads.size() || r->trees[k] != d.tree)
+                    return fail_all("the log's delta trees before entry " + std::to_string(j->first_lsn) +
+                                    " are not the ones its bundle names");
+                d.root = r->loads[k]->root();
+                d.pages.assign(r->loads[k]->pages().begin(), r->loads[k]->pages().end());
+                d.load = r->loads[k]->id();
+                ++k;
+            }
+        if (k != r->loads.size())
+            return fail_all("the log's delta trees before entry " + std::to_string(j->first_lsn) +
+                            " are not the ones its bundle names");
+        j->loads = std::move(r->loads);
+        j->durable = true;
+        pump();
+    }
+    read_runs_in();
+}
+
+void disk_store::drop_incoming()
+{
+    if (!m_in)
+        return;
+    const std::shared_ptr<job> j = m_in->j;
+    m_in.reset();
+    for (const auto& r : m_rins)
+        if (r->j.lock() == j)
+        {
+            drop_runs_in(r.get());
             break;
         }
-    m_jobs.insert(m_jobs.begin() + static_cast<std::ptrdiff_t>(at), std::move(j));
-    pump();
+    if (const auto it = std::find(m_jobs.begin(), m_jobs.end(), j); it != m_jobs.end())
+        m_jobs.erase(it);
+    bury(std::move(j->commits));
 }
 
 void disk_store::fail_own_from(size_t from, const char* sqlstate, const std::string& why)
@@ -1491,10 +2363,14 @@ void disk_store::fail_own_from(size_t from, const char* sqlstate, const std::str
     m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(from), m_jobs.end());
     if (gone.empty())
         return;
-    const uint64_t first = gone.front()->lsn;
+    const uint64_t first = gone.front()->lsn ? gone.front()->lsn : gone.front()->first_lsn;
+    m_enc.reset();
+    m_enc_buf.clear();
+    m_enc_off = 0;
     for (const auto& j : gone)
     {
-        m_failed_own.insert(j->lsn);
+        if (j->lsn)
+            m_failed_own.insert(j->lsn);
         drop_inflight(*j);
     }
     std::vector<std::function<void(bool)>> waits;
@@ -1517,7 +2393,7 @@ void disk_store::abandon_pending(const std::string& why)
 {
     std::vector<std::function<void(bool, std::vector<uint64_t>)>> told;
     for (auto& j : m_jobs)
-        if (j->term && !j->durable && j->done)
+        if (j->own && !j->durable && j->done)
             told.push_back(std::exchange(j->done, nullptr));
     if (told.empty())
         return;
@@ -1539,7 +2415,8 @@ void disk_store::settle_reads()
     // Published through the bundle before the first in line, and through the newest index while none waits.
     uint64_t through = m_seen_index;
     if (!m_jobs.empty())
-        through = std::min(through, m_jobs.front()->lsn - 1);
+        if (const uint64_t at = m_jobs.front()->first_lsn ? m_jobs.front()->first_lsn : m_jobs.front()->lsn)
+            through = std::min(through, at - 1);
     std::vector<std::function<void()>> ready;
     for (auto it = m_read_waits.begin(); it != m_read_waits.end() && it->first <= through;)
     {
@@ -1569,6 +2446,10 @@ void disk_store::fail_all(const std::string& why)
     auto jobs = std::move(m_jobs);
     m_jobs.clear();
     m_partial.reset();
+    m_in.reset();
+    m_enc.reset();
+    m_enc_buf.clear();
+    m_enc_off = 0;
     for (auto& j : jobs)
         if (j->done)
             j->done(false, {});
@@ -1590,13 +2471,28 @@ void disk_store::pump()
         if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied && !m_opts.replicated)
             last = 1;
         // A commit with delta trees is applied alone, after the ones before it: its trees are read a span at a time.
+        // So is a large one in key order, read in place; a batch of others takes a bounded count of changes, as each
+        // of its changes is put in its tree's order before the apply.
+        size_t rows = 0;
         for (size_t i = first; i < last; ++i)
-            if (std::any_of(m_jobs[i]->commits.begin(), m_jobs[i]->commits.end(),
-                            [](const db::commit& c) { return !c.deltas.empty(); }))
+        {
+            const job& x = *m_jobs[i];
+            if (big(x) ||
+                std::any_of(x.commits.begin(), x.commits.end(), [](const db::commit& c) { return !c.deltas.empty(); }))
             {
                 last = i == first ? first + 1 : i;
                 break;
             }
+            size_t n = 0;
+            for (const db::commit& c : x.commits)
+                n += c.changes.size();
+            if (i > first && rows + n > 4 * stage_min_changes)
+            {
+                last = i;
+                break;
+            }
+            rows += n;
+        }
         // A batch applied in part goes on as it began, whatever became durable since.
         if (m_partial)
             for (last = first; last < m_jobs.size(); ++last)
@@ -1700,9 +2596,13 @@ void disk_store::pump()
                         }
             // A delta tree's pages went with the apply's replaced ones.
             for (size_t i = first; i < last; ++i)
+            {
                 for (const db::commit& cm : m_jobs[i]->commits)
                     for (const loaded_tree& l : cm.deltas)
                         m_load_pages.erase(l.load);
+                for (const auto& l : m_jobs[i]->loads)
+                    l->keep();
+            }
             for (const page_no p : m_pool->take_fresh())
                 note_born(p, j->version);
             // What became durable while this batch read was passed over then, and no later call is owed for it.
@@ -1734,18 +2634,24 @@ void disk_store::pump()
             // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
             bool cat = false, schema = false;
             for (const db::commit& cm : j->commits)
-                if (std::any_of(cm.changes.begin(), cm.changes.end(),
-                                [](const change& x) {
-                                    return x.tree == catalog_tree && !is_prepared_key(x.key) &&
-                                           !is_part_decision_key(x.key);
-                                }))
+                if (cm.in_order ? [&] {
+                        for (auto it = change_at(cm.changes, catalog_tree, {}); it != cm.changes.end() && it->tree == catalog_tree; ++it)
+                            if (!is_prepared_key(it->key) && !is_part_decision_key(it->key))
+                                return true;
+                        return false;
+                    }()
+                                : std::any_of(cm.changes.begin(), cm.changes.end(),
+                                              [](const change& x) {
+                                                  return x.tree == catalog_tree && !is_prepared_key(x.key) &&
+                                                         !is_part_decision_key(x.key);
+                                              }))
                 {
                     cat = true;
                     schema = schema || !cm.statistics_only;
                 }
             m_catalog_gen += cat;
             m_schema_gen += schema;
-            foreign_catalog = foreign_catalog || (cat && m_opts.replicated && !j->term);
+            foreign_catalog = foreign_catalog || (cat && m_opts.replicated && !j->own);
             drop_inflight(*j);
             m_commits += j->commits.size();
             ++m_bundles;
@@ -1762,6 +2668,8 @@ void disk_store::pump()
                 j->done(true, j->ts);
             }
         m_answer_lsn = 0;
+        for (auto& j : answered)
+            bury(std::move(j->commits));
     }
     if (!m_read_waits.empty())
         settle_reads();
@@ -1773,6 +2681,8 @@ void disk_store::tick()
 {
     if (!m_pool || m_reader)
         return;
+    // A staged commit waiting for a window that no commit of its pieces opened: a leader that lost its group.
+    stage();
     relocate_when_idle();
     // Pages other shards stopped reading since the last bundle.
     if (m_shared)
@@ -1810,7 +2720,7 @@ void disk_store::tick()
     }
     // By the log, as Postgres' max_wal_size: dirty pages past the bound are written early above, so memory needs none.
     if (!m_ckpt_running && !m_ckpt_holds && m_broken.empty() && m_full.empty() &&
-        (log_since_checkpoint() > m_opts.checkpoint_bytes ||
+        ((m_compact_owed && !log_open()) || log_since_checkpoint() > m_opts.checkpoint_bytes ||
          // Copy-on-write makes pages for small commits too, and only a checkpoint frees the ones they replaced.
          (m_opts.checkpoint_born_share && m_born.size() > std::max<size_t>(m_pool->file_pages(), 1024) / m_opts.checkpoint_born_share)))
         checkpoint([](bool) {}, true);
@@ -2073,7 +2983,11 @@ void disk_store::checkpoint(std::function<void(bool)> done, bool paced)
                     if (m_opts.replicated)
                     {
                         m_repl_bytes -= std::min(m_repl_bytes, log_at);
-                        m_opts.replicated->checkpointed(at.lsn);
+                        // While a bundle is open its entries after the checkpoint would all be copied into the log's
+                        // next segment in one turn: the log is cut at the first checkpoint after it.
+                        m_compact_owed = log_open();
+                        if (!m_compact_owed)
+                            m_opts.replicated->checkpointed(at.lsn);
                         std::erase_if(m_failed_own, [&](uint64_t l) { return l <= at.lsn; });
                     }
                     else

@@ -21,6 +21,8 @@ public:
     const std::string* scram_of(std::string_view user, bool sha512) const;
     // The mysql-native= field of `user`, SHA1(SHA1(password)) as 20 bytes, null when the line has none.
     const std::string* mysql_native_of(std::string_view user) const;
+    // The ed25519= field of `user`, MariaDB's client_ed25519 public key as 32 bytes, null when the line has none.
+    const std::string* ed25519_of(std::string_view user) const;
     size_t size() const { return m_hashes.size(); }
     // Whether the line of `user` ends in `admin`: an account that may administer the runtime (a stream's).
     bool is_admin(std::string_view user) const;
@@ -34,7 +36,7 @@ public:
 
 private:
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_hashes;
-    std::unordered_map<std::string, std::string, string_hash, string_equal> m_scram256, m_scram512, m_native;
+    std::unordered_map<std::string, std::string, string_hash, string_equal> m_scram256, m_scram512, m_native, m_ed25519;
     std::unordered_set<std::string> m_admins;
 };
 

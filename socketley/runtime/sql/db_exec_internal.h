@@ -368,7 +368,10 @@ struct env
     // COPY FROM STDIN: what the session handed over so far, and the operator's wake for more.
     struct copy_feed
     {
+        // What the session hands over before it stops reading the client, until the operator took it.
+        static constexpr size_t room = 8u << 20;
         std::string bytes;
+        std::function<void()> drained;
         bool done{false}, failed{false};
         std::string message;
         std::shared_ptr<host_slot> slot = std::make_shared<host_slot>();

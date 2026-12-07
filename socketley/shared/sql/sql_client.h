@@ -1,6 +1,6 @@
 #pragma once
-// An asynchronous client of a Postgres (and later MySQL) server on the event loop: connect over TCP or a unix socket,
-// TLS, sign in, simple and extended queries with rows as callbacks, cancel, deadlines.  The pooler's data path does not
+// An asynchronous client of a Postgres or MySQL/MariaDB server on the event loop: connect over TCP or a unix socket,
+// TLS, sign in, simple and extended queries (MySQL: text queries) with rows as callbacks, cancel, deadlines.  The pooler's data path does not
 // use it; health checks, lag, the catalog, the exporter and socketley.sql do.
 #include <cstdint>
 #include <functional>
@@ -22,8 +22,8 @@ enum class tls_mode : uint8_t { off, prefer, require, verify };
 struct target
 {
     proto p{proto::postgres};
-    std::string host_or_path;   // a host name or address, or /path for a unix socket (Postgres: the directory)
-    uint16_t port{5432};
+    std::string host_or_path;   // a host name or address, or /path for a unix socket (Postgres: its directory)
+    uint16_t port{5432};        // MySQL's is 3306
     std::string user, db, password;
     tls_mode tls{tls_mode::off};
     std::string application_name{"socketley"};

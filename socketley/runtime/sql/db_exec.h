@@ -1013,6 +1013,9 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done();
     void copy_fail(std::string message);
+    // The COPY data handed over and not yet taken has reached its room; `drained` is called once it was taken.
+    bool copy_full() const;
+    void on_copy_drained(std::function<void()> drained);
     // The AFTER ROW triggers' calls its changes queued, in their order, taken once it ended.
     std::vector<trigger_event> take_events();
     // MySQL's affected rows: inserted and deleted ones, updated ones only when changed, an ON DUPLICATE KEY UPDATE's 2.

@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace socketley::raft
@@ -21,13 +23,55 @@ inline constexpr node_id no_node = 0;
 
 enum class entry_type : uint8_t { normal, noop, config };
 
+// An entry's bytes, shared by the log, the write and every message and apply that carries them, never copied; or
+// released, once the log may read them back from the disk (options::release_bytes).
+class payload
+{
+public:
+    payload() = default;
+    payload(std::string s) : m_p(s.empty() ? nullptr : std::make_shared<const std::string>(std::move(s))) {}
+    payload(const char* s) : payload(std::string(s)) {}
+    payload(std::string_view s) : payload(std::string(s)) {}
+
+    const std::string& str() const { return m_p ? *m_p : none(); }
+    operator const std::string&() const { return str(); }
+    operator std::string_view() const { return str(); }
+    size_t size() const { return str().size(); }
+    bool empty() const { return str().empty(); }
+    const char* data() const { return str().data(); }
+    std::string::const_iterator begin() const { return str().begin(); }
+    std::string::const_iterator end() const { return str().end(); }
+    bool operator==(const payload& o) const { return str() == o.str(); }
+
+    // The bytes let go of here; the WAL holds them.
+    void release()
+    {
+        m_size = size();
+        m_p.reset();
+        m_away = true;
+    }
+    bool away() const { return m_away; }
+    // What a released payload held.
+    size_t held_size() const { return m_away ? m_size : size(); }
+
+private:
+    static const std::string& none()
+    {
+        static const std::string n;
+        return n;
+    }
+    std::shared_ptr<const std::string> m_p;
+    size_t m_size{0};
+    bool m_away{false};
+};
+
 struct entry
 {
     term_t      term  = 0;
     index_t     index = 0;
     entry_type  type  = entry_type::normal;
     // A config entry's data is the whole membership it installs, see encode_config().
-    std::string data;
+    payload     data;
 
     bool operator==(const entry&) const = default;
 };
@@ -174,6 +218,16 @@ struct options
     // The host writes while the node goes on (etcd's async storage writes): take_now() and take_write() instead of
     // take_ready(), and write_done() at each write's end; a leader counts itself only through what it made durable.
     bool     async_writes       = false;
+    // With async_writes and a loader (node::set_loader): a normal entry of this many bytes or more is let go of once
+    // it is applied, durable, and held by every follower that replicates, or once a follower is further behind than
+    // release_window bytes; it is read back from the disk for a follower that needs it. 0 keeps every entry.
+    size_t   release_bytes      = 0;
+    size_t   release_window     = 64u << 20;
+    // An append holds entries up to this many bytes, at least one (etcd's MaxSizePerMsg); 0 is no bound.
+    size_t   max_msg_bytes      = 0;
+    // A replicating follower is sent no more entries while this many bytes of them are unanswered (etcd's
+    // MaxInflightBytes), so a slow one's link never queues a whole large commit ahead of other groups' heartbeats.
+    size_t   max_inflight_bytes = 0;
 #ifdef SOCKETLEY_RAFT_FAULTS
     uint32_t faults             = 0;
 #endif
@@ -222,6 +276,9 @@ public:
 
     // The leader's view of how far a member's log matches its own; zero anywhere else.
     index_t match_index(node_id id) const;
+    // The leader's lowest match among itself and the voters it replicates to that answered within the last election
+    // timeout's ticks, so a host can pace proposals by its slowest live follower; zero anywhere else.
+    index_t slowest_active_match() const;
     // Whether a quorum of voters answered this leader within the current election timeout.
     bool quorum_active() const;
 
@@ -230,6 +287,12 @@ public:
 
     // The host has a snapshot of its state machine through `index`, which must not exceed what it has applied.
     bool compact(index_t index, std::string data);
+
+    // Reads a released entry's bytes back from where the host made it durable; false when it cannot.
+    using loader = std::function<bool(index_t index, term_t term, std::string& out)>;
+    void set_loader(loader l) { m_loader = std::move(l); }
+    // Bytes of entries the log holds in memory.
+    size_t held_bytes() const { return m_held_bytes; }
 
     bool  has_ready() const;
     ready take_ready();
@@ -277,9 +340,14 @@ private:
         progress_state state = progress_state::probe;
         bool           paused        = false;
         bool           recent_active = false;
+        // m_ticks when it last answered.
+        uint64_t       heard_tick    = 0;
         index_t        match_at_heartbeat = 0;
         index_t        pending_snapshot   = 0;
         uint32_t       snapshot_ticks     = 0;
+        // Each unanswered append in replicate state: its last index and its entries' bytes.
+        std::deque<std::pair<index_t, size_t>> inflight;
+        size_t         inflight_bytes     = 0;
     };
 
     struct pending_read
@@ -292,6 +360,7 @@ private:
     };
 
     uint32_t random_below(uint32_t bound);
+    static void clear_inflight(progress& p);
     message make(msg_type type, node_id to) const;
 
     size_t quorum() const { return m_voters.size() / 2 + 1; }
@@ -312,7 +381,8 @@ private:
     index_t own_match() const;
     // The highest committed index take_now() may hand out.
     index_t applicable() const;
-    void send_append(node_id to, progress& p);
+    // `past_window`: one message even when the window is full, so a lost answer cannot stop the follower for good.
+    void send_append(node_id to, progress& p, bool past_window = false);
     void send_heartbeat(node_id to, const progress& p);
     void bcast_append();
     void bcast_heartbeat();
@@ -327,6 +397,8 @@ private:
     void send_timeout_now(node_id to);
 
     void append_entry(entry e);
+    // options::release_bytes: lets go of what is applied, durable and replicated, or past the window.
+    void release_applied();
     void truncate_from(index_t i);
     void commit_to(index_t i);
     bool maybe_commit();
@@ -361,6 +433,7 @@ private:
     index_t m_conf_index = 0;
 
     uint32_t m_election_elapsed   = 0;
+    uint64_t m_ticks              = 0;
     uint32_t m_heartbeat_elapsed  = 0;
     uint32_t m_randomized_timeout = 0;
 
@@ -393,6 +466,11 @@ private:
     hard_state m_durable_hard;
     // async_writes: a snapshot installed and not yet written, whose restore must reach the host before any entry above it.
     bool       m_restore_unwritten = false;
+
+    loader     m_loader;
+    // Entries at or below this index were looked at for release.
+    index_t    m_released = 0;
+    size_t     m_held_bytes = 0;
 };
 
 }   // namespace socketley::raft

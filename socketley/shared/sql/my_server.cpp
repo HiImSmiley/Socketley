@@ -9,7 +9,9 @@
 
 #include "sql_lex.h"
 #include "sql_token.h"
+#include "../crypto/ed25519.h"
 #include "../util/byte_codec.h"
+#include "../util/random_id.h"
 
 namespace socketley::sql::my
 {
@@ -36,7 +38,7 @@ pg::sql_error err(std::string state, std::string message)
 }
 
 // The text between the first pair of double quotes of `m` after `after`, empty for none.
-std::string quoted(std::string_view m, std::string_view after = {})
+std::string name_in_quotes(std::string_view m, std::string_view after = {})
 {
     size_t at = after.empty() ? 0 : m.find(after);
     if (at == std::string_view::npos)
@@ -211,28 +213,28 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
     if (s == "42601")
         set(1064, "42000");
     else if (s == "42P01")
-        set(1146, "42S02", "Table '" + table(quoted(m)) + "' doesn't exist");
+        set(1146, "42S02", "Table '" + table(name_in_quotes(m)) + "' doesn't exist");
     else if (s == "42703")
-        set(1054, "42S22", "Unknown column '" + quoted(m) + "' in 'field list'");
+        set(1054, "42S22", "Unknown column '" + name_in_quotes(m) + "' in 'field list'");
     else if (s == "42P07")
-        set(1050, "42S01", "Table '" + quoted(m) + "' already exists");
+        set(1050, "42S01", "Table '" + name_in_quotes(m) + "' already exists");
     else if (s == "42701")
-        set(1060, "42S21", "Duplicate column name '" + quoted(m) + "'");
+        set(1060, "42S21", "Duplicate column name '" + name_in_quotes(m) + "'");
     else if (s == "42710" && m.find("index") != std::string::npos)
-        set(1061, "42000", "Duplicate key name '" + quoted(m) + "'");
+        set(1061, "42000", "Duplicate key name '" + name_in_quotes(m) + "'");
     else if (s == "3D000" || s == "3F000")
-        set(1049, "42000", "Unknown database '" + quoted(m) + "'");
+        set(1049, "42000", "Unknown database '" + name_in_quotes(m) + "'");
     else if (s == "42P04" || s == "42P06")
-        set(1007, "HY000", "Can't create database '" + quoted(m) + "'; database exists");
+        set(1007, "HY000", "Can't create database '" + name_in_quotes(m) + "'; database exists");
     else if (s == "23505")
-        set(1062, "23000", "Duplicate entry '" + key_value(e.detail) + "' for key '" + quoted(m, "constraint") + "'");
+        set(1062, "23000", "Duplicate entry '" + key_value(e.detail) + "' for key '" + name_in_quotes(m, "constraint") + "'");
     else if (s == "23502")
-        set(1048, "23000", "Column '" + quoted(m) + "' cannot be null");
+        set(1048, "23000", "Column '" + name_in_quotes(m) + "' cannot be null");
     else if (s == "23503")
         set(m.find("update or delete") == 0 ? 1451 : 1452, "23000",
             std::string(m.find("update or delete") == 0 ? "Cannot delete or update a parent row"
                                                          : "Cannot add or update a child row") +
-                ": a foreign key constraint fails (" + quoted(m, "constraint") + ")");
+                ": a foreign key constraint fails (" + name_in_quotes(m, "constraint") + ")");
     else if (s == "23514" && m.starts_with("value for domain ") && !e.column.empty())
     {
         // A type of MySQL's held by its domain: the range of an integer, the length of a text, an enum's values.
@@ -249,7 +251,7 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
             set(1264, "22003", "Out of range value for column " + col);
     }
     else if (s == "23514")
-        set(3819, "HY000", "Check constraint '" + quoted(m, "constraint") + "' is violated.");
+        set(3819, "HY000", "Check constraint '" + name_in_quotes(m, "constraint") + "' is violated.");
     else if (s == "22001")
         set(1406, "22001");
     else if (s == "22003")
@@ -492,6 +494,8 @@ bool server_session::handshake_response(std::string_view payload)
         signed_in_ok();
         return m_phase != phase::closed;
     }
+    if (switch_ed25519(a))
+        return true;
     const bool secure = m_io.is_tls() || m_io.is_local();
     if (m_plugin == auth::clear_password && secure)
     {
@@ -521,8 +525,35 @@ bool server_session::handshake_response(std::string_view payload)
     return m_phase != phase::closed;
 }
 
+bool server_session::switch_ed25519(const pg::account& a)
+{
+    if (!a.known || a.ed25519.size() != 32)
+        return false;
+    m_ed_key = a.ed25519;
+    m_ed_nonce.assign(32, '\0');
+    if (!random_bytes(m_ed_nonce.data(), m_ed_nonce.size()))
+    {
+        deny();
+        return true;
+    }
+    m_sha2.reset();
+    m_payload.clear();
+    build_auth_switch(m_payload, auth::client_ed25519, m_ed_nonce);
+    send_payload(m_payload);
+    return true;
+}
+
 void server_session::auth_data(std::string_view payload)
 {
+    if (!m_ed_key.empty())
+    {
+        const bool ok = payload.size() == 64 && ed25519::verify(m_ed_key, m_ed_nonce, payload);
+        m_ed_key.clear();
+        m_ed_nonce.clear();
+        if (!ok)
+            return deny(auth::client_ed25519);
+        return signed_in_ok();
+    }
     if (!m_sha2)
     {
         deny();
@@ -602,9 +633,9 @@ void server_session::check(std::string password)
     });
 }
 
-void server_session::deny()
+void server_session::deny(std::string_view method)
 {
-    m_io.sign_in_failed(m_user, "caching_sha2_password");
+    m_io.sign_in_failed(m_user, method);
     send_err(1045, "28000", "Access denied for user '" + m_user + "'@'" +
                                 std::string(m_io.is_local() ? "localhost" : "%") + "' (using password: YES)");
     m_phase = phase::closed;
@@ -1254,6 +1285,8 @@ void server_session::change_user(std::string_view payload)
         return;
     }
     (void)auth_data;
+    if (switch_ed25519(a))
+        return;
     // The old nonce is spent: the client signs the new one after an AuthSwitchRequest, whatever it sent here.
     m_sha2 = std::make_unique<auth::sha2_server>(m_nonce, m_io.is_tls() || m_io.is_local(), m_io.rsa());
     m_switched = true;

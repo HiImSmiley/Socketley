@@ -5821,17 +5821,25 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
         e.copy.lines.clear();
         e.copy.row = UINT16_MAX;
         rd.hold(false);
+        // The reader is fed while it holds less than the session may, so what the client sends past that waits in the
+        // session's buffer, which stops reading the client when full; a row longer than that takes it all.
+        bool starved = false;
         for (;;)
         {
             // What came in so far goes to the reader; it gives the rows that are whole.
-            if (!e.copy.bytes.empty())
+            if (!e.copy.bytes.empty() && (starved || rd.buffered() < env::copy_feed::room))
             {
+                starved = false;
+                const bool full = e.copy.bytes.size() >= env::copy_feed::room;
                 rd.feed(e.copy.bytes);
                 e.copy.bytes.clear();
+                if (full && e.copy.drained)
+                    e.copy.drained();
             }
             if (!err.sqlstate.empty())
                 err = db_error{};
-            const auto r = rd.next(fields, quoted, e.copy.done, err);
+            // The end is the end only once every byte that came is in the reader.
+            const auto r = rd.next(fields, quoted, e.copy.done && e.copy.bytes.empty(), err);
             if (r == copy_reader::result::error)
             {
                 err.context = "COPY " + n.relation + ", line " + std::to_string(rd.line()) + err.context;
@@ -5858,6 +5866,11 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                     e.copy.lines.clear();
                     e.copy.row = UINT16_MAX;
                     rd.hold(false);
+                }
+                if (!e.copy.bytes.empty())
+                {
+                    starved = true;
+                    continue;
                 }
                 // Until the session hands over more (or the end).
                 co_await wait_awaiter{e, [slot = e.copy.slot](std::function<void()> cb) {

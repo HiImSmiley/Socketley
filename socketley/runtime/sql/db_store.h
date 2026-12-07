@@ -161,6 +161,8 @@ struct commit
     // While the database has a replication slot: its row changes in statement order (txn::encode_captured), which a
     // slot's reader decodes after a restart as Postgres' wal_level=logical records do.
     std::string feed;
+    // `changes` are in (tree, key) order with each key once, as txn::commit_now builds them: nothing sorts them again.
+    bool in_order{false};
 };
 
 class store
@@ -203,6 +205,8 @@ public:
     }
     // Whether a commit's rows are pending() once commit() returned without answering, so its locks may go then.
     virtual bool pending_at_log() const { return false; }
+    // `f` in a later turn of the loop, for work over many rows that gives the loop back; at once without a loop.
+    virtual void next_turn(std::function<void()> f) { f(); }
     // `then(ok)` once the log is durable through `lsn` (at once where it is).
     virtual void when_durable(uint64_t /*lsn*/, std::function<void(bool)> then) { then(true); }
 
@@ -233,6 +237,8 @@ public:
     virtual void when_caught_up(std::function<void()> then) { then(); }
     // Whether the log holds every row (--archive, a node of --nodes): a commit names rows there, never pages.
     virtual bool logs_rows() const { return false; }
+    // Whether such a log takes a commit's spilled runs from their pages as it writes them, so they need no reading first.
+    virtual bool streams_runs() const { return false; }
     // A load's tree read before its commit, by its root: as get() and scan() read a snapshot's tree.
     virtual step get_at(uint32_t /*root*/, std::string_view /*key*/, row_view& /*out*/, std::function<void()> /*ready*/)
     {

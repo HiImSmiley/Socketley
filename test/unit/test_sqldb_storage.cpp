@@ -490,6 +490,66 @@ TEST_CASE("two writes of one page are never in the ring together, so the later b
     CHECK(on_disk == std::string(db::page_size, 'B'));
 }
 
+// pgbench -i -s 100 on three nodes: the primary key's apply asked for ~130k missing leaves at once, each read in a
+// frame of its own on the ring, +1.1 GB on every node for 25 s beside a full 1 GB cache (2026-12-07).
+TEST_CASE("a pool asked for far more pages than it reads at once keeps max_reads on the ring and reads them all")
+{
+    struct rig : io_handler
+    {
+        event_loop loop{1024};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    fs::create_directories(d.path);
+    constexpr db::page_no pages = 1200;
+    {
+        const int fd = ::open((d.path + "/data").c_str(), O_CREAT | O_WRONLY, 0600);
+        REQUIRE(fd >= 0);
+        alignas(64) static char f[db::page_size];
+        for (db::page_no p = 1; p <= pages; ++p)
+        {
+            db::page_builder b(f);
+            b.init(db::page_kind::leaf, p);
+            const std::string text = "row " + std::to_string(p);
+            db::leaf_row row;
+            row.inline_bytes = text;
+            row.total = static_cast<uint32_t>(text.size());
+            REQUIRE(b.insert_leaf(0, "k", row));
+            b.seal(1);
+            REQUIRE(::pwrite(fd, f, db::page_size, static_cast<off_t>(p) * db::page_size) ==
+                    static_cast<ssize_t>(db::page_size));
+        }
+        ::close(fd);
+    }
+    db::buffer_pool pool(64 * db::page_size);
+    std::string why;
+    REQUIRE_MESSAGE(pool.open(d.path + "/data", pages + 1, {}, r.io.get(), why), why);
+    size_t done = 0, bad = 0;
+    for (db::page_no p = 1; p <= pages; ++p)
+        pool.fetch(p, [&](bool ok, const std::string&) { ok ? ++done : ++bad; });
+    CHECK(pool.reads_out() <= db::buffer_pool::max_reads);
+    CHECK(pool.loading() == pages);
+    size_t most = 0;
+    for (int i = 0; i < 200000 && done + bad < pages; ++i)
+    {
+        r.loop.poll_completions(1);
+        most = std::max(most, pool.reads_out());
+    }
+    CHECK(most <= db::buffer_pool::max_reads);
+    CHECK(done == pages);
+    CHECK(bad == 0);
+    CHECK(pool.loading() == 0);
+    CHECK(pool.reads_out() == 0);
+}
+
 // W4 at 100 WH grew a worker to 5.6 GB at --cache 3G: frames from the heap, evicted at random among a statement's
 // short-lived allocations, left holes the heap could neither fill nor give back (1.55 GB held, 0.58 GB in use).
 TEST_CASE("the pool's frames up to its bound lie in one mapping and are reused after eviction")
@@ -796,13 +856,39 @@ struct fake_log final : db::replicated_log
 {
     uint64_t next = 1;
     std::vector<std::string> bundles;
+    // Each entry proposed with its kind; a bundle in pieces is in `bundles` whole once its last piece is.
+    struct entry
+    {
+        uint64_t index{0};
+        char kind{0};
+        std::string bytes;
+    };
+    std::vector<entry> entries;
+    std::string open;
+    size_t room_left = SIZE_MAX;
     bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string&, std::string&) override
     {
         index = next++;
         term = 1;
+        entries.push_back({index, 'B', bundle});
         bundles.push_back(std::move(bundle));
         return true;
     }
+    bool propose_piece(std::string piece, char kind, uint64_t& index, uint64_t& term, std::string&,
+                       std::string&) override
+    {
+        index = next++;
+        term = 1;
+        if (kind == 'B' || kind == 'F')
+            open.clear();
+        if (kind != 'R')
+            open += piece;
+        entries.push_back({index, kind, piece});
+        if (kind == 'B' || kind == 'L')
+            bundles.push_back(std::exchange(open, {}));
+        return true;
+    }
+    size_t room() const override { return room_left; }
     void checkpointed(uint64_t) override {}
     bool leads() const override { return true; }
     std::string leader() const override { return {}; }
@@ -912,6 +998,305 @@ TEST_CASE("the rows of a large commit on their way are found by key and by prefi
     REQUIRE(s->newest_ts(t, key(7), ts, nullptr) == db::step::row);
     CHECK(ts == big_ts);
     CHECK(scan(*s, s->latest(), t).size() == 2000);
+}
+
+namespace
+{
+
+// A commit of `n` rows of 100 bytes over tree `t`, in key order as a transaction builds it.
+db::commit rows_commit(db::tree_id t, int n, char fill)
+{
+    db::commit c;
+    c.in_order = true;
+    c.changes.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        c.changes.push_back({t, key(i), std::string(100, fill)});
+    return c;
+}
+
+}   // namespace
+
+// pgbench -i -s 100 held the leader's loop ~1.5 s while it encoded and proposed its one bundle of ten million rows
+// (W14, 2026-12-07): a large commit goes into the log a piece at a time over several turns, and another node reads
+// its pieces as they commit, applying it after the last.
+TEST_CASE("a large commit goes into the log in pieces over several turns, and another node applies it from them")
+{
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir da, db_;
+    fake_log la, lb;
+    auto a = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = da.path;
+    o.cache_bytes = 64u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.replicated = &la;
+    std::string why;
+    REQUIRE_MESSAGE(a->open(o, r.io.get(), why), why);
+    auto b = open_replicated(db_.path, lb);
+    const db::tree_id t = a->new_tree();
+    REQUIRE(b->new_tree() == t);
+    int answered = 0;
+    const auto put = [&](db::commit c) {
+        std::vector<db::commit> v;
+        v.push_back(std::move(c));
+        a->commit(std::move(v), [&answered](bool ok, std::vector<uint64_t>) { answered += ok ? 1 : 100; });
+    };
+    const auto poll_until = [&](const std::function<bool()>& done) {
+        for (int i = 0; i < 200000 && !done(); ++i)
+            r.loop.poll_completions(1);
+        return done();
+    };
+    // The tree, made by a small commit both nodes have.
+    db::commit made;
+    made.created = {t};
+    put(std::move(made));
+    REQUIRE(la.entries.size() == 1);
+    CHECK(la.entries[0].kind == 'B');
+    a->committed(la.entries[0].index, 1, 'B', la.entries[0].bytes);
+    b->committed(1, 1, 'B', la.entries[0].bytes);
+    REQUIRE(poll_until([&] { return answered == 1; }));
+
+    // Half a million rows: about 60 pieces, more than one turn's slice encodes.
+    constexpr int n = 500000;
+    put(rows_commit(t, n, 'a'));
+    const size_t first_turn = la.entries.size() - 1;
+    CHECK(first_turn >= 1);
+    REQUIRE(poll_until([&] { return la.entries.back().kind == 'L'; }));
+    const size_t pieces = la.entries.size() - 1;
+    CHECK(first_turn < pieces);
+    CHECK(pieces > 50);
+    CHECK(la.entries[1].kind == 'F');
+    for (size_t k = 2; k < pieces; ++k)
+        CHECK(la.entries[k].kind == 'P');
+    for (size_t k = 1; k < pieces; ++k)
+        CHECK(la.entries[k].bytes.size() == db::replicated_log::piece_bytes);
+    // Not answered before the log commits its last piece.
+    for (size_t k = 1; k < pieces; ++k)
+        a->committed(la.entries[k].index, 1, la.entries[k].kind, la.entries[k].bytes);
+    for (int i = 0; i < 100; ++i)
+        r.loop.poll_completions(0);
+    CHECK(answered == 1);
+    a->committed(la.entries.back().index, 1, 'L', la.entries.back().bytes);
+    REQUIRE(poll_until([&] { return answered == 2; }));
+    CHECK(scan(*a, a->latest(), t).size() == n);
+
+    // The other node, with an entry holding no bundle (a membership change) of the same term after each piece.
+    uint64_t index = 2;
+    for (size_t k = 1; k <= pieces; ++k)
+    {
+        CHECK(scan(*b, b->latest(), t).empty());
+        b->committed(index++, 1, la.entries[k].kind, la.entries[k].bytes);
+        b->committed(index++, 1, '\0', {});
+    }
+    const auto rows = scan(*b, b->latest(), t);
+    CHECK(rows.size() == n);
+    CHECK(rows.at(key(0)) == std::string(100, 'a'));
+    CHECK(rows.at(key(n - 1)) == std::string(100, 'a'));
+}
+
+// pgbench -i -s 100 on three nodes swapped the 20 GB desktop (2026-12-07): the leader read a transaction's spilled
+// runs back into memory to put their rows into the log, 0.85 GB per million rows.  Their cells go into the log from
+// the pages, and each other node builds the same trees on its own pages, so neither holds the commit in memory.
+TEST_CASE("a commit's delta trees go into the log as their cells before its bundle, and another node builds them")
+{
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir da, db_, dc;
+    fake_log la, lb, lc;
+    auto a = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = da.path;
+    o.cache_bytes = 16u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.replicated = &la;
+    std::string why;
+    REQUIRE_MESSAGE(a->open(o, r.io.get(), why), why);
+    REQUIRE(a->streams_runs());
+    auto b = open_replicated(db_.path, lb);
+    auto c = open_replicated(dc.path, lc);
+    const db::tree_id t = a->new_tree();
+    REQUIRE(b->new_tree() == t);
+    REQUIRE(c->new_tree() == t);
+    int answered = 0;
+    const auto put = [&](db::commit cm) {
+        std::vector<db::commit> v;
+        v.push_back(std::move(cm));
+        a->commit(std::move(v), [&answered](bool ok, std::vector<uint64_t>) { answered += ok ? 1 : 100; });
+    };
+    const auto poll_until = [&](const std::function<bool()>& done) {
+        for (int i = 0; i < 400000 && !done(); ++i)
+            r.loop.poll_completions(1);
+        return done();
+    };
+    const auto deliver = [&](db::disk_store& s, size_t from, size_t to) {
+        for (size_t k = from; k < to; ++k)
+            s.committed(la.entries[k].index, 1, la.entries[k].kind, la.entries[k].bytes);
+    };
+    // The tree with ten rows, which the run below deletes one of and replaces one of.
+    db::commit made;
+    made.created = {t};
+    for (int i = 0; i < 10; ++i)
+        made.changes.push_back({t, key(i), std::string("old")});
+    put(std::move(made));
+    deliver(*a, 0, 1);
+    deliver(*b, 0, 1);
+    deliver(*c, 0, 1);
+    REQUIRE(poll_until([&] { return answered == 1; }));
+
+    // A run of 30000 rows of 200 bytes (about 6 MB: several 'R' entries), as a transaction spills one.
+    constexpr int n = 30000;
+    auto run = a->spill_run();
+    REQUIRE(run);
+    std::string cell;
+    for (int i = 0; i < n; ++i)
+    {
+        cell.assign(1, i == 3 ? db::spill_deleted : db::spill_row);
+        if (i != 3)
+            cell += std::string(200, static_cast<char>('a' + i % 26));
+        run->add(key(i), &cell);
+    }
+    run->seal([](std::string w, std::optional<db::bulk_load::duplicate>) { REQUIRE(w.empty()); });
+    bool written = false;
+    run->when_written([&](bool ok) { written = ok; });
+    REQUIRE(poll_until([&] { return written; }));
+    db::commit big;
+    big.deltas.push_back(db::loaded_tree{t, run->root(), run->pages(), run->id()});
+    // A change in memory is newer than the run's cell of its key.
+    big.changes.push_back({t, key(5), std::string("newest")});
+    const size_t before = la.entries.size();
+    put(std::move(big));
+    REQUIRE(poll_until([&] { return la.entries.back().kind == 'B' || la.entries.back().kind == 'L'; }));
+    size_t rs = 0;
+    for (size_t k = before; k < la.entries.size() && la.entries[k].kind == 'R'; ++k)
+    {
+        ++rs;
+        CHECK(la.entries[k].bytes.size() <= db::replicated_log::piece_bytes + 16);
+    }
+    CHECK(rs >= 5);
+    CHECK(la.entries.size() == before + rs + 1);
+    CHECK(la.entries.back().kind == 'B');
+    // No pages of the leader's: the bundle is small.
+    CHECK(la.entries.back().bytes.size() < 4096);
+    deliver(*a, before, la.entries.size());
+    REQUIRE(poll_until([&] { return answered == 2; }));
+    run->keep();
+    const auto expect = [&](const std::map<std::string, std::string>& rows) {
+        CHECK(rows.size() == n - 1);
+        CHECK(rows.count(key(3)) == 0);
+        CHECK(rows.at(key(5)) == "newest");
+        CHECK(rows.at(key(0)) == std::string(200, 'a'));
+        CHECK(rows.at(key(n - 1)) == std::string(200, static_cast<char>('a' + (n - 1) % 26)));
+    };
+    expect(scan(*a, a->latest(), t));
+
+    // Another node: nothing until the bundle, then the same rows from trees on its own pages.
+    uint64_t index = 2;
+    for (size_t k = before; k < la.entries.size(); ++k)
+    {
+        CHECK(scan(*b, b->latest(), t).size() == 10);
+        if (k + 1 == la.entries.size())
+            CHECK(b->load_pages_open() > 0);
+        b->committed(index++, 1, la.entries[k].kind, la.entries[k].bytes);
+        b->committed(index++, 1, '\0', {});
+    }
+    expect(scan(*b, b->latest(), t));
+    CHECK(b->load_pages_open() == 0);
+
+    // A third node whose stream's bundle never came (its leader gave it up): the next bundle, naming no trees,
+    // passes over it and gives its pages back.
+    deliver(*c, before, la.entries.size() - 1);
+    CHECK(c->load_pages_open() > 0);
+    db::commit small;
+    small.changes.push_back({t, key(7), std::string("later")});
+    put(std::move(small));
+    REQUIRE(la.entries.back().kind == 'B');
+    c->committed(la.entries.back().index, 1, 'B', la.entries.back().bytes);
+    const auto rows = scan(*c, c->latest(), t);
+    CHECK(rows.size() == 10);
+    CHECK(rows.at(key(7)) == "later");
+    CHECK(rows.at(key(3)) == "old");
+    CHECK(c->load_pages_open() == 0);
+}
+
+TEST_CASE("a bundle's pieces wait for the log's window, and pieces their leader gave up are passed over")
+{
+    tmpdir da, db_;
+    fake_log la, lb;
+    auto a = open_replicated(da.path, la);
+    auto b = open_replicated(db_.path, lb);
+    const db::tree_id t = a->new_tree();
+    const db::tree_id u = a->new_tree();
+    REQUIRE(b->new_tree() == t);
+    REQUIRE(b->new_tree() == u);
+    // No room: nothing is proposed until the window opens, which tick() looks at again.
+    la.room_left = 0;
+    db::commit x = rows_commit(t, 30000, 'x');
+    x.created = {t};
+    std::vector<db::commit> v;
+    v.push_back(std::move(x));
+    a->commit(std::move(v), [](bool, std::vector<uint64_t>) {});
+    CHECK(la.entries.empty());
+    // A small commit behind it waits behind it, and goes into the log after it.
+    db::commit y;
+    y.created = {u};
+    y.changes.push_back({u, key(1), std::string("y")});
+    v.clear();
+    v.push_back(std::move(y));
+    a->commit(std::move(v), [](bool, std::vector<uint64_t>) {});
+    CHECK(la.entries.empty());
+    la.room_left = SIZE_MAX;
+    a->tick();
+    REQUIRE(la.entries.size() >= 3);
+    CHECK(la.entries.front().kind == 'F');
+    CHECK(la.entries[la.entries.size() - 2].kind == 'L');
+    CHECK(la.entries.back().kind == 'B');
+
+    // The other node: the first pieces of x, then y in the same term as if x's leader gave x up, then x's last
+    // piece: x is passed over, y applied.
+    b->committed(1, 1, la.entries[0].kind, la.entries[0].bytes);
+    b->committed(2, 1, la.entries[1].kind, la.entries[1].bytes);
+    b->committed(3, 1, 'B', la.entries.back().bytes);
+    b->committed(4, 1, 'L', la.entries[la.entries.size() - 2].bytes);
+    const auto rows = scan(*b, b->latest(), u);
+    CHECK(rows.size() == 1);
+    db::row_view r;
+    CHECK(b->get(b->latest(), t, key(1), r, nullptr) != db::step::row);
+
+    // Pieces of an earlier term are given up by any entry of a later one.
+    tmpdir dc;
+    fake_log lc;
+    auto c = open_replicated(dc.path, lc);
+    REQUIRE(c->new_tree() == t);
+    REQUIRE(c->new_tree() == u);
+    c->committed(1, 1, la.entries[0].kind, la.entries[0].bytes);
+    c->committed(2, 1, la.entries[1].kind, la.entries[1].bytes);
+    c->committed(3, 2, '\0', {});
+    c->committed(4, 2, 'B', la.entries.back().bytes);
+    CHECK(scan(*c, c->latest(), u).size() == 1);
+    CHECK(c->get(c->latest(), t, key(1), r, nullptr) != db::step::row);
 }
 
 TEST_CASE("a proposal whose index the log holds with another leader's entry is refused 40001 and that entry applied")

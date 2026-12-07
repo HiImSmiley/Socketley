@@ -43,6 +43,14 @@ public:
     // Statements longer than this are logged (--slow), in milliseconds; 0 for none.
     void set_slow_ms(uint32_t ms) { m_slow_ms = ms; }
     uint32_t get_slow_ms() const { return m_slow_ms; }
+    // Which statements go to --notify-targets as audit records (--audit): none, those refused, or all of them.
+    enum class audit : uint8_t { none, refused, all };
+    void set_audit(audit a) { m_audit = a; }
+    audit get_audit() const { return m_audit; }
+    static std::string_view audit_name(audit a) { return a == audit::all ? "all" : a == audit::refused ? "refused" : ""; }
+    // Who is told of the runtime's events, one `name url` a line (--notify-targets).
+    void set_notify_targets(std::string_view p) { m_notify_targets = std::string(p); }
+    std::string_view get_notify_targets() const { return m_notify_targets; }
 
     // The database's files (--dir), absolute; empty for the state directory's sql/<name>.
     void set_dir(std::string_view d) { m_dir = std::string(d); }
@@ -109,6 +117,8 @@ private:
     std::string m_idp, m_idp_audience;
     uint32_t m_query_timeout_s{0};
     uint32_t m_slow_ms{1000};
+    audit m_audit{audit::none};
+    std::string m_notify_targets;
     std::string m_dir, m_fsync{"always"};
     uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
     uint32_t m_max_prepared{0};

@@ -806,6 +806,7 @@ struct sql_session::my_chain final : pg::result_sink
     void copy_in(uint16_t columns, bool binary) override { to->copy_in(columns, binary); }
     void copy_out(uint16_t columns, bool binary) override { to->copy_out(columns, binary); }
     void copy_data(std::string_view bytes) override { to->copy_data(bytes); }
+    void copy_drained() override { to->copy_drained(); }
     void finished() override
     {
         if (inside)

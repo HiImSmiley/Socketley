@@ -12,6 +12,8 @@
 #     622-669 MB instead of ~275 MB beside eleven other test files on the desktop, 2026-12-05)
 #   * a statement that waits for them and never goes on (the count, and the deadline: a client the deadline stops
 #     is a failure that says so, not an empty answer)
+#   * COPY's reader fed all the session holds whenever a row is read: while the statement waits on the disk, the
+#     session reads the client again and the reader ends up holding all that was sent
 #
 # RED on team/sql d4f0bc85c (desktop, 2 ms and 1 ms a write): peak 444 / 302 MB, the pool 12.5k dirty pages over its
 # 2,048 for the first ~30 s; a wait per run of the write set (bulk_load::busy) changed nothing, each run being under
@@ -80,6 +82,38 @@ echo "    INSERT of $((ROWS * 300 / 1048576)) MB of rows on a disk of one ${PC_W
 same "the peak stays under $BOUND MB, where the rows are $((ROWS * 300 / 1048576)) MB and the write set's bound ${TX} MB" \
    "$([ "$hwm" -lt "$BOUND" ] && echo bounded || echo "${hwm} MB")" bounded
 same "every row is there once" "$(sql_psql "$P" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "$ROWS|$((ROWS * 300))"
+
+# Twice the rows by COPY into a fresh runtime on the slow device: the statement waits on its page writes again and
+# again, and what the client sends meanwhile stays in the session's 8 MB and the reader's 8 MB, beside the write set
+# and the pool, not all it sent (pgbench -i -s 100 grew a leader's COPY buffer by 428 MB, 2026-12-07).
+P2=$((P + 1))
+"$BIN" create sql copyslow -p "$P2" --users "$T/users" --dir "${PC_MNT[s]}/copy" --fsync never --cache ${CACHE}M \
+    --max-tx-bytes ${TX}M -s >/dev/null 2>&1 || { bad "the COPY runtime starts" "$(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
+sql_ready "$P2" >/dev/null || { bad "the COPY runtime answers" "no answer"; exit 1; }
+CROWS=$((ROWS * 2))
+CPID=$("$BIN" stats copyslow 2>/dev/null | sed -n 's/^pid://p')
+sql_psql "$P2" app app-pw postgres "CREATE TABLE r (a int PRIMARY KEY, c text)" >/dev/null
+python3 -c "
+import sys
+pad = 'x' * 300
+w = sys.stdout.write
+for i in range(1, $CROWS + 1):
+    w(f'{i}\t{pad}\n')
+" > "$T/rows"
+anon() { awk '/^RssAnon:/ {print int($2 / 1024)}' "/proc/$CPID/status"; }
+before=$(anon); peak=$before
+s0=$(date +%s)
+PGPASSWORD=app-pw timeout "$DEADLINE" "$(psql_bin)" -XAtq "host=127.0.0.1 port=$P2 user=app dbname=postgres sslmode=disable" \
+    -c "COPY r FROM STDIN" < "$T/rows" > "$T/copy.out" 2>&1 &
+COPY=$!
+while kill -0 "$COPY" 2>/dev/null; do a=$(anon); [ "${a:-0}" -gt "$peak" ] && peak=$a; sleep 0.2; done
+wait "$COPY"; rc=$?
+CBOUND=$((TX / 8 + CACHE + 48))
+echo "    COPY of $CROWS rows: ${rc} after $(( $(date +%s) - s0 )) s, the runtime grew $((peak - before)) MB (bound ${CBOUND})"
+same "the COPY ends" "$rc $(head -c 200 "$T/copy.out")" "0 "
+same "while the COPY waits on the disk the runtime holds its buffers, the write set and the pool, not the rows sent" \
+   "$([ $((peak - before)) -lt "$CBOUND" ] && echo bounded || echo "grew $((peak - before)) MB")" bounded
+same "every COPY row is there once" "$(sql_psql "$P2" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "$CROWS|$((CROWS * 300))"
 
 echo
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

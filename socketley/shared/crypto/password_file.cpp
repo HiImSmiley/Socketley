@@ -1,5 +1,7 @@
 #include "password_file.h"
 
+#include "../util/base64.h"
+
 #include "../util/hex.h"
 #include "../util/text_list.h"
 
@@ -73,12 +75,25 @@ bool user_table::parse(std::string_view text, std::string& why)
                 }
                 m_native.insert_or_assign(name, std::move(bin));
             }
+            else if (f.starts_with("ed25519="))
+            {
+                // Base64 of the 32-byte key, without the padding as MariaDB's authentication_string has it or with.
+                std::string b64(f.substr(8)), key;
+                if (b64.size() == 43)
+                    b64 += '=';
+                if (!base64::decode(b64, key) || key.size() != 32)
+                {
+                    why = "line " + std::to_string(n) + ": ed25519= of " + name + " is not a 32-byte key in base64";
+                    return false;
+                }
+                m_ed25519.insert_or_assign(name, std::move(key));
+            }
             else if (f == "admin")
                 m_admins.insert(name);
             else
             {
                 why = "line " + std::to_string(n) + ": " + std::string(f.substr(0, f.find('='))) + " is no field of a "
-                      "user's line; scram-sha-256=, scram-sha-512=, mysql-native= and admin are";
+                      "user's line; scram-sha-256=, scram-sha-512=, mysql-native=, ed25519= and admin are";
                 return false;
             }
             rest = sp == std::string_view::npos ? std::string_view() : trim(rest.substr(sp));
@@ -91,6 +106,12 @@ bool user_table::parse(std::string_view text, std::string& why)
 bool user_table::is_admin(std::string_view user) const
 {
     return m_admins.contains(std::string(user));
+}
+
+const std::string* user_table::ed25519_of(std::string_view user) const
+{
+    const auto it = m_ed25519.find(user);
+    return it == m_ed25519.end() ? nullptr : &it->second;
 }
 
 const std::string* user_table::scram_of(std::string_view user, bool sha512) const

@@ -48,6 +48,8 @@ public:
 
     copy_reader(const copy_options& o, size_t columns) : m_o(o), m_columns(columns) {}
     void feed(std::string_view bytes) { m_buf.append(bytes); }
+    // Bytes fed and not yet read.
+    size_t buffered() const { return m_buf.size() - m_at; }
     // The next row's fields (nullopt for NULL) and, per field, whether it was quoted (CSV); `more` when no whole row
     // is buffered yet, `end` at the end of the data (`final`: no more bytes will come; or a \. line).
     result next(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted, bool final, db_error& err);

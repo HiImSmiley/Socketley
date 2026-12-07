@@ -63,7 +63,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "mqtt-retained") return "mqtt-retained <mqtt> [filter] | --clear <topic>";
     if (verb == "mqtt-passwd")   return "mqtt-passwd <file> <user> [--admin|--delete]";
     if (verb == "stream-passwd") return "stream passwd <file> <user> [--admin|--delete]";
-    if (verb == "sql-passwd") return "sql passwd <file> <user> [--delete]";
+    if (verb == "sql-passwd") return "sql passwd <file> <user> [--admin] [--ed25519] | --delete";
     if (verb == "sql-query") return "<sql> query '<statement>' [--db <database>] [--user <user>] [--json]";
     if (verb == "sql-restore") return "<sql> restore <archive url> [--at <time>]";
     if (verb == "dnssec")        return "dnssec <dns>";

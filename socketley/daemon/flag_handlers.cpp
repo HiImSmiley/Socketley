@@ -38,6 +38,7 @@
 #include "../runtime/mesh/mesh_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
+#include "../runtime/metrics/metrics_scrape.h"
 #include "../runtime/idp/idp_logic.h"
 #include "../shared/net/ip_block.h"
 #include "../shared/net/dns_feed.h"
@@ -46,6 +47,7 @@
 #include "../runtime/storage/smb/smb_flag.h"
 #include "../shared/persist/sync_mode.h"
 #include "../runtime/storage/sync_runners.h"
+#include "../shared/persist/read_file.h"
 #include "../shared/util/number_parse.h"
 #include "../shared/util/text_list.h"
 #include "../shared/runtime/runtime_name.h"
@@ -3385,8 +3387,22 @@ int parse_metrics_flags(metrics_instance* mt, const parsed_args& pa, size_t& i, 
             mt->set_local(false);
             return 0;
         case fnv1a("--scrape"):
-            return path("--scrape", "a file with one target a line: name url [every=10s] [label=value ...]",
-                        [&](std::string_view v) { mt->set_scrape_path(v); });
+        {
+            if (const int rc = path("--scrape", "a file with one target a line: name url [every=10s] [label=value ...]",
+                                    [&](std::string_view v) { mt->set_scrape_path(v); });
+                rc != 0)
+                return rc;
+            // The file is read now too, so a broken line or an open credentials file refuses the create, not the start.
+            std::string text, why;
+            std::vector<socketley::metrics::target_config> cfgs;
+            if (!socketley::read_file(std::string(next), text, {.missing_ok = false, .max_bytes = 1u << 20}, &why) ||
+                !socketley::metrics::parse_targets(text, 10000, cfgs, why))
+            {
+                flag_out() << "--scrape " << next << ": " << why << "\n";
+                return 1;
+            }
+            return 0;
+        }
         case fnv1a("--every"):
             return duration("--every requires how often a sample is taken, from 1s to 1h, as 10s\n", 1, 3600,
                             [&](int64_t s) { mt->set_every(static_cast<uint32_t>(s)); });
@@ -4380,6 +4396,17 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sq->set_slow_ms(ms);
             return 0;
         }
+        // Statements as audit records to --notify-targets: every one, or those --rules or on_query refused.
+        case fnv1a("--audit"):
+            if (next != "all" && next != "refused")
+            {
+                flag_out() << "--audit requires which statements go to --notify-targets: all or refused\n";
+                return 1;
+            }
+            sq->set_audit(pa.args[++i] == "all" ? sql_instance::audit::all : sql_instance::audit::refused);
+            return 0;
+        case fnv1a("--notify-targets"):
+            return take_notify_targets(pa, i, [&](std::string_view v) { sq->set_notify_targets(v); });
         case fnv1a("--dir"):
             return path("--dir requires the absolute path of the directory the database's files are kept in\n",
                         [&](std::string_view v) { sq->set_dir(v); });

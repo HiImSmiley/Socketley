@@ -3645,6 +3645,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         cx.mysql = m_mysql;
         cx.host = this;
         w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
+        if (pg::result_sink* sink = w.out.to)
+            w.run->on_copy_drained([sink] { sink->copy_drained(); });
         if (m_cancel)
             w.run->cancel(m_cancel_deadline);
         statement_run* run = w.run.get();
@@ -5680,6 +5682,14 @@ void db_session::copy_data(std::string_view bytes)
         m_work->run->copy_data(bytes);
     else
         m_work->copy_pending.append(bytes);
+}
+
+bool db_session::copy_full() const
+{
+    // Before its run begins, the data waits in copy_pending, which the run takes whole once it does.
+    if (m_copy_hold.on || !m_work)
+        return false;
+    return m_work->run ? m_work->run->copy_full() : false;
 }
 
 void db_session::copy_done(bool fail, std::string_view message)

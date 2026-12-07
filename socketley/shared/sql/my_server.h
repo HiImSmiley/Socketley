@@ -157,10 +157,13 @@ private:
     bool packet(std::string_view payload, uint8_t seq);
     bool handshake_response(std::string_view payload);
     void auth_data(std::string_view payload);
+    // An account with a client_ed25519 key signs in by it, as MariaDB switches to its plugin: a 32-byte nonce goes
+    // out in an AuthSwitchRequest and the 64-byte signature comes back; false for an account without one.
+    bool switch_ed25519(const pg::account& a);
     void sha2_next(auth::sha2_server::next n);
     void check(std::string password);
     void signed_in_ok();
-    void deny();
+    void deny(std::string_view method = auth::caching_sha2_password);
     bool command(std::string_view payload);
     void query(std::string_view text);
     void prepare(std::string_view text);
@@ -206,6 +209,7 @@ private:
     std::string m_plugin;
     std::unique_ptr<auth::sha2_server> m_sha2;
     bool m_switched{false};      // an AuthSwitchRequest went out
+    std::string m_ed_key, m_ed_nonce;   // client_ed25519's key and nonce while its signature is awaited
     bool m_changing{false};      // COM_CHANGE_USER: the executor is replaced once signed in
     std::string m_scratch, m_out, m_payload;
     // The running statement's results: its columns as defined and as Postgres named their types, whether rows are

@@ -204,6 +204,22 @@ ok "$([ "$hwm" -lt 512 ] && echo bounded || echo "${hwm} MB")" bounded \
 ok "$(sql_psql "$((P + 4))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "2000001|600000000" \
    "and every row is there once"
 
+# Without --max-tx-bytes, half the machine's memory, a write set still moves to pages past 64 MB: an eighth of it alone
+# held the rows of a commit of 1.25 GB on a 20 GB machine before they moved.
+"$BIN" create sql unbound -p "$((P + 5))" --users "$T/users" --dir "$T/unbound" --fsync never --cache 64M -s >/dev/null 2>&1 ||
+    { echo "  FAIL: the sixth runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
+sql_ready "$((P + 5))" || { echo "  FAIL: the sixth runtime does not answer"; exit 1; }
+UPID=$("$BIN" stats unbound 2>/dev/null | sed -n 's/^pid://p')
+sql_psql "$((P + 5))" app app-pw postgres "CREATE TABLE u (a int PRIMARY KEY, c text)" >/dev/null
+PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((P + 5)) user=app dbname=postgres sslmode=disable" \
+    -c "INSERT INTO u SELECT g, repeat('x', 300) FROM generate_series(1, 2000000) g" >/dev/null 2>&1
+hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$UPID/status") / 1024 ))
+echo "    peak ${hwm} MB for a write set of 1.4 GB under the default --max-tx-bytes"
+ok "$([ "$hwm" -lt 384 ] && echo bounded || echo "${hwm} MB")" bounded \
+   "the default bound moves a write set to pages past 64 MB: the peak under 384 MB"
+ok "$(sql_psql "$((P + 5))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM u")" "2000000|600000000" \
+   "and every row of it is there once"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

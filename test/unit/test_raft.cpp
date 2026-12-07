@@ -177,6 +177,9 @@ struct sim_options
     bool     trace          = false;
     // The host of raft_group: writes take ticks to become durable while the node goes on (options::async_writes).
     bool     async          = false;
+    // With async: every normal entry let go of once applied and durable (options::release_bytes), a follower behind
+    // by more than a few bytes served from the simulated disk.
+    bool     release        = false;
 };
 
 struct stats
@@ -185,6 +188,8 @@ struct stats
     uint64_t leaders = 0, committed = 0, restores = 0, compactions = 0;
     uint64_t config_commits = 0, reads = 0, liveness_ticks = 0;
     uint64_t transfers = 0, learner_applies = 0;
+    // Entries read back from a disk after the log let go of them.
+    uint64_t loads = 0;
 };
 
 struct outcome
@@ -352,12 +357,33 @@ private:
         opts.seed               = m_rng.next();
         opts.faults             = m_o.faults;
         opts.async_writes       = m_o.async;
+        if (m_o.release)
+        {
+            opts.release_bytes  = 1;
+            opts.release_window = m_rng.next() % 64;
+            // And bounded messages and windows to a follower, 0 for none.
+            opts.max_msg_bytes      = m_rng.next() % 48;
+            opts.max_inflight_bytes = m_rng.next() % 160;
+        }
 
         raft::persisted p;
         p.hard = sn.disk.hard;
         p.snap = sn.disk.snap;
         p.log  = sn.disk.log;
         sn.n   = std::make_unique<raft::node>(opts, std::move(p));
+        if (m_o.release)
+            sn.n->set_loader([this, id = sn.id](raft::index_t i, raft::term_t t, std::string& out) {
+                for (const sim_node& o : m_nodes)
+                    if (o.id == id)
+                        for (const raft::entry& e : o.disk.log)
+                            if (e.index == i && e.term == t)
+                            {
+                                out = e.data.str();
+                                ++m_stats.loads;
+                                return true;
+                            }
+                return false;
+            });
 
         raft::index_t a = 0;
         uint64_t h = 0;
@@ -921,8 +947,8 @@ private:
             if (!(c.e == e))
             {
                 fail("state machine safety", "node " + std::to_string(who) + " committed index "
-                     + std::to_string(e.index) + " as term " + std::to_string(e.term) + " '" + e.data
-                     + "' where term " + std::to_string(c.e.term) + " '" + c.e.data + "' was committed");
+                     + std::to_string(e.index) + " as term " + std::to_string(e.term) + " '" + e.data.str()
+                     + "' where term " + std::to_string(c.e.term) + " '" + c.e.data.str() + "' was committed");
                 return false;
             }
             if (observer_term < c.commit_term)
@@ -965,7 +991,7 @@ private:
             for (raft::index_t i = sn.commit_seen + 1; i <= n.commit_index(); ++i)
             {
                 const raft::entry* e = n.entry_at(i);
-                if (e && !record(*e, n.term(), sn.id))
+                if (e && !record(whole(sn, i), n.term(), sn.id))
                     return;
             }
             sn.commit_seen = std::max(sn.commit_seen, n.commit_index());
@@ -996,7 +1022,7 @@ private:
                 sn.shadow_base = n.current_snapshot().index;
                 sn.shadow.clear();
                 for (raft::index_t i = n.first_index(); i <= n.last_index(); ++i)
-                    sn.shadow.push_back(*n.entry_at(i));
+                    sn.shadow.push_back(whole(sn, i));
             }
 
             if ((!same_leadership || sn.log_dirty || m_oracle_dirty) && !check_completeness(sn, n))
@@ -1010,6 +1036,17 @@ private:
         m_oracle_dirty = false;
     }
 
+    // Entry `i` of a node's log with its bytes, read back from its disk where the log let go of them.
+    raft::entry whole(const sim_node& sn, raft::index_t i) const
+    {
+        raft::entry e = *sn.n->entry_at(i);
+        if (e.data.away())
+            for (const raft::entry& d : sn.disk.log)
+                if (d.index == i && d.term == e.term)
+                    e.data = d.data;
+        return e;
+    }
+
     // A leader never rewrites or drops an entry of its own log while it leads.
     bool check_append_only(const sim_node& sn, const raft::node& n)
     {
@@ -1019,7 +1056,7 @@ private:
             if (i <= n.current_snapshot().index)
                 continue;
             const raft::entry* e = n.entry_at(i);
-            if (!e || !(*e == sn.shadow[k]))
+            if (!e || !(whole(sn, i) == sn.shadow[k]))
             {
                 fail("leader append-only", node_name(sn.id) + " rewrote or dropped index "
                      + std::to_string(i) + " while leading term " + std::to_string(n.term()));
@@ -1038,7 +1075,7 @@ private:
             if (c.commit_term >= n.term())
                 continue;
             const raft::entry* e = n.entry_at(i);
-            if (!e || !(*e == c.e))
+            if (!e || !(whole(sn, i) == c.e))
             {
                 fail("leader completeness", node_name(sn.id) + " leads term " + std::to_string(n.term())
                      + " without index " + std::to_string(i) + " committed by term "
@@ -1067,7 +1104,7 @@ private:
                 while (hi >= lo && x->term_at(hi) != y->term_at(hi))
                     --hi;
                 for (raft::index_t i = lo; i <= hi; ++i)
-                    if (!(*x->entry_at(i) == *y->entry_at(i)))
+                    if (!(whole(m_nodes[a], i) == whole(m_nodes[b], i)))
                         return fail("log matching", "nodes " + std::to_string(a + 1) + " and "
                                     + std::to_string(b + 1) + " agree on index " + std::to_string(hi)
                                     + " but differ at " + std::to_string(i));
@@ -1225,10 +1262,12 @@ uint64_t env_u64(const char* name, uint64_t fallback)
     return v && *v ? std::strtoull(v, nullptr, 10) : fallback;
 }
 
-outcome run_seed(int voters, uint64_t seed, uint32_t faults = 0, bool contract = true, bool async = false)
+outcome run_seed(int voters, uint64_t seed, uint32_t faults = 0, bool contract = true, bool async = false,
+                 bool release = false)
 {
     sim_options o;
     o.async          = async;
+    o.release        = release;
     o.voters         = voters;
     o.spares         = voters == 3 ? 1 : 2;
     o.seed           = seed;
@@ -1245,7 +1284,7 @@ std::string describe(const outcome& r, uint64_t seed)
          + ": " + r.invariant + ": " + r.detail;
 }
 
-void sweep(int voters, bool async = false)
+void sweep(int voters, bool async = false, bool release = false)
 {
     const uint64_t first = env_u64("RAFT_SEED", 1);
     const uint64_t count = env_u64("RAFT_SEED", 0) ? 1 : env_u64("RAFT_SEEDS", default_seeds);
@@ -1255,7 +1294,7 @@ void sweep(int voters, bool async = false)
     uint64_t worst_liveness = 0, worst_seed = 0;
     for (uint64_t seed = first; seed < first + count; ++seed)
     {
-        const outcome r = run_seed(voters, seed, 0, true, async);
+        const outcome r = run_seed(voters, seed, 0, true, async, release);
         if (!r.ok)
         {
             FAIL_CHECK(describe(r, seed));
@@ -1273,6 +1312,7 @@ void sweep(int voters, bool async = false)
         total.reads          += r.st.reads;
         total.transfers      += r.st.transfers;
         total.learner_applies += r.st.learner_applies;
+        total.loads          += r.st.loads;
         if (r.st.liveness_ticks > worst_liveness)
         {
             worst_liveness = r.st.liveness_ticks;
@@ -1287,7 +1327,8 @@ void sweep(int voters, bool async = false)
             << " committed, " << total.compactions << " compactions, " << total.restores
             << " snapshot installs, " << total.config_commits << " config entries applied, " << total.reads
             << " reads served, " << total.transfers << " transfers started, " << total.learner_applies
-            << " entries applied by learners; slowest recovery " << worst_liveness << " ticks (seed " << worst_seed << ")");
+            << " entries applied by learners, " << total.loads << " entries read back from disk; slowest recovery "
+            << worst_liveness << " ticks (seed " << worst_seed << ")");
 
     // A sweep that never crashed, restored, reconfigured or read would be green about nothing.
     if (count >= 100)
@@ -1299,6 +1340,9 @@ void sweep(int voters, bool async = false)
         CHECK(total.reads > 0);
         CHECK(total.transfers > 0);
         CHECK(total.learner_applies > 0);
+        // A sweep that releases must have served a follower from disk, or it tested keeping entries.
+        if (release)
+            CHECK(total.loads > 0);
     }
 }
 
@@ -1318,6 +1362,12 @@ TEST_CASE("clusters whose hosts write asynchronously keep every safety invariant
 {
     sweep(3, true);
     sweep(5, true);
+}
+
+TEST_CASE("clusters that let go of applied entries and read them back from disk keep every safety invariant")
+{
+    sweep(3, true, true);
+    sweep(5, true, true);
 }
 
 // ─── the harness's own teeth ───
@@ -1777,4 +1827,114 @@ TEST_CASE("a leader frame names the leader a joiner may hear, or none, and nothi
     // A leader frame is not a hello: the node it names did not say it.
     const std::string as = wire::encode_leader(lead);
     CHECK(as != wire::encode(lead));
+}
+
+TEST_CASE("an entry's bytes are one buffer in the log, the write and the apply, never copied")
+{
+    raft::persisted p;
+    p.snap.voters = {1};
+    raft::options o;
+    o.id = 1;
+    o.async_writes = true;
+    raft::node n(o, p);
+    for (int i = 0; i < 40 && n.current_role() != raft::role::leader; ++i)
+    {
+        n.tick();
+        if (n.has_write())
+        {
+            const raft::ready w = n.take_write();
+            n.write_done(w);
+        }
+        if (n.has_now())
+            n.take_now();
+    }
+    REQUIRE(n.current_role() == raft::role::leader);
+    const raft::proposal pr = n.propose(std::string(1 << 20, 'x'));
+    REQUIRE(pr.status == raft::propose_status::ok);
+    const char* in_log = n.entry_at(pr.index)->data.data();
+    const raft::ready w = n.take_write();
+    REQUIRE_FALSE(w.append.empty());
+    CHECK(w.append.back().data.data() == in_log);
+    n.write_done(w);
+    const raft::ready now = n.take_now();
+    REQUIRE_FALSE(now.committed.empty());
+    CHECK(now.committed.back().data.data() == in_log);
+}
+
+TEST_CASE("a slow follower is sent no more than max_inflight_bytes of unanswered entries, in messages of max_msg_bytes")
+{
+    constexpr size_t mb = 1u << 20;
+    std::vector<std::unique_ptr<raft::node>> n;
+    for (raft::node_id id = 1; id <= 3; ++id)
+    {
+        raft::persisted p;
+        p.snap.voters = {1, 2, 3};
+        raft::options o;
+        o.id = id;
+        o.seed = id;
+        o.max_msg_bytes = 2 * mb;
+        o.max_inflight_bytes = 4 * mb;
+        n.push_back(std::make_unique<raft::node>(o, p));
+    }
+    // Node 3's messages wait here while it is slow; the bytes of entries each carries are summed.
+    std::vector<raft::message> held;
+    bool slow = false;
+    size_t biggest = 0;
+    const auto pump = [&] {
+        for (bool moved = true; moved;)
+        {
+            moved = false;
+            for (auto& x : n)
+                while (x->has_ready())
+                {
+                    raft::ready r = x->take_ready();
+                    for (auto& m : r.messages)
+                    {
+                        size_t b = 0;
+                        for (const auto& e : m.entries)
+                            b += e.data.size();
+                        biggest = std::max(biggest, b);
+                        if (slow && m.to == 3)
+                            held.push_back(std::move(m));
+                        else
+                            n[m.to - 1]->step(m);
+                    }
+                    moved = true;
+                }
+        }
+    };
+    for (int i = 0; i < 100 && n[0]->current_role() != raft::role::leader; ++i)
+    {
+        n[0]->tick();
+        pump();
+    }
+    REQUIRE(n[0]->current_role() == raft::role::leader);
+    REQUIRE(n[0]->match_index(3) == n[0]->last_index());
+
+    slow = true;
+    for (int i = 0; i < 24; ++i)
+    {
+        REQUIRE(n[0]->propose(std::string(mb, char('a' + i))).status == raft::propose_status::ok);
+        pump();
+    }
+    CHECK(n[0]->commit_index() == n[0]->last_index());
+    size_t queued = 0;
+    for (const auto& m : held)
+        for (const auto& e : m.entries)
+            queued += e.data.size();
+    CHECK(queued == 4 * mb);
+    CHECK(biggest <= 2 * mb);
+
+    // Answers open the window again, until node 3 holds the whole log.
+    for (int round = 0; round < 64 && !held.empty(); ++round)
+    {
+        std::vector<raft::message> go;
+        go.swap(held);
+        for (auto& m : go)
+            n[2]->step(m);
+        pump();
+    }
+    CHECK(held.empty());
+    CHECK(n[0]->match_index(3) == n[0]->last_index());
+    CHECK(n[2]->last_index() == n[0]->last_index());
 }

@@ -14,6 +14,7 @@
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/transparent_string.h"
+#include "metrics_sql.h"
 #include "metrics_store.h"
 #include "metrics_text.h"
 
@@ -32,9 +33,13 @@ struct target_config
     std::string bearer;
     // The line's own labels, sorted, without job and instance.
     label_set labels;
+    // A postgres:// or mysql:// line: the server, the password from credentials=, the queries from query=.
+    std::optional<db_target> db;
 };
 
 // `name url [every=dur] [timeout=dur] [bearer=file] [label=value ...]` a line, `#` beginning a comment; false with `why`.
+// A url postgres://user@host[:port][/db] or mysql://... is a database, scraped as postgres_exporter or mysqld_exporter
+// would be, its password in credentials=<file> (chmod 600) and its own queries in query=<file>.
 // A url written mesh:<node>/<selector>:<port>[/path] is every member of that mesh node's network the selector names
 // (tag:<name>, a user, autogroup:tagged) at that port, each a target of its own named <name>-<member> with the label
 // node=<member>; `mesh_lines` is then set, since who that is changes without the file changing.
@@ -89,6 +94,7 @@ private:
     struct target;
     void start(target& t, int64_t stamp);
     void finish(target& t, const socketley::http_answer& a);
+    void finish_body(target& t, std::string_view body);
     void fail(target& t, std::string why);
     void put_up(target& t, double up, double secs, double samples);
 

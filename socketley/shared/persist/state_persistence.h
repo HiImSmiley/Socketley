@@ -387,6 +387,7 @@ struct runtime_config
     std::string sql_users, sql_rules;
     uint32_t sql_query_timeout_s = 0;
     uint32_t sql_slow_ms = 1000;
+    std::string sql_audit, sql_notify_targets;
     std::string sql_dir, sql_fsync = "always";
     uint64_t sql_cache = 0, sql_max_tx_bytes = 0, sql_max_bytes = 0;
     uint32_t sql_max_prepared = 0;

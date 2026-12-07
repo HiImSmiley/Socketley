@@ -307,10 +307,22 @@ void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)>
     waiters.push_back(std::move(done));
     if (waiters.size() > 1)
         return;
+    if (m_reads_out >= max_reads)
+    {
+        m_read_wait.push_back(p);
+        return;
+    }
+    start_read(p);
+}
+
+void buffer_pool::start_read(page_no p)
+{
+    ++m_reads_out;
     auto f = std::shared_ptr<frame>(new frame);
     const auto finish = [this, p, alive = std::weak_ptr<bool>(m_alive), f](int64_t res) {
         if (!alive.lock())
             return;
+        --m_reads_out;
         std::string why;
         bool ok = res == static_cast<int64_t>(page_size);
         if (!ok)
@@ -338,6 +350,14 @@ void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)>
         m_loading.erase(p);
         for (auto& w : ws)
             w(ok, why);
+        // The pages waiting for a read take this one's place.
+        while (m_reads_out < max_reads && !m_read_wait.empty())
+        {
+            const page_no q = m_read_wait.front();
+            m_read_wait.pop_front();
+            if (m_loading.count(q))
+                start_read(q);
+        }
     };
     if (!m_io->pread(m_fd, f->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, finish))
         finish(-EIO);

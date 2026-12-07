@@ -86,6 +86,8 @@ public:
     // START_REPLICATION on a replication connection: both sides send CopyData until one sends CopyDone; the client's
     // reach the executor's copy_data and copy_done, as a COPY FROM's do.
     virtual void copy_both() {}
+    // A COPY FROM's statement took the data held past copy_full(): the session reads the client again.
+    virtual void copy_drained() {}
     // The statement (or the whole simple query) is over; the session answers the next message.
     virtual void finished() = 0;
 };
@@ -118,6 +120,8 @@ public:
     // The data of a COPY FROM STDIN, then its end (`fail` with the client's message for CopyFail).
     virtual void copy_data(std::string_view bytes) = 0;
     virtual void copy_done(bool fail, std::string_view message) = 0;
+    // Enough COPY data waits for the statement: the client's next messages stay where they are until copy_drained().
+    virtual bool copy_full() const { return false; }
     // Where the session's transaction stands: 'I' idle, 'T' in a transaction, 'E' in a failed one.
     virtual char tx_status() const = 0;
     // The settings Postgres reports as they change (GUC_REPORT), as they are now: the session sends ParameterStatus
@@ -146,6 +150,7 @@ struct account
     bool password_hash{false};   // a cleartext password can be checked (scrypt line, idp token)
     bool trust{false};           // signed in by the name alone (Postgres' trust method)
     bool oauth{false};           // no password here, an idp's token by OAUTHBEARER instead
+    std::string ed25519;         // MySQL clients: MariaDB's client_ed25519 key (32 bytes), the plugin they sign in by
 };
 
 // The connection a session runs on and the runtime around it.
@@ -237,7 +242,7 @@ public:
     void terminate(const sql_error& why);
 
     // A statement runs or a sign-in is being checked: nothing more is consumed until server_io::wake.
-    bool busy() const { return m_phase == phase::running || m_phase == phase::checking; }
+    bool busy() const { return m_phase == phase::running || m_phase == phase::checking || m_copy_paused; }
     bool closed() const { return m_phase == phase::closed; }
     // How much of server_io::secret() the client was handed: four bytes under 3.0, all of it under 3.2.
     size_t key_bytes(size_t secret_size) const { return m_version >= version_3_2 ? secret_size : 4; }
@@ -292,6 +297,7 @@ private:
     void copy_out(uint16_t columns, bool binary) override;
     void copy_data(std::string_view bytes) override;
     void copy_both() override;
+    void copy_drained() override;
     void finished() override;
 
     server_io& m_io;
@@ -306,6 +312,7 @@ private:
     uint32_t m_version{0};
     bool m_copy_out{false};   // CopyOutResponse sent: CopyDone goes before the statement's CommandComplete
     bool m_copy_both{false};  // CopyBothResponse sent: the client's CopyData reach the executor until its CopyDone
+    bool m_copy_paused{false};   // COPY FROM's data waits for its statement: the client is not read meanwhile
     bool m_replication{false};
     bool m_direct_tls{false};
     bool m_handed{false};

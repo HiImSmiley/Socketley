@@ -22987,6 +22987,51 @@ A daemon at home that is reached through a
 .B tunnel
 is scraped as a loopback TCP service of its agent, so nothing is opened on its
 router.
+.IP
+A database is a line of its own, with no exporter beside it:
+.IP
+.nf
+pg postgres://monitor@10.0.0.5:5432/postgres credentials=/etc/socketley/mon.creds
+my mysql://monitor@10.0.0.6:3306 credentials=/etc/socketley/my.creds query=/etc/socketley/my.queries
+.fi
+.IP
+Each scrape is one round of queries on a connection kept between them, and
+answers the series of postgres_exporter or mysqld_exporter's default
+collectors with their names, labels and help
+.RB ( pg_up ,
+.BR pg_stat_database_* ,
+.BR pg_settings_* ,
+.BR pg_locks_count ,
+.BR pg_stat_activity_count ,
+.BR pg_replication_lag_seconds ;
+.BR mysql_up ,
+.BR mysql_global_status_* ,
+.BR mysql_global_variables_* ,
+.BR mysql_slave_status_* ),
+so their Grafana dashboards read them unchanged.
+.B instance
+is the server's host and port.
+.B credentials=
+names a file, readable by its owner alone, whose first line is the password;
+.B query=
+a file of
+.B "name SQL"
+lines, whose numeric columns become gauges
+.IB name _ column
+and whose other columns their labels.
+The url takes
+.BR ?sslmode=disable|prefer|require|verify\-full ,
+prefer by default, and
+.B ?host=/run/postgresql
+for a unix socket.
+A server that does not answer writes
+.B pg_up
+or
+.B mysql_up
+0, and the reason is shown by
+.BR targets .
+MySQL is asked in its text protocol, so a query= line holds its values
+written into it.
 .TP
 .BI \-\-every " duration"
 How often the runtime collects this daemon's series and scrapes a target that
@@ -27971,12 +28016,13 @@ The pages kept in memory, 256M unless given.
 .TP
 .BI \-\-max\-tx\-bytes " size"
 The memory the open transactions' changes may hold together until they commit.
-A transaction whose changes pass an eighth of it moves them to pages of the
-database file, sorted, and keeps only their keys in memory, about 20 bytes a
-changed row or index entry; its commit applies them from those pages.  Under
-\-\-archive and on a node of \-\-nodes, whose log holds every row, the commit
-reads them back from the pages and logs them, so the rows are in memory once
-while it commits.  Past the bound with the keys alone the statement that writes
+A transaction whose changes pass an eighth of it, at most 64M, moves them to
+pages of the database file, sorted, and keeps only their keys in memory, about
+20 bytes a changed row or index entry; its commit applies them from those pages.
+On a node of \-\-nodes the commit sends those pages into the log a megabyte at
+a time, and the other nodes build them again from it.  Under \-\-archive,
+whose log holds every row, the commit reads them back from the pages and logs
+them, so the rows are in memory once while it commits.  Past the bound with the keys alone the statement that writes
 ends with SQLSTATE 54000 instead of ending the runtime.  A statement with a change in WITH cannot change a row its transaction
 moved to pages (54000).
 Half the machine's memory unless given.
@@ -28043,6 +28089,45 @@ client then gets SQLSTATE 57014.
 .BI \-\-slow " duration"
 A statement that takes longer is logged with its fingerprint; 1s unless given,
 as 250ms or 1s, and 0 for none.
+.TP
+.BR \-\-audit " all|refused"
+Each statement, or each one
+.B \-\-rules
+or
+.B on_query
+refused, as a JSON record to every target of
+.BR \-\-notify\-targets :
+.BR event ,
+.BR sql ,
+.B at_ms
+(the wall clock),
+.BR user ,
+.BR database ,
+.BR application ,
+.BR client ,
+.B fingerprint
+(16 hex digits),
+.B statement
+(normalized, its constants as $n),
+.B result
+(ok or the SQLSTATE),
+.B rows
+(sent, or counted by its command tag) and
+.BR took_us .
+A target such as
+.B "audit stream://events/sql.audit"
+keeps them in a stream topic, read back by any Kafka client.
+Delivered at least once, through the outbox under the database directory's
+.BR .notify ;
+a refused statement is recorded before its error is sent.
+.TP
+.BI \-\-notify\-targets " file"
+Where
+.BR \-\-audit 's
+records go, one
+.B "name url"
+a line as for the other runtimes: a webhook, or
+cache://, server://, mqtt://, stream:// or mail:// of another runtime.
 .TP
 .BI \-\-archive " url"
 An S3 bucket, with an optional key prefix, that each database's log and base
@@ -28350,7 +28435,7 @@ answer holds at most 10000 rows and 16 MiB.
 .PP
 Verbs, each answered by every shard together:
 .TP
-.BI "socketley sql passwd " "file user" " [\-\-admin] [\-\-delete]"
+.BI "socketley sql passwd " "file user" " [\-\-admin] [\-\-ed25519] | \-\-delete"
 A
 .B \-\-users
 line written without a daemon, the password from stdin or a terminal: its
@@ -28364,6 +28449,18 @@ makes the account a superuser; one without it makes tables in the schema
 of a database it owns, and elsewhere after
 .BR "GRANT CREATE ON SCHEMA public" ,
 as since Postgres 15.
+.B \-\-ed25519
+adds the field
+.BR ed25519= ,
+MariaDB's
+.B client_ed25519
+key of the same password in base64 (as its
+.B authentication_string
+holds it, which may be pasted there instead): a client of
+.B "\-\-protocol mysql"
+is then switched to that plugin and signs a 32\-byte nonce, as MariaDB's
+.B ed25519
+accounts sign in; the password never crosses the connection, with or without TLS.
 .TP
 .BI "socketley " name " query " "'statement'" " \fR[\fB\-\-db\fR \fIdatabase\fR] [\fB\-\-user\fR \fIuser\fR] [\fB\-\-json\fR]"
 One statement as socketley.sql runs it, printed as a table or as its JSON.

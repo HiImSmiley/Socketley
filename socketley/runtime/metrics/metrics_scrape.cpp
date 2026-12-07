@@ -11,6 +11,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/mesh_whois.h"
 #include "../../shared/persist/read_file.h"
+#include "../../shared/persist/secret_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -48,7 +49,7 @@ int64_t next_after(int64_t now, int64_t every, int64_t offset)
 bool same(const target_config& a, const target_config& b)
 {
     return a.name == b.name && a.url == b.url && a.every_ms == b.every_ms && a.timeout_ms == b.timeout_ms &&
-           a.bearer == b.bearer && a.labels == b.labels;
+           a.bearer == b.bearer && a.labels == b.labels && a.db == b.db;
 }
 
 }   // namespace
@@ -99,6 +100,12 @@ bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<
             if (mesh_lines)
                 *mesh_lines = true;
         }
+        else if (t.url.starts_with("postgres://") || t.url.starts_with("postgresql://") || t.url.starts_with("mysql://"))
+        {
+            std::string bad;
+            if (!parse_db_url(t.url, t.db.emplace(), bad))
+                return refuse(t.url + ": " + bad);
+        }
         else if (std::string bad; !socketley::parse_http_url(t.url, t.where, bad))
             return refuse(t.url + ": " + bad);
         t.every_ms = default_every_ms;
@@ -117,6 +124,31 @@ bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<
                 (k == "every" ? t.every_ms : t.timeout_ms) = ms;
                 continue;
             }
+            if ((k == "credentials" || k == "query") && !t.db)
+                return refuse(std::string(k) + "= belongs to a postgres:// or mysql:// line");
+            if (k == "credentials")
+            {
+                std::string pw, bad;
+                if (!socketley::persist::read_secret_file(std::string(v), pw, bad))
+                    return refuse(bad);
+                // The password is the file's first line.
+                pw = pw.substr(0, pw.find('\n'));
+                if (!pw.empty() && pw.back() == '\r')
+                    pw.pop_back();
+                t.db->server.password = std::move(pw);
+                continue;
+            }
+            if (k == "query")
+            {
+                std::string text, bad;
+                if (!socketley::read_file(std::string(v), text, {.missing_ok = false, .max_bytes = 1u << 20}, &bad))
+                    return refuse(bad.empty() ? std::string(v) + " does not read" : bad);
+                if (!parse_db_queries(text, t.db->queries, bad))
+                    return refuse(std::string(v) + ": " + bad);
+                continue;
+            }
+            if (k == "bearer" && t.db)
+                return refuse("bearer= belongs to an http line; a database takes credentials=");
             if (k == "bearer")
             {
                 std::string tok;
@@ -184,6 +216,7 @@ struct scraper::target
     target_config cfg;
     std::string instance;
     std::unique_ptr<socketley::http_peer> peer;
+    std::unique_ptr<db_scrape> db;
     std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
     int64_t offset{0};
     int64_t next{0};
@@ -241,6 +274,8 @@ void scraper::stop()
         *t->alive = false;
         if (t->peer)
             t->peer->stop();
+        if (t->db)
+            t->db->stop();
     }
 }
 
@@ -271,7 +306,7 @@ bool scraper::configure(std::string path, int64_t default_every_ms, std::string&
         }
         auto t = std::make_unique<target>();
         t->cfg = std::move(c);
-        t->instance = t->cfg.where.host + ":" + std::to_string(t->cfg.where.port);
+        t->instance = t->cfg.db ? t->cfg.db->address : t->cfg.where.host + ":" + std::to_string(t->cfg.where.port);
         t->offset = static_cast<int64_t>(fnv(t->cfg.name) % static_cast<uint64_t>(t->cfg.every_ms));
         t->next = next_after(now, t->cfg.every_ms, t->offset);
         label_set ls = t->cfg.labels;
@@ -302,6 +337,8 @@ bool scraper::configure(std::string path, int64_t default_every_ms, std::string&
         *t->alive = false;
         if (t->peer)
             t->peer->stop();
+        if (t->db)
+            t->db->stop();
         for (const auto& [k, e] : t->cache)
             if (e.seen == t->ok_n && e.id != no_series)
                 m_store.mark_stale(e.id, now);
@@ -368,6 +405,35 @@ void scraper::run_due(int64_t now)
 
 void scraper::start(target& t, int64_t stamp)
 {
+    if (t.cfg.db)
+    {
+        if (!t.db)
+            t.db = std::make_unique<db_scrape>(m_loop, *t.cfg.db);
+        t.running = true;
+        t.timed_out = false;
+        t.stamp = stamp;
+        t.began = std::chrono::steady_clock::now();
+        t.began_ms = wall::now_ms_coarse();
+        target* tp = &t;
+        std::weak_ptr<bool> alive = t.alive;
+        t.db->run(static_cast<uint32_t>(t.cfg.timeout_ms), [this, tp, alive](std::string body, std::string why) {
+            const auto held = alive.lock();
+            if (!held || !*held)
+                return;
+            tp->running = false;
+            ++m_fig.scrapes;
+            finish_body(*tp, body);
+            // The exporter's answer says pg_up 0 and is stored; why the server did not answer is kept beside it.
+            if (!why.empty())
+            {
+                if (tp->last_error != why)
+                    LOG_WARN(("metrics " + m_owner + ": the database " + tp->cfg.name + " (" + tp->cfg.url +
+                              ") does not answer: " + why).c_str());
+                tp->last_error = std::move(why);
+            }
+        });
+        return;
+    }
     if (!t.peer)
         t.peer = std::make_unique<socketley::http_peer>(m_loop, m_io, m_resolver, t.cfg.where, std::string{},
                                                         "metrics " + m_owner + ": the target " + t.cfg.name);
@@ -407,6 +473,11 @@ void scraper::finish(target& t, const socketley::http_answer& a)
     if (a.status != 200)
         return fail(t, a.status ? "the target answered HTTP " + std::to_string(a.status)
                                 : (a.failure.empty() ? std::string("no answer") : a.failure));
+    finish_body(t, a.body);
+}
+
+void scraper::finish_body(target& t, std::string_view body)
+{
 
     // The sink of this scrape: a hit costs a hash of the line's bytes, a miss reads its labels into a label set.
     struct sink final : text_sink
@@ -496,7 +567,7 @@ void scraper::finish(target& t, const socketley::http_answer& a)
     const uint64_t n = ++t.n;
     sink k(m_store, t, m_fig, t.stamp, n);
     text_stats st;
-    m_parser.parse(a.body, k, st);
+    m_parser.parse(body, k, st);
     m_fig.samples += k.samples;
     m_fig.lines_refused += st.refused;
     for (auto& [name, m] : t.metas)
@@ -566,6 +637,15 @@ void scraper::tick(int64_t now)
     const auto steady = std::chrono::steady_clock::now();
     for (auto& t : m_targets)
     {
+        if (t->db && t->running && now - t->began_ms > t->cfg.timeout_ms)
+        {
+            // The round is ended here; its connection goes with it, a new one for the next.
+            t->db->stop();
+            t->running = false;
+            ++m_fig.scrapes;
+            fail(*t, "the scrape took longer than its timeout of " + format_duration_ms(t->cfg.timeout_ms));
+            continue;
+        }
         if (!t->peer)
             continue;
         if (t->running && now - t->began_ms > t->cfg.timeout_ms)
@@ -592,7 +672,8 @@ void scraper::targets_json(std::string& out, bool& first) const
         out += ",\"__metrics_path__\":";
         json::quote_into(out, w.path.empty() ? std::string_view("/") : std::string_view(w.path));
         out += ",\"__scheme__\":";
-        out += w.tls ? "\"https\"" : "\"http\"";
+        out += t->cfg.db ? (t->cfg.db->server.p == sql::proto::mysql ? "\"mysql\"" : "\"postgres\"")
+                         : w.tls ? "\"https\"" : "\"http\"";
         out += ",\"job\":";
         json::quote_into(out, t->cfg.name);
         out += "},\"labels\":{";

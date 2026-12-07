@@ -74,8 +74,10 @@ node::node(const options& opts, persisted state)
             continue;
         if (e.index != last_index() + 1)
             break;
+        m_held_bytes += e.data.size();
         m_log.push_back(std::move(e));
     }
+    m_released = m_snap->index;
 
     m_term      = state.hard.term;
     m_vote      = state.hard.vote;
@@ -277,6 +279,7 @@ void node::tally(const message& m)
 
 void node::tick()
 {
+    ++m_ticks;
     if (m_role == role::leader)
         tick_leader();
     else
@@ -564,6 +567,8 @@ void node::handle_snapshot(const message& m)
 
     m_snap    = m.snap;
     m_log.clear();
+    m_held_bytes = 0;
+    m_released = s.index;
     m_commit  = s.index;
     m_applied = s.index;
     m_snap_dirty      = true;
@@ -588,6 +593,7 @@ void node::handle_append_resp(const message& m)
         return;
     progress& p = it->second;
     p.recent_active = true;
+    p.heard_tick    = m_ticks;
     // A rejection still answers at this term, so it confirms leadership for a read as well as a success does.
     if (m.context)
         ack_read(m.from, m.context);
@@ -616,6 +622,7 @@ void node::handle_append_resp(const message& m)
         p.next   = next;
         p.state  = progress_state::probe;
         p.paused = false;
+        clear_inflight(p);
         send_append(m.from, p);
         return;
     }
@@ -625,6 +632,11 @@ void node::handle_append_resp(const message& m)
     {
         p.match = m.hint_index;
         updated = true;
+        while (!p.inflight.empty() && p.inflight.front().first <= p.match)
+        {
+            p.inflight_bytes -= p.inflight.front().second;
+            p.inflight.pop_front();
+        }
     }
     p.next = std::max(p.next, m.hint_index + 1);
 
@@ -687,6 +699,18 @@ index_t node::match_index(node_id id) const
     return it == m_progress.end() ? 0 : it->second.match;
 }
 
+index_t node::slowest_active_match() const
+{
+    if (m_role != role::leader)
+        return 0;
+    index_t low = own_match();
+    for (const auto& [id, p] : m_progress)
+        if (id != m_opts.id && is_voter(id) && p.state == progress_state::replicate &&
+            m_ticks - p.heard_tick < m_opts.election_ticks)
+            low = std::min(low, p.match);
+    return low;
+}
+
 bool node::quorum_active() const
 {
     if (m_role != role::leader)
@@ -705,6 +729,7 @@ void node::handle_heartbeat_resp(const message& m)
         return;
     progress& p = it->second;
     p.recent_active = true;
+    p.heard_tick    = m_ticks;
     if (p.state == progress_state::probe)
         p.paused = false;
 
@@ -715,9 +740,12 @@ void node::handle_heartbeat_resp(const message& m)
         const bool holds_sent = m.hint_index + 1 >= p.next && m.hint_index <= last_index() &&
                                 term_at(m.hint_index) == m.hint_term;
         if (p.state == progress_state::replicate && p.match == p.match_at_heartbeat && !holds_sent)
+        {
             p.next = p.match + 1;
+            clear_inflight(p);
+        }
         p.match_at_heartbeat = p.match;
-        send_append(m.from, p);
+        send_append(m.from, p, true);
     }
 
     if (m.context)
@@ -734,7 +762,7 @@ void node::handle_heartbeat_resp(const message& m)
 
 // ─── replication ───
 
-void node::send_append(node_id to, progress& p)
+void node::send_append(node_id to, progress& p, bool past_window)
 {
     if (p.state == progress_state::snapshot || p.paused)
         return;
@@ -758,19 +786,62 @@ void node::send_append(node_id to, progress& p)
     m.log_term = *prev_term;
     m.commit   = m_commit;
     m.context  = m_read_round;
+    if (p.state != progress_state::replicate)
+        clear_inflight(p);
+    const size_t msg_cap = m_opts.max_msg_bytes ? m_opts.max_msg_bytes : SIZE_MAX;
+    size_t room = SIZE_MAX;
+    if (m_opts.max_inflight_bytes && p.state == progress_state::replicate)
+    {
+        // A full window waits for an answer, as etcd's paused progress does; the heartbeat carries the commit meanwhile.
+        if (p.inflight_bytes >= m_opts.max_inflight_bytes && p.next <= last_index() && !past_window)
+            return;
+        room = m_opts.max_inflight_bytes - std::min(p.inflight_bytes, m_opts.max_inflight_bytes);
+    }
+    size_t bytes = 0;
     for (index_t i = p.next; i <= last_index() && m.entries.size() < m_opts.max_append_entries; ++i)
-        m.entries.push_back(*entry_at(i));
+    {
+        const entry& e = *entry_at(i);
+        const size_t size = e.data.held_size();
+        // Past the first entry, one that would cross the message's or the window's bound waits for the next.
+        if (!m.entries.empty() && (bytes + size > msg_cap || bytes + size > room))
+            break;
+        if (!e.data.away())
+        {
+            m.entries.push_back(e);
+            bytes += size;
+            continue;
+        }
+        // Read back for a follower this far behind; one the disk cannot give ends the message here.
+        std::string back_bytes;
+        if (!m_loader || !m_loader(e.index, e.term, back_bytes))
+            break;
+        m.entries.push_back(entry{e.term, e.index, e.type, payload(std::move(back_bytes))});
+        bytes += size;
+    }
 
     if (p.state == progress_state::replicate)
     {
         if (!m.entries.empty())
+        {
             p.next = m.entries.back().index + 1;
+            if (m_opts.max_inflight_bytes)
+            {
+                p.inflight.emplace_back(m.entries.back().index, bytes);
+                p.inflight_bytes += bytes;
+            }
+        }
     }
     else
     {
         p.paused = true;
     }
     send(std::move(m));
+}
+
+void node::clear_inflight(progress& p)
+{
+    p.inflight.clear();
+    p.inflight_bytes = 0;
 }
 
 void node::send_heartbeat(node_id to, const progress& p)
@@ -812,6 +883,7 @@ void node::bcast_heartbeat()
 void node::append_entry(entry e)
 {
     const bool config = e.type == entry_type::config;
+    m_held_bytes += e.data.size();
     m_log.push_back(std::move(e));
     if (config)
     {
@@ -823,8 +895,12 @@ void node::append_entry(entry e)
 void node::truncate_from(index_t i)
 {
     while (!m_log.empty() && m_log.back().index >= i)
+    {
+        m_held_bytes -= m_log.back().data.size();
         m_log.pop_back();
+    }
     m_stable = std::min(m_stable, i - 1);
+    m_released = std::min(m_released, i - 1);
     // An acknowledgement still waiting for its write no longer holds for what this cut away.
     std::erase_if(m_msgs_after, [&](const message& m)
                   { return m.type == msg_type::append_resp && !m.reject && m.hint_index >= i; });
@@ -953,6 +1029,7 @@ void node::sync_progress()
         progress p;
         p.next          = last_index() + 1;
         p.recent_active = true;
+        p.heard_tick    = m_ticks;
         m_progress.emplace(v, p);
     };
     for (node_id v : m_voters)
@@ -1178,7 +1255,11 @@ bool node::compact(index_t index, std::string data)
     s->data      = std::move(data);
 
     while (!m_log.empty() && m_log.front().index <= index)
+    {
+        m_held_bytes -= m_log.front().data.size();
         m_log.pop_front();
+    }
+    m_released = std::max(m_released, index);
     m_snap          = std::move(s);
     m_snap_dirty    = true;
     m_unstable_from = std::max(m_unstable_from, index + 1);
@@ -1251,6 +1332,7 @@ ready node::take_ready()
         r.soft      = ss;
         m_last_soft = ss;
     }
+    release_applied();
     return r;
 }
 
@@ -1288,6 +1370,7 @@ ready node::take_now()
         r.soft      = ss;
         m_last_soft = ss;
     }
+    release_applied();
     return r;
 }
 
@@ -1348,6 +1431,44 @@ void node::write_done(const ready& write)
     }
     if (m_role == role::leader && maybe_commit() && m_role == role::leader)
         bcast_append();
+    release_applied();
+}
+
+void node::release_applied()
+{
+    if (m_opts.release_bytes == 0 || !m_opts.async_writes || !m_loader)
+        return;
+    // Applied and durable here: on any node the log needs the bytes only for a follower.
+    const index_t upto = std::min({m_applied, m_stable, last_index()});
+    index_t all_hold = upto;
+    if (m_role == role::leader)
+        for (const auto& [id, p] : m_progress)
+            if (id != m_opts.id && p.state == progress_state::replicate)
+                all_hold = std::min(all_hold, p.match);
+    // What a replicating follower still lacks stays, up to the window, newest first.
+    size_t window = 0;
+    index_t keep_from = all_hold + 1;
+    for (index_t i = upto; i > all_hold && i > m_released; --i)
+    {
+        const entry& e = m_log[i - m_snap->index - 1];
+        if (e.data.away())
+            continue;
+        if (window + e.data.size() > m_opts.release_window)
+            break;
+        window += e.data.size();
+        keep_from = i;
+    }
+    for (index_t i = std::max(m_released + 1, first_index()); i <= upto; ++i)
+    {
+        if (i >= keep_from)
+            break;
+        entry& e = m_log[i - m_snap->index - 1];
+        if (e.type != entry_type::normal || e.data.away() || e.data.size() < m_opts.release_bytes)
+            continue;
+        m_held_bytes -= e.data.size();
+        e.data.release();
+    }
+    m_released = std::max(m_released, std::min(upto, keep_from - 1));
 }
 
 }   // namespace socketley::raft

@@ -24,6 +24,7 @@
 #   * a slot further behind than the changes kept in memory refused or served from a gap (the log not read)
 #   * a transaction past the memory bound lost or invalidating the slots; a streaming subscriber's blocks or stream
 #     commit malformed; the transaction's file kept after every slot confirmed it
+#   * a replication connection on a shard that reads the database on a mirror kept there, where no slot can be made
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -288,6 +289,29 @@ on_pg "DROP SUBSCRIPTION ssq" >/dev/null
 on_pg "DROP SUBSCRIPTION s" >/dev/null
 out=$(on_skl "SELECT count(*) FROM pg_replication_slots")
 [ "$out" = 0 ] && ok "DROP SUBSCRIPTION drops the slot on the runtime" || bad "DROP SUBSCRIPTION drops the slot" "$out"
+
+# Four shards: a replication connection to a database whose pages another shard owns goes to that shard, even where
+# this one already reads the database on a mirror, since only the owner has the log and the slots (W1 with a slot at
+# --shards 4 was refused "served by a database of one node only", 2026-12-07).
+P4=$((SL_PORT_BASE + 2373))
+"$BIN" create sql pub4 -p "$P4" --shards 4 --users "$T/users" --dir "$T/db4" -s >/dev/null 2>&1 || bad "a runtime of four shards starts" "$(tail -3 "$SOCKETLEY_DLOG")"
+sql_ready "$P4" >/dev/null || bad "the runtime of four shards answers" "no answer"
+for d in s1 s2 s3 s4; do sql_psql "$P4" postgres postgres postgres "CREATE DATABASE $d" >/dev/null; done
+# Sessions on every shard of every database, so the shards that do not own one read it on a ready mirror.
+for _ in $(seq 1 6); do for d in s1 s2 s3 s4; do sql_psql "$P4" postgres postgres $d "SELECT 1" >/dev/null; done; done
+made=0; why=""
+for d in s1 s2 s3 s4; do
+    for k in 1 2 3; do
+        R4="host=127.0.0.1 port=$P4 user=postgres dbname=$d sslmode=disable replication=database"
+        if out=$(PGPASSWORD=postgres "$(pg_bin)/pg_recvlogical" -d "$R4" --slot ${d}_$k --create-slot -P pgoutput 2>&1); then
+            made=$((made + 1))
+        else
+            why="$d: $out"
+        fi
+    done
+done
+[ "$made" = 12 ] && ok "every database of four shards takes a slot on every connection (12 of 12)" ||
+    bad "every database of four shards takes a slot on every connection" "$made of 12; $why"
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

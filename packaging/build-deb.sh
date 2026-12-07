@@ -173,6 +173,7 @@ Description: Network runtime daemon with Docker-style management
  runtimes (servers, proxies, caches, websites, storage and more) in a Docker-like style.
 Depends: $DEPENDS
 Recommends: publicsuffix
+Suggests: postgresql-client
 Section: net
 Priority: optional
 EOF

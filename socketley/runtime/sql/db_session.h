@@ -165,6 +165,7 @@ public:
     // COPY FROM STDIN's data as the client sends it, then its end (`fail` for CopyFail).
     void copy_data(std::string_view bytes);
     void copy_done(bool fail, std::string_view message);
+    bool copy_full() const;
     char tx_status() const;
     // The open transaction block's snapshot taken now, for a replication slot made inside it; false with `e`.
     bool pin_snapshot(db_error& e);

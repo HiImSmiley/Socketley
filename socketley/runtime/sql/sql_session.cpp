@@ -113,6 +113,8 @@ bool sql_session::judged(std::string_view text, pg::sql_error& why, bool keyed)
     why = pg::sql_error{};
     why.sqlstate = "42501";
     why.message = v.text.empty() ? std::string("refused by rule on line ") + std::to_string(v.rule) : v.text;
+    if (m_run.audits(true))
+        m_run.audit(m_who, m_fingerprint, *m_normalized, "42501", 0, 0);
     return false;
 }
 
@@ -122,7 +124,9 @@ pg::result_sink& sql_session::begin(std::string_view, pg::result_sink& sink)
     m_measure.to = &sink;
     m_measure.since = clock::now();
     m_measure.rows = 0;
+    m_measure.tagged = 0;
     m_measure.failed = false;
+    m_measure.sqlstate.clear();
     return m_measure;
 }
 
@@ -132,9 +136,23 @@ void sql_session::measure::row(std::span<const pg::text_value> values)
     to->row(values);
 }
 
+void sql_session::measure::complete(std::string_view tag)
+{
+    size_t at = tag.size();
+    while (at > 0 && tag[at - 1] >= '0' && tag[at - 1] <= '9')
+        --at;
+    uint64_t n = 0;
+    for (size_t i = at; i < tag.size() && n < UINT64_MAX / 10 - 1; ++i)
+        n = n * 10 + static_cast<uint64_t>(tag[i] - '0');
+    tagged += n;
+    to->complete(tag);
+}
+
 void sql_session::measure::error(const pg::sql_error& e)
 {
     failed = true;
+    if (sqlstate.empty())
+        sqlstate = e.sqlstate;
     to->error(e);
 }
 
@@ -165,6 +183,9 @@ void sql_session::measure::finished()
             s->m_run.statements().slow(std::move(e));
         }
     }
+    if (s->m_run.audits(false))
+        s->m_run.audit(s->m_who, s->m_fingerprint, *s->m_normalized, failed ? std::string_view(sqlstate) : "ok",
+                       std::max(rows, tagged), took);
     t->finished();
 }
 
@@ -274,6 +295,11 @@ void sql_session::copy_data(std::string_view bytes)
     if (m_sender)
         return m_sender->feedback(bytes);
     m_db->copy_data(bytes);
+}
+
+bool sql_session::copy_full() const
+{
+    return !m_sender && m_db && m_db->copy_full();
 }
 
 void sql_session::copy_done(bool fail, std::string_view message)

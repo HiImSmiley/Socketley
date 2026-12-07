@@ -15,6 +15,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "my_auth.h"
+#include "my_wire.h"
 #include "pg_auth.h"
 #include "pg_repl.h"
 #include "pg_wire.h"
@@ -129,6 +131,14 @@ private:
     void on_plain();
     bool on_message(char type, std::string_view body);
     bool auth_message(char type, std::string_view body);
+    bool my() const { return m_t.p == proto::mysql; }
+    void my_plain();
+    bool my_auth(uint8_t seq, std::string_view payload);
+    bool my_greeting(std::string_view payload);
+    std::string my_answer(std::string_view plugin, std::string_view nonce);
+    void my_send(std::string_view payload, uint8_t seq);
+    bool my_result(std::string_view payload);
+    void my_finish(bool ok);
     void send_standby(bool reply_now);
     void maybe_free();
 
@@ -164,6 +174,16 @@ private:
     std::vector<column_desc> m_cols;
     result m_res;
 
+    // MySQL: the greeting's capabilities and nonce, the plugin signing in, and where a result set stands.
+    enum class rs : uint8_t { head, columns, eof, rows };
+    uint64_t m_my_caps{0};
+    bool m_greeted{false};
+    std::string m_nonce, m_plugin;
+    rs m_rs{rs::head};
+    uint64_t m_cols_left{0};
+    std::string m_scratch;
+    uint8_t m_my_seq{1};
+
     // Replication: the last WAL position received and the one the owner confirmed.
     uint64_t m_received{0}, m_confirmed{0};
     clock::time_point m_last_status{};
@@ -198,7 +218,8 @@ void pg_conn::resolve()
     {
         // A directory as libpq takes it: the socket inside is .s.PGSQL.<port>; a path to the socket itself too.
         std::string path = h;
-        if (path.find(".s.PGSQL.") == std::string::npos)
+        // MySQL's socket is named as it is, mysqld.sock or any other name.
+        if (!my() && path.find(".s.PGSQL.") == std::string::npos)
             path += (path.back() == '/' ? "" : "/") + std::string(".s.PGSQL.") + std::to_string(m_t.port);
         sockaddr_un u{};
         if (path.size() >= sizeof u.sun_path)
@@ -242,6 +263,12 @@ void pg_conn::dial(const sockaddr_storage& a, socklen_t len)
 void pg_conn::connected_now()
 {
     read();
+    // A MySQL server speaks first, with its greeting.
+    if (my())
+    {
+        m_phase = phase::auth;
+        return;
+    }
     // TLS is asked for over TCP; a local socket is private already.
     if (m_t.tls != tls_mode::off && m_addr.ss_family != AF_UNIX)
     {
@@ -257,6 +284,25 @@ void pg_conn::connected_now()
 void pg_conn::send_startup()
 {
     m_phase = phase::auth;
+    if (my())
+    {
+        my::handshake_response r;
+        r.caps = my::cap::protocol_41 | my::cap::secure_connection | my::cap::plugin_auth | my::cap::plugin_auth_lenenc |
+                 my::cap::long_password | my::cap::transactions | my::cap::multi_results | (m_ssl ? my::cap::ssl : 0) |
+                 (m_t.db.empty() ? 0 : my::cap::connect_with_db);
+        r.caps &= m_my_caps | my::cap::ssl;
+        r.max_packet = static_cast<uint32_t>(max_message);
+        r.charset = 45;   // utf8mb4_general_ci, known to MySQL 5.5+ and every MariaDB
+        r.user = m_t.user;
+        r.database = m_t.db;
+        m_my_caps = r.caps;
+        const std::string auth = my_answer(m_plugin, m_nonce);
+        r.auth = auth;
+        r.plugin = m_plugin;
+        std::string payload;
+        my::build_handshake_response(payload, r);
+        return my_send(payload, m_my_seq);
+    }
     std::vector<pg::kv> params = {{"user", m_t.user}, {"database", m_t.db.empty() ? m_t.user : m_t.db}};
     if (!m_t.application_name.empty())
         params.push_back({"application_name", m_t.application_name});
@@ -349,6 +395,9 @@ void pg_conn::tick()
     }
     else if (m_phase == phase::busy && m_has_cur && m_cur.timeout_ms)
     {
+        // MySQL has no cancel key: ending the connection is what stops the statement there.
+        if (my() && now >= m_deadline)
+            return fail("57014", "the statement passed its deadline");
         if (!m_canceled_late && now >= m_deadline)
         {
             m_canceled_late = true;
@@ -540,6 +589,8 @@ void pg_conn::on_bytes(const char* p, size_t n)
 
 void pg_conn::on_plain()
 {
+    if (my())
+        return my_plain();
     size_t off = 0;
     while (m_phase != phase::dead)
     {
@@ -885,6 +936,13 @@ void pg_conn::next()
         m_deadline = clock::now() + std::chrono::milliseconds(m_cur.timeout_ms);
     m_phase = phase::busy;
     std::string out;
+    if (my())
+    {
+        m_rs = rs::head;
+        std::string payload(1, static_cast<char>(my::command::query));
+        payload += m_cur.sql;
+        return my_send(payload, 0);
+    }
     socketley::arena a;
     if (m_cur.replication)
         out.append(pg::build_query(a, pg::start_command(m_cur.spec, m_cur.from)));
@@ -977,7 +1035,10 @@ void pg_conn::close(bool call_back)
     if (signed_in)
     {
         std::string out;
-        pg::build_terminate(out);
+        if (my())
+            my::append_packet(out, std::string_view("\x01", 1), 0);
+        else
+            pg::build_terminate(out);
         m_phase = phase::closing;
         send(out);
     }
@@ -996,6 +1057,375 @@ void pg_conn::close(bool call_back)
         d(r);
 }
 
+// ── MySQL and MariaDB ───────────────────────────────────────────────────────
+
+void pg_conn::my_send(std::string_view payload, uint8_t seq)
+{
+    std::string out;
+    my::append_packet(out, payload, seq);
+    send(out);
+}
+
+void pg_conn::my_plain()
+{
+    size_t off = 0;
+    while (m_phase != phase::dead)
+    {
+        const std::string_view in = std::string_view(m_plain).substr(off);
+        size_t len = 0;
+        uint8_t seq = 0;
+        my::head h;
+        if (my::peek(in, h) && h.len > max_message)
+            return fail("08P01", "the server sent a packet past the client's bound");
+        const size_t whole = my::whole_packet(in, len, seq);
+        if (whole == 0)
+            break;
+        if (len > max_message)
+            return fail("08P01", "the server sent a packet past the client's bound");
+        // Handled from a copy: a callback may enqueue, and the buffer must not move under the packet being read.
+        const std::string payload(my::payload_of(in, m_scratch));
+        off += whole;
+        if (!(m_phase == phase::auth ? my_auth(seq, payload) : my_result(payload)))
+            break;
+    }
+    if (m_phase != phase::dead)
+        m_plain.erase(0, off);
+}
+
+std::string pg_conn::my_answer(std::string_view plugin, std::string_view nonce)
+{
+    const bool secure = m_ssl || m_addr.ss_family == AF_UNIX;
+    if (plugin == my::auth::native_password)
+        return my::auth::native_scramble(m_t.password, nonce);
+    if (plugin == my::auth::caching_sha2_password)
+        return my::auth::sha2_scramble(m_t.password, nonce);
+    if (plugin == my::auth::client_ed25519)
+        return my::auth::ed25519_signature(m_t.password, nonce);
+    if (plugin == my::auth::clear_password || plugin == my::auth::sha256_password)
+    {
+        // In clear only where the channel is private; otherwise sha256_password asks for the server's key first.
+        if (secure)
+            return my::auth::clear_text(m_t.password);
+        return plugin == my::auth::sha256_password ? std::string(1, my::auth::sha256_request_key) : std::string();
+    }
+    return {};
+}
+
+bool pg_conn::my_greeting(std::string_view payload)
+{
+    if (my::is_err(payload))
+    {
+        my::err_packet e;
+        my::read_err(payload, my::cap::protocol_41, e);
+        fail(e.sqlstate.empty() ? std::string_view("08004") : e.sqlstate, e.message);
+        return false;
+    }
+    my::handshake h;
+    std::string why;
+    if (!my::read_handshake(payload, h, why))
+    {
+        fail("08P01", why.empty() ? "a malformed greeting" : why);
+        return false;
+    }
+    if (!(h.caps & my::cap::protocol_41))
+    {
+        fail("08004", "the server is older than MySQL 4.1");
+        return false;
+    }
+    m_greeted = true;
+    m_my_caps = h.caps;
+    m_nonce.assign(h.nonce());
+    m_plugin.assign(h.plugin.empty() ? my::auth::native_password : h.plugin);
+    m_params["server_version"] = std::string(h.server_version);
+    m_pid = h.connection_id;
+    // An unknown plugin is answered as mysql_native_password; the server switches to its own if it must.
+    if (m_plugin != my::auth::native_password && m_plugin != my::auth::caching_sha2_password &&
+        m_plugin != my::auth::client_ed25519 && m_plugin != my::auth::sha256_password)
+        m_plugin.assign(my::auth::native_password);
+    if (m_t.tls != tls_mode::off && m_addr.ss_family != AF_UNIX)
+    {
+        if (!(h.caps & my::cap::ssl))
+        {
+            if (m_t.tls != tls_mode::prefer)
+            {
+                fail("08006", "the server does not speak TLS, which this connection requires");
+                return false;
+            }
+        }
+        else
+        {
+            tls_context* tls = client_tls();
+            if (!tls)
+            {
+                fail("08006", "no TLS client context");
+                return false;
+            }
+            std::string req;
+            my::build_ssl_request(req, (my::cap::protocol_41 | my::cap::secure_connection | my::cap::plugin_auth |
+                                        my::cap::plugin_auth_lenenc | my::cap::ssl) & h.caps,
+                                  static_cast<uint32_t>(max_message), 45);
+            my_send(req, 1);
+            m_my_seq = 2;
+            m_ssl = m_t.tls == tls_mode::verify ? tls->create_ssl_client(m_t.host_or_path)
+                                                : tls->create_ssl_unauthenticated();
+            if (!m_ssl)
+            {
+                fail("08006", "TLS could not be set up");
+                return false;
+            }
+            m_phase = phase::tls;
+            if (tls_context::do_handshake(m_ssl) < 0)
+            {
+                fail("08006", "TLS handshake failed");
+                return false;
+            }
+            flush();
+            return true;
+        }
+    }
+    send_startup();
+    return m_phase != phase::dead;
+}
+
+bool pg_conn::my_auth(uint8_t seq, std::string_view payload)
+{
+    if (!m_greeted)
+        return my_greeting(payload);
+    if (payload.empty())
+    {
+        fail("08P01", "an empty packet while signing in");
+        return false;
+    }
+    const auto head = static_cast<uint8_t>(payload[0]);
+    const uint8_t reply = static_cast<uint8_t>(seq + 1);
+    if (head == 0x00)
+    {
+        m_t.password.clear();
+        m_phase = phase::ready;
+        next();
+        return m_phase != phase::dead;
+    }
+    if (head == 0xff)
+    {
+        my::err_packet e;
+        my::read_err(payload, m_my_caps, e);
+        fail(e.sqlstate.empty() || e.sqlstate == "HY000" ? std::string_view("28000") : e.sqlstate, e.message);
+        return false;
+    }
+    if (head == 0xfe)
+    {
+        my::auth_switch sw;
+        if (!my::read_auth_switch(payload, sw))
+        {
+            fail("08P01", "a malformed AuthSwitchRequest");
+            return false;
+        }
+        // The nonce ends with a NUL where the server writes it as a string.
+        std::string_view nonce = sw.data;
+        if (!nonce.empty() && nonce.back() == '\0')
+            nonce.remove_suffix(1);
+        m_plugin.assign(sw.plugin);
+        m_nonce.assign(nonce);
+        if (m_plugin != my::auth::native_password && m_plugin != my::auth::caching_sha2_password &&
+            m_plugin != my::auth::client_ed25519 && m_plugin != my::auth::sha256_password &&
+            m_plugin != my::auth::clear_password)
+        {
+            fail("28000", "the server asks for the sign-in plugin " + m_plugin + ", which this client does not speak");
+            return false;
+        }
+        if (m_plugin == my::auth::clear_password && !m_ssl && m_addr.ss_family != AF_UNIX)
+        {
+            fail("28000", "the server asks for the password in clear over a connection without TLS");
+            return false;
+        }
+        my_send(my_answer(m_plugin, m_nonce), reply);
+        return true;
+    }
+    if (head == 0x01)
+    {
+        std::string_view data;
+        if (!my::read_auth_more(payload, data) || data.empty())
+        {
+            fail("08P01", "a malformed AuthMoreData");
+            return false;
+        }
+        if (m_plugin == my::auth::caching_sha2_password && data.size() == 1)
+        {
+            if (data[0] == my::auth::sha2_fast_ok)
+                return true;   // OK follows
+            if (data[0] != my::auth::sha2_full)
+            {
+                fail("08P01", "an unknown caching_sha2_password step");
+                return false;
+            }
+            if (m_ssl || m_addr.ss_family == AF_UNIX)
+                my_send(my::auth::clear_text(m_t.password), reply);
+            else
+                my_send(std::string_view(&my::auth::sha2_request_key, 1), reply);
+            return true;
+        }
+        // The server's public key: the password goes encrypted under it.
+        std::string cipher, why;
+        if (!my::auth::encrypt_password(data, m_t.password, m_nonce, cipher, why))
+        {
+            fail("28000", why.empty() ? "the server's public key is not usable" : why);
+            return false;
+        }
+        my_send(cipher, reply);
+        return true;
+    }
+    fail("08P01", "an unexpected packet while signing in");
+    return false;
+}
+
+namespace
+{
+// The Postgres type a MySQL column's values read as: numbers as numbers, everything else as text.
+uint32_t pg_oid_of(my::field_type t)
+{
+    switch (t)
+    {
+    case my::field_type::tiny:
+    case my::field_type::short_:
+    case my::field_type::long_:
+    case my::field_type::longlong:
+    case my::field_type::int24:
+    case my::field_type::year:
+        return 20;
+    case my::field_type::float_:
+        return 700;
+    case my::field_type::double_:
+        return 701;
+    case my::field_type::decimal:
+    case my::field_type::newdecimal:
+        return 1700;
+    default:
+        return 25;
+    }
+}
+}   // namespace
+
+void pg_conn::my_finish(bool ok)
+{
+    finish_current(ok);
+    if (m_phase == phase::dead)
+        return;
+    m_phase = phase::ready;
+    next();
+}
+
+bool pg_conn::my_result(std::string_view payload)
+{
+    if (m_phase != phase::busy || payload.empty())
+    {
+        fail("08P01", "a packet from the server nobody asked for");
+        return false;
+    }
+    if (my::is_err(payload))
+    {
+        my::err_packet e;
+        my::read_err(payload, m_my_caps, e);
+        if (m_res.sqlstate.empty())
+        {
+            m_res.sqlstate.assign(e.sqlstate.empty() ? std::string_view("HY000") : e.sqlstate);
+            m_res.message.assign(e.message);
+        }
+        my_finish(false);
+        return m_phase != phase::dead;
+    }
+    switch (m_rs)
+    {
+    case rs::head:
+    {
+        if (my::is_ok(payload))
+        {
+            my::ok_packet ok;
+            if (!my::read_ok(payload, m_my_caps, ok))
+                return fail("08P01", "a malformed OK"), false;
+            m_res.rows = ok.affected_rows;
+            m_res.tag = "OK " + std::to_string(ok.affected_rows);
+            if (ok.status & my::status::more_results)
+                return true;
+            my_finish(m_res.sqlstate.empty());
+            return m_phase != phase::dead;
+        }
+        uint64_t n = 0;
+        bool meta = true;
+        if (static_cast<uint8_t>(payload[0]) == 0xfb || !my::read_column_count(payload, m_my_caps, n, meta))
+            return fail("08P01", "a malformed result set head"), false;
+        m_cols_left = n;
+        m_col_names.clear();
+        m_cols.clear();
+        m_res.rows = 0;
+        m_rs = rs::columns;
+        return true;
+    }
+    case rs::columns:
+    {
+        my::column_def c;
+        if (!my::read_column_def(payload, m_my_caps, c))
+            return fail("08P01", "a malformed column definition"), false;
+        m_col_names.emplace_back(c.name);
+        m_cols.push_back({{}, pg_oid_of(c.type)});
+        if (--m_cols_left == 0)
+        {
+            for (size_t i = 0; i < m_cols.size(); ++i)
+                m_cols[i].name = m_col_names[i];
+            if (m_has_cur && m_cur.on_columns)
+                m_cur.on_columns(m_cols);
+            m_rs = (m_my_caps & my::cap::deprecate_eof) ? rs::rows : rs::eof;
+        }
+        return m_phase != phase::dead;
+    }
+    case rs::eof:
+        m_rs = rs::rows;
+        return true;
+    case rs::rows:
+    {
+        if (my::ends_rows(payload, m_my_caps))
+        {
+            uint16_t warnings = 0, st = 0;
+            if (m_my_caps & my::cap::deprecate_eof)
+            {
+                my::ok_packet ok;
+                my::read_ok(payload, m_my_caps, ok);
+                st = ok.status;
+            }
+            else
+                my::read_eof(payload, warnings, st);
+            m_res.tag = "SELECT " + std::to_string(m_res.rows);
+            if (st & my::status::more_results)
+            {
+                m_rs = rs::head;
+                return true;
+            }
+            my_finish(m_res.sqlstate.empty());
+            return m_phase != phase::dead;
+        }
+        const size_t count = m_cols.size();
+        std::vector<std::string_view> values(count);
+        std::unique_ptr<bool[]> nulls(new bool[count ? count : 1]());
+        size_t at = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (at < payload.size() && static_cast<uint8_t>(payload[at]) == 0xfb)
+            {
+                nulls[i] = true;
+                ++at;
+                continue;
+            }
+            if (!my::read_lenenc_str(payload, at, values[i]))
+                return fail("08P01", "a malformed row"), false;
+        }
+        ++m_res.rows;
+        if (m_has_cur && m_cur.on_row)
+            m_cur.on_row(row_view{values.data(), nulls.get(), count});
+        return m_phase != phase::dead;
+    }
+    }
+    return true;
+}
+
 // ── sql_client ──────────────────────────────────────────────────────────────
 
 struct sql_client::impl
@@ -1006,11 +1436,6 @@ struct sql_client::impl
 sql_client::sql_client(event_loop& loop, target t) : m(std::make_unique<impl>())
 {
     m->c = std::make_shared<pg_conn>(loop, std::move(t));
-    if (m->c->m_t.p != proto::postgres)
-    {
-        m->c->m_phase = pg_conn::phase::dead;
-        return;
-    }
     m->c->begin();
 }
 
@@ -1023,6 +1448,16 @@ sql_client::~sql_client()
 void sql_client::query(std::string_view sql, std::span<const param> params, columns_fn on_columns, row_fn on_row,
                        done_fn on_done, uint32_t timeout_ms)
 {
+    if (m->c->my() && !params.empty())
+    {
+        // The text protocol has no parameters; a statement prepared on the server would be one round trip more.
+        result r;
+        r.sqlstate = "0A000";
+        r.message = "a MySQL connection takes its values written into the statement, not as parameters";
+        if (on_done)
+            on_done(r);
+        return;
+    }
     pg_conn::pending p;
     p.sql = std::string(sql);
     for (const auto& x : params)
@@ -1039,6 +1474,15 @@ void sql_client::query(std::string_view sql, std::span<const param> params, colu
 
 void sql_client::start_replication(const pg::slot_spec& spec, uint64_t from_lsn, xlog_fn on_xlog, done_fn on_end)
 {
+    if (m->c->my())
+    {
+        result r;
+        r.sqlstate = "0A000";
+        r.message = "replication is a Postgres connection's";
+        if (on_end)
+            on_end(r);
+        return;
+    }
     pg_conn::pending p;
     p.replication = true;
     p.spec = spec;
