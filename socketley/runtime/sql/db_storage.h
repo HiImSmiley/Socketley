@@ -159,6 +159,8 @@ public:
     bool open_mirror(const std::string& dir, int pages_fd, uint32_t shard, std::string& why);
     bool mirror() const { return m_reader != nullptr; }
     void close();
+    // The commits still waiting on the log answered as failed, before what their answers release goes.
+    void fail_pending();
 
     // ── store ────────────────────────────────────────────────────────────────
     snapshot latest() override;

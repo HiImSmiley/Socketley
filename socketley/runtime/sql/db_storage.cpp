@@ -775,13 +775,20 @@ void disk_store::release_pages(const std::vector<page_no>& freed)
     m_pool->release(freed);
 }
 
+void disk_store::fail_pending()
+{
+    // The log's waiters keep a job past this, so its answer and the transaction it holds go here; an answer can queue
+    // another job, which is answered the same way.
+    while (!m_jobs.empty())
+        for (auto& j : std::exchange(m_jobs, {}))
+            if (auto done = std::exchange(j->done, nullptr))
+                done(false, {});
+}
+
 void disk_store::close()
 {
     m_reader.reset();
-    for (auto& j : m_jobs)
-        if (j->done)
-            j->done(false, {});
-    m_jobs.clear();
+    fail_pending();
     m_wal.close();
     if (m_pool)
         m_pool->close();

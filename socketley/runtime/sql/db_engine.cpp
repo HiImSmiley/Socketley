@@ -81,12 +81,23 @@ void db_engine::close()
     auto held = std::move(m_held);
     m_held.clear();
     held.clear();
+    // Parked work holds snapshots and transactions, which it hands back to the store and the transactions as it goes.
+    while (!m_waiting.empty() || !m_later.empty() || !m_after_read.empty())
+    {
+        auto parked = std::exchange(m_waiting, {});
+        for (auto* v : {&m_later, &m_after_read})
+            for (auto& f : std::exchange(*v, {}))
+                parked.push_back(std::move(f));
+    }
     m_plans.clear();
     m_plan_lru.clear();
     m_plan_text = 0;
     m_plan_cat = nullptr;
     m_prep_cur.reset();
     m_prep_snap = snapshot{};
+    // A commit's answer releases its locks and its transaction's place: it runs while they are still here.
+    if (m_store)
+        m_store->fail_pending();
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();
