@@ -53,11 +53,13 @@ sdk_main() {
     local total passed failed
     total=$(wc -l <"$OUT/results.tsv"); passed=$(grep -c '^pass' "$OUT/results.tsv"); failed=$(grep -c '^fail' "$OUT/results.tsv")
     echo "  $total tests, $passed passed, $failed failed, $(grep -c '^skip' "$OUT/results.tsv") skipped in $((SECONDS - start)) s"
-    grep '^fail' "$OUT/results.tsv" | cut -f2- | sort -u >"$OUT/failed.txt"
-    sed 's/[[:space:]]*#.*//' "$known" 2>/dev/null | grep -v '^$' | sort -u >"$OUT/known.txt"
+    # Ids compare without trailing blanks, and a reason starts at two blanks and `#`: RSpec's ids hold ` #method`.
+    sed 's/[[:space:]]*$//' "$OUT/results.tsv" >"$OUT/results.trim"
+    grep '^fail' "$OUT/results.trim" | cut -f2- | sort -u >"$OUT/failed.txt"
+    sed -E '/^#/d; s/[[:space:]]{2,}#.*//; s/[[:space:]]+$//' "$known" 2>/dev/null | grep -v '^$' | sort -u >"$OUT/known.txt"
     local new gone
     new=$(comm -23 "$OUT/failed.txt" "$OUT/known.txt")
-    gone=$(comm -13 "$OUT/failed.txt" "$OUT/known.txt" | while read -r id; do grep -qxF "pass	$id" "$OUT/results.tsv" && echo "$id"; done)
+    gone=$(comm -13 "$OUT/failed.txt" "$OUT/known.txt" | while read -r id; do grep -qxF "pass	$id" "$OUT/results.trim" && echo "$id"; done)
     [ -n "$gone" ] && echo "  known failures that now pass (take them off $lang.txt):" && echo "$gone" | sed 's/^/    /'
     if [ "$total" -lt 10 ]; then
         echo "  FAIL: only $total tests ran"; tail -20 "$OUT/run.log"; exit 1
