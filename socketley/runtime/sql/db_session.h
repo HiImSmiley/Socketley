@@ -441,17 +441,21 @@ private:
     void lift_compare(const prepared& literal);
     // A prepared point read run without the executor, once its table lock answered `e`.
     void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
-                      std::function<void(db_error, std::string)> finish, std::function<void()> parked);
+                      std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns);
     // A prepared point UPDATE, FOR UPDATE or INSERT run without the executor, once its table lock answered `e`.
     void point_change(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
-                      std::function<void(db_error, std::string)> finish, std::function<void()> parked);
+                      std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns);
+    // A point statement whose table lock waited while a DDL changed the catalog: run by the executor, bound again.
+    void point_rebound(std::shared_ptr<portal_state> ps, pg::result_sink& out,
+                       std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                    std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
     void run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done);
     // A DDL statement's effect on the transaction after it was decided: locks, rows, fills and checks.
+    // `again` decides the statement anew when the catalog it was decided at is not the one once its locks are held.
     void ddl_effects(std::shared_ptr<const catalog_view> before, std::shared_ptr<ddl_effect> eff,
-                     std::function<void(db_error, std::string)> done);
+                     std::function<void(db_error, std::string)> done, std::function<void()> again);
     void run_transaction(const ast::statement& s, std::function<void(db_error, std::string)> done);
     // PREPARE TRANSACTION: the block ends here as at COMMIT, its transaction kept under `gid` (txn_manager::prepare).
     void prepare_txn(const std::string& gid, std::function<void(db_error, std::string)> done);
@@ -528,6 +532,11 @@ private:
     plan_options planning(const bind_context& cx) const;
     bool parse_one(std::string_view sql, std::vector<ast::statement_ptr>& out, pg::sql_error& err);
     bool shape_of(prepared& p, pg::sql_error& err);
+    // The statement bound and planned again over `cat`, its shape left as it was.
+    db_error replan(prepared& p, std::shared_ptr<const catalog_view> cat);
+    // The same for this run alone, `p` made a new statement, as a cached one is other sessions' too; 0A000 when its rows
+    // would not read as the columns `shown` already.
+    db_error replanned(std::shared_ptr<prepared>& p, std::shared_ptr<const catalog_view> cat, bool shown);
     static pg::sql_error to_pg(const db_error& e);
     static pg::sql_error to_pg(const bind_error& e);
 

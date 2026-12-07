@@ -37196,6 +37196,13 @@ REINDEX builds the indexes it names again from their table's rows, with
 CONCURRENTLY as without it; a primary key is the table's own tree, which
 VACUUM FULL rebuilds, and VERBOSE prints no INFO lines.
 .IP \(bu 2
+A statement parsed with the extended protocol before a DDL that changes its
+result's column types commits, and run after it, is refused with 0A000
+"cached plan must not change result type"; Postgres already waits for the
+DDL's lock at Parse and describes the new types.
+A session on a shard other than the table's owner does not wait for a DDL's
+lock: until the DDL commits it reads the table as it was before.
+.IP \(bu 2
 GIN indexes (USING gin) serve jsonb's @>, ?, ?| and ?& (jsonb_ops), @>
 (jsonb_path_ops), jsonpath's @? and @@ (both, with the items Postgres draws from
 the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and =

@@ -439,6 +439,9 @@ public:
     // ── locking and writing ──────────────────────────────────────────────────
     // Locks a row the statement found, for FOR UPDATE/SHARE or before it changes or deletes it.
     void lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wait, std::function<void(lock_outcome)> done);
+    // The trees made so far at this level, and those past `mark` given up: a DDL decided again once it holds its locks.
+    size_t created_mark() const { return m_layers.back().created.size(); }
+    void forget_created(size_t mark) { m_layers.back().created.resize(mark); }
     // A table lock in one of Postgres' modes, held to the transaction's end.
     void lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done);
     // An advisory lock under key `form`/`key`, for the session or to the transaction's end; `got` false when a

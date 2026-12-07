@@ -68,6 +68,8 @@ public:
     bool mirror() const { return m_store && m_store->mirror(); }
     // A mirror whose catalog view is older than the owner's published one: read it again before a statement binds.
     bool mirror_stale() const { return mirror() && m_ready && m_store->published_gen() != m_view_gen; }
+    // The owner: a DDL published whose catalog the view does not hold yet, as its read runs after the commit's answer.
+    bool catalog_behind() const { return m_ready && !mirror() && m_store->schema_gen() != m_view_schema_gen; }
     // A stale mirror's catalog read now: a mirror reads its pages at once, so the read ends inside this call.
     void mirror_refresh()
     {
@@ -223,6 +225,7 @@ private:
     snapshot m_reading;                     // the snapshot the catalog is being read at
     uint64_t m_view_gen{0}, m_reading_gen{0};   // a mirror: the catalog generations of the view and of m_reading
     uint64_t m_reading_schema_gen{0};          // and m_reading's schema generation
+    uint64_t m_view_schema_gen{0};             // the schema generation of m_view
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;

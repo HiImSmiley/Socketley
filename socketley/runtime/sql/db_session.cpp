@@ -697,6 +697,14 @@ void tables_of(const node& n, std::map<tree_id, table_mode>& out)
         tables_of(*c, out);
 }
 
+// Whether rows of `b` read as a RowDescription of `a` announced them: the same columns of the same types.
+bool same_columns(const std::vector<pg::column>& a, const std::vector<pg::column>& b)
+{
+    return std::ranges::equal(a, b, [](const pg::column& x, const pg::column& y) {
+        return x.type_oid == y.type_oid && x.type_mod == y.type_mod;
+    });
+}
+
 std::string tag_of(const plan& p, uint64_t n)
 {
     if (p.tag == "INSERT")
@@ -801,6 +809,9 @@ struct db_session::prepared
     const plan* point_of{nullptr};     // the plan `point` and `point_change` were taken from
     bool analyze{false};               // EXPLAIN ANALYZE's run: the nodes count their rows and time
     plan_error fold_error;             // a constant of the query that does not compute, Bind's error
+    const ast::statement* borrowed{nullptr};   // a simple query's tree, the query's own, while its statement runs
+    std::shared_ptr<prepared> was;   // the statement this one was planned again from, whose tree it borrows
+    const ast::statement* tree() const { return ast.empty() ? borrowed : ast[0].get(); }
 };
 
 struct db_session::portal_state
@@ -831,6 +842,7 @@ struct db_session::work
     arena args;
     std::shared_ptr<prepared> p;
     std::shared_ptr<plan> keep;
+    pg::result_sink* announce{nullptr};   // where the columns go once the tables are locked and the plan is final
     row_out out;
     std::unique_ptr<statement_run> run;
     std::function<void(db_error, std::string)> done;
@@ -3354,6 +3366,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         }
         auto p = std::make_shared<prepared>();
         p->runs_plan = true;
+        p->borrowed = &s;
         // Its own text among the query's statements, which another shard's run of a range of it parses again.
         if (s.loc < m_query_text.size() && s.len)
             p->sql = m_query_text.substr(s.loc, s.len);
@@ -3552,6 +3565,41 @@ bool db_session::shape_of(prepared& p, pg::sql_error&)
     return true;
 }
 
+db_error db_session::replanned(std::shared_ptr<prepared>& p, std::shared_ptr<const catalog_view> cat, bool shown)
+{
+    auto np = std::make_shared<prepared>();
+    np->sql = p->sql;
+    np->client_types = p->client_types;
+    np->runs_plan = p->runs_plan;
+    np->analyze = p->analyze;
+    np->borrowed = p->tree();
+    if (db_error e = replan(*np, std::move(cat)); !e.sqlstate.empty())
+        return e;
+    pg::sql_error se;
+    if (!shape_of(*np, se) || (shown && !same_columns(p->shape.columns, np->shape.columns)))
+        return {"0A000", "cached plan must not change result type"};
+    np->was = std::move(p);
+    p = std::move(np);
+    return {};
+}
+
+db_error db_session::replan(prepared& p, std::shared_ptr<const catalog_view> cat)
+{
+    bind_context cx = binding(*cat, p.client_types);
+    bind_error be;
+    std::unique_ptr<query> q;
+    if (!db::bind(*p.tree(), cx, q, be))
+        return failed(be);
+    auto np = std::make_shared<plan>();
+    plan_error pe;
+    if (!make_plan(*q, planning(cx), *np, pe))
+        return failed(pe);
+    p.q = std::move(q);
+    p.p = std::move(np);
+    p.made_at = std::move(cat);
+    return {};
+}
+
 void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                            bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                            std::function<void()> parked, std::function<void(work&)> prepare)
@@ -3561,21 +3609,9 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         return done(e, {});
     // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
     auto cat = catalog_for_statement();
-    if (p->made_at != cat && !p->ast.empty())
-    {
-        bind_context cx = binding(*cat, p->client_types);
-        bind_error be;
-        std::unique_ptr<query> q;
-        if (!db::bind(*p->ast[0], cx, q, be))
-            return done(failed(be), {});
-        auto np = std::make_shared<plan>();
-        plan_error pe;
-        if (!make_plan(*q, planning(cx), *np, pe))
-            return done(failed(pe), {});
-        p->q = std::move(q);
-        p->p = std::move(np);
-        p->made_at = cat;
-    }
+    if (p->made_at != cat && p->tree())
+        if (db_error e = replan(*p, cat); !e.sqlstate.empty())
+            return done(e, {});
     if (p->q && (p->q->cmd == query::command::insert || p->q->cmd == query::command::update))
         if (db_error e = room_to_write(); !e.sqlstate.empty())
         {
@@ -3611,12 +3647,11 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             finish_before(e, p, held, to, send_columns, max_rows, done, parked, with_data);
         });
     }
-    if (send_columns && (p->shape.rows || !p->shape.columns.empty()))
-        out.columns(p->shape.columns);
     m_work = std::make_unique<work>();
     work& w = *m_work;
     w.p = p;
     w.keep = p->p;
+    w.announce = send_columns ? &out : nullptr;
     w.out.to = &out;
     w.out.tz = &m_zone;
     w.out.cat = cat.get();
@@ -3664,6 +3699,34 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             });
             return;
         }
+        // A DDL that committed while this statement bound or waited for its tables: bound again over the catalog it
+        // left, as Postgres plans only once it holds its locks.
+        if (m_engine.catalog_behind())
+            return m_engine.catalog_changed([alive, step = weak_step.lock(), i] {
+                if (!alive.expired())
+                    (*step)(i);
+            });
+        if (auto cat = catalog_for_statement(); w.p->made_at != cat && w.p->tree())
+        {
+            if (db_error e = replanned(w.p, cat, !w.announce); !e.sqlstate.empty())
+            {
+                m_txn->abort_with(e);
+                auto d = std::move(w.done);
+                return d(e, {});
+            }
+            w.keep = w.p->p;
+            w.out.cat = cat.get();
+            w.out.path = binding(*cat).search_path;
+            std::map<tree_id, table_mode> locks;
+            tables_of(*w.keep->root, locks);
+            for (const auto& s : w.keep->subplans)
+                tables_of(*s, locks);
+            order->assign(locks.begin(), locks.end());
+            return (*weak_step.lock())(0);
+        }
+        if (w.announce && (w.p->shape.rows || !w.p->shape.columns.empty()))
+            w.announce->columns(w.p->shape.columns);
+        w.announce = nullptr;
         exec_options o;
         o.temp_dir = m_engine.options().temp_dir;
         o.io = m_engine.io();
@@ -6026,9 +6089,25 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         }
     if (m_temp_name.empty())
         m_temp_name = "pg_temp_" + std::to_string(m_engine.next_temp());
+    std::weak_ptr<bool> alive = m_alive;
+    // A DDL another session committed is in the catalog it decides on, as is one it waits for below.
+    if (m_engine.catalog_behind())
+        return m_engine.catalog_changed([this, alive, st = &s, done]() mutable {
+            if (!alive.expired())
+                run_ddl(*st, std::move(done));
+        });
     auto before = catalog_for_statement();
     bind_context cx = binding(*before);
     txn_env env(*m_txn, m_engine.cat());
+    const size_t made = m_txn->created_mark();
+    auto again = [this, alive, st = &s, made, done] {
+        if (alive.expired() || !m_txn)
+            return;
+        m_txn->forget_created(made);
+        // TRUNCATE's BEFORE triggers fired already.
+        m_truncate_fired = st->kind == ast::stmt_kind::truncate;
+        run_ddl(*st, done);
+    };
     const bool spread = m_cluster && !m_part_held && m_cluster->part_slots() > 1;
     if (spread)
     {
@@ -6047,25 +6126,12 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
     const auto placed = [](const auto& r) { return r->place != 0; };
     eff->parts = spread && eff->view &&
                  (std::ranges::any_of(before->relations(), placed) || std::ranges::any_of(eff->view->relations(), placed));
-    for (const std::string& n : eff->notices)
-    {
-        // DDL writes a warning with its level in front, as psql shows it.
-        constexpr std::string_view w = "WARNING:  ";
-        if (n.starts_with(w))
-            say(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
-        else if (const size_t d = n.find("\nDETAIL:  "); d != std::string::npos)
-            say(pg::sql_error{"00000", n.substr(0, d), n.substr(d + 10), "", 0});
-        else
-            say(pg::sql_error{"00000", n, "", "", 0});
-    }
-    m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
     // Roles and databases' ACLs go to socketley_global first and stay, whatever the transaction comes to.
     if (!eff->global_changes.empty() && m_cluster)
     {
-        std::weak_ptr<bool> alive = m_alive;
         auto changes = std::move(eff->global_changes);
         eff->global_changes.clear();
-        return m_cluster->write_global(std::move(changes), [this, alive, before, eff, done](db_error e) {
+        return m_cluster->write_global(std::move(changes), [this, alive, before, eff, done, again](db_error e) {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty())
@@ -6073,14 +6139,14 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
                 m_txn->abort_with(e);
                 return done(e, {});
             }
-            ddl_effects(before, eff, done);
+            ddl_effects(before, eff, done, again);
         });
     }
-    ddl_effects(before, eff, std::move(done));
+    ddl_effects(before, eff, std::move(done), std::move(again));
 }
 
 void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::shared_ptr<ddl_effect> eff,
-                             std::function<void(db_error, std::string)> done)
+                             std::function<void(db_error, std::string)> done, std::function<void()> again)
 {
     // The relations it changes or drops are locked AccessExclusive first, as Postgres' DDL takes them.
     std::vector<tree_id> trees;
@@ -6098,7 +6164,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
     std::weak_ptr<bool> alive = m_alive;
     auto step = std::make_shared<std::function<void(size_t)>>();
     std::weak_ptr<std::function<void(size_t)>> weak_step = step;
-    *step = [this, alive, trees, eff, weak_step, done, cat0 = before](size_t i) mutable {
+    *step = [this, alive, trees, eff, weak_step, done, again, cat0 = before](size_t i) mutable {
         if (alive.expired())
             return;
         if (i < trees.size())
@@ -6117,6 +6183,27 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                               });
             return;
         }
+        // A DDL that committed while this one waited for its tables: this one is decided again over what it left, as
+        // Postgres resolves its names under their locks.
+        if (m_engine.catalog_behind())
+            return m_engine.catalog_changed([alive, step = weak_step.lock(), i] {
+                if (!alive.expired())
+                    (*step)(i);
+            });
+        if (catalog_for_statement() != cat0)
+            return again();
+        for (const std::string& n : eff->notices)
+        {
+            // DDL writes a warning with its level in front, as psql shows it.
+            constexpr std::string_view w = "WARNING:  ";
+            if (n.starts_with(w))
+                say(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
+            else if (const size_t d = n.find("\nDETAIL:  "); d != std::string::npos)
+                say(pg::sql_error{"00000", n.substr(0, d), n.substr(d + 10), "", 0});
+            else
+                say(pg::sql_error{"00000", n, "", "", 0});
+        }
+        m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
         // The catalog's rows, the trees that go, the sequences set.
         for (const catalog_change& c : eff->changes)
         {
@@ -7859,39 +7946,47 @@ void db_session::run_plan_portal(std::shared_ptr<portal_state> ps, uint32_t max_
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
         if (st.made_at == catalog_for_statement())
-        {
-            if (columns)
-                out.columns(st.shape.columns);
             return m_txn->lock_table(st.point->tree, table_mode::access_share, lock_wait::block,
-                                     [this, alive, ps, &out, finish, parked](db_error e) {
+                                     [this, alive, ps, &out, finish, parked, columns](db_error e) {
                                          if (alive.expired())
                                              return;
-                                         point_select(ps, e, out, finish, parked);
+                                         point_select(ps, e, out, finish, parked, columns);
                                      });
-        }
     }
     if (!max_rows && st.point_change)
     {
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
         if (st.made_at == catalog_for_statement())
-        {
-            if (columns && (st.shape.rows || !st.shape.columns.empty()))
-                out.columns(st.shape.columns);
             return m_txn->lock_table(st.point_change->table, st.point_change->lock, lock_wait::block,
-                                     [this, alive, ps, &out, finish, parked](db_error e) {
+                                     [this, alive, ps, &out, finish, parked, columns](db_error e) {
                                          if (alive.expired())
                                              return;
-                                         point_change(ps, e, out, finish, parked);
+                                         point_change(ps, e, out, finish, parked, columns);
                                      });
-        }
     }
     auto params = ps->params;
     run_query(ps->st, std::move(params), out, columns, max_rows, finish, parked);
 }
 
+void db_session::point_rebound(std::shared_ptr<portal_state> ps, pg::result_sink& out,
+                               std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns)
+{
+    // The executor's way, which waits for the catalog the DDL left; the statement, which other sessions may share, is
+    // planned again for this run alone.
+    auto st = ps->st;
+    if (auto cat = catalog_for_statement(); st->made_at != cat && st->tree())
+        if (db_error e = replanned(st, cat, !columns); !e.sqlstate.empty())
+        {
+            m_txn->abort_with(e);
+            return finish(e, {});
+        }
+    auto params = ps->params;
+    run_query(std::move(st), std::move(params), out, columns, 0, std::move(finish), std::move(parked));
+}
+
 void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
-                              std::function<void(db_error, std::string)> finish, std::function<void()> parked)
+                              std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns)
 {
     if (e.sqlstate.empty() && m_cancel)
         e = cancelled();
@@ -7906,6 +8001,11 @@ void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::
         auto params = ps->params;
         run_query(ps->st, std::move(params), out, false, 0, finish, parked);
     };
+    // A DDL that committed while it waited for its table: the executor's way binds it again.
+    if (m_engine.catalog_behind() || ps->st->made_at != catalog_for_statement())
+        return point_rebound(ps, out, std::move(finish), std::move(parked), columns);
+    if (const prepared& st = *ps->st; columns && (st.shape.rows || !st.shape.columns.empty()))
+        out.columns(st.shape.columns);
     if (m_txn->read_only() || ((w.update || w.insert) && !room_to_write().sqlstate.empty()))
         return executor();
     if (db_error b = m_txn->statement_begin(); !b.sqlstate.empty())
@@ -7944,7 +8044,7 @@ void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::
 }
 
 void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
-                              std::function<void(db_error, std::string)> finish, std::function<void()> parked)
+                              std::function<void(db_error, std::string)> finish, std::function<void()> parked, bool columns)
 {
     // As statement_run ends a statement: an error aborts the transaction, the snapshot goes with the statement.
     if (e.sqlstate.empty() && m_cancel)
@@ -7954,6 +8054,11 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
         m_txn->abort_with(e);
         return finish(e, {});
     }
+    // A DDL that committed while it waited for its table: the executor's way binds it again.
+    if (m_engine.catalog_behind() || ps->st->made_at != catalog_for_statement())
+        return point_rebound(ps, out, std::move(finish), std::move(parked), columns);
+    if (columns)
+        out.columns(ps->st->shape.columns);
     if (db_error b = m_txn->statement_begin(); !b.sqlstate.empty())
         return finish(b, {});
     std::vector<std::string>& text = m_point_text;

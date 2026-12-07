@@ -146,7 +146,7 @@ void db_engine::read_catalog()
     {
         m_reading = m_store->latest();
         m_reading_gen = m_store->taken_gen();
-        m_reading_schema_gen = m_store->taken_schema_gen();
+        m_reading_schema_gen = mirror() ? m_store->taken_schema_gen() : m_store->schema_gen();
     }
     std::shared_ptr<const catalog_view> v;
     const step st = m_catalog->view_at(m_reading, v, [this] {
@@ -227,6 +227,7 @@ void db_engine::read_catalog()
         return;
     m_view = std::move(v);
     m_view_gen = m_reading_gen;
+    m_view_schema_gen = m_reading_schema_gen;
     m_txns->set_view_gen(m_reading_schema_gen);
     const bool first = !m_ready;
     m_ready = true;
