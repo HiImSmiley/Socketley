@@ -217,8 +217,9 @@ for _ in range(int(rate)):
         if s.recv(65536): ok += 1
     except Exception:
         break
-end = time.time() + secs
-while time.time() < end:
+# A count of requests, each after its pause, rather than a window of time: under load a window holds fewer, and a
+# client slower than its rate is still inside it.
+for _ in range(int(rate * secs)):
     time.sleep(1.0 / rate)
     try:
         s.sendall(req)

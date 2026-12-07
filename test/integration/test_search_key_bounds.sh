@@ -103,11 +103,13 @@ same "an ES index name with a line feed is refused" "$(code "$SKEY" PUT '/a%0ase
 
 # ---- a task stream of a key held to an index ----
 KT=$(mk tasks '["tasks.get"]' '["a"]')
-curl -s -N -H "Authorization: Bearer $KT" --max-time 3 "$B/tasks/events" > "$T/stream" &
+# The stream open before the writes, and held until a's event is in it: fixed times were short under load.
+curl -s -N -D "$T/stream.h" -H "Authorization: Bearer $KT" --max-time 60 "$B/tasks/events" > "$T/stream" &
 spid=$!
-sleep 0.5
+for _ in $(seq 1 100); do grep -q '^HTTP' "$T/stream.h" 2>/dev/null && break; sleep 0.1; done
 add kunden '[{"id":8,"name":"Bo"}]'; add a '[{"id":2,"title":"two"}]'
-wait "$spid"
+for _ in $(seq 1 200); do grep -q '"indexUid": *"a"' "$T/stream" && break; sleep 0.1; done
+sleep 0.3; kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
 same "a task stream of a key held to an index tells of that index's tasks alone" \
     "$(grep '^data:' "$T/stream" | python3 -c 'import sys, json; print(sorted({json.loads(l[5:])["indexUid"] for l in sys.stdin}))')" "['a']"
 

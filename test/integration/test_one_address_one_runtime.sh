@@ -328,8 +328,10 @@ check "the second runtime was planted as running" "1" "$PLANTED"
 daemon_boot
 
 # One of the two comes back and the other does not, and the daemon says which
-# and why -- rather than both coming back and splitting the port.
-sleep 1
+# and why -- rather than both coming back and splitting the port.  The refusal
+# is waited for: under load the second restore reaches its claim after a second.
+for _ in $(seq 1 150); do grep -q "already serving" "$SOCKETLEY_DLOG" 2>/dev/null && break; sleep 0.1; done
+sleep 0.3
 UP=$("$BIN" ps -a 2>/dev/null | awk '$2=="oa_b1" || $2=="oa_b2" { if ($7=="Up") c++ } END { print c+0 }')
 check "exactly one of the pair is up after a reboot" "1" "$UP"
 check "and the port has one listener"                "1" "$(listeners_on "$P_BOOT")"

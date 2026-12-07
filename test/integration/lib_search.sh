@@ -25,10 +25,11 @@ $1" 2>/dev/null; }
 # Waits for the runtime on port $1 to answer /health.
 wait_health() { for _ in $(seq 1 100); do curl -s -o /dev/null "http://127.0.0.1:$1/health" && return 0; sleep 0.1; done; return 1; }
 
-# Waits for task $2 on port $1 to end; prints its status.
+# Waits for task $2 on port $1 to end, at most 60 s; prints its status.  Ten seconds were too few for a large batch
+# under a parallel suite's load, and what came after searched an index still being written.
 wait_task() {
-    local s=""
-    for _ in $(seq 1 200); do
+    local s="" end=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$end" ]; do
         s=$(api "$1" GET "/tasks/$2" | jq_py 'print(d.get("status",""))')
         [ "$s" = succeeded ] || [ "$s" = failed ] || [ "$s" = canceled ] && break
         sleep 0.05

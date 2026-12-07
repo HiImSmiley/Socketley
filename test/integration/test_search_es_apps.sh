@@ -108,13 +108,20 @@ fi
 if have "$GRAFANA"; then
     run -e GF_SERVER_HTTP_PORT="$GP" -e GF_SECURITY_ADMIN_PASSWORD=grafanatest "$GRAFANA"
     G="http://admin:grafanatest@127.0.0.1:$GP"
-    for _ in $(seq 1 240); do curl -s -o /dev/null "$G/api/health" && break; sleep 0.5; done
+    # Ready when its database is: before that the port answers, and a data source posted then is lost.
+    for _ in $(seq 1 240); do curl -sf "$G/api/health" 2>/dev/null | grep -q '"database": *"ok"' && break; sleep 0.5; done
     curl -s -u "admin:$SKEY" -X PUT "http://127.0.0.1:$P/metrics-1" -H 'Content-Type: application/json' \
         --data '{"mappings":{"properties":{"@timestamp":{"type":"date"},"v":{"type":"long"}}}}' >/dev/null
     curl -s -u "admin:$SKEY" -X POST "http://127.0.0.1:$P/metrics-1/_doc?refresh=wait_for" -H 'Content-Type: application/json' \
         --data "{\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"v\":7}" >/dev/null
-    curl -s -X POST "$G/api/datasources" -H 'Content-Type: application/json' --data "{\"name\":\"skl\",\"uid\":\"skl\",\"type\":\"elasticsearch\",\"access\":\"proxy\",\"url\":\"http://127.0.0.1:$P\",\"basicAuth\":true,\"basicAuthUser\":\"admin\",\"secureJsonData\":{\"basicAuthPassword\":\"$SKEY\"},\"jsonData\":{\"index\":\"metrics-*\",\"timeField\":\"@timestamp\"}}" >/dev/null
-    same "Grafana's Elasticsearch data source passes its health check" "$(curl -s "$G/api/datasources/uid/skl/health" | jq_py 'print(d.get("status") or d.get("message"))')" "OK"
+    for _ in $(seq 1 60); do
+        ds=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$G/api/datasources" -H 'Content-Type: application/json' --data "{\"name\":\"skl\",\"uid\":\"skl\",\"type\":\"elasticsearch\",\"access\":\"proxy\",\"url\":\"http://127.0.0.1:$P\",\"basicAuth\":true,\"basicAuthUser\":\"admin\",\"secureJsonData\":{\"basicAuthPassword\":\"$SKEY\"},\"jsonData\":{\"index\":\"metrics-*\",\"timeField\":\"@timestamp\"}}")
+        [ "$ds" = 200 ] || [ "$ds" = 409 ] && break; sleep 0.5
+    done
+    hl=""; for _ in $(seq 1 60); do
+        hl=$(curl -s "$G/api/datasources/uid/skl/health" | jq_py 'print(d.get("status") or d.get("message"))'); [ "$hl" = OK ] && break; sleep 0.5
+    done
+    same "Grafana's Elasticsearch data source passes its health check" "$hl" "OK"
     now=$(date +%s)000
     same "and its query counts the document" "$(curl -s -X POST "$G/api/ds/query" -H 'Content-Type: application/json' --data "{\"from\":\"$((now-3600000))\",\"to\":\"$((now+60000))\",\"queries\":[{\"refId\":\"A\",\"datasource\":{\"uid\":\"skl\"},\"query\":\"*\",\"metrics\":[{\"type\":\"count\",\"id\":\"1\"}],\"bucketAggs\":[{\"type\":\"date_histogram\",\"id\":\"2\",\"field\":\"@timestamp\",\"settings\":{\"interval\":\"auto\"}}],\"timeField\":\"@timestamp\"}]}" | jq_py 'print(int(sum(v for v in d["results"]["A"]["frames"][0]["data"]["values"][1] if v)))')" "1"
 else

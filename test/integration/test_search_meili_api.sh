@@ -63,12 +63,13 @@ def call(method, path, body=None, key=MASTER, ctype="application/json", raw=None
     except ValueError:
         return r.status, text
 def wait(task):
-    for _ in range(200):
+    # Sixty seconds: four were too few for a task under a parallel suite's load.
+    end = time.time() + 60
+    while True:
         s, t = call("GET", "/tasks/%d" % task["taskUid"])
-        if t["status"] in ("succeeded", "failed", "canceled"):
+        if t["status"] in ("succeeded", "failed", "canceled") or time.time() > end:
             return t
         time.sleep(0.02)
-    return t
 def ids(res):
     return [h["id"] for h in res["hits"]]
 

@@ -118,7 +118,7 @@ print(" | ".join(out))
 PY
 seen() { python3 "$T/q.py" "$PI" "$P" "$@"; }
 
-same "the users' messages are copied" "$(wait_docs "$P" mails 3 200)" "3"
+same "the users' messages are copied" "$(wait_docs "$P" mails 3 600)" "3"
 same "each as an application shows it" \
     "$(api "$P" POST /indexes/mails/search --data '{"q":"offsite"}' | jq_py 'h=d["hits"][0]; print(h["user"], h["folders"], h["subject"], h["from"], "offsite in May" in h["body"])')" \
     "alice ['Team'] Offsite plan Carol <carol@else.test> True"

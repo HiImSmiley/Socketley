@@ -60,7 +60,7 @@ leads() { grep -c "search s$1: term [0-9]*, this node leads" "$SOCKETLEY_DLOG"; 
 # A follower away while the log is compacted past it, started again, and its leader frozen the moment it installs the
 # snapshot: the copy stalls, and the other two elect one of themselves -- tried again until the node installing wins.
 id=10 won=no
-for round in $(seq 1 8); do
+for round in $(seq 1 16); do
     L=none; for _ in $(seq 1 150); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
     F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
     X=$(for n in a b c; do [ $n != "$L" ] && [ $n != "$F" ] && echo $n; done)
@@ -71,8 +71,12 @@ for round in $(seq 1 8); do
     L=$(leader)
     for _ in $(seq 1 150); do [ "$(stat_of s$L cluster_snapshots)" -ge $((snaps0 + 1)) ] && break; sleep 0.1; done
     lpid=$(pid_of "$L") i0=$(installs "$F") in0=$(ins "$F") lead0=$(leads "$F")
+    # Frozen the moment the log says the install began: a poll over the whole log came too late under load.
+    ( grep -m1 -q "search s$F: installing a snapshot" < <(timeout 30 tail -n0 -F "$SOCKETLEY_DLOG" 2>/dev/null) &&
+      kill -STOP "$lpid" ) & frz=$!
+    sleep 0.2
     "$BIN" start s$F >/dev/null 2>&1
-    for _ in $(seq 1 1000); do [ "$(installs "$F")" -gt "$i0" ] && { kill -STOP "$lpid"; break; }; sleep 0.01; done
+    wait "$frz"
     for _ in $(seq 1 100); do [ "$(leads "$F")" -gt "$lead0" ] || [ "$(leader_of "$X")" = "$X" ] && break; sleep 0.1; done
     [ "$(leads "$F")" -gt "$lead0" ] && [ "$(ins "$F")" = "$in0" ] && { won=yes; break; }
     kill -CONT "$lpid"; lpid=

@@ -43,8 +43,11 @@ for i in $(seq 1 8); do
     exec {fd}>"$T/in$i"; eval "w$i=$fd"
 done
 for _ in $(seq 1 50); do [ "$(ss -tnH "sport = :$PF" 2>/dev/null | wc -l)" -ge 8 ] && break; sleep 0.2; done
-sleep 1
-shards=$(ss -tnpH "sport = :$PF" 2>/dev/null | grep -o 'pid=[0-9]*' | sort -u | wc -l)
+# A connection is handed to its shard after it is taken, which under load comes later than a second.
+for _ in $(seq 1 50); do
+    shards=$(ss -tnpH "sport = :$PF" 2>/dev/null | grep -o 'pid=[0-9]*' | sort -u | wc -l)
+    [ "$shards" -ge 4 ] && break; sleep 0.2
+done
 check "eight connections are spread over all four shards" "$shards" 4
 for i in $(seq 1 8); do eval "fd=\$w$i"; printf 'ls -1 /\nbye\n' >&$fd; exec {fd}>&-; done
 for p in "${HELD[@]}"; do for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; done

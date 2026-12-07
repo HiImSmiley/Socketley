@@ -59,10 +59,11 @@ for _ in $(seq 1 60); do [ "$(members | grep -c 'ACTIVE\|0-\|1-')" -ge 2 ] && br
 out=$(members)
 n=$(grep -cE '^wc ' <<<"$out")
 [ "$n" -ge 2 ] && ok || bad "two members in the group" "$out"
-topics=$("$BIN" ks topics 2>/dev/null)
-grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog' <<<"$topics" && \
-    grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-repartition' <<<"$topics" && ok \
-    || bad "the changelog and repartition topics are made" "$topics"
+# Made when the coordinator takes the topology, which under load comes after the members are seen.
+made() { grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-changelog' <<<"$topics" &&
+         grep -q 'wc-KSTREAM-AGGREGATE-STATE-STORE-0000000003-repartition' <<<"$topics"; }
+for _ in $(seq 1 30); do topics=$("$BIN" ks topics 2>&1); made && break; sleep 1; done
+made && ok || bad "the changelog and repartition topics are made" "$topics"
 # The output topic's records, every partition read to its end over Fetch: a console consumer of its own group, cut off
 # at 25 s or after 12 s without a record, gave an incomplete read when its JVM or its join was slow (red with kafka 4
 # in the topic).
@@ -84,7 +85,8 @@ for p in range(4):
         off = recs[-1][0] + 1
 PY
 }
-out=$(counts)
+# The counts come out at the instances' commits (commit.interval.ms, 30 s by default), so they are read until they hold.
+for _ in $(seq 1 30); do out=$(counts); grep -qP '^kafka\t3$' <<<"$out" && break; sleep 2; done
 grep -qP '^kafka\t3$' <<<"$out" && ok || bad "kafka counted three times" "$out"
 kill $W1 2>/dev/null; wait $W1 2>/dev/null; W1=""
 printf 'kafka again\n' | "$KAFKA_HOME/bin/kafka-console-producer.sh" --bootstrap-server "$B" --topic streams-plaintext-input >/dev/null 2>&1

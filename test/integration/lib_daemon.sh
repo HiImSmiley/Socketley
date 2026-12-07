@@ -315,3 +315,6 @@ wg_dump() {
         "$@" wireguard 2>/dev/null | tail -n +2
     fi
 }
+
+# A test under set -e that a failing command ends says which; it ended with no line at all before.
+case $- in *e*) trap 'echo "  FATAL: line $LINENO: \`$BASH_COMMAND\` ended the test (exit $?)"' ERR ;; esac
