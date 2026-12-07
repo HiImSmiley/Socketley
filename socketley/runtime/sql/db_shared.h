@@ -61,6 +61,31 @@ public:
     // The oldest version another shard reads (0 for none), which keeps the pages it reaches.
     uint64_t oldest_pin() const;
 
+    // ── partitions over the shards (plan P3), from any shard ─────────────────
+    // A statement takes its own and its participants' snapshots while no commit over several shards is under way:
+    // false (nothing held) while one is; true holds off the next one until part_read_done().
+    bool part_read_begin()
+    {
+        slot& me = m_head->slots[m_self];
+        me.part_readers.fetch_add(1, std::memory_order_seq_cst);
+        if (part_sum(&slot::part_commits) == 0)
+            return true;
+        me.part_readers.fetch_sub(1, std::memory_order_seq_cst);
+        return false;
+    }
+    void part_read_done() { m_head->slots[m_self].part_readers.fetch_sub(1, std::memory_order_seq_cst); }
+    // A commit over several shards begins: new readers wait, and it goes on once part_quiet() says none reads.
+    void part_commit_begin() { m_head->slots[m_self].part_commits.fetch_add(1, std::memory_order_seq_cst); }
+    bool part_quiet() const { return part_sum(&slot::part_readers) == 0; }
+    void part_commit_done() { m_head->slots[m_self].part_commits.fetch_sub(1, std::memory_order_seq_cst); }
+    // This process is shard `s`: what an earlier process of that shard held in its slot died with it.
+    void be_shard(uint32_t s)
+    {
+        m_self = s;
+        m_head->slots[s].part_readers.store(0, std::memory_order_seq_cst);
+        m_head->slots[s].part_commits.store(0, std::memory_order_seq_cst);
+    }
+
     // ── another shard ────────────────────────────────────────────────────────
     published read_root() const;
     // This shard's oldest version read (0: none), stored before the root it read is checked again.
@@ -97,6 +122,8 @@ private:
     {
         std::atomic<uint64_t> pinned{0};
         std::atomic<uint64_t> active{0};
+        std::atomic<uint32_t> part_readers{0};   // plan P3: this shard's statements taking their participants' snapshots
+        std::atomic<uint32_t> part_commits{0};   // and its commits over several shards under way
     };
     struct header
     {
@@ -107,6 +134,13 @@ private:
         std::atomic<uint64_t> epoch;
         slot slots[max_shards];
     };
+    uint32_t part_sum(std::atomic<uint32_t> slot::*f) const
+    {
+        uint32_t n = 0;
+        for (const slot& s : m_head->slots)
+            n += (s.*f).load(std::memory_order_seq_cst);
+        return n;
+    }
     static constexpr uint64_t magic_v1 = 0x32474150534c4b53ull;   // "SKLSPAG2"
     static constexpr size_t head_bytes = 64u << 10;
     static size_t bytes_for(uint32_t frames)
@@ -120,6 +154,7 @@ private:
     size_t m_len{0};
     header* m_head{nullptr};
     uint32_t m_frames{0};
+    uint32_t m_self{0};   // this process's shard, its slot
     size_t m_frames_off{head_bytes + table_entries * sizeof(uint32_t)};
 };
 

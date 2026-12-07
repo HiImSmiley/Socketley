@@ -43,7 +43,7 @@ struct engine_options
     uint64_t max_bytes{0};                  // --max-bytes: past it writes are refused (53100), 0 for no bound
     uint32_t shared_frames{0};              // the owner's frames other shards read in, 0 for none
     int mirror_pages{-1};                   // another shard's: the owner's shared pages, which open() takes
-    uint32_t shard{0};                      // the shard a mirror reads on
+    uint32_t shard{0};                      // the shard the engine runs on, owner or mirror
     bool archived{false};                   // --archive: the log carries every row for the archive's replay
     routine_runner* routines{nullptr};      // the runtime's LANGUAGE lua, null where it has none
     replicated_log* replicated{nullptr};    // --nodes: the database's Raft group, its log
@@ -184,6 +184,8 @@ public:
     static constexpr size_t plan_cache_text_bytes = 1u << 20;
     static constexpr size_t plan_cache_max_text = 16u << 10;
     size_t plan_cache_text() const { return m_plan_text; }
+    // Decisions of commits over several shards whose participants have all committed, erased with the next one (P3).
+    std::vector<std::string>& part_decided() { return m_part_decided; }
     // What the engine keeps alive until it lets it go or closes (a session of its own dropping temporary schemas).
     void hold(std::shared_ptr<void> p) { m_held.push_back(std::move(p)); }
     void let_go(const void* p)
@@ -192,6 +194,7 @@ public:
     }
 
 private:
+    std::vector<std::string> m_part_decided;
     std::shared_ptr<const std::vector<account_role>> m_accounts{std::make_shared<const std::vector<account_role>>()};
     void read_catalog();
     // A restart's prepared transactions taken back from their records, before the first session runs; false while a

@@ -70,6 +70,7 @@ public:
         uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
         size_t checkpoint_born_share{1};        // or pages made since it over 1/share of the file's; 0: the log alone
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
+        uint32_t shard{0};                      // the shard this owner runs on, its slot in the shared pages
         bool archived{false};                   // --archive: every row in the log, no load's pages instead
         replicated_log* replicated{nullptr};    // --nodes: bundles to the database's Raft group, not db::wal
         uint64_t keep_for_slots{UINT64_MAX};    // the log from here on stays for the replication slots (keep_for_slots)

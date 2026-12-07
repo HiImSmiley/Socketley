@@ -683,6 +683,127 @@ size_t take_cells(const cell_run& c, const range_check& rc, bool reverse, bool i
     return k;
 }
 
+// A statement of a scan run in its participant (plan P3): the answer, waited for in the scan's coroutine.
+struct part_answer
+{
+    bool done{false};
+    db_error err;
+    routine_answer a;
+    std::function<void()> ready;
+};
+
+std::shared_ptr<part_answer> part_ask(env& e, uint32_t slot, std::string sql)
+{
+    auto w = std::make_shared<part_answer>();
+    e.cx.host->part_call(slot, std::move(sql), {}, false, [w](db_error err, routine_answer a) {
+        w->err = std::move(err);
+        w->a = std::move(a);
+        w->done = true;
+        if (w->ready)
+            std::exchange(w->ready, nullptr)();
+    });
+    return w;
+}
+
+// A partition on another shard read through a cursor in the transaction's participant there, a batch at a time, its
+// values from their text and the scan's filter run here.
+stream remote_scan_op(const scan_node& n, env& e, const row_ref* outer)
+{
+    static uint64_t cursors = 0;
+    evaluator fev;
+    batch out;
+    std::shared_ptr<part_answer> w;
+    const auto wait = [&](std::function<void()> cb) {
+        if (w->done)
+            return cb();
+        w->ready = std::move(cb);
+    };
+    for (;;)
+    {
+        shape(out, n.out);
+        if (!e.cx.host)
+        {
+            e.fail("0A000", "a partition on another shard is read through a session");
+            SQL_FAIL();
+        }
+        const uint32_t slot = n.remote - 1;
+        const std::string cur = "skl_part_" + std::to_string(++cursors);
+        std::string sql = "DECLARE " + cur + " NO SCROLL CURSOR FOR SELECT ";
+        for (size_t i = 0; i < n.columns.size(); ++i)
+            sql += (i ? ", " : "") + (n.columns[i] == hidden_row_id    ? std::string("ctid")
+                                      : n.remote_names[n.columns[i]].empty() ? std::string("NULL")
+                                                                             : n.remote_names[n.columns[i]]);
+        sql += (n.columns.empty() ? "1 FROM " : " FROM ") + n.remote_table;
+        for (size_t k = 0; k < n.remote_order.size(); ++k)
+            sql += (k ? ", " : " ORDER BY ") + n.remote_order[k] + (n.reverse ? " DESC" : "");
+        w = part_ask(e, slot, std::move(sql));
+        if (!w->done)
+            co_await wait_awaiter{e, wait};
+        if (!w->err.sqlstate.empty())
+        {
+            e.fail(w->err);
+            SQL_FAIL();
+        }
+        constexpr size_t fetch_rows = 4096;
+        for (bool more = true; more;)
+        {
+            w = part_ask(e, slot, "FETCH " + std::to_string(fetch_rows) + " FROM " + cur);
+            if (!w->done)
+                co_await wait_awaiter{e, wait};
+            if (!w->err.sqlstate.empty())
+            {
+                e.fail(w->err);
+                SQL_FAIL();
+            }
+            more = w->a.rows.size() == fetch_rows;
+            for (const auto& row : w->a.rows)
+            {
+                if (row.size() < n.columns.size() && !n.columns.empty())
+                {
+                    e.fail("XX000", "a participant's row has fewer columns than its scan");
+                    SQL_FAIL();
+                }
+                for (size_t i = 0; i < n.columns.size(); ++i)
+                {
+                    column& c = out.cols[i];
+                    if (!row[i])
+                    {
+                        c.set_null(out.rows, true);
+                        continue;
+                    }
+                    const type_ref t = n.columns[i] == hidden_row_id ? type_ref{types::tid, -1}
+                                                                     : n.table_columns[n.columns[i]];
+                    db_error err;
+                    if (!from_text(t, *row[i], out.values, c.values[out.rows], err, e.cx.tz))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    c.set_null(out.rows, false);
+                }
+                ++out.rows;
+                if (out.rows == batch_rows)
+                {
+                    if (n.filter)
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                    co_await checkpoint_awaiter{e};
+                }
+            }
+        }
+        w = part_ask(e, slot, "CLOSE " + cur);
+        if (!w->done)
+            co_await wait_awaiter{e, wait};
+        if (out.rows && n.filter)
+            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -7577,7 +7698,7 @@ const node* split_scan(const node& n)
     case node_kind::scan:
     {
         const auto& s = static_cast<const scan_node&>(n);
-        return s.point || s.reverse || !s.tree ? nullptr : &n;
+        return s.point || s.reverse || !s.tree || s.remote ? nullptr : &n;
     }
     case node_kind::project:
     case node_kind::filter: return n.children.empty() || !n.children[0] ? nullptr : split_scan(*n.children[0]);
@@ -7946,7 +8067,9 @@ stream build_op(const node& n, env& e, const row_ref* outer)
 {
     switch (n.kind)
     {
-    case node_kind::scan: return scan_op(static_cast<const scan_node&>(n), e, outer);
+    case node_kind::scan:
+        return static_cast<const scan_node&>(n).remote ? remote_scan_op(static_cast<const scan_node&>(n), e, outer)
+                                                       : scan_op(static_cast<const scan_node&>(n), e, outer);
     case node_kind::index_scan: return index_scan_op(static_cast<const index_scan_node&>(n), e, outer);
     case node_kind::gin_scan: return gin_scan_op(static_cast<const gin_scan_node&>(n), e, outer);
     case node_kind::vector_scan: return vector_scan_op(static_cast<const vector_scan_node&>(n), e, outer);

@@ -3,6 +3,7 @@
 // packet -- its descriptor when it is plaintext, a socket pair this shard pumps through its TLS when it is not.
 #include "sql_run.h"
 #include "sql_nodes.h"
+#include "db_keys.h"
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -21,6 +22,7 @@
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/wall_clock.h"
 
 namespace socketley::sql
 {
@@ -67,6 +69,10 @@ enum op : uint8_t
     op_graph_view = 'A',   // a mirror asks the owner for an hnsw graph's memfd, given through the shards' mailbox
     op_range = 'F',    // a range of a query's split, to a shard that mirrors its database
     op_range_cancel = 'Z',   // that range's query ended before it answered
+    op_part = 'T',     // a statement of a session's participant, to the shard that owns the participant database
+    op_part_end = 'E', // that session's participants ended, to every shard
+    op_part_outcome = 'O',   // whether a commit over several shards committed, to its database's owner
+    op_part_prepared = 'S',  // whether a participant still holds a gid prepared, to the participant's owner
 };
 
 // The graph's hnsw index of `table` in the owner's catalog: the tree a mirror names may be one an older catalog had.
@@ -328,8 +334,6 @@ std::string sql_run::box_path(uint32_t shard) const
 
 bool sql_run::start_shards(std::string& why)
 {
-    m_shard = m_owner.get_shard_index();
-    m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
     if (m_nshards <= 1)
         return true;
     // A shard started again holds no session yet, whatever its predecessor left counted.
@@ -617,6 +621,44 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         if (!get_ask(r, *a) || !r.u32(from) || !r.u64(id))
             return answer_ticket(ticket, {});
         return run_range(std::move(a), from, id, ticket);
+    }
+    case op_part:
+    {
+        std::string name, user, sql, copy;
+        uint64_t key = 0;
+        bool fresh = false;
+        if (!r.bytes(name, most_row) || !r.u64(key) || !r.bytes(user, 4096) || !r.bytes(sql, most_range) ||
+            !r.bytes(copy, most_range) || !r.flag(fresh))
+            return answer({"XX000", "a shard's request did not decode"});
+        return part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, 0,
+                         [this, ticket, alive = m_alive](std::string reply) {
+                             if (*alive)
+                                 answer_ticket(ticket, std::move(reply));
+                         });
+    }
+    case op_part_outcome:
+    {
+        std::string name, gid;
+        if (!r.bytes(name, most_row) || !r.bytes(gid, 4096))
+            return answer_ticket(ticket, {});
+        return part_outcome_here(name, gid, [this, ticket, alive = m_alive](int o) {
+            if (*alive)
+                answer_ticket(ticket, std::string(1, static_cast<char>('1' + o)));
+        });
+    }
+    case op_part_prepared:
+    {
+        std::string name, gid;
+        if (!r.bytes(name, most_row) || !r.bytes(gid, 4096))
+            return answer_ticket(ticket, {});
+        return answer_ticket(ticket, std::string(1, static_cast<char>('1' + part_prepared_here(name, gid))));
+    }
+    case op_part_end:
+    {
+        uint64_t key = 0;
+        if (r.u64(key))
+            part_end_here(key);
+        return answer_ticket(ticket, {});
     }
     case op_range_cancel:
     {
@@ -1607,6 +1649,536 @@ void sql_run::pump_hooks::closing(const std::shared_ptr<http::server_conn>& c)
     auto* p = static_cast<pump_conn*>(c.get());
     if (auto f = p->front.lock(); f && !f->dead)
         run.end_client(*f);
+}
+
+
+// ── partitions over the shards (plan P3) ────────────────────────────────────
+
+namespace
+{
+
+// A participant statement's answer as the coordinating shard reads it: an error, or the tag and the rows as text.
+struct part_sink final : pg::result_sink
+{
+    db::db_error err;
+    db::routine_answer a;
+    size_t bytes{0};
+    std::function<void()> copy_wanted;
+    std::function<void()> done;
+    void columns(std::span<const pg::column> cols) override
+    {
+        a.columns.clear();
+        for (const pg::column& c : cols)
+            a.columns.emplace_back(c.name, c.type_oid);
+    }
+    void row(std::span<const pg::text_value> v) override
+    {
+        if (bytes > most_range)
+            return;
+        std::vector<std::optional<std::string>> r;
+        r.reserve(v.size());
+        for (const pg::text_value& x : v)
+        {
+            bytes += x.text.size() + 8;
+            r.push_back(x.null ? std::nullopt : std::optional<std::string>(std::string(x.text)));
+        }
+        a.rows.push_back(std::move(r));
+    }
+    void complete(std::string_view tag) override { a.tag = std::string(tag); }
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error& e) override
+    {
+        if (err.sqlstate.empty())
+        {
+            err = db::db_error{e.sqlstate, e.message};
+            err.detail = e.detail;
+        }
+    }
+    void copy_in(uint16_t, bool) override
+    {
+        if (copy_wanted)
+            copy_wanted();
+    }
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override
+    {
+        if (done)
+            std::exchange(done, nullptr)();
+    }
+};
+
+std::string encode_part(const db::db_error& e, const db::routine_answer& a)
+{
+    writer w;
+    w.flag(e.sqlstate.empty());
+    if (!e.sqlstate.empty())
+    {
+        w.bytes(e.sqlstate);
+        w.bytes(e.message);
+        w.bytes(e.detail);
+        return w.take();
+    }
+    w.bytes(a.tag);
+    w.u32(static_cast<uint32_t>(a.columns.size()));
+    for (const auto& [name, type] : a.columns)
+    {
+        w.bytes(name);
+        w.u32(type);
+    }
+    w.u32(static_cast<uint32_t>(a.rows.size()));
+    for (const auto& row : a.rows)
+        for (size_t i = 0; i < a.columns.size(); ++i)
+        {
+            const bool null = i >= row.size() || !row[i];
+            w.flag(null);
+            if (!null)
+                w.bytes(*row[i]);
+        }
+    return w.take();
+}
+
+bool decode_part(std::string_view in, db::db_error& e, db::routine_answer& a)
+{
+    reader r(in);
+    bool ok = false;
+    if (!r.flag(ok))
+        return false;
+    if (!ok)
+        return r.bytes(e.sqlstate, 16) && r.bytes(e.message, most_row) && r.bytes(e.detail, most_row);
+    uint32_t nc = 0, nr = 0;
+    if (!r.bytes(a.tag, 256) || !r.u32(nc) || nc > 1600)
+        return false;
+    a.columns.resize(nc);
+    for (auto& [name, type] : a.columns)
+        if (!r.bytes(name, 1024) || !r.u32(type))
+            return false;
+    if (!r.u32(nr) || nr > r.left())
+        return false;
+    a.rows.resize(nr);
+    for (auto& row : a.rows)
+    {
+        row.resize(nc);
+        for (auto& v : row)
+        {
+            bool null = false;
+            if (!r.flag(null))
+                return false;
+            if (!null && !r.bytes(v.emplace(), most_range))
+                return false;
+        }
+    }
+    a.count = db::tag_rows(a.tag);
+    return true;
+}
+
+}   // namespace
+
+uint32_t sql_run::home_slot(const std::string& database) const
+{
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(database) : nullptr;
+    return d ? owner_of(*d) : m_shard;
+}
+
+void sql_run::part_make(const db::database_desc& of, uint32_t slot, std::function<void(db::db_error)> done)
+{
+    db::database_desc p;
+    p.name = db::participant_name(of.id, slot);
+    p.owner = of.owner;
+    p.shard = slot;
+    p.part_of = of.id;
+    create_database(std::move(p), "", 0, [done = std::move(done)](db::db_error e) {
+        // Two sessions making it at once: the other one's is as good.
+        if (e.sqlstate == "42P04")
+            e = {};
+        done(std::move(e));
+    });
+}
+
+void sql_run::part_run(const std::string& database, uint32_t slot, uint64_t key, const std::string& user,
+                       std::string sql, std::string copy, bool fresh,
+                       std::function<void(db::db_error, db::routine_answer)> done)
+{
+    const auto g = m_stopped ? nullptr : global_view();
+    const db::database_desc* of = g ? g->database(database) : nullptr;
+    if (!of || slot >= m_nshards)
+        return done({"57P03", "database \"" + database + "\" has no participant on shard " + std::to_string(slot)}, {});
+    const std::string name = db::participant_name(of->id, slot);
+    const db::database_desc* p = g->database(name);
+    if (!p)
+        return part_make(*of, slot, [this, alive = m_alive, database, slot, key, user, sql = std::move(sql),
+                                     copy = std::move(copy), fresh, done = std::move(done)](db::db_error e) mutable {
+            if (!*alive)
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            part_run(database, slot, key, user, std::move(sql), std::move(copy), fresh, std::move(done));
+        });
+    const auto reply = [done = std::move(done)](std::string_view in) {
+        db::db_error e;
+        db::routine_answer a;
+        if (!decode_part(in, e, a))
+            return done({"57P03", "a participant shard did not answer"}, {});
+        done(std::move(e), std::move(a));
+    };
+    const uint32_t to = owner_of(*p);
+    if (to == m_shard || !m_peers)
+        return part_here(name, key, user, std::move(sql), std::move(copy), fresh, 0, std::move(reply));
+    writer w(frame(op_part));
+    w.bytes(name);
+    w.u64(key);
+    w.bytes(user);
+    w.bytes(sql);
+    w.bytes(copy);
+    w.flag(fresh);
+    m_peers->call(to, w.take(), [alive = m_alive, reply = std::move(reply)](bool ok, std::string_view in) {
+        if (*alive)
+            reply(ok ? in : std::string_view{});
+    });
+}
+
+void sql_run::part_here(std::string name, uint64_t key, std::string user, std::string sql, std::string copy,
+                        bool fresh, int tries, std::function<void(std::string)> answer)
+{
+    if (m_stopped)
+        return answer(encode_part({"57P03", "the participant's shard is stopping"}, {}));
+    auto it = m_part_sessions.find(key);
+    if (it == m_part_sessions.end())
+    {
+        // The participant's row reaches this shard with socketley_global's next rows, its engine a turn after.
+        const auto d = m_dbs.find(name);
+        if (d == m_dbs.end() || !d->second->ready())
+        {
+            if (tries >= 500)
+                return answer(encode_part({"57P03", "participant database did not open"}, {}));
+            after(10, [this, name = std::move(name), key, user = std::move(user), sql = std::move(sql),
+                       copy = std::move(copy), fresh, tries, answer = std::move(answer)]() mutable {
+                part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, tries + 1,
+                          std::move(answer));
+            });
+            return;
+        }
+        part_session ps;
+        ps.engine = d->second;
+        ps.s = std::make_shared<db::db_session>(*ps.engine, user, name, true);
+        ps.s->set_cluster(this);
+        ps.s->be_participant();
+        it = m_part_sessions.emplace(key, std::move(ps)).first;
+    }
+    part_session& ps = it->second;
+    if (ps.running)
+    {
+        ps.queued.push_back(
+            part_call{std::move(name), std::move(user), std::move(sql), std::move(copy), fresh, std::move(answer)});
+        return;
+    }
+    ps.running = std::move(answer);
+    auto sink = std::make_shared<part_sink>();
+    auto s = ps.s;
+    if (!copy.empty())
+        sink->copy_wanted = [this, s, copy = std::move(copy)]() mutable {
+            after(0, [s, copy = std::move(copy)] {
+                s->copy_data(copy);
+                s->copy_done(false, {});
+            });
+        };
+    sink->done = [this, alive = m_alive, key, sink, s] {
+        // The session answers on a later turn, outside its own call; one that part_end_here ended has answered.
+        after(0, [this, alive, key, sink, s] {
+            if (!*alive)
+                return;
+            const auto i = m_part_sessions.find(key);
+            if (i == m_part_sessions.end() || i->second.s != s || !i->second.running)
+                return;
+            sink->a.count = db::tag_rows(sink->a.tag);
+            std::exchange(i->second.running, nullptr)(encode_part(sink->err, sink->a));
+            const auto j = m_part_sessions.find(key);
+            if (j == m_part_sessions.end() || j->second.queued.empty())
+                return;
+            part_call next = std::move(j->second.queued.front());
+            j->second.queued.pop_front();
+            part_here(std::move(next.name), key, std::move(next.user), std::move(next.sql), std::move(next.copy),
+                      next.fresh, 0, std::move(next.answer));
+        });
+    };
+    if (fresh)
+        s->part_fresh();
+    s->run(sql, *sink);
+}
+
+void sql_run::part_end(uint64_t key)
+{
+    part_end_here(key);
+    if (!sharded() || !m_peers)
+        return;
+    writer w(frame(op_part_end));
+    w.u64(key);
+    const std::string payload = w.take();
+    for (uint32_t s = 0; s < m_nshards; ++s)
+        if (s != m_shard)
+            m_peers->call(s, payload, [](bool, std::string_view) {});
+}
+
+void sql_run::part_end_here(uint64_t key)
+{
+    const auto it = m_part_sessions.find(key);
+    if (it == m_part_sessions.end())
+        return;
+    // A statement still running there ends with its session, which rolls its open transaction back; every call still
+    // waiting is answered, so the coordinator's holds over the shards end with it.
+    auto s = std::move(it->second);
+    m_part_sessions.erase(it);
+    const std::string gone = encode_part({"57P01", "the session that asked ended"}, {});
+    if (s.running)
+        s.running(gone);
+    for (part_call& c : s.queued)
+        c.answer(gone);
+    after(0, [s = std::move(s)] {});
+}
+
+void sql_run::part_outcome_here(const std::string& name, const std::string& gid, std::function<void(int)> done)
+{
+    const auto it = m_dbs.find(name);
+    if (it == m_dbs.end() || !it->second->ready())
+        return done(-1);
+    auto t = it->second->txns().begin(0, db::txn_options{});
+    if (db::db_error e = t->statement_begin())
+        return done(-1);
+    auto row = std::make_shared<std::string>();
+    auto key = std::make_shared<std::string>(db::part_decision_key(gid));
+    auto run = std::make_shared<std::function<void()>>();
+    *run = [t, row, key, done, weak = std::weak_ptr<std::function<void()>>(run)] {
+        const db::step st = t->get(db::catalog_tree, *key, *row, [self = weak.lock()] {
+            if (self)
+                (*self)();
+        });
+        if (st == db::step::wait)
+            return;
+        t->rollback();
+        done(st == db::step::row ? 1 : st == db::step::end ? 0 : -1);
+    };
+    (*run)();
+}
+
+void sql_run::part_resolve_tick()
+{
+    // A participant prepared longer ago than any coordinator waits learns the outcome from the database it serves.
+    const int64_t now_ms = socketley::wall::now_ms();
+    if (m_stopped || now_ms - m_part_resolved_ms < 1000)
+        return;
+    m_part_resolved_ms = now_ms;
+    const auto g = global_view();
+    if (!g)
+        return;
+    const int64_t now_us = now_ms * 1000 - 946684800000000LL;
+    for (auto& [name, e] : m_dbs)
+    {
+        if (name.empty() || name.front() != '\x1f' || !e->ready())
+            continue;
+        const db::database_desc* p = g->database(name);
+        if (!p || owner_of(*p) != m_shard)
+            continue;
+        const db::database_desc* of = nullptr;
+        for (const db::database_desc& d : g->databases())
+            if (d.id == p->part_of)
+                of = &d;
+        for (const auto& [gid, x] : e->txns().prepared())
+        {
+            if (!db::txn_manager::is_participant(gid) || x.finishing || now_us - x.at_us < 30000000 ||
+                m_part_resolving.count(gid))
+                continue;
+            m_part_resolving.insert(gid);
+            const std::string mine = gid.substr(1);
+            // The decision is the transaction's, under its gid without this participant's "_<slot>".
+            const std::string decision = mine.substr(0, mine.rfind('_'));
+            const auto settle = [this, alive = m_alive, name, mine, gid, role = p->owner](int outcome) {
+                if (!*alive)
+                    return;
+                if (outcome < 0)
+                    return void(m_part_resolving.erase(gid));
+                part_settle(name, mine, role, outcome == 1);
+            };
+            if (!of)
+                settle(0);
+            else if (owner_of(*of) == m_shard || !m_peers)
+                part_outcome_here(of->name, decision, settle);
+            else
+            {
+                writer w(frame(op_part_outcome));
+                w.bytes(of->name);
+                w.bytes(decision);
+                m_peers->call(owner_of(*of), w.take(), [settle](bool ok, std::string_view in) {
+                    settle(ok && in.size() == 1 ? in[0] - '1' : -1);
+                });
+            }
+        }
+    }
+}
+
+int sql_run::part_prepared_here(const std::string& name, const std::string& gid)
+{
+    const auto it = m_dbs.find(name);
+    if (it == m_dbs.end() || !it->second->ready())
+        return -1;
+    return it->second->txns().prepared().contains(db::txn_manager::participant_gid(gid)) ? 1 : 0;
+}
+
+void sql_run::part_sweep_tick(int64_t now_ms)
+{
+    if (m_stopped || m_part_sweeps || now_ms - m_part_swept_ms < 60000)
+        return;
+    m_part_swept_ms = now_ms;
+    const auto g = global_view();
+    if (!g)
+        return;
+    for (auto& [name, e] : m_dbs)
+    {
+        const db::database_desc* d = name.empty() || name.front() == '\x1f' || !e->ready() ? nullptr : g->database(name);
+        if (d && owner_of(*d) == m_shard)
+            part_sweep(e, d->id);
+    }
+}
+
+void sql_run::part_sweep(std::shared_ptr<db::db_engine> e, db::oid id)
+{
+    struct sweep
+    {
+        std::shared_ptr<db::txn> t;
+        std::unique_ptr<db::txn_cursor> cur;
+        std::vector<std::pair<std::string, std::vector<uint32_t>>> rows;   // a decision's key, its participants' slots
+        std::vector<int> settled;                                         // per row, its participants not answered no
+        size_t asked{0};
+    };
+    auto sw = std::make_shared<sweep>();
+    sw->t = e->txns().begin(0, db::txn_options{});
+    if (db::db_error err = sw->t->statement_begin())
+        return;
+    const std::string from = db::part_decision_key({});
+    sw->cur = sw->t->scan(db::catalog_tree, from, false, db::keys::prefix_end(from));
+    ++m_part_sweeps;
+    // Each decision's participants asked whether they still hold it prepared; one that is not known keeps it.
+    const auto ask = [this, alive = m_alive, e, id, sw, from] {
+        const auto g = global_view();
+        const auto finish = [this, e, sw] {
+            std::vector<std::string> gone;
+            for (size_t i = 0; i < sw->rows.size(); ++i)
+                if (sw->settled[i] == 0)
+                    gone.push_back(sw->rows[i].first);
+            --m_part_sweeps;
+            if (gone.empty())
+                return;
+            auto w = e->txns().begin(0, db::txn_options{});
+            if (db::db_error err = w->statement_begin())
+                return;
+            for (const std::string& k : gone)
+                if (db::db_error err = w->erase(db::catalog_tree, k))
+                    return w->rollback();
+            w->commit([n = gone.size()](db::db_error err, uint64_t) {
+                if (err.sqlstate.empty())
+                    LOG_INFO(("sql: " + std::to_string(n) + " decisions of settled commits over shards erased").c_str());
+            });
+        };
+        sw->settled.assign(sw->rows.size(), 0);
+        size_t want = 0;
+        for (const auto& [k, slots] : sw->rows)
+            want += slots.size();
+        if (!g || want == 0)
+            return finish();
+        sw->asked = want;
+        for (size_t i = 0; i < sw->rows.size(); ++i)
+            for (const uint32_t s : sw->rows[i].second)
+            {
+                const auto one = [alive, sw, i, finish](int prepared) {
+                    if (!*alive)
+                        return;
+                    sw->settled[i] += prepared != 0;
+                    if (--sw->asked == 0)
+                        finish();
+                };
+                const std::string name = db::participant_name(id, s);
+                const std::string gid = sw->rows[i].first.substr(from.size()) + "_" + std::to_string(s);
+                const db::database_desc* p = g->database(name);
+                if (!p)
+                    one(0);
+                else if (owner_of(*p) == m_shard || !m_peers)
+                    one(part_prepared_here(name, gid));
+                else
+                {
+                    writer w(frame(op_part_prepared));
+                    w.bytes(name);
+                    w.bytes(gid);
+                    m_peers->call(owner_of(*p), w.take(), [one](bool ok, std::string_view in) {
+                        one(ok && in.size() == 1 ? in[0] - '1' : -1);
+                    });
+                }
+            }
+    };
+    auto read = std::make_shared<std::function<void()>>();
+    *read = [this, alive = m_alive, e, sw, ask, weak = std::weak_ptr<std::function<void()>>(read)] {
+        if (!*alive)
+            return;
+        for (;;)
+        {
+            std::string_view k, row;
+            const db::step st = sw->cur->next(k, row);
+            if (st == db::step::wait)
+            {
+                sw->cur->when_ready([self = weak.lock()] {
+                    if (self)
+                        (*self)();
+                });
+                return;
+            }
+            if (st != db::step::row || !db::is_part_decision_key(k) || sw->rows.size() >= 256)
+                break;
+            // One the next commit over several shards erases anyway is left to it.
+            const auto& pending = e->part_decided();
+            if (std::find(pending.begin(), pending.end(), k) != pending.end())
+                continue;
+            std::vector<uint32_t> slots;
+            for (size_t at = 0; at < row.size();)
+            {
+                size_t end = row.find(',', at);
+                if (end == std::string_view::npos)
+                    end = row.size();
+                slots.push_back(static_cast<uint32_t>(std::strtoul(std::string(row.substr(at, end - at)).c_str(),
+                                                                    nullptr, 10)));
+                at = end + 1;
+            }
+            sw->rows.emplace_back(std::string(k), std::move(slots));
+        }
+        sw->cur.reset();
+        sw->t->rollback();
+        ask();
+    };
+    (*read)();
+}
+
+void sql_run::part_settle(const std::string& name, const std::string& gid, const std::string& role, bool commit)
+{
+    const auto it = m_dbs.find(name);
+    const std::string key = std::string(1, '\0') + gid;
+    if (it == m_dbs.end())
+        return void(m_part_resolving.erase(key));
+    auto s = std::make_shared<db::db_session>(*it->second, role, name, true);
+    s->set_cluster(this);
+    s->participant(true);
+    auto sink = std::make_shared<part_sink>();
+    sink->done = [this, alive = m_alive, sink, s, key, gid, commit] {
+        after(0, [this, alive, sink, s, key, gid, commit] {
+            if (!*alive)
+                return;
+            if (!sink->err.sqlstate.empty())
+                LOG_WARN(("sql: participant " + gid + " not settled: " + sink->err.message).c_str());
+            else
+                LOG_INFO(("sql: participant " + gid + (commit ? " committed" : " rolled back") + " after a restart").c_str());
+            m_part_resolving.erase(key);
+        });
+    };
+    s->run(std::string(commit ? "COMMIT" : "ROLLBACK") + " PREPARED '" + gid + "'", *sink);
 }
 
 }   // namespace socketley::sql

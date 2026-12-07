@@ -258,6 +258,8 @@ struct relation_desc
     std::optional<partition_key> partitioning;   // partitioned: how its rows go to its partitions
     oid partition_of{0};                    // a partition: the table it is one of (pg_inherits), with its bound
     partition_bound bound;
+    // --shards: the shard slot + 1 of the participant database holding a partition's rows, 0 for the database itself.
+    uint32_t place{0};
 
     const column_desc* column(std::string_view name) const;
     // With `fold` (a MySQL session) the name compares without case, as MySQL's column names do.
@@ -556,7 +558,26 @@ struct database_desc
     bool is_template{false}, allow_connections{true};
     int32_t connection_limit{-1};
     uint32_t shard{0};                      // the shard that owns it, modulo the shards the runtime runs with (8.1)
+    oid part_of{0};                         // a participant: the database whose partitions it holds, hidden from clients
 };
+
+// A partition's table in its participant, named by its oid, which a rename leaves alone.
+inline std::string part_table(oid leaf)
+{
+    return "p" + std::to_string(leaf);
+}
+// The type a partition's column is stored as in its participant: a built-in type itself, any other as its text.
+std::string part_type(type_ref t);
+// A commit over several shards that committed (plan P3): its gid kept in the catalog tree, before every catalog kind,
+// until its participants have committed, so one that restarts in doubt learns the outcome there.
+std::string part_decision_key(std::string_view gid);
+bool is_part_decision_key(std::string_view key);
+
+// A participant database's name: the database it serves and its slot, never one a client names.
+inline std::string participant_name(oid of, uint32_t slot)
+{
+    return "\x1f" + std::to_string(of) + "." + std::to_string(slot);
+}
 
 // template1 and template0 are rows alone, with no engine: a database made from them starts empty.
 inline bool row_only(const database_desc& d)

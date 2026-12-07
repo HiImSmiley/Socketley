@@ -661,6 +661,7 @@ const pg_cast_row* pg_cast_of(type_oid source, type_oid target);
 
 class session_host;
 
+struct routine_answer;
 // What a function sees while it runs: the session's settings it may read and the arena its results go in.
 // The domain rules a function holds the values it builds to (json_populate_record's fields), by the domain's oid:
 // false with `err` set for a value the domain refuses.
@@ -709,6 +710,17 @@ public:
     virtual ~session_host() = default;
     virtual answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) = 0;
     virtual answer setval(uint32_t seq, int64_t v, bool is_called, db_error& err, std::function<void()> ready) = 0;
+    // --shards (plan P3): `sql` run in the transaction's participant at `slot` (begun there with its first one), with
+    // `copy` the data of a COPY FROM STDIN it holds; `write` marks the participant changed, which its commit prepares.
+    // `done` comes on a later turn.
+    virtual void part_call(uint32_t slot, std::string sql, std::string copy, bool write,
+                           std::function<void(db_error, routine_answer)> done);
+    // Before a statement that reads participants `slots` takes its own snapshot: theirs taken at the same point, so no
+    // transaction committed over several shards is seen on one and not on another.
+    virtual void part_statement(std::span<const uint32_t> slots, std::function<void(db_error)> go);
+    // A REPEATABLE READ transaction's first statement in a database with partitions elsewhere: every participant's
+    // snapshot is taken with its own, whatever the statement reads.
+    virtual bool part_pending() { return false; }
     // pg_relation_size (form 0), pg_total_relation_size (1), pg_table_size (2), pg_indexes_size (3) of `rel`, from the
     // pages its trees hold now.
     virtual answer relation_bytes(uint32_t rel, int form, uint64_t& bytes, db_error& err, std::function<void()> ready)

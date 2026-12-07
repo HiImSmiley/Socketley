@@ -24,6 +24,9 @@ public:
     virtual oid new_oid() = 0;
     // Whether a change of the table queued a check that waits for the commit.
     virtual bool pending_events(tree_id) const { return false; }
+    // --shards (plan P3): the slots a partitioned table's leaves spread over, and the database's own one.
+    virtual uint32_t part_slots() const { return 1; }
+    virtual uint32_t home_slot() const { return 0; }
 };
 
 struct ddl_effect
@@ -34,6 +37,7 @@ struct ddl_effect
     std::vector<catalog_change> global_changes;
     std::vector<tree_id> dropped;                      // trees that go with the commit
     std::vector<tree_id> truncated;                    // TRUNCATE: each table's new tree, for the change feed
+    bool parts{false};   // plan P3: tables on other shards change in their participants, before the rows here are filled
     // An index of a table with rows already: filled from them (and a unique one checked) before the commit.
     struct fill
     {

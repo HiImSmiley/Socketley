@@ -13,6 +13,11 @@
 namespace socketley::sql::db
 {
 
+std::string part_type(type_ref t)
+{
+    return t.oid < first_user_oid ? format_type(t.oid, t.typmod) : std::string("text");
+}
+
 namespace
 {
 

@@ -68,6 +68,9 @@ struct txn_options
     bool standby{false};
     std::string leader;
     bool deferrable{false};   // SERIALIZABLE READ ONLY DEFERRABLE waits for a snapshot no anomaly can reach
+    // A participant of another shard's statements (plan P3): READ COMMITTED keeps its snapshot from one statement to
+    // the next until fresh_snapshot(), so the statements of one statement there read one snapshot.
+    bool held_snapshot{false};
 };
 
 class txn;
@@ -374,6 +377,8 @@ public:
 
     // A statement begins: READ COMMITTED takes a new snapshot, the first statement of REPEATABLE READ its only one.
     db_error statement_begin();
+    // held_snapshot: the next statement takes a new snapshot.
+    void fresh_snapshot() { m_fresh = true; }
     // READ COMMITTED lets its snapshot go between statements, so it holds no versions while idle.
     void statement_end();
 
@@ -543,6 +548,8 @@ public:
     std::unique_ptr<capture_spill> take_capture_file() { return std::move(m_spill); }
     // Whether its rows reach the store as pages (a spilled run, a load) rather than in its commit's bundle.
     bool writes_pages() const { return m_spilled || !m_loads.empty(); }
+    // Whether the transaction holds a change its commit writes.
+    bool wrote() const;
     // Inside its commit's answer: the log position its bundle ends at (0 under a Raft group).
     uint64_t commit_lsn() const { return m_commit_lsn; }
     // What its commit writes into the log for the replication slots (db::commit::feed, logical_log::encode).
@@ -725,6 +732,7 @@ private:
     snapshot m_snap;
     uint64_t m_snap_ms{0};   // when m_snap was taken, by the manager's clock
     bool m_began{false};
+    bool m_fresh{false};   // held_snapshot: the next statement's snapshot is a new one
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0}, m_peak{0};

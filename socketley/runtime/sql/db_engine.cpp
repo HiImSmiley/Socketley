@@ -35,6 +35,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     so.cache_bytes = o.cache_bytes;
     so.sync_each_commit = o.sync_each_commit;
     so.shared_frames = o.shared_frames;
+    so.shard = o.shard;
     so.archived = o.archived;
     so.replicated = o.replicated;
     so.keep_for_slots = o.mirror_pages >= 0 || o.replicated ? UINT64_MAX : logical_log::restart_of(o.dir);

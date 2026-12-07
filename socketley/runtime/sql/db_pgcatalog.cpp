@@ -889,7 +889,7 @@ bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const
             {
                 const database_desc* d = nullptr;
                 for (const database_desc& x : cx.global->databases())
-                    if (by_oid ? x.id == id : x.name == text)
+                    if (!x.part_of && (by_oid ? x.id == id : x.name == text))
                         d = &x;
                 if (!d && by_oid)
                     return true;
@@ -1713,7 +1713,7 @@ void each_global(type_oid t, const catalog_view& cat, const reg_globals& g, F ea
             return;
         }
         for (const database_desc& d : g.global->databases())
-            if (!each(d.id, std::string_view(d.name)))
+            if (!d.part_of && !each(d.id, std::string_view(d.name)))
                 return;
         return;
     }
@@ -2103,7 +2103,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             row(16384, db);
         else
             for (const database_desc& d : cx.global->databases())
-                row(d.id, d.name);
+                if (!d.part_of)
+                    row(d.id, d.name);
     }
     else if (name == "pg_wait_events")
     {
@@ -2652,10 +2653,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            acl_text(cat, database_acl_oid, acl::object::database, bootstrap_role)});
         else
             for (const database_desc& d : cx.global->databases())
-                out.push_back({n(d.id), t(d.name), n(role_oid(*cx.global, d.owner)), n(d.encoding), t("c"),
-                               b(d.is_template), b(d.allow_connections), b(false), n(d.connection_limit), n(0), n(1),
-                               n(1663), t(d.collate), t(d.ctype), null, null, null,
-                               acl_text(*cx.global, d.id, acl::object::database, d.owner)});
+                if (!d.part_of)
+                    out.push_back({n(d.id), t(d.name), n(role_oid(*cx.global, d.owner)), n(d.encoding), t("c"),
+                                   b(d.is_template), b(d.allow_connections), b(false), n(d.connection_limit), n(0),
+                                   n(1), n(1663), t(d.collate), t(d.ctype), null, null, null,
+                                   acl_text(*cx.global, d.id, acl::object::database, d.owner)});
     }
     else if (name == "pg_db_role_setting")
     {

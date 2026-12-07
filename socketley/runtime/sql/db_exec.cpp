@@ -143,6 +143,7 @@ struct statement_run::state
     std::function<void(db_error, uint64_t)> done;
     uint64_t rows_sent{0};
     bool sent_columns{false}, finished{false}, running{false};
+    bool parts_taken{false};   // the participants' snapshots taken (plan P3)
 
     state(sink& s) : out(s) {}
 
@@ -280,9 +281,39 @@ statement_run::~statement_run()
         *m->e.alive = false;
 }
 
+void session_host::part_call(uint32_t, std::string, std::string, bool, std::function<void(db_error, routine_answer)> done)
+{
+    done({"0A000", "a partition on another shard is reached from a session of the runtime"}, {});
+}
+
+void session_host::part_statement(std::span<const uint32_t>, std::function<void(db_error)> go)
+{
+    go({});
+}
+
 void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
 {
     m->done = std::move(done);
+    // Partitions on other shards (plan P3): their snapshots first, then this statement's own at once after.
+    if (m->e.cx.host && !m->parts_taken && (!m->e.p->part_slots.empty() || m->e.cx.host->part_pending()))
+    {
+        m->parts_taken = true;
+        std::weak_ptr<bool> alive = m->e.alive;
+        auto d = std::move(m->done);
+        return m->e.cx.host->part_statement(m->e.p->part_slots, [this, alive, d = std::move(d)](db_error err) mutable {
+            if (alive.expired())
+                return;
+            if (!err.sqlstate.empty())
+            {
+                m->finished = true;
+                *m->e.alive = false;
+                if (d)
+                    d(std::move(err), 0);
+                return;
+            }
+            start(std::move(d));
+        });
+    }
     if (db_error err = m->e.t->statement_begin())
     {
         m->finished = true;
@@ -332,6 +363,8 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
         if ((m->e.split = exec::split_of(*m->e.p->root)) && m->e.split->scan->rows < m->e.opt.split_rows)
             m->e.split.reset();
     m->root = m->e.p->first.empty() && m->e.p->after.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
+    if (!m->e.p->part_slots.empty())
+        m->root = exec::parts_after_root(m->e, std::move(m->root));
     m->run();
 }
 

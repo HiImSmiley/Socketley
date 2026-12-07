@@ -243,7 +243,7 @@ std::string encode(const relation_desc& d)
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
     // their ON UPDATE, 15 the replica identity's index, 16 the clustered index, 17 the partitioning and a partition's
     // bound, 18 the indexes' parent index and the constraints' parent constraint.
-    w.u(18);
+    w.u(19);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -389,6 +389,7 @@ std::string encode(const relation_desc& d)
     w.u(d.bound.remainder);
     w.list(d.indexes, [&](const index_desc& x) { w.u(x.parent); });
     w.list(d.constraints, [&](const constraint_desc& c) { w.u(c.parent); });
+    w.u(d.place);
     return w.out;
 }
 
@@ -396,7 +397,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 18)
+    if (version < 1 || version > 19)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -672,6 +673,8 @@ bool decode(std::string_view row, relation_desc& d)
         for (constraint_desc& c : d.constraints)
             c.parent = static_cast<oid>(r.u());
     }
+    if (version >= 19)
+        d.place = static_cast<uint32_t>(r.u());
     return r.ok && r.at == row.size();
 }
 
@@ -935,7 +938,7 @@ const table_stats* catalog_view::statistics(oid relation) const
 void catalog::put_database(const database_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(2);
+    w.u(d.part_of ? 3 : 2);
     w.s(d.name);
     w.s(d.owner);
     w.i(d.encoding);
@@ -945,6 +948,8 @@ void catalog::put_database(const database_desc& d, std::vector<catalog_change>& 
     w.b(d.allow_connections);
     w.i(d.connection_limit);
     w.u(d.shard);
+    if (d.part_of)
+        w.u(d.part_of);
     out.push_back({key_of(row_kind::database, d.id), w.out});
 }
 
@@ -1773,9 +1778,9 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!row)
             return true;
         reader r{*row};
-        // Version 2 adds the owning shard; a row of version 1 is shard 0's.
+        // Version 2 adds the owning shard (a row of version 1 is shard 0's), 3 the database a participant serves.
         const uint64_t version = r.u();
-        if (version != 1 && version != 2)
+        if (version < 1 || version > 3)
             return false;
         database_desc d;
         d.id = id;
@@ -1789,6 +1794,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         d.connection_limit = static_cast<int32_t>(r.i());
         if (version >= 2)
             d.shard = static_cast<uint32_t>(r.u());
+        if (version >= 3)
+            d.part_of = static_cast<oid>(r.u());
         if (!r.ok)
             return false;
         v.m_databases.push_back(std::move(d));
@@ -2443,6 +2450,19 @@ std::shared_ptr<const relation_desc> system_relation(oid id)
         if (r->id == id)
             return r;
     return nullptr;
+}
+
+std::string part_decision_key(std::string_view gid)
+{
+    std::string k;
+    keys::put_int(k, -1);
+    return k.append(gid);
+}
+
+bool is_part_decision_key(std::string_view key)
+{
+    static const std::string p = part_decision_key({});
+    return key.starts_with(p);
 }
 
 }   // namespace socketley::sql::db

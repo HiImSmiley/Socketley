@@ -846,6 +846,322 @@ struct change_state
     std::vector<evaluator> cev, wev;
 };
 
+// A value as a literal of a statement a participant runs: its text, quoted, cast to the type it is stored as there.
+std::string part_literal(const target_table& t, size_t c, const datum& d, bool null, const zone* tz)
+{
+    if (null)
+        return "NULL";
+    std::string text, out = "'";
+    to_text(t.columns[c], d, text, tz);
+    for (const char ch : text)
+    {
+        if (ch == '\'')
+            out += '\'';
+        out += ch;
+    }
+    return out + "'::" + t.remote_types[c];
+}
+
+// The WHERE that finds a row in its participant's table: its primary key, or the row id it has there.
+std::string part_where(const target_table& t, const table_row& r, const zone* tz)
+{
+    std::string w;
+    if (t.key.empty())
+    {
+        keys::reader rd(r.key);
+        int64_t id = 0;
+        rd.take_int(id);
+        return "ctid = '(" + std::to_string(static_cast<uint64_t>(id) >> 16) + "," + std::to_string(id & 0xffff) + ")'";
+    }
+    for (const uint16_t c : t.key)
+        w += (w.empty() ? "" : " AND ") + t.remote_names[c] + " = " + part_literal(t, c, r.v[c], r.null[c], tz);
+    return w;
+}
+
+// A statement run in the transaction's participant of a partition on another shard, its error the statement's, the
+// participant's name of the table's key put back to the leaf's; its answer in `out` when one is asked for.
+task<bool> part_send(env& e, const target_table& t, std::string sql, std::string copy, routine_answer* out = nullptr)
+{
+    const uint32_t slot = t.remote - 1;
+    if (!e.cx.host)
+    {
+        e.fail("0A000", "a partition on another shard is written through a session");
+        co_return false;
+    }
+    reply<std::pair<db_error, routine_answer>> rp;
+    auto sink = rp.sink();
+    e.cx.host->part_call(slot, std::move(sql), std::move(copy), true,
+                         [sink](db_error err, routine_answer a) { sink({std::move(err), std::move(a)}); });
+    SQL_AWAIT_REPLY(rp);
+    if (db_error err = (*rp.v)->first; !err.sqlstate.empty())
+    {
+        const std::string theirs = "\"" + t.remote_table + "_pkey\"";
+        if (const size_t at = err.message.find(theirs); at != std::string::npos)
+            err.message.replace(at, theirs.size(), "\"" + pkey_name(t) + "\"");
+        e.fail(err);
+        co_return false;
+    }
+    if (out)
+        *out = std::move((*rp.v)->second);
+    co_return true;
+}
+
+// The rows held for a partition on another shard sent as one COPY.
+task<bool> part_flush_one(env& e, const target_table& t, part_insert_rows& b)
+{
+    if (!b.rows)
+        co_return true;
+    std::string cols;
+    for (const std::string& n : t.remote_names)
+        if (!n.empty())
+            cols += (cols.empty() ? "" : ", ") + n;
+    std::string copy = std::move(b.copy);
+    b.copy.clear();
+    b.rows = 0;
+    co_return co_await part_send(e, t, "COPY " + t.remote_table + " (" + cols + ") FROM STDIN", std::move(copy));
+}
+
+task<bool> part_flush(env& e)
+{
+    for (auto& [t, b] : e.part_inserts)
+        if (!co_await part_flush_one(e, *t, b))
+            co_return false;
+    e.part_inserts.clear();
+    co_return true;
+}
+
+}   // namespace
+
+stream parts_after_root(env& e, stream root)
+{
+    for (;;)
+    {
+        const batch* b = co_await root.next();
+        if (!b)
+            break;
+        co_yield b;
+    }
+    if (e.failed())
+        SQL_FAIL();
+    if (!co_await part_flush(e))
+        SQL_FAIL();
+    SQL_FAIL();
+}
+
+namespace
+{
+
+// A change of a row of a partition on another shard: an insert held for one COPY, an update or delete run there by the
+// row's key, after the inserts held before it.
+task<bool> part_change(env& e, const target_table& t, const table_row* old, const table_row* nw)
+{
+    if (!t.foreign_keys.empty() || !t.referenced_by.empty())
+    {
+        e.fail("0A000", "foreign keys of a partition held on another shard are not supported");
+        co_return false;
+    }
+    if (!old)
+    {
+        part_insert_rows& b = e.part_inserts[&t];
+        std::string text;
+        bool first = true;
+        for (size_t c = 0; c < t.columns.size(); ++c)
+        {
+            if (t.remote_names[c].empty())
+                continue;
+            if (!first)
+                b.copy += '\t';
+            first = false;
+            if (nw->null[c])
+            {
+                b.copy += "\\N";
+                continue;
+            }
+            text.clear();
+            to_text(t.columns[c], nw->v[c], text, e.cx.tz);
+            for (const char ch : text)
+                switch (ch)
+                {
+                case '\\': b.copy += "\\\\"; break;
+                case '\t': b.copy += "\\t"; break;
+                case '\n': b.copy += "\\n"; break;
+                case '\r': b.copy += "\\r"; break;
+                default: b.copy += ch;
+                }
+        }
+        b.copy += '\n';
+        // Sent before the end only to a shard the statement does not read.
+        const bool read_there = !e.p || std::find(e.p->part_reads.begin(), e.p->part_reads.end(), t.remote - 1) !=
+                                             e.p->part_reads.end();
+        if (++b.rows >= 4096 && !read_there)
+            co_return co_await part_flush_one(e, t, b);
+        co_return true;
+    }
+    if (!nw)
+        co_return co_await part_send(e, t, "DELETE FROM " + t.remote_table + " WHERE " + part_where(t, *old, e.cx.tz), {});
+    std::string set;
+    for (size_t c = 0; c < t.columns.size(); ++c)
+        if (!t.remote_names[c].empty())
+            set += (set.empty() ? "" : ", ") + t.remote_names[c] + " = " + part_literal(t, c, nw->v[c], nw->null[c], e.cx.tz);
+    co_return co_await part_send(e, t, "UPDATE " + t.remote_table + " SET " + set + " WHERE " + part_where(t, *old, e.cx.tz),
+                                 {});
+}
+
+// A row of a partition on another shard as its participant answered it, its columns in table order.
+bool part_row(env& e, const target_table& t, const std::vector<std::optional<std::string>>& v, table_row& out)
+{
+    out.reset(t.columns.size());
+    size_t i = 0;
+    for (size_t c = 0; c < t.columns.size(); ++c)
+    {
+        if (t.remote_names[c].empty())
+            continue;
+        const auto& x = i < v.size() ? v[i] : std::nullopt;
+        ++i;
+        if (!x)
+            continue;
+        db_error ferr;
+        if (!from_text(t.columns[c], *x, out.a, out.v[c], ferr, e.cx.tz))
+        {
+            e.fail(ferr);
+            return false;
+        }
+        out.null[c] = false;
+    }
+    return true;
+}
+
+// A row of a partition on another shard locked there for an UPDATE or DELETE and read as it is now, READ COMMITTED's
+// newer row when another transaction changed it: `found` false when it is gone.
+task<bool> part_lock(env& e, const target_table& t, const std::string& key, std::span<const datum> kv, table_row& out,
+                     bool& found)
+{
+    table_row probe;
+    probe.reset(t.columns.size());
+    probe.key = key;
+    for (size_t i = 0; i < t.key.size() && i < kv.size(); ++i)
+    {
+        probe.v[t.key[i]] = kv[i];
+        probe.null[t.key[i]] = false;
+    }
+    std::string cols;
+    for (const std::string& n : t.remote_names)
+        if (!n.empty())
+            cols += (cols.empty() ? "" : ", ") + n;
+    reply<std::pair<db_error, routine_answer>> rp;
+    auto sink = rp.sink();
+    e.cx.host->part_call(t.remote - 1,
+                         "SELECT " + cols + " FROM " + t.remote_table + " WHERE " + part_where(t, probe, e.cx.tz) +
+                             " FOR UPDATE",
+                         {}, true, [sink](db_error err, routine_answer a) { sink({std::move(err), std::move(a)}); });
+    SQL_AWAIT_REPLY(rp);
+    const auto& [err, a] = **rp.v;
+    if (!err.sqlstate.empty())
+    {
+        e.fail(err);
+        co_return false;
+    }
+    found = !a.rows.empty();
+    if (!found)
+        co_return true;
+    if (!part_row(e, t, a.rows.front(), out))
+        co_return false;
+    out.key = key;
+    co_return true;
+}
+
+// ON CONFLICT on a partition held on another shard: the row in the way read there and locked as the action asks, else
+// this row inserted there; a row another transaction inserts meanwhile is looked for again.
+task<bool> part_upsert(env& e, const modify_node& n, const target_table& t, std::span<const int> arbiters,
+                       const table_row& nr, table_row& old, bool& found, bool& inserted)
+{
+    const modify_node::conflict& oc = *n.on_conflict;
+    if (t.key.empty() && (oc.do_update || oc.do_select))
+    {
+        e.fail("0A000", "ON CONFLICT DO UPDATE on a partition held on another shard needs a primary key");
+        co_return false;
+    }
+    std::vector<std::string> finds;
+    std::string target;
+    for (const int a : arbiters)
+    {
+        const target_table::index* ix = a < 0 ? nullptr : &t.indexes[static_cast<size_t>(a)];
+        const std::span<const uint16_t> cols = ix ? std::span<const uint16_t>(ix->columns) : std::span<const uint16_t>(t.key);
+        if (ix && (ix->where || std::any_of(cols.begin(), cols.end(), [&](uint16_t c) { return c >= t.columns.size(); })))
+        {
+            e.fail("0A000", "ON CONFLICT on a partition held on another shard takes an index of its columns alone");
+            co_return false;
+        }
+        std::string w, names;
+        bool open = false;   // a NULL where NULLs are distinct: no row is in the way under this index
+        for (const uint16_t c : cols)
+        {
+            names += (names.empty() ? "" : ", ") + t.remote_names[c];
+            w += (w.empty() ? "" : " AND ") + t.remote_names[c];
+            if (nr.null[c])
+            {
+                open = open || !ix || !ix->nulls_not_distinct;
+                w += " IS NULL";
+            }
+            else
+                w += " = " + part_literal(t, c, nr.v[c], false, e.cx.tz);
+        }
+        if (!open)
+            finds.push_back(std::move(w));
+        if (arbiters.size() == 1)
+            target = "(" + names + ") ";
+    }
+    std::string lock;
+    if (oc.do_update)
+        lock = " FOR UPDATE";
+    else if (oc.do_select && oc.lock)
+        lock = *oc.lock == row_mode::key_share ? " FOR KEY SHARE"
+             : *oc.lock == row_mode::share     ? " FOR SHARE"
+             : *oc.lock == row_mode::update    ? " FOR UPDATE"
+                                               : " FOR NO KEY UPDATE";
+    std::string cols, values;
+    for (size_t c = 0; c < t.columns.size(); ++c)
+        if (!t.remote_names[c].empty())
+        {
+            cols += (cols.empty() ? "" : ", ") + t.remote_names[c];
+            values += (values.empty() ? "" : ", ") + part_literal(t, c, nr.v[c], nr.null[c], e.cx.tz);
+        }
+    for (int tries = 0;; ++tries)
+    {
+        for (const std::string& w : finds)
+        {
+            routine_answer a;
+            if (!co_await part_send(e, t, "SELECT " + cols + " FROM " + t.remote_table + " WHERE " + w + " LIMIT 1" + lock,
+                                    {}, &a))
+                co_return false;
+            if (a.rows.empty())
+                continue;
+            if (!part_row(e, t, a.rows.front(), old))
+                co_return false;
+            old.key = table_key_of(t, old);
+            found = true;
+            co_return true;
+        }
+        // Three rows in a row that another transaction inserted and then removed: given up as Postgres' retry is not.
+        if (tries == 3)
+        {
+            e.fail("40001", "could not serialize access due to concurrent update");
+            co_return false;
+        }
+        routine_answer a;
+        if (!co_await part_send(e, t,
+                                "INSERT INTO " + t.remote_table + " (" + cols + ") VALUES (" + values + ") ON CONFLICT " +
+                                    target + "DO NOTHING RETURNING 1",
+                                {}, &a))
+            co_return false;
+        if (!a.rows.empty())
+        {
+            inserted = true;
+            co_return true;
+        }
+    }
+}
+
 // The row with its index expressions' values after its columns, as the index entries read it; `r` itself when the
 // table has none.
 eval_status slot_row(const target_table& t, const table_row& r, env& e, std::vector<evaluator>& ev, table_row& out,
@@ -1084,6 +1400,14 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             ++n.del;
         else
             ++n.upd;
+    }
+    // A row its ON CONFLICT already inserted there is counted only.
+    // An if, not `co_return row_written || co_await ...`: GCC 13 runs a co_await of a co_return past its short circuit.
+    if (t.remote)
+    {
+        if (row_written)
+            co_return true;
+        co_return co_await part_change(e, t, old, nw);
     }
     std::unique_ptr<bool[]> on_, nn_;
     const table_row* after = nw ? nw : moved_to;
@@ -2221,6 +2545,8 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
     evaluator bev;
     // COPY's: the row of the reader's batch each leaf's row is, for a refusal's CONTEXT.
     std::vector<std::vector<uint16_t>> part_rows;
+    // RETURNING gives the rows in the order they came, so a leaf's rows go as soon as the next row goes elsewhere.
+    const bool ordered = std::any_of(n.leaves.begin(), n.leaves.end(), [](const auto& l) { return !l->returning.empty(); });
     for (;;)
     {
         const batch* in = co_await child.next();
@@ -2228,12 +2554,6 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
             SQL_FAIL();
         if (!in)
             break;
-        for (size_t i = 0; i < parts.size(); ++i)
-        {
-            parts[i].reset(n.leaves[i]->table.columns.size());
-            for (size_t c = 0; c < parts[i].cols.size(); ++c)
-                parts[i].cols[c].type = n.leaves[i]->table.columns[c];
-        }
         // The key's expressions over the whole batch, once.
         for (size_t k = 0; k < n.key_exprs.size(); ++k)
             SQL_TRY_EVAL(run_program(n.key_exprs[k], in, in->rows, outer, e, kev[k]));
@@ -2241,77 +2561,94 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
             SQL_TRY_EVAL(run_program(*n.bound, in, in->rows, outer, e, bev));
         if (!e.copy.lines.empty())
             part_rows.resize(n.leaves.size());
-        for (auto& p : part_rows)
-            p.clear();
-        for (uint16_t r = 0; r < in->rows; ++r)
+        for (uint16_t r = 0; r < in->rows;)
         {
-            if (!e.copy.lines.empty())
-                e.copy.row = r;
-            for (size_t c = 0; c < width; ++c)
+            for (size_t i = 0; i < parts.size(); ++i)
             {
-                nulls[c] = in->cols[c].null(r);
-                row[c] = in->cols[c].values[r];
+                parts[i].reset(n.leaves[i]->table.columns.size());
+                for (size_t c = 0; c < parts[i].cols.size(); ++c)
+                    parts[i].cols[c].type = n.leaves[i]->table.columns[c];
             }
-            for (size_t k = 0; k < n.key_exprs.size(); ++k)
+            for (auto& p : part_rows)
+                p.clear();
+            int open = -1;
+            for (; r < in->rows; ++r)
             {
-                const column& v = kev[k].regs[n.key_exprs[k].result];
-                nulls[width + k] = v.null(r);
-                row[width + k] = v.values[r];
-            }
-            if (n.bound)
-                if (const column& b = bev.regs[n.bound->result]; b.null(r) || !b.values[r].b)
-                    SQL_TRY_EVAL(partition_violation(n, row.data(), nulls.get(), e));
-            const partition_router::level* failed = nullptr;
-            const int leaf = n.router->route(std::span<const datum>(row.data(), keyed),
-                                             std::span<const bool>(nulls.get(), keyed), &failed);
-            if (leaf < 0)
-            {
-                // Postgres names the partitioned table where no partition took the row, and that table's key.
-                const partition_router::level& top = failed ? *failed : n.router->top();
-                std::string cols, vals;
-                const auto& xs = n.router->expressions();
-                for (size_t k = 0; k < top.key.size(); ++k)
+                if (!e.copy.lines.empty())
+                    e.copy.row = r;
+                for (size_t c = 0; c < width; ++c)
                 {
-                    const uint16_t c = top.key[k];
-                    const type_ref t = c < width ? n.table.columns[c] : xs[c - width].type;
-                    cols += (k ? ", " : "") + (c < width ? quote_identifier(n.router->parent().columns[c].name) : xs[c - width].sql);
-                    vals += (k ? ", " : "") + (nulls[c] ? std::string("null") : value_text(t, row[c], false, e.cx.tz));
+                    nulls[c] = in->cols[c].null(r);
+                    row[c] = in->cols[c].values[r];
                 }
-                e.fail(db_error{"23514", "no partition of relation \"" + (top.rel ? top.rel->name : n.router->parent().name) + "\" found for row",
-                                "Partition key of the failing row contains (" + cols + ") = (" + vals + ")."});
-                SQL_FAIL();
-            }
-            batch& b = parts[static_cast<size_t>(leaf)];
-            if (!part_rows.empty())
-                part_rows[static_cast<size_t>(leaf)].push_back(r);
-            const std::vector<int16_t>& map = n.leaf_maps[static_cast<size_t>(leaf)];
-            for (size_t c = 0; c < b.cols.size(); ++c)
-                b.cols[c].set_null(b.rows, true);
-            for (size_t c = 0; c < width; ++c)
-                if (map[c] >= 0 && !nulls[c])
+                for (size_t k = 0; k < n.key_exprs.size(); ++k)
                 {
-                    column& col = b.cols[static_cast<size_t>(map[c])];
-                    col.set_null(b.rows, false);
-                    copy_value(col.type, row[c], b.values, col.values[b.rows]);
+                    const column& v = kev[k].regs[n.key_exprs[k].result];
+                    nulls[width + k] = v.null(r);
+                    row[width + k] = v.values[r];
                 }
-            ++b.rows;
-        }
-        for (size_t i = 0; i < parts.size(); ++i)
-        {
-            if (!parts[i].rows)
-                continue;
-            stream leaf = modify_over(*n.leaves[i], e, outer, one_batch(&parts[i]));
-            e.copy.of = part_rows.empty() ? nullptr : &part_rows[i];
-            for (;;)
-            {
-                const batch* got = co_await leaf.next();
-                if (e.failed())
+                if (n.bound)
+                    if (const column& b = bev.regs[n.bound->result]; b.null(r) || !b.values[r].b)
+                        SQL_TRY_EVAL(partition_violation(n, row.data(), nulls.get(), e));
+                const partition_router::level* failed = nullptr;
+                const int leaf = n.router->route(std::span<const datum>(row.data(), keyed),
+                                                 std::span<const bool>(nulls.get(), keyed), &failed);
+                if (leaf < 0)
+                {
+                    // Postgres names the partitioned table where no partition took the row, and that table's key.
+                    const partition_router::level& top = failed ? *failed : n.router->top();
+                    std::string cols, vals;
+                    const auto& xs = n.router->expressions();
+                    for (size_t k = 0; k < top.key.size(); ++k)
+                    {
+                        const uint16_t c = top.key[k];
+                        const type_ref t = c < width ? n.table.columns[c] : xs[c - width].type;
+                        cols += (k ? ", " : "") +
+                                (c < width ? quote_identifier(n.router->parent().columns[c].name) : xs[c - width].sql);
+                        vals += (k ? ", " : "") +
+                                (nulls[c] ? std::string("null") : value_text(t, row[c], false, e.cx.tz));
+                    }
+                    e.fail(db_error{"23514",
+                                    "no partition of relation \"" + (top.rel ? top.rel->name : n.router->parent().name) +
+                                        "\" found for row",
+                                    "Partition key of the failing row contains (" + cols + ") = (" + vals + ")."});
                     SQL_FAIL();
-                if (!got)
+                }
+                if (ordered && open >= 0 && leaf != open)
                     break;
-                co_yield got;
+                open = leaf;
+                batch& b = parts[static_cast<size_t>(leaf)];
+                if (!part_rows.empty())
+                    part_rows[static_cast<size_t>(leaf)].push_back(r);
+                const std::vector<int16_t>& map = n.leaf_maps[static_cast<size_t>(leaf)];
+                for (size_t c = 0; c < b.cols.size(); ++c)
+                    b.cols[c].set_null(b.rows, true);
+                for (size_t c = 0; c < width; ++c)
+                    if (map[c] >= 0 && !nulls[c])
+                    {
+                        column& col = b.cols[static_cast<size_t>(map[c])];
+                        col.set_null(b.rows, false);
+                        copy_value(col.type, row[c], b.values, col.values[b.rows]);
+                    }
+                ++b.rows;
             }
-            e.copy.of = nullptr;
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                if (!parts[i].rows)
+                    continue;
+                stream leaf = modify_over(*n.leaves[i], e, outer, one_batch(&parts[i]));
+                e.copy.of = part_rows.empty() ? nullptr : &part_rows[i];
+                for (;;)
+                {
+                    const batch* got = co_await leaf.next();
+                    if (e.failed())
+                        SQL_FAIL();
+                    if (!got)
+                        break;
+                    co_yield got;
+                }
+                e.copy.of = nullptr;
+            }
         }
     }
     co_yield nullptr;
@@ -2333,6 +2670,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
 {
     const target_table& t = n.table;
     std::vector<evaluator> dev(t.columns.size()), sev(n.set.size()), rev(n.returning.size()), cset;
+    const std::vector<program>* returning = &n.returning;   // a moved row's, for its new leaf's tableoid
     // Row by row defaults (volatile ones of two columns): each column's value per row, kept in row_values.
     std::vector<std::vector<std::optional<datum>>> dev_rows(t.columns.size());
     arena row_values;
@@ -2552,7 +2890,40 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     nr.key = table_key_of(t, nr);
                 bool row_written = false;
                 std::string existing;   // ON CONFLICT: the key of the row in the way
-                if (n.on_conflict)
+                bool remote_have = false;   // and the row itself, read and locked on its partition's shard
+                if (n.on_conflict && t.remote)
+                {
+                    std::vector<int> arbiters;
+                    for (size_t ai = 0; ai < n.on_conflict->indexes.size(); ++ai)
+                    {
+                        bool counts = true;
+                        if (ai < n.on_conflict->guards.size())
+                            for (const program& g : n.on_conflict->guards[ai])
+                            {
+                                evaluator gev;
+                                datum gd{};
+                                bool gnull = false;
+                                SQL_TRY_EVAL(run_scalar(g, nullptr, e, gev, gd, gnull));
+                                counts = counts && !gnull && gd.b;
+                            }
+                        if (counts)
+                            arbiters.push_back(n.on_conflict->indexes[ai]);
+                    }
+                    if (arbiters.empty() && !n.on_conflict->indexes.empty())
+                    {
+                        e.fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+                        SQL_FAIL();
+                    }
+                    // The rows held for it go first, so this one meets them there.
+                    if (const auto h = e.part_inserts.find(&t); h != e.part_inserts.end())
+                        if (!co_await part_flush_one(e, t, h->second))
+                            SQL_FAIL();
+                    if (!co_await part_upsert(e, n, t, arbiters, nr, old, remote_have, row_written))
+                        SQL_FAIL();
+                    if (remote_have)
+                        existing = old.key;
+                }
+                else if (n.on_conflict)
                 {
                     // Each arbiter in turn: the first that holds a row like this one names the row in the way.
                     bool pk_arbiter = false, any_arbiter = false;
@@ -2690,8 +3061,8 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     ++n.conflicting;
                     // The row in the way: locked when FOR names a strength, else read as the transaction sees it.
                     std::string row;
-                    bool have = false;
-                    if (!n.on_conflict->lock)
+                    bool have = remote_have;
+                    if (!have && !n.on_conflict->lock)
                     {
                         step g;
                         for (;;)
@@ -2726,7 +3097,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                         }
                         row = std::move(lo.row);
                     }
-                    if (!decode_all(t, row, old))
+                    if (!remote_have && !decode_all(t, row, old))
                     {
                         e.fail("XX001", "a stored row that does not decode");
                         SQL_FAIL();
@@ -2786,15 +3157,19 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                         e.fail(std::move(twice));
                         SQL_FAIL();
                     }
-                    txn::lock_outcome lo;
-                    if (!co_await lock_row(e, t.tree, existing, update_mode(t, n.on_conflict->set), lock_wait::block, lo))
-                        SQL_FAIL();
-                    if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                    if (!remote_have)
                     {
-                        e.fail("40001", "could not serialize access due to concurrent delete");
-                        SQL_FAIL();
+                        txn::lock_outcome lo;
+                        if (!co_await lock_row(e, t.tree, existing, update_mode(t, n.on_conflict->set), lock_wait::block,
+                                               lo))
+                            SQL_FAIL();
+                        if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                        {
+                            e.fail("40001", "could not serialize access due to concurrent delete");
+                            SQL_FAIL();
+                        }
+                        decode_all(t, lo.row, old);
                     }
-                    decode_all(t, lo.row, old);
                     old.key = existing;
                     // SET and WHERE read the existing row, then EXCLUDED's columns.
                     batch both;
@@ -2885,17 +3260,32 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                 if (cs.touched.contains(key) || e.t->changed_in_statement(t.tree, key))
                     continue;
                 txn::lock_outcome lo;
-                if (!co_await lock_row(e, t.tree, key, is_update ? update_mode(t, n.set) : row_mode::update, lock_wait::block, lo))
-                    SQL_FAIL();
-                if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
-                    continue;
-                if (!decode_all(t, lo.row, old))
+                bool newer = false;
+                if (t.remote)
                 {
-                    e.fail("XX001", "a stored row that does not decode");
-                    SQL_FAIL();
+                    // Locked in its participant, which hands back the row as it is now: tested again as a newer one.
+                    bool found = false;
+                    if (!co_await part_lock(e, t, key, std::span<const datum>(kv.data(), kv.size()), old, found))
+                        SQL_FAIL();
+                    if (!found)
+                        continue;
+                    newer = true;
                 }
-                old.key = key;
-                const bool newer = lo.k == txn::lock_outcome::kind::changed;
+                else
+                {
+                    if (!co_await lock_row(e, t.tree, key, is_update ? update_mode(t, n.set) : row_mode::update,
+                                           lock_wait::block, lo))
+                        SQL_FAIL();
+                    if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                        continue;
+                    if (!decode_all(t, lo.row, old))
+                    {
+                        e.fail("XX001", "a stored row that does not decode");
+                        SQL_FAIL();
+                    }
+                    old.key = key;
+                    newer = lo.k == txn::lock_outcome::kind::changed;
+                }
                 if (newer && n.recheck)
                 {
                     batch b;
@@ -3029,7 +3419,13 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                         }
                         ++moved.rows;
                         if (!n.returning.empty())
+                        {
                             result.copy_from(t, nw);
+                            const oid dest = n.move->router->leaves()[static_cast<size_t>(to)].rel->id;
+                            for (const auto& [leaf, ps] : n.returning_moved)
+                                if (leaf == dest)
+                                    returning = &ps;
+                        }
                         ++e.affected;
                         ++e.changed;
                         gave = true;
@@ -3071,6 +3467,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
         returned:
             if (gave && !n.returning.empty())
             {
+                const std::vector<program>& rp = *std::exchange(returning, &n.returning);
                 batch b;
                 give(result, b);
                 if (n.returning_joined)
@@ -3086,10 +3483,10 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     }
                 }
                 const uint16_t o = out.rows;
-                for (size_t k = 0; k < n.returning.size(); ++k)
+                for (size_t k = 0; k < rp.size(); ++k)
                 {
-                    SQL_TRY_EVAL(run_program(n.returning[k], &b, 1, outer, e, rev[k]));
-                    const column& c = rev[k].regs[n.returning[k].result];
+                    SQL_TRY_EVAL(run_program(rp[k], &b, 1, outer, e, rev[k]));
+                    const column& c = rev[k].regs[rp[k].result];
                     out.cols[k].set_null(o, c.null(0));
                     if (!c.null(0))
                         copy_value(out.cols[k].type, c.values[0], out.values, out.cols[k].values[o]);
@@ -3351,7 +3748,7 @@ bool point_insert_of(const modify_node& m, point_write& w)
 std::unique_ptr<point_write> point_write_of(const plan& p)
 {
     if (!p.root || !p.subplans.empty() || !p.first.empty() || !p.after.empty() || !p.unpopulated.empty() || p.mysql ||
-        p.writes_temp || !p.before_statement.empty() || !p.after_statement.empty())
+        p.writes_temp || !p.before_statement.empty() || !p.after_statement.empty() || !p.part_slots.empty())
         return nullptr;
     auto w = std::make_unique<point_write>();
     w->p = &p;

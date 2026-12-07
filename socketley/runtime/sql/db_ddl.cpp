@@ -229,6 +229,8 @@ private:
     bool detach_partition(relation_desc& parent, const ast::alter_table_cmd& c);
     // A default partition of `parent` is checked for rows that bound `b` takes (its validation queued).
     bool default_keeps_none(const relation_desc& parent, const partition_bound& b, oid self);
+    // --shards: a new leaf of `parent` goes to the slot its remainder or its place among its siblings names (plan P3).
+    void place_leaf(relation_desc& r, const relation_desc& parent);
     bool alter_index(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
     bool alter_rename(const ast::alter_rename_statement& s);
@@ -1839,6 +1841,7 @@ bool ddl::create_table(const ast::create_table_statement& s)
         }
         if (!default_keeps_none(*parent, r.bound, r.id))
             return false;
+        place_leaf(r, *parent);
     }
     put(r);
     if (!rest.comments.empty())
@@ -6656,6 +6659,34 @@ bool ddl::attach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
         return false;
     put(a);
     return true;
+}
+
+void ddl::place_leaf(relation_desc& r, const relation_desc& parent)
+{
+    const uint32_t n = m_env.part_slots();
+    if (n <= 1 || r.k != relation_desc::kind::table || r.temporary)
+        return;
+    // A foreign key to or from the table, at any level, keeps its leaves at home, where the key is checked.
+    std::vector<oid> line;
+    for (const relation_desc* a = &parent; a; a = a->partition_of ? m_cur->relation(a->partition_of) : nullptr)
+    {
+        for (const constraint_desc& c : a->constraints)
+            if (c.k == constraint_desc::kind::foreign)
+                return;
+        line.push_back(a->id);
+    }
+    for (const auto& x : m_cur->relations())
+        for (const constraint_desc& c : x->constraints)
+            if (c.k == constraint_desc::kind::foreign && std::find(line.begin(), line.end(), c.ref_relation) != line.end())
+                return;
+    uint32_t ordinal = 0;
+    if (r.bound.k == partition_bound::kind::hash)
+        ordinal = r.bound.remainder;
+    else
+        for (const auto& x : m_cur->relations())
+            ordinal += x->partition_of == parent.id && x->id != r.id;
+    const uint32_t home = m_env.home_slot(), slot = (home + ordinal) % n;
+    r.place = slot == home ? 0 : slot + 1;
 }
 
 bool ddl::default_keeps_none(const relation_desc& parent, const partition_bound& b, oid self)

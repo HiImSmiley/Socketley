@@ -810,6 +810,9 @@ bool sql_run::load_users(std::string& why)
 bool sql_run::start(std::string& why)
 {
     m_loop.register_owner(this);
+    // --nodes speaks on its node port plus the shard, so the shard is known before the links start.
+    m_shard = m_owner.get_shard_index();
+    m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
     if (!load_users(why))
         return false;
     if (!m_owner.get_idp().empty())
@@ -1089,6 +1092,7 @@ std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d
 {
     db::engine_options o = m_eo;
     o.dir = m_eo.dir + "/db/" + std::to_string(d.id);
+    o.shard = m_shard;
     // The other shards read its pages in shared frames, twice --cache's so a frame they may still read waits.
     if (sharded())
         o.shared_frames = static_cast<uint32_t>(std::min<uint64_t>(2 * (o.cache_bytes / db::page_size) + 65536,
@@ -1390,6 +1394,12 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
         out = refusal("57P03", "the database system is starting up");
         return nullptr;
     }
+    // A participant database is reached by its database's sessions alone, never by a client's name.
+    if (!name.empty() && name.front() == '\x1f')
+    {
+        out = refusal("3D000", "database \"" + std::string(name) + "\" does not exist");
+        return nullptr;
+    }
     const auto g = global_view();
     if (const auto it = m_dbs.find(name); it != m_dbs.end())
     {
@@ -1464,6 +1474,9 @@ db::db_error sql_run::in_use(std::string message, size_t n)
 void sql_run::create_database(db::database_desc d, const std::string& from, uint32_t pid,
                               std::function<void(db::db_error)> done)
 {
+    // A participant's name (plan P3) is no name a client gives.
+    if (!d.part_of && !d.name.empty() && d.name.front() == '\x1f')
+        return done({"42602", "invalid database name \"" + d.name + "\""});
     if (m_shard > 0)
         return ask_shard(0, encode_create(d, from, pid), std::move(done));
     const auto v = global_view();
@@ -1488,7 +1501,9 @@ void sql_run::create_database(db::database_desc d, const std::string& from, uint
     for (uint32_t i = 0; i < m_nshards; ++i)
         if (owned[i] == least)
             tied.push_back(i);
-    d.shard = src ? owner_of(*src) : tied[std::hash<std::string>{}(d.name) % tied.size()];
+    // A participant's shard is its slot.
+    if (!d.part_of)
+        d.shard = src ? owner_of(*src) : tied[std::hash<std::string>{}(d.name) % tied.size()];
     m_making.insert(d.name);
     if (from.empty())
         return finish_create(std::move(d), false, std::move(done));
@@ -1705,6 +1720,11 @@ void sql_run::drop_counted(const std::string& name, bool force, uint32_t pid, in
             std::error_code ec;
             std::filesystem::remove_all(m_eo.dir + "/db/" + std::to_string(id), ec);
         }
+        // Its participants on the other shards (plan P3) go with it.
+        if (const auto g = global_view())
+            for (const db::database_desc& p : g->databases())
+                if (p.part_of == id)
+                    drop_database(p.name, true, 0, [](db::db_error) {});
         done({});
     });
 }
@@ -2389,6 +2409,8 @@ void sql_run::tick()
         }
     }
     each_engine([](db::db_engine& e) { e.tick(); });
+    part_resolve_tick();
+    part_sweep_tick(socketley::wall::now_ms());
     archive_tick();
     // --web: every database this shard owns keeps its changes from its open on, for /_changes.
     const int64_t now_ms = wall::now_ms();

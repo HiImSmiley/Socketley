@@ -935,8 +935,9 @@ db_error txn::statement_begin()
         e.hint = "You can use REPEATABLE READ instead.";
         return e;
     }
-    if (m_opt.level == isolation::read_committed || !m_snap.valid())
+    if ((m_opt.level == isolation::read_committed && (!m_opt.held_snapshot || m_fresh)) || !m_snap.valid())
     {
+        m_fresh = false;
         take_snapshot();
         if (m_mgr.mirror())
             m_snap_gen = m_mgr.m_store.taken_schema_gen();
@@ -953,7 +954,7 @@ void txn::statement_end()
 {
     statement_view(false);
     m_writes_checked = false;
-    if (m_opt.level == isolation::read_committed)
+    if (m_opt.level == isolation::read_committed && !m_opt.held_snapshot)
         drop_snapshot();
 }
 
@@ -2131,6 +2132,15 @@ void txn::recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, t
     }
 }
 
+bool txn::wrote() const
+{
+    if (m_layers.size() != 1 || m_spilled || !m_loads.empty() || !m_run_rows.empty() || !m_feed.empty() ||
+        !m_captured.empty())
+        return true;
+    const layer& l = m_layers.front();
+    return !l.rows.empty() || !l.created.empty() || !l.dropped.empty() || !l.spilled.empty() || !l.deferred.empty();
+}
+
 void txn::commit(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state == state::aborted)
@@ -2207,10 +2217,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         return read_loads(std::move(done));
     m_loads_ready = false;
     // A transaction that wrote nothing ends here, without building the commit it does not have.
-    if (m_layers.size() == 1 && !m_spilled && m_loads.empty() && m_run_rows.empty() && m_feed.empty() &&
-        m_captured.empty())
-        if (const layer& l = m_layers.front();
-            l.rows.empty() && l.created.empty() && l.dropped.empty() && l.spilled.empty() && l.deferred.empty())
+    if (!wrote())
         {
             set_bytes(0);
             m_mgr.m_spilling.erase(this);

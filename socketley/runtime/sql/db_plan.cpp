@@ -1174,6 +1174,7 @@ private:
     // whether its conditions pruned it.
     int m_leaf_rte{-1}, m_leaf{-1};
     bool m_leaf_pruned{false};
+    std::vector<oid> m_leaf_oids;   // UPDATE of a partitioned table: every leaf a row may move to
     // A partition read for its table, named as EXPLAIN names it: the table's alias, numbered when several are read.
     std::map<std::pair<const query*, uint16_t>, std::string> m_shown;
     const std::string& shown_alias(const query& q, uint16_t rte) const
@@ -2027,6 +2028,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const relation_desc& r = *e.rel;
     const double total = estimate(q, rte);
     const table_stats* st = stats_of(r);
+    // A partition on another shard is read whole there, its conditions checked here.
+    const bool remote = r.place > 0;
     // A key's value may read only what the scan has when it opens: parameters and the outer row.
     const auto at_open = [&](const bound::expr& v) {
         std::set<uint16_t> used;
@@ -2042,7 +2045,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
     std::vector<bound::expr_ptr> key_exprs;
     std::map<const index_desc*, std::vector<int16_t>> expr_keys;
-    if (m_o.enable_indexscan)
+    if (m_o.enable_indexscan && !remote)
         for (const index_desc& x : r.indexes)
             if (tree_index(x) && expression_index(x))
             {
@@ -2081,6 +2084,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (size_t i = 0; i < preds.size(); ++i)
     {
         key_pred p;
+        if (remote)
+            continue;
         if (as_key_pred(*preds[i], rte, p, key_exprs, first_expr))
         {
             if (!at_open(*p.value))
@@ -2132,7 +2137,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             continue;
         }
         list_pred l;
-        if (!as_list_pred(*preds[i], rte, l))
+        if (remote || !as_list_pred(*preds[i], rte, l))
             continue;
         bool ok = !l.array || at_open(*l.array);
         for (const auto& row : l.rows)
@@ -2175,7 +2180,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         }
         paths.push_back(std::move(own));
     }
-    if (m_o.enable_indexscan)
+    if (m_o.enable_indexscan && !remote)
         for (const index_desc& x : r.indexes)
             if (tree_index(x) && (!expression_index(x) || expr_keys.count(&x)))
             {
@@ -2307,7 +2312,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
         {
-            if (x.method != "gin" || !x.valid || x.where_sql)
+            if (remote || x.method != "gin" || !x.valid || x.where_sql)
                 continue;
             gin_index gi;
             gi.idx = &x;
@@ -2406,7 +2411,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     double or_rows = total;
     // A branch whose every condition is one a tree key takes: the read the planner takes for that branch alone.
     const auto keyed = [&](const std::vector<const bound::expr*>& es) {
-        return m_o.enable_indexscan && std::all_of(es.begin(), es.end(), [&](const bound::expr* x) {
+        return m_o.enable_indexscan && !remote && std::all_of(es.begin(), es.end(), [&](const bound::expr* x) {
             key_pred k;
             list_pred l;
             return as_key_pred(*x, rte, k, key_exprs, first_expr) || as_list_pred(*x, rte, l);
@@ -2715,6 +2720,20 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->range = std::move(range);
         s->filter = std::move(filter);
         s->label = keyed && pk ? " using " + pk->name + on : on;
+        if (remote)
+        {
+            s->remote = r.place;
+            s->remote_table = part_table(r.id);
+            for (const column_desc& c : r.columns)
+                s->remote_names.push_back(c.dropped ? std::string() : quote_identifier(c.name));
+            if (pk)
+                for (const int16_t c : pk->columns)
+                    s->remote_order.push_back(quote_identifier(r.columns[static_cast<size_t>(c - 1)].name));
+            if (std::find(m_root.part_slots.begin(), m_root.part_slots.end(), r.place - 1) == m_root.part_slots.end())
+                m_root.part_slots.push_back(r.place - 1);
+            if (std::find(m_root.part_reads.begin(), m_root.part_reads.end(), r.place - 1) == m_root.part_reads.end())
+                m_root.part_reads.push_back(r.place - 1);
+        }
         filter_detail(*s, "Index Cond", key_conds, q);
         if (reads_noted(q))
             m_scan_levels[s.get()] = {&q, rte};
@@ -4558,7 +4577,7 @@ bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
     if (!cur.n || cur.n->kind != node_kind::scan || cur.base_rte < 0)
         return false;
     auto& s = static_cast<scan_node&>(*cur.n);
-    if (s.range.lower || s.range.upper || s.point)
+    if (s.range.lower || s.range.upper || s.point || s.remote)
         return false;
     const order_key& k = q.order_by[0];
     if (k.desc || k.nulls_first)
@@ -5445,6 +5464,18 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     table_shape(r, t);
     if (!index_targets(r, t) || !generated_targets(r, t) || !domain_targets(r, t))
         return false;
+    if (r.place)
+    {
+        t.remote = r.place;
+        t.remote_table = part_table(r.id);
+        for (const column_desc& c : r.columns)
+        {
+            t.remote_names.push_back(c.dropped ? std::string() : quote_identifier(c.name));
+            t.remote_types.push_back(c.dropped ? std::string() : part_type(c.type));
+        }
+        if (std::find(m_root.part_slots.begin(), m_root.part_slots.end(), r.place - 1) == m_root.part_slots.end())
+            m_root.part_slots.push_back(r.place - 1);
+    }
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
     // The table's checks in the order of their names, as ExecConstraints meets them; NOT ENFORCED ones never run.
     std::vector<const constraint_desc*> checks;
@@ -6313,6 +6344,10 @@ bool planner::plan_leaf_changes(const query& q, node_ptr& out)
     auto ap = make<append_node>();
     for (const target_entry& t : q.returning)
         ap->out.push_back(t.e->type);
+    m_leaf_oids.clear();
+    if (move)
+        for (const auto& l : move->router->leaves())
+            m_leaf_oids.push_back(l.rel->id);
     for (size_t i = 0; i < target.inh_children.size(); ++i)
     {
         m_leaf_rte = q.result_rte;
@@ -6589,6 +6624,12 @@ bool planner::conflict_on_leaf(const relation_desc& r, const partition_router::l
             }
     }
     c.do_update = cc.do_update;
+    c.do_select = cc.do_select;
+    if (cc.lock)
+        c.lock = *cc.lock == ast::locking::strength::update          ? row_mode::update
+                 : *cc.lock == ast::locking::strength::no_key_update ? row_mode::no_key_update
+                 : *cc.lock == ast::locking::strength::share         ? row_mode::share
+                                                                     : row_mode::key_share;
     // The existing row as the leaf holds it, then EXCLUDED's: the leaf's row the insert proposed.
     layout both = row;
     for (size_t i = 0; i < r.columns.size(); ++i)
@@ -6912,6 +6953,23 @@ bool planner::plan_dml_as(const query& q, const relation_desc& r, int leaf_rte, 
         m->out.push_back(p.type);
         m->returning.push_back(std::move(p));
     }
+    // A row moved to another leaf returns that leaf's tableoid, as Postgres returns it from the insert there.
+    const range_entry& rt = q.rtable[q.result_rte];
+    if (rt.tableoid_attno && m_leaf >= 0 &&
+        std::any_of(q.returning.begin(), q.returning.end(),
+                    [&](const target_entry& t) { return reads_column(*t.e, q.result_rte, rt.tableoid_attno); }))
+        for (const oid leaf : m_leaf_oids)
+        {
+            std::vector<program> ps;
+            for (const target_entry& t : q.returning)
+            {
+                program p;
+                if (!compile_leaf(*t.e, q, leaf, row, p))
+                    return false;
+                ps.push_back(std::move(p));
+            }
+            m->returning_moved.emplace_back(leaf, std::move(ps));
+        }
     m->width = width_of(m->out);
     out = std::move(m);
     return true;

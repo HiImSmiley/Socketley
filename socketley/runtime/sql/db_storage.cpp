@@ -1,6 +1,7 @@
 #include "db_storage.h"
 #include "db_twophase.h"
 #include "db_slice.h"
+#include "db_catalog.h"
 
 #include <fcntl.h>
 #include <malloc.h>
@@ -357,6 +358,9 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
         m_shared = std::make_unique<shared_pages>();
         if (!m_shared->create(o.shared_frames, why))
             return false;
+        if (o.shard >= shared_pages::max_shards)
+            return why = "shard " + std::to_string(o.shard) + " has no slot in the shared pages", false;
+        m_shared->be_shard(o.shard);
         m_pool->share(m_shared.get());
     }
     if (!m_pool->open(o.dir + "/data", c.file_pages, c.free, nullptr, why))
@@ -532,6 +536,7 @@ bool disk_store::open_mirror(const std::string& dir, int pages_fd, uint32_t shar
         return false;
     if (shard >= shared_pages::max_shards)
         return why = "shard " + std::to_string(shard) + " has no slot in the shared pages", false;
+    m_shared->be_shard(shard);
     const int fd = ::open((dir + "/data").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return why = dir + "/data: " + std::strerror(errno), false;
@@ -1730,7 +1735,10 @@ void disk_store::pump()
             bool cat = false, schema = false;
             for (const db::commit& cm : j->commits)
                 if (std::any_of(cm.changes.begin(), cm.changes.end(),
-                                [](const change& x) { return x.tree == catalog_tree && !is_prepared_key(x.key); }))
+                                [](const change& x) {
+                                    return x.tree == catalog_tree && !is_prepared_key(x.key) &&
+                                           !is_part_decision_key(x.key);
+                                }))
                 {
                     cat = true;
                     schema = schema || !cm.statistics_only;

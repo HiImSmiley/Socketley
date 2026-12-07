@@ -650,10 +650,13 @@ struct txn_env final : ddl_env
 {
     txn& t;
     catalog& c;
+    uint32_t slots{1}, home{0};
     txn_env(txn& tt, catalog& cc) : t(tt), c(cc) {}
     tree_id create_tree() override { return t.create_tree(); }
     oid new_oid() override { return c.new_oid(); }
     bool pending_events(tree_id table) const override { return t.pending_on(table); }
+    uint32_t part_slots() const override { return slots; }
+    uint32_t home_slot() const override { return home; }
 };
 
 // The trees a plan reads and changes, with the table lock each takes (AccessShare, RowExclusive).
@@ -995,6 +998,9 @@ db_session::~db_session()
         m_txn->rollback();
         give_back(m_engine, written);
     }
+    // Its participant sessions end with it, their open transactions rolled back.
+    if (m_part_key && m_cluster)
+        m_cluster->part_end(m_part_key);
     labels_settle(0);
     // The session's advisory locks go with it, as a backend's do at its exit.
     if (m_engine.locks_if())
@@ -1732,7 +1738,7 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
         const auto g = m_cluster ? m_cluster->global_view() : m_engine.catalog_now();
         const database_desc* d = nullptr;
         for (const database_desc& x : g->databases())
-            if (name == "pg_database_size" ? x.name == *args[0] : std::to_string(x.id) == *args[0])
+            if (!x.part_of && (name == "pg_database_size" ? x.name == *args[0] : std::to_string(x.id) == *args[0]))
                 d = &x;
         if (!d)
         {
@@ -2104,6 +2110,7 @@ db_error db_session::savepoint(std::string name)
         return db_error{"25P01", "SAVEPOINT can only be used in transaction blocks"};
     if (db_error e = m_txn->savepoint(name); !e.sqlstate.empty())
         return e;
+    part_savepoint("SAVEPOINT", name);
     m_savepoints.push_back({std::move(name), m_cat_changes.size()});
     return {};
 }
@@ -2114,6 +2121,7 @@ db_error db_session::release(std::string_view name)
         return db_error{"25P01", "RELEASE SAVEPOINT can only be used in transaction blocks"};
     if (db_error e = m_txn->release(name); !e.sqlstate.empty())
         return e;
+    part_savepoint("RELEASE SAVEPOINT", name);
     for (size_t i = m_savepoints.size(); i-- > 0;)
         if (m_savepoints[i].name == name)
         {
@@ -2236,6 +2244,7 @@ db_error db_session::ensure_txn()
         o.read_only = o.standby = true;
         o.leader = r->leader();
     }
+    o.held_snapshot = m_part_held;
     m_txn = m_engine.txns().begin(m_id, o);
     m_xact_start = pg_now_us();
     m_zone.xact_ts = m_xact_start;
@@ -2274,6 +2283,7 @@ void db_session::enums_back(size_t keep)
 
 void db_session::drop_txn()
 {
+    part_abort();
     const uint64_t written = m_txn ? m_txn->peak_bytes() : 0;
     // A commit whose answer came after the session went is counted here, as is any other end.
     const bool committed = m_txn && m_txn->finished() && !m_txn->rolled_back();
@@ -2407,7 +2417,9 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     // A spilled transaction's file is on the disk before the commit that names it.
     if (enc && enc->file && enc->file->fd >= 0)
     {
-        auto go = [t, answer = std::move(answer)](bool ok) mutable {
+        auto go = [this, alive, t, answer = std::move(answer)](bool ok) mutable {
+            if (ok && !alive.expired())
+                return part_commit(t, std::move(answer));
             if (ok)
                 return t->commit(std::move(answer));
             t->rollback();
@@ -2418,7 +2430,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
             return;
         return go(::fdatasync(fd) == 0);
     }
-    t->commit(std::move(answer));
+    part_commit(t, std::move(answer));
 }
 
 namespace
@@ -3750,6 +3762,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
             return done(db_error{"25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"}, {});
         if (db_error e = m_txn->rollback_to(s.savepoint); !e.sqlstate.empty())
             return done(e, {});
+        part_savepoint("ROLLBACK TO SAVEPOINT", s.savepoint);
         // The DDL after the savepoint goes with it.
         for (size_t i = m_savepoints.size(); i-- > 0;)
             if (m_savepoints[i].name == s.savepoint)
@@ -3815,6 +3828,10 @@ void db_session::prepare_txn(const std::string& gid, std::function<void(db_error
                         return refuse(db_error{"0A000", "cannot PREPARE a transaction that has operated on temporary objects"});
     if (!m_notes.empty())
         return refuse(db_error{"0A000", "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY"});
+    // A partition's rows on another shard are prepared under the coordinator's own gid, as postgres_fdw refuses too.
+    if (std::any_of(m_parts.begin(), m_parts.end(), [](const part_use& u) { return u.wrote; }))
+        return refuse(db_error{"0A000", "cannot PREPARE a transaction that has written partitions on other shards"});
+    part_abort();
     if (gid.size() >= 200)
         return refuse(db_error{"22023", "transaction identifier \"" + gid + "\" is too long"});
     if (m_engine.txns().max_prepared() == 0 && !m_participant)
@@ -5724,6 +5741,12 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
     auto before = catalog_for_statement();
     bind_context cx = binding(*before);
     txn_env env(*m_txn, m_engine.cat());
+    const bool spread = m_cluster && !m_part_held && m_cluster->part_slots() > 1;
+    if (spread)
+    {
+        env.slots = m_cluster->part_slots();
+        env.home = m_cluster->home_slot(m_database);
+    }
     auto eff = std::make_shared<ddl_effect>();
     bind_error be;
     if (!execute_ddl(s, cx, env, *eff, be))
@@ -5732,6 +5755,10 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         m_txn->abort_with(e);
         return done(e, {});
     }
+    // Tables on other shards change with it in their participants, in this transaction (plan P3).
+    const auto placed = [](const auto& r) { return r->place != 0; };
+    eff->parts = spread && eff->view &&
+                 (std::ranges::any_of(before->relations(), placed) || std::ranges::any_of(eff->view->relations(), placed));
     for (const std::string& n : eff->notices)
     {
         // DDL writes a warning with its level in front, as psql shows it.
@@ -5783,7 +5810,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
     std::weak_ptr<bool> alive = m_alive;
     auto step = std::make_shared<std::function<void(size_t)>>();
     std::weak_ptr<std::function<void(size_t)>> weak_step = step;
-    *step = [this, alive, trees, eff, weak_step, done](size_t i) mutable {
+    *step = [this, alive, trees, eff, weak_step, done, cat0 = before](size_t i) mutable {
         if (alive.expired())
             return;
         if (i < trees.size())
@@ -5926,7 +5953,20 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             m_txn->hold_capture(false);
             done({}, eff->tag);
         };
-        (*finish)();
+        // The participants first: a fill here of a table with leaves there reads them by the new columns.
+        if (!eff->parts)
+            return (*finish)();
+        part_ddl(*cat0, *eff->view, eff->truncated, [this, alive, finish, done](db_error e) mutable {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+            {
+                m_txn->hold_capture(false);
+                m_txn->abort_with(e);
+                return done(e, {});
+            }
+            (*finish)();
+        });
     };
     (*step)(0);
 }
@@ -7758,6 +7798,8 @@ struct pl_rows_sink final : pg::result_sink
     void finished() override {}
 };
 
+}   // namespace
+
 // The rows a command tag counts: its last number.
 uint64_t tag_rows(std::string_view tag)
 {
@@ -7772,6 +7814,9 @@ uint64_t tag_rows(std::string_view tag)
             return 0;
     return n;
 }
+
+namespace
+{
 
 // The SQLSTATE a RAISE's condition or ERRCODE names: a condition name, or five characters of SQLSTATE.
 bool raise_state(const std::string& name, std::string& out, db_error& err)

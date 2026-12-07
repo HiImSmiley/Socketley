@@ -272,9 +272,17 @@ struct sublink_run
 // Whether the thread's stack has less left than a nested call may take, where Postgres' check_stack_depth refuses.
 bool stack_short();
 
+// Rows a statement inserts into a partition on another shard (plan P3), as COPY's text, sent once its change is done.
+struct part_insert_rows
+{
+    std::string copy;
+    size_t rows{0};
+};
+
 struct env
 {
     const plan* p{nullptr};
+    std::map<const target_table*, part_insert_rows> part_inserts;
     std::shared_ptr<txn> t;
     eval_context cx{};
     exec_options opt;
@@ -435,6 +443,8 @@ bool split_steady(const node& n);
 extern uint64_t g_ranges_elsewhere, g_ranges_for_others;
 // The statement's root, after the plan's `first` subplans (WITH's changes) have each run to their end.
 stream changes_then_root(env& e);
+// The root's rows, then the rows held for partitions on other shards sent there (plan P3).
+stream parts_after_root(env& e, stream root);
 // The modify and lock nodes (db_exec_modify.cpp).
 stream build_modify(const modify_node& n, env& e, const row_ref* outer);
 stream build_routine(const routine_node& n, env& e, const row_ref* outer);

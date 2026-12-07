@@ -75,6 +75,24 @@ public:
         return 0;
     }
     virtual void split_cancel(uint64_t /*id*/) {}
+    // --shards (plan P3): the slots a partitioned table's leaves spread over (1: all stay in the database) and the
+    // database's own one, whose leaves it holds itself.
+    virtual uint32_t part_slots() const { return 1; }
+    virtual uint32_t home_slot(const std::string& /*database*/) const { return 0; }
+    // `ask.sql` run in session `key`'s participant of `database` at `slot`, made on first use, in a session there that
+    // lasts until part_end(key); `copy` is the data of the COPY FROM STDIN it holds, if any.
+    // `fresh`: the participant's held snapshot taken anew for this statement.
+    virtual void part_run(const std::string& database, uint32_t slot, uint64_t key, const std::string& user,
+                          std::string sql, std::string copy, bool fresh,
+                          std::function<void(db_error, routine_answer)> done)
+    {
+        (void)database, (void)slot, (void)key, (void)user, (void)sql, (void)copy, (void)fresh;
+        done({"0A000", "this database has no participants"}, {});
+    }
+    // Session `key`'s participant sessions ended, their open transactions rolled back.
+    virtual void part_end(uint64_t /*key*/) {}
+    // A key no other session of the runtime has, for a session's participants.
+    virtual uint64_t part_key() { return 0; }
 };
 
 // A range of another shard's split (exec_options::fragment): the statement as that shard's session runs it, read at its
@@ -99,6 +117,9 @@ struct pl_stmt;
 struct pl_block;
 struct pl_shown;
 struct trigger_event;
+
+// The rows a command tag counts: its last number.
+uint64_t tag_rows(std::string_view tag);
 
 // Whether an encoding's name is UTF8, as pg_char_to_encoding reads it (case and anything not alphanumeric ignored).
 bool utf8_encoding(std::string_view name);
@@ -277,6 +298,22 @@ public:
                             std::vector<std::vector<std::optional<std::string>>>& out, db_error& err) override;
     bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args,
                       std::vector<std::vector<std::optional<std::string>>>& out, db_error& err) override;
+    void part_call(uint32_t slot, std::string sql, std::string copy, bool write,
+                   std::function<void(db_error, routine_answer)> done) override;
+    void part_statement(std::span<const uint32_t> slots, std::function<void(db_error)> go) override;
+    bool part_pending() override;
+    // This session serves another session's statements on a partition of its database (plan P3): its READ COMMITTED
+    // snapshot is held from one statement to the next until part_fresh() asks for a new one.
+    void be_participant()
+    {
+        m_part_held = true;
+        m_participant = true;
+    }
+    void part_fresh()
+    {
+        if (m_txn)
+            m_txn->fresh_snapshot();
+    }
 
     // Where this session's notifications go (the protocol's NotificationResponse), as backend `pid`.
     void listen_through(uint32_t pid, notify_hub::deliver d);
@@ -558,6 +595,32 @@ private:
         size_t cat_changes;
     };
     std::vector<savepoint_mark> m_savepoints;
+    // ── partitions on other shards (plan P3, db_parts.cpp) ──
+    struct part_use
+    {
+        uint32_t slot{0};
+        bool wrote{false};
+    };
+    std::vector<part_use> m_parts;        // the open transaction's participants, each begun with its first call
+    uint64_t m_part_key{0};               // this session's participant sessions, named on first use
+    uint64_t m_part_txns{0};              // the transactions it prepared, for their gids
+    bool m_part_held{false};
+    bool m_part_snapped{false};           // REPEATABLE READ: every participant's snapshot taken
+    void part_send(uint32_t slot, std::string sql, std::string copy, bool write, bool fresh,
+                   std::function<void(db_error, routine_answer)> done);
+    // The snapshots of `want` taken while no commit over several shards is under way, then `go` (its own taken).
+    void part_hold(std::vector<uint32_t> want, std::function<void(db_error)> go, int tries);
+    // The commit of `t`, prepared on each participant that wrote, then `answer` once every one has its outcome.
+    void part_commit(std::shared_ptr<txn> t, std::function<void(db_error, uint64_t)> answer);
+    // `sql` to every participant begun, nobody waiting for the answer (they come in the order sent).
+    void part_forward(const std::string& sql);
+    // The participants' transactions rolled back, as the transaction here is.
+    void part_abort();
+    // SAVEPOINT, RELEASE SAVEPOINT or ROLLBACK TO SAVEPOINT `name` on every participant begun.
+    void part_savepoint(const char* verb, std::string_view name);
+    // DDL's changes of tables on other shards, run in their participants: their CREATE, ALTER, TRUNCATE and DROP.
+    void part_ddl(const catalog_view& before, const catalog_view& after, std::span<const tree_id> truncated,
+                  std::function<void(db_error)> done);
     std::shared_ptr<const catalog_view> m_cat_base, m_cat_view;
     txn_options m_next_txn;              // SET TRANSACTION / BEGIN's options for the next one
     txn_options m_default_txn;           // default_transaction_isolation and read_only

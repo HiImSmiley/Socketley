@@ -249,6 +249,11 @@ struct scan_node final : node
     std::optional<program> filter;
     std::vector<bool> unread;             // per given column: nothing reads it, so it stays NULL undecoded
     uint32_t yield_at{0};                 // the rows a LIMIT above takes: a batch goes up once it has them
+    // A partition held on another shard (plan P3): its participant's slot + 1 (0: here), its table there, each
+    // column's quoted name, and the primary key's columns its rows come ordered by, as a read by the key expects.
+    uint32_t remote{0};
+    std::string remote_table;
+    std::vector<std::string> remote_names, remote_order;
     scan_node() : node(node_kind::scan) {}
 };
 
@@ -665,6 +670,11 @@ struct target_table
     std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages
     std::string relation;
+    // A partition held on another shard (plan P3): its participant's slot + 1 (0: here), its table there, and per
+    // column its quoted name and the type it is stored as there (empty for a dropped one).
+    uint32_t remote{0};
+    std::string remote_table;
+    std::vector<std::string> remote_names, remote_types;
 
     // This table's foreign keys: a new or changed row's columns must be found in the referenced unique key (23503),
     // at the statement's end, or at commit when deferred.
@@ -822,6 +832,8 @@ struct modify_node final : node
     std::vector<program> returning;
     // UPDATE ... FROM or DELETE ... USING whose RETURNING reads another table: it runs over the row, then the child's.
     bool returning_joined{false};
+    // UPDATE of a leaf: RETURNING per leaf a row may move to, by its oid, when it reads tableoid.
+    std::vector<std::pair<oid, std::vector<program>>> returning_moved;
     // COPY's: an empty table it fills may be loaded from the bottom under a lock that keeps other writers out.
     bool copy{false};
     std::vector<row_trigger> before_row, after_row;   // in the order of their names
@@ -873,6 +885,9 @@ struct plan
     bool writes{false};                   // changes a table that is not temporary (in WITH too)
     bool writes_temp{false};              // changes a temporary table
     std::string unpopulated;              // a materialized view it reads that has no rows yet: 55000 when run
+    // The participants (plan P3) its scans read, by slot: the statement takes their snapshots before its own.
+    std::vector<uint32_t> part_slots;
+    std::vector<uint32_t> part_reads;   // of them, those a scan reads
     // The enable_* switches that were off when it was made (bits as db_plan.cpp's disabled_bit), for EXPLAIN.
     uint8_t disabled{0};
     // Statement-level triggers of its changes: the session runs the first before the statement, the second after it.

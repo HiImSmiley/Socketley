@@ -4,6 +4,7 @@
 // the accounts, the rules, the Lua hooks, the statistics, the verbs and socketley.sql's calls are here.
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -240,6 +241,13 @@ public:
     uint32_t split_shards(const std::string& database) const override;
     uint64_t split_range(const db::fragment_ask& ask, uint32_t nth, std::function<void(bool, std::string)> done) override;
     void split_cancel(uint64_t id) override;
+    // Partitions over the shards (plan P3, sql_parts.cpp).
+    uint32_t part_slots() const override { return m_nshards; }
+    uint32_t home_slot(const std::string& database) const override;
+    void part_run(const std::string& database, uint32_t slot, uint64_t key, const std::string& user, std::string sql,
+                  std::string copy, bool fresh, std::function<void(db::db_error, db::routine_answer)> done) override;
+    void part_end(uint64_t key) override;
+    uint64_t part_key() override { return (uint64_t(m_shard) << 48) | ++m_part_seq; }
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
@@ -524,6 +532,43 @@ private:
     std::map<std::pair<uint32_t, uint64_t>, std::pair<std::shared_ptr<db::db_engine>, std::shared_ptr<db::db_session>>>
         m_ranges;
     std::vector<uint32_t> far_shards(const std::string& database) const;
+    // ── partitions over the shards (sql_parts.cpp) ──
+    // Participant sessions this shard runs for other shards' (and its own) sessions, by their key.
+    struct part_call
+    {
+        std::string name, user, sql, copy;
+        bool fresh{false};
+        std::function<void(std::string)> answer;
+    };
+    struct part_session
+    {
+        std::shared_ptr<db::db_engine> engine;
+        std::shared_ptr<db::db_session> s;
+        std::function<void(std::string)> running;   // the answer of the statement that runs, given once
+        std::deque<part_call> queued;               // statements sent while one runs, in the order they came
+    };
+    std::map<uint64_t, part_session> m_part_sessions;
+    uint64_t m_part_seq{0};
+    // `sql` run here, in session `key`'s participant session of `name`: the answer encoded (part_answer).
+    void part_here(std::string name, uint64_t key, std::string user, std::string sql, std::string copy, bool fresh,
+                   int tries, std::function<void(std::string)> answer);
+    void part_end_here(uint64_t key);
+    // Whether gid's commit over several shards committed in database `name` (1), did not (0), or is not known here (-1).
+    void part_outcome_here(const std::string& name, const std::string& gid, std::function<void(int)> done);
+    // Participants left prepared by a coordinator that went: committed or rolled back as their database decided.
+    void part_resolve_tick();
+    // Whether participant `name` holds `gid` prepared: 1 yes, 0 no, -1 not known (not open here).
+    int part_prepared_here(const std::string& name, const std::string& gid);
+    // A database's decisions whose participants have all settled, erased at its owner once a minute.
+    void part_sweep_tick(int64_t now_ms);
+    void part_sweep(std::shared_ptr<db::db_engine> e, db::oid id);
+    int64_t m_part_swept_ms{0};
+    uint32_t m_part_sweeps{0};
+    void part_settle(const std::string& name, const std::string& gid, const std::string& role, bool commit);
+    std::set<std::string> m_part_resolving;
+    int64_t m_part_resolved_ms{0};
+    // Participant `name` of database `of` at `slot` made through shard 0, `done` once its owner has it.
+    void part_make(const db::database_desc& of, uint32_t slot, std::function<void(db::db_error)> done);
     void run_range(std::shared_ptr<db::fragment_ask> a, uint32_t from, uint64_t id, uint64_t ticket);
     std::map<std::string, std::vector<std::weak_ptr<client_link>>, std::less<>> m_mirror_waiters;
     std::multiset<uint32_t> m_peer_askers;   // connection numbers of sessions whose request came from another shard
