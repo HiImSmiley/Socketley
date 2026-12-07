@@ -1958,12 +1958,24 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
     auto it = m_part_sessions.find(key);
     if (it == m_part_sessions.end())
     {
-        // The participant's row reaches this shard with socketley_global's next rows, its engine a turn after.
+        const std::string_view head(sql);
+        const bool opens =
+            head.starts_with("BEGIN") || head.starts_with("COMMIT PREPARED") || head.starts_with("ROLLBACK PREPARED");
+        // A statement from the middle of a transaction whose session ended here would run alone, in autocommit.
+        if (!opens && !m_part_opening.contains(key))
+            return answer(encode_part({"40001", "the participant's transaction on this shard has ended"}, {}));
+        // The participant's row reaches this shard with socketley_global's next rows, its engine a turn after; what
+        // follows a BEGIN that waits for it (COPY's statement) waits behind it.
         const auto d = m_dbs.find(name);
-        if (d == m_dbs.end() || !d->second->ready())
+        if (!opens || d == m_dbs.end() || !d->second->ready())
         {
             if (tries >= 500)
+            {
+                m_part_opening.erase(key);
                 return answer(encode_part({"57P03", "participant database did not open"}, {}));
+            }
+            if (opens)
+                m_part_opening.insert(key);
             after(10, [this, name = std::move(name), key, user = std::move(user), sql = std::move(sql),
                        copy = std::move(copy), fresh, tries, answer = std::move(answer)]() mutable {
                 part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, tries + 1,
@@ -1971,6 +1983,7 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
             });
             return;
         }
+        m_part_opening.erase(key);
         part_session ps;
         ps.engine = d->second;
         ps.s = std::make_shared<db::db_session>(*ps.engine, user, name, true);
@@ -2029,6 +2042,15 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
 uint64_t sql_run::part_key()
 {
     return (uint64_t(m_nodes ? m_nodes->self() : 0) << 56) | (uint64_t(m_shard) << 44) | ++m_part_seq;
+}
+
+uint64_t sql_run::part_boot()
+{
+    if (!m_part_boot)
+        m_part_boot = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::system_clock::now().time_since_epoch())
+                                                .count());
+    return m_part_boot;
 }
 
 void sql_run::part_route(std::string name, uint64_t key, std::string user, std::string sql, std::string copy,

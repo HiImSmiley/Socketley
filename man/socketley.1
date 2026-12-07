@@ -27996,6 +27996,13 @@ every shard reads database postgres from a mirror of its owner's pages, and a
 connection moves to the owner at its first statement that must write there,
 with its variables, settings, prepared statements and open transaction; the
 statement runs again on the owner. KILL reaches a connection on any shard.
+A partitioned table's partitions may lie on other shards; a transaction that
+wrote on several commits there in two phases (PREPARE TRANSACTION on each, the
+decision on its own shard, then COMMIT PREPARED) and is all or nothing, a
+kill \-9 at any step included. It is not isolated in between: from the decision
+until the last COMMIT PREPARED a reader can see one shard's part before
+another's, and if the deciding shard stops there, the others settle by its
+decision within 30 seconds, their rows locked until then.
 .TP
 .BI \-p " port"
 The port clients connect to; 5432 unless given.

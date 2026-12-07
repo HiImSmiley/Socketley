@@ -260,6 +260,7 @@ public:
     void part_end(uint64_t key) override;
     // With --nodes the node's number too, since another node's sessions may reach the same participant.
     uint64_t part_key() override;
+    uint64_t part_boot() override;
     void part_hold_leader(const std::string& database,
                           std::function<void(db::db_error, std::function<void()>)> held) override;
     struct counters
@@ -569,6 +570,8 @@ private:
     };
     std::map<uint64_t, part_session> m_part_sessions;
     uint64_t m_part_seq{0};
+    std::set<uint64_t> m_part_opening;   // sessions whose BEGIN waits here for their participant database to open
+    uint64_t m_part_boot{0};   // wall clock in microseconds at the first part_boot()
     // `sql` run here, in session `key`'s participant session of `name`: the answer encoded (part_answer).
     void part_here(std::string name, uint64_t key, std::string user, std::string sql, std::string copy, bool fresh,
                    int tries, std::function<void(std::string)> answer);

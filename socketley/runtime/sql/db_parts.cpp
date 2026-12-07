@@ -69,9 +69,18 @@ struct fan_in
     }
 };
 
+// A participant's answer as an error: one that ended its transaction quietly answers another tag than `want`.
+db_error part_answer_error(db_error e, const routine_answer& a, const char* want)
+{
+    if (e.sqlstate.empty() && want && a.tag != want)
+        e = {"40001", "a participant's transaction was rolled back before " + std::string(want)};
+    return e;
+}
+
 // `sql` per slot run in session `key`'s participants, `done` with the first error once all have answered.
 void part_all(cluster_host* cl, const std::string& database, uint64_t key, const std::string& user,
-              std::vector<std::pair<uint32_t, std::string>> todo, std::function<void(db_error)> done)
+              std::vector<std::pair<uint32_t, std::string>> todo, std::function<void(db_error)> done,
+              const char* want = nullptr)
 {
     if (todo.empty())
         return done({});
@@ -80,7 +89,7 @@ void part_all(cluster_host* cl, const std::string& database, uint64_t key, const
     f->done = std::move(done);
     for (auto& [slot, sql] : todo)
         cl->part_run(database, slot, key, user, std::move(sql), {}, false,
-                     [f](db_error e, routine_answer) { f->one(e); });
+                     [f, want](db_error e, routine_answer a) { f->one(part_answer_error(std::move(e), a, want)); });
 }
 
 // A table of the participant as `r` is: its columns by their names and types, its primary key and unique indexes.
@@ -420,7 +429,8 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
     {
         // One shard wrote: its commit is the transaction's, and this one's, which wrote nothing, follows it.
         return cl->part_run(db, writers.front(), key, user, "COMMIT", {}, false,
-                            [t, answer = std::move(answer)](db_error e, routine_answer) mutable {
+                            [t, answer = std::move(answer)](db_error e, routine_answer a) mutable {
+                                e = part_answer_error(std::move(e), a, "COMMIT");
                                 if (!e.sqlstate.empty())
                                 {
                                     t->rollback();
@@ -429,7 +439,9 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
                                 t->commit(std::move(answer));
                             });
     }
-    const std::string gid = "skl_" + std::to_string(key) + "_" + std::to_string(++m_part_txns);
+    // The key and the count start again with the process; the start in the gid keeps it apart from those before.
+    const std::string gid = "skl_" + std::to_string(key) + "_" + std::to_string(cl->part_boot()) + "_" +
+                            std::to_string(++m_part_txns);
     const auto gid_of = [gid](uint32_t slot) { return gid + "_" + std::to_string(slot); };
     std::vector<std::pair<uint32_t, std::string>> prepare;
     for (const uint32_t s : writers)
@@ -542,7 +554,7 @@ void db_session::part_commit(std::shared_ptr<txn> t, std::function<void(db_error
         };
         auto keep = wait;
         eng->after(0, [keep] { (*keep)(0); });
-    });
+    }, "PREPARE TRANSACTION");
 }
 
 void db_session::part_ddl(const catalog_view& before, const catalog_view& after, std::span<const tree_id> truncated,
