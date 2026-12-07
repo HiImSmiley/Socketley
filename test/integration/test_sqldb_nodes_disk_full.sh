@@ -101,9 +101,13 @@ rc=$?
 took=$((SECONDS - t0))
 [ "$rc" -ne 124 ] && [ "$took" -le 15 ] && [ -n "$out" ] && ok "a COPY at the full leader $L is answered with an error in ${took} s: $out" \
     || bad "a COPY at the full leader $L is answered with an error within 15 s" "${took} s, rc=$rc: $out"
+# The pages the COPY loaded are given back when it fails, so the disk is filled again; and the write after it is
+# larger than the room the log's segment keeps ahead, so the log itself cannot take it.
+dd if=/dev/zero of="$T/$L/filler2" bs=1M 2>/dev/null
+dd if=/dev/zero of="$T/$L/filler2" bs=4k oflag=append conv=notrunc 2>/dev/null
 t0=$SECONDS
 out=$(PGPASSWORD=app-pw timeout 30 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop \
-      -c "INSERT INTO t VALUES (300000, 'after')" 2>&1)
+      -c "INSERT INTO t SELECT g, repeat('after', 200) FROM generate_series(300000, 320000) g" 2>&1)
 rc=$?
 took=$((SECONDS - t0))
 [ "$rc" -ne 124 ] && [ "$took" -le 5 ] && [ -n "$out" ] && ok "a write after it at $L is answered with an error in ${took} s: $out" \
@@ -118,7 +122,7 @@ case "$acked" in ''|*[!0-9]*) bad "the others read shop" "$acked";; *) [ "$acked
 
 # Room given back, the full node started again: it holds what the others hold.
 "$BIN" stop "$L" >/dev/null 2>&1
-rm -f "$T/$L/filler"
+rm -f "$T/$L/filler" "$T/$L/filler2"
 "$BIN" start "$L" >/dev/null 2>&1
 sql_ready "$(port_of "$L")"
 got=""; for _ in $(seq 1 150); do got=$(q "$L" "SELECT count(*), md5(string_agg(v || id, ',' ORDER BY id)) FROM t"); [ "$got" = "$want" ] && break; sleep 0.2; done
