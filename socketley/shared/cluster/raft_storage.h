@@ -68,8 +68,9 @@ struct recovery
 // Reads `dir` back into a node's persisted state, truncating a torn tail on disk; false with `err` when data a peer may have been told about is unreadable.
 bool recover(const std::string& dir, recovery& out, std::string& err);
 
-// Makes `dir` hold a fresh state, with the files fsynced before it returns; used once, before any node exists.
-bool initialize(const std::string& dir, const persisted& state, std::string& err);
+// Makes `dir` hold a fresh state, used once, before any node exists: with `sync` the files fsynced before it returns,
+// without it written alone, for a WAL's sync_initial to make durable on the ring.
+bool initialize(const std::string& dir, const persisted& state, std::string& err, bool sync = true);
 
 // The durable half of a ready, written and fsynced through io_uring with the loop never waiting on the disk.
 class wal : public io_handler
@@ -99,6 +100,10 @@ public:
 
     // The bytes of entry `index` of `term` read back from the segment it was written to; false when it is not there.
     bool load(index_t index, term_t term, std::string& out) const;
+
+    // The snapshot, segment and directory initialize() wrote unsynced, fsynced on the ring before any write of this
+    // WAL is taken (busy() until then); `done` runs once they are, or the WAL has failed.
+    bool sync_initial(const recovery& rec, done_fn done);
 
     bool busy() const { return m_inflight > 0 || m_done != nullptr; }
     // Set once a write or fsync failed; nothing more is written after that.
@@ -189,6 +194,10 @@ private:
     uint64_t    m_next_len = 0;
     index_t     m_new_snap = 0;
     bool        m_rotating = false;
+    // The chain of sync_initial, and the snapshot file it syncs; the snapshot's write in a rotation, by its request.
+    bool        m_initial = false;
+    int         m_snap_fd = -1;
+    size_t      m_snap_k = 0;
     io_request  m_reqs[8]{};
     size_t      m_used = 0;
     uint32_t    m_inflight = 0;

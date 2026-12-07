@@ -683,8 +683,11 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     if (!o.replicated && !m_wal.open(o.dir + "/wal", end, nullptr, why))
         return false;
     m_wal.keep_for_slots(o.keep_for_slots);
-    // The state recovered goes into `control` before anything new comes, so a second crash starts from it.
-    if (!exists || m_versions->current_version() > 1)
+    // The state recovered goes into `control` before anything new comes, so a second crash starts from it: on the
+    // ring once it is there, as a running store's checkpoints, since its syncs on the loop held a node's raft groups
+    // seconds under a busy disk and they elected anew; a crash before it ends replays the same log again.
+    const bool first = !exists || m_versions->current_version() > 1;
+    if (first && !io)
     {
         bool ok = false;
         checkpoint([&](bool r) { ok = r; });
@@ -698,6 +701,9 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
         return false;
     m_wal.set_lazy(!o.sync_each_commit);
     show_published();
+    // A failure is the running store's: read-only on a full disk, refused otherwise.
+    if (first && io)
+        checkpoint([](bool) {});
     return true;
 }
 

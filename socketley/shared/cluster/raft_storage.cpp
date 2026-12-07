@@ -410,10 +410,11 @@ bool fsync_dir(const std::string& dir)
 }
 
 // Written, fsynced and renamed into place, so a crash leaves the old file or the new one and never half of either.
-bool write_durably(const std::string& dir, const std::string& name, const std::string& data, std::string& err)
+bool write_durably(const std::string& dir, const std::string& name, const std::string& data, std::string& err, bool sync)
 {
     // The directory is synced by the caller, once for the files it puts in place together.
-    return socketley::replace_file(dir + "/" + name, data, socketley::durability::data, &err);
+    return socketley::replace_file(dir + "/" + name, data, sync ? socketley::durability::data : socketley::durability::none,
+                                   &err);
 }
 
 struct listing
@@ -462,14 +463,14 @@ bool ensure_dir(const std::string& dir, std::string& err)
 
 }   // namespace
 
-bool initialize(const std::string& dir, const persisted& state, std::string& err)
+bool initialize(const std::string& dir, const persisted& state, std::string& err, bool sync)
 {
     if (!ensure_dir(dir, err))
         return false;
 
     std::string snap;
     append_snapshot(snap, state.snap);
-    if (!write_durably(dir, snapshot_name(state.snap.index, state.snap.term), snap, err))
+    if (!write_durably(dir, snapshot_name(state.snap.index, state.snap.term), snap, err, sync))
         return false;
 
     std::string seg;
@@ -478,10 +479,10 @@ bool initialize(const std::string& dir, const persisted& state, std::string& err
     for (const entry& e : state.log)
         append_entry(seg, e);
     append_seal(seg);
-    if (!write_durably(dir, segment_name(1), seg, err))
+    if (!write_durably(dir, segment_name(1), seg, err, sync))
         return false;
 
-    if (!fsync_dir(dir))
+    if (sync && !fsync_dir(dir))
     {
         err = "cannot fsync " + dir + ": " + std::strerror(errno);
         return false;
@@ -498,6 +499,8 @@ bool recover(const std::string& dir, recovery& out, std::string& err)
     if (!list_dir(dir, ls, err))
         return false;
 
+    // The directory is synced at the end only when something was taken from it: one a crash brings back goes again.
+    bool removed = !ls.temporaries.empty();
     for (const std::string& t : ls.temporaries)
     {
         ::unlink((dir + "/" + t).c_str());
@@ -550,6 +553,7 @@ bool recover(const std::string& dir, recovery& out, std::string& err)
             return false;
         }
         ::unlink(path.c_str());
+        removed = true;
         out.notes.push_back("discarded " + segment_name(ls.segments[k - 1]) + ", a rotation that did not finish");
     }
     if (k == 0)
@@ -640,11 +644,15 @@ bool recover(const std::string& dir, recovery& out, std::string& err)
     size_t gone = 0;
     while (gone < live.size() && live[gone].second <= out.state.snap.index)
         ::unlink((dir + "/" + segment_name(live[gone++].first)).c_str());
+    removed = removed || gone > 0;
     out.older.assign(live.begin() + static_cast<std::ptrdiff_t>(gone), live.end());
     for (const auto& [si, st] : ls.snapshots)
         if (si != base_index || st != base_term)
+        {
             ::unlink((dir + "/" + snapshot_name(si, st)).c_str());
-    if (!fsync_dir(dir))
+            removed = true;
+        }
+    if (removed && !fsync_dir(dir))
     {
         err = "cannot fsync " + dir + ": " + std::strerror(errno);
         return false;
@@ -656,7 +664,7 @@ bool recover(const std::string& dir, recovery& out, std::string& err)
 
 wal::~wal()
 {
-    for (int* fd : {&m_fd, &m_dir_fd, &m_tmp_fd, &m_next_fd})
+    for (int* fd : {&m_fd, &m_dir_fd, &m_tmp_fd, &m_next_fd, &m_snap_fd})
     {
         if (*fd < 0)
             continue;
@@ -714,6 +722,24 @@ bool wal::open(event_loop& loop, const std::string& dir, const recovery& rec, st
     // it once synced (finish).
     m_write_flags = page_cache::write_flags(m_fd);
     m_owner_token = loop.register_owner(this);
+    return true;
+}
+
+bool wal::sync_initial(const recovery& rec, done_fn done)
+{
+    m_snap_fd = ::open((m_dir + "/" + snapshot_name(rec.state.snap.index, rec.state.snap.term)).c_str(),
+                       O_RDONLY | O_CLOEXEC);
+    if (m_snap_fd < 0 || !room(3))
+        return false;
+    m_used = 0;
+    m_chain_ok = true;
+    m_chain_err.clear();
+    m_initial = true;
+    m_loop->submit_fsync(m_snap_fd, true, chain_req(op_fsync), true);
+    m_loop->submit_fsync(m_fd, true, chain_req(op_fsync), true);
+    m_loop->submit_fsync(m_dir_fd, false, chain_req(op_fsync), false);
+    m_inflight = 3;
+    m_done = std::move(done);
     return true;
 }
 
@@ -834,6 +860,7 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
         return false;
     }
 
+    m_snap_k = m_used;
     m_loop->submit_file_write(m_tmp_fd, m_snap_buf.data(), static_cast<uint32_t>(m_snap_buf.size()), 0,
                               chain_req(op_file_write), true, m_write_flags);
     m_loop->submit_fsync(m_tmp_fd, false, chain_req(op_fsync), true);
@@ -984,7 +1011,7 @@ void wal::on_cqe(struct io_uring_cqe* cqe)
     }
     else if (req->type == op_file_write)
     {
-        const uint64_t want = (m_rotating && k == 0) ? m_snap_buf.size() : m_write_len;
+        const uint64_t want = (m_rotating && k == m_snap_k) ? m_snap_buf.size() : m_write_len;
         if (static_cast<uint64_t>(cqe->res) != want)
         {
             m_chain_ok  = false;
@@ -1002,6 +1029,22 @@ void wal::on_cqe(struct io_uring_cqe* cqe)
 
 void wal::finish()
 {
+    if (m_initial)
+    {
+        m_initial = false;
+        m_loop->close_fd(m_snap_fd);
+        m_snap_fd = -1;
+        if (!m_chain_ok)
+        {
+            m_failed = true;
+            m_error  = "the first sync of " + m_dir + " failed (" + m_chain_err + ")";
+        }
+        done_fn done = std::move(m_done);
+        m_done = nullptr;
+        if (done)
+            done(m_chain_ok);
+        return;
+    }
     // Where the writes could not go past the page cache, what this chain synced is let go of it now: clean pages, so
     // the drop does not wait on the disk.
     if (m_chain_ok && m_write_flags == 0)

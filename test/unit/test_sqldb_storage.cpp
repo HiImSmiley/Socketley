@@ -312,6 +312,10 @@ TEST_CASE("a checkpoint of thousands of dirty pages on the ring keeps at most ma
     o.checkpoint_born_share = 0;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    // The first checkpoint, which open() starts on the ring, ends before the one this test watches.
+    for (int i = 0; i < 20000 && s->checkpointing(); ++i)
+        r.loop.poll_completions(1);
+    REQUIRE_FALSE(s->checkpointing());
     const auto until = [&](const bool& flag) {
         for (int i = 0; i < 20000 && !flag; ++i)
             r.loop.poll_completions(1);
@@ -680,6 +684,10 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     o.sync_each_commit = false;
     std::string why;
     REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    // The first checkpoint, which open() starts on the ring, ends before the one this test watches.
+    for (int i = 0; i < 20000 && s->checkpointing(); ++i)
+        r.loop.poll_completions(1);
+    REQUIRE_FALSE(s->checkpointing());
     const db::tree_id t = s->new_tree();
     // A large apply gives the loop back between its spans, so its answer comes in a later turn.
     const auto put = [&](db::commit c) {

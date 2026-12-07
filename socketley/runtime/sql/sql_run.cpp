@@ -23,6 +23,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/sql/pg_auth.h"
 #include "db_checkpoint.h"
+#include "../../shared/persist/replaced_file_ring.h"
 #include "db_datetime.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/ipc/shard_call.h"
@@ -1281,24 +1282,41 @@ void sql_run::install_copy(uint64_t key, const std::string& dir, std::string con
 void sql_run::finish_install(const std::string& dir)
 {
     const auto it = m_installs.find(dir);
-    copy_install c = std::move(it->second);
-    m_installs.erase(it);
-    if (m_stopped)
+    if (it->second.writing)
         return;
+    if (m_stopped)
+        return void(m_installs.erase(it));
+    const auto done = [this, alive = m_alive, dir](bool ok, const std::string& why) {
+        const auto at = *alive ? m_installs.find(dir) : m_installs.end();
+        if (!*alive || at == m_installs.end())
+            return;
+        const copy_install c = std::move(at->second);
+        m_installs.erase(at);
+        if (m_stopped)
+            return;
+        if (!ok)
+            LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + c.name +
+                       "'s copy of its leader's checkpoint could not be put in place: " + why).c_str());
+        else
+            m_nodes->copy_installed(c.key, c.cookie);
+        // Opened again either way: on its old files a failed copy is asked for again.
+        open_owned();
+    };
     std::string why;
     db::control ctl;
-    bool ok = db::decode_control(c.control, ctl, why);
+    bool ok = db::decode_control(it->second.control, ctl, why);
     if (ok && ::rename((dir + "/copy.data").c_str(), (dir + "/data").c_str()) != 0)
         ok = false, why = std::string("data: ") + std::strerror(errno);
+    // The control file's syncs on the ring, as a checkpoint's are: the loop serves on while the journal commits them.
+    if (ok && socketley::replace_file_on_ring(m_fio, dir + "/control", db::encode_control(ctl), nullptr,
+                                              [done, dir](int r) {
+                                                  done(r == 0, r == 0 ? std::string()
+                                                                      : dir + "/control: " + std::strerror(-r));
+                                              }))
+        return void(it->second.writing = true);
     if (ok)
         ok = db::write_control(dir + "/control", ctl, why);
-    if (!ok)
-        LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + c.name +
-                   "'s copy of its leader's checkpoint could not be put in place: " + why).c_str());
-    else
-        m_nodes->copy_installed(c.key, c.cookie);
-    // Opened again either way: on its old files a failed copy is asked for again.
-    open_owned();
+    done(ok, why);
 }
 
 void sql_run::databases_ready()
@@ -1590,9 +1608,10 @@ void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_
             return done(in_use("source database \"" + from + "\" is being accessed by other users", others.size()));
         return done({"55000", "source database \"" + from + "\" is not ready to be copied"});
     }
-    // A checkpoint makes the files whole; nobody else uses the database, so they stay so while they are copied.
+    // A checkpoint makes the files whole; nobody else uses the database, so they stay so while they are copied.  After
+    // the one running, if any: a paced one or the first after its open would otherwise refuse the copy.
     const std::string src = it->second->options().dir;
-    st->checkpoint([this, keep = it->second, src, d, finish, done = std::move(done)](bool ok) mutable {
+    st->checkpoint_after([this, keep = it->second, src, d, finish, done = std::move(done)](bool ok) mutable {
         const std::string dst = m_eo.dir + "/db/" + std::to_string(d.id);
         std::error_code ec;
         if (ok)

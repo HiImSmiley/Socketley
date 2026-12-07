@@ -936,17 +936,28 @@ void sql_nodes::take_copy(uint64_t key, uint64_t cookie, uint8_t part, uint64_t 
     std::string why;
     if (offset != c.offset || !db::decode_control(c.control, ctl, why))
         return ask_copy(*g);
-    if (::fdatasync(c.fd) != 0)
-    {
-        LOG_ERROR((who + ": its copy could not be synced: " + std::strerror(errno)).c_str());
-        end_copy_in(key);
-        return;
-    }
-    std::string control = std::move(c.control);
+    // Synced on the ring: a page file's sync under a busy disk held the loop seconds, and its raft groups elected anew.
+    const int fd = std::exchange(c.fd, -1);
+    auto synced = [this, alive = m_alive, fd, key, cookie, who, offset, lsn = ctl.at.lsn, control = std::move(c.control),
+                   dir = std::filesystem::path(g->m_dir).parent_path().string()](int64_t r) mutable {
+        ::close(fd);
+        if (!*alive)
+            return;
+        if (r < 0)
+        {
+            LOG_ERROR((who + ": its copy could not be synced: " + std::strerror(static_cast<int>(-r))).c_str());
+            return;
+        }
+        const sql_group* now = group(key);
+        if (!now || !now->m_copying || now->m_copy_cookie != cookie)
+            return;
+        LOG_INFO((who + ": copied its leader's checkpoint at index " + std::to_string(lsn) + " (" + std::to_string(offset) +
+                  " bytes)").c_str());
+        m_run.install_copy(key, dir, std::move(control), cookie);
+    };
     end_copy_in(key);
-    LOG_INFO((who + ": copied its leader's checkpoint at index " + std::to_string(ctl.at.lsn) + " (" +
-              std::to_string(offset) + " bytes)").c_str());
-    m_run.install_copy(key, std::filesystem::path(g->m_dir).parent_path().string(), std::move(control), cookie);
+    if (!m_run.fio().fsync(fd, true, synced))
+        synced(::fdatasync(fd) == 0 ? 0 : -errno);
 }
 
 void sql_nodes::copy_installed(uint64_t key, uint64_t cookie)

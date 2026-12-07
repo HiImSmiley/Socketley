@@ -17,6 +17,7 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
     storage::recovery rec;
     if (!storage::recover(dir, rec, why))
         return false;
+    bool initial = false;
     if (rec.segment.empty())
     {
         if (!fresh)
@@ -24,8 +25,11 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
             why = "no Raft state in " + dir;
             return false;
         }
-        if (!storage::initialize(dir, *fresh, why) || !storage::recover(dir, rec, why))
+        // Written without a sync, which the WAL makes on the ring before its first write: five syncs on the loop held
+        // a node's every group seconds under a busy disk, and they elected anew.
+        if (!storage::initialize(dir, *fresh, why, false) || !storage::recover(dir, rec, why))
             return false;
+        initial = true;
     }
     data = rec.state.snap.data;
     m_applied = m_snap_index = rec.state.snap.index;
@@ -40,6 +44,12 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
     }
     // A released entry is read back from the WAL the group writes now.
     m_node->set_loader([this](index_t i, term_t t, std::string& out) { return m_wal->load(i, t, out); });
+    if (initial && !m_wal->sync_initial(rec, [this](bool) { pump(); }))
+    {
+        why = dir + ": its first files could not be synced: " + std::strerror(errno);
+        m_node.reset();
+        return false;
+    }
     return true;
 }
 

@@ -229,6 +229,8 @@ public:
     // --nodes: database `key`'s files replaced by its leader's checkpoint, copied to `dir`/copy.data with `control`:
     // its sessions ended, its engine let go, the files swapped once nothing holds it, and opened again.
     void install_copy(uint64_t key, const std::string& dir, std::string control, uint64_t cookie);
+    // The ring's file operations, for a sync the loop must not wait on.
+    file_io& fio() { return m_fio; }
     const user_table& users() const { return m_users; }
     // The engine of database `name` for a session, which keeps it open; null with `refusal` (3D000 for one that does
     // not exist, 55000 for one that takes no connections, 53300 past its limit, which a superuser may pass).
@@ -680,6 +682,8 @@ private:
         std::string name;
         uint64_t key{0}, cookie{0};
         std::string control;
+        // Its control file on its way to the disk, the install listed until it is so nothing opens the new pages.
+        bool writing{false};
     };
     std::map<std::string, copy_install> m_installs;
     void finish_install(const std::string& dir);
