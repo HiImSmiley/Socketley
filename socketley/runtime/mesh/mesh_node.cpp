@@ -2697,6 +2697,9 @@ void node_run::call(uint64_t ticket, std::string_view verb_and_args)
                                                         : "connecting";
         // A field not known yet is "-", so a reader splitting on blanks finds the address where it always is.
         const auto known = [](std::string s) { return s.empty() ? std::string("-") : s; };
+        // A device in the process is read now, as the wireguard verb reads it, not at the last periodic read.
+        if (m_user)
+            m_device = m_user->snapshot();
         out = "# " + std::string(m_owner.get_name()) + " " + st + " as " + known(m_self.name) + " " +
               known(block_text(m_self.v4, false)) + " on " + known(m_ifname) + (m_why.empty() ? "" : ": " + m_why) + "\n";
         if (v == "status")
