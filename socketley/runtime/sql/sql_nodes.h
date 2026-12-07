@@ -117,8 +117,9 @@ public:
     sql_group* open_group(uint64_t key, const std::string& name, const std::string& dir, std::string& why);
     // The store committed entries go to, once it is open; null when it closes (a copy it was sending stops).
     void attach(uint64_t key, db::disk_store* store);
-    // A copy of the leader's checkpoint is in `key`'s files now: what committed after it goes to the store opened on it.
-    void copy_installed(uint64_t key, uint64_t cookie);
+    // A copy of the leader's checkpoint is in `key`'s files now (`ok`): what committed after it goes to the store opened
+    // on it.  Not `ok`: it was not put in place, and is asked for again.
+    void copy_installed(uint64_t key, uint64_t cookie, bool ok);
     // The group stopped and forgotten (a database closed or dropped).
     void close_group(uint64_t key);
     // Whether this node leads `key`'s group and may take its writes.
@@ -201,6 +202,8 @@ private:
         uint64_t offset{0};
         std::string control;
         int64_t moved_ms{0};
+        // Received whole, being synced and put in place.
+        bool installing{false};
     };
     std::map<uint64_t, copy_in> m_copies;
     // A copy on its way to node `to`: the leader's page file read under held checkpoints, then its control.

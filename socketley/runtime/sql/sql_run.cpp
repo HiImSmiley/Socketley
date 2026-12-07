@@ -1256,7 +1256,7 @@ void sql_run::install_copy(uint64_t key, const std::string& dir, std::string con
                 d = &x;
     // Dropped meanwhile: nothing to install.
     if (!d || m_stopped)
-        return;
+        return m_stopped ? void() : m_nodes->copy_installed(key, cookie, false);
     const std::string name = d->name;
     m_installs[dir] = copy_install{name, key, cookie, std::move(control)};
     // Readers on the other shards' mirrors go too: the pages they map are the engine's that goes.
@@ -1297,8 +1297,7 @@ void sql_run::finish_install(const std::string& dir)
         if (!ok)
             LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + c.name +
                        "'s copy of its leader's checkpoint could not be put in place: " + why).c_str());
-        else
-            m_nodes->copy_installed(c.key, c.cookie);
+        m_nodes->copy_installed(c.key, c.cookie, ok);
         // Opened again either way: on its old files a failed copy is asked for again.
         open_owned();
     };

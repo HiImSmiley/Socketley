@@ -578,6 +578,8 @@ void sql_nodes::tick()
                     break;
         // Asked again when no leader was known, the leader refused, or the copy stalled.
         const auto c = m_copies.find(k);
+        if (c != m_copies.end() && c->second.installing)
+            continue;
         if (c == m_copies.end() ? now_ms - g->m_copy_asked_ms > copy_retry_ms : now_ms - c->second.moved_ms > copy_stall_ms)
             ask_copy(*g);
     }
@@ -897,7 +899,8 @@ void sql_nodes::take_copy(uint64_t key, uint64_t cookie, uint8_t part, uint64_t 
 {
     sql_group* g = group(key);
     const auto it = m_copies.find(key);
-    if (!g || !g->m_copying || cookie != g->m_copy_cookie || it == m_copies.end() || it->second.cookie != cookie)
+    if (!g || !g->m_copying || cookie != g->m_copy_cookie || it == m_copies.end() || it->second.cookie != cookie ||
+        it->second.installing)
         return;
     copy_in& c = it->second;
     const std::string who = "sql " + std::string(m_run.owner().get_name()) + ": database " + g->m_name;
@@ -943,27 +946,31 @@ void sql_nodes::take_copy(uint64_t key, uint64_t cookie, uint8_t part, uint64_t 
         ::close(fd);
         if (!*alive)
             return;
-        if (r < 0)
-        {
-            LOG_ERROR((who + ": its copy could not be synced: " + std::strerror(static_cast<int>(-r))).c_str());
-            return;
-        }
         const sql_group* now = group(key);
         if (!now || !now->m_copying || now->m_copy_cookie != cookie)
             return;
+        if (r < 0)
+        {
+            LOG_ERROR((who + ": its copy could not be synced: " + std::strerror(static_cast<int>(-r))).c_str());
+            return copy_installed(key, cookie, false);
+        }
         LOG_INFO((who + ": copied its leader's checkpoint at index " + std::to_string(lsn) + " (" + std::to_string(offset) +
                   " bytes)").c_str());
         m_run.install_copy(key, dir, std::move(control), cookie);
     };
-    end_copy_in(key);
+    // Listed until the install answers, so the tick does not ask for another copy into the file being put in place.
+    c.installing = true;
     if (!m_run.fio().fsync(fd, true, synced))
         synced(::fdatasync(fd) == 0 ? 0 : -errno);
 }
 
-void sql_nodes::copy_installed(uint64_t key, uint64_t cookie)
+void sql_nodes::copy_installed(uint64_t key, uint64_t cookie, bool ok)
 {
+    // A failed one is asked for again by the tick, once its listing is gone.
+    if (const auto c = m_copies.find(key); c != m_copies.end() && c->second.cookie == cookie)
+        end_copy_in(key);
     sql_group* g = group(key);
-    if (g && g->m_copying && g->m_copy_cookie == cookie)
+    if (ok && g && g->m_copying && g->m_copy_cookie == cookie)
         g->m_copying = false;
 }
 
