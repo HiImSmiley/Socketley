@@ -1267,6 +1267,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC}   read as hot standbys, SET socketley.read = 'leader'          ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Changes: --web <port> [--keys f]: GET /_changes?db=&tables=    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-query${NC} <sql> '<statement>' [--db ..]             ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-restore${NC} <sql> <archive url> [--at time]         ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
@@ -4292,6 +4293,7 @@ OTHER
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
   sql-query <sql> '<statement>'  a statement run in a sql runtime, as <sql> query
+  sql-restore <sql> <url>        an empty sql runtime brought back from its archive, as <sql> restore
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,
                                  search-repartition <search> <index> <partitions>
   search-task <search> <task>    how a drop, a repair or a repartition stands: running, done, or its error
