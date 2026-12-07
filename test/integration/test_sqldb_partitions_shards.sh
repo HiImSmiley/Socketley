@@ -387,7 +387,7 @@ w() {   # <statement> -> the answer at whichever node leads
     for i in $(seq 1 80); do
         for n in $UP; do
             out=$(q "$(port_of $n)" "$1")
-            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"timeout expired"*|*"does not exist"*|*"leadership is moving"*|*"could not learn"*) continue;; esac
+            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"timeout expired"*|*"does not exist"*|*"leadership is moving"*|*"could not learn"*|*"no node leads"*|*"did not answer"*) continue;; esac
             echo "$out"; return 0
         done
         sleep 0.25
