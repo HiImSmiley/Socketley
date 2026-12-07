@@ -19,6 +19,8 @@ inline constexpr size_t   max_name     = 128;
 inline constexpr size_t   max_args     = 4096;
 inline constexpr size_t   max_arg_count = 90;
 inline constexpr uint32_t max_replicas = 64;
+// The end of a refusal that proposed nothing and passes with an election or a full log, which the CLI sends again.
+inline constexpr std::string_view try_again_reply = "; try again shortly";
 
 // What `create` takes for a runtime, kept as the argument text every node hands to its own `create` verb.
 struct spec

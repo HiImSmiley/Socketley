@@ -18,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <chrono>
+#include <thread>
 #include <iomanip>
 #include <ctime>
 #include <unistd.h>
@@ -349,6 +351,20 @@ std::string status_field(std::string_view body, std::string_view key)
 
 namespace {
 
+// A declaration refused while an election runs is sent again, 100 ms apart for ten seconds, as nothing of it was proposed.
+int cluster_send(const std::string& command, std::string& data)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;)
+    {
+        const int rc = ipc_send(command, data);
+        if (rc <= 0 || data.find(socketley::cluster::try_again_reply) == std::string::npos ||
+            std::chrono::steady_clock::now() >= until)
+            return rc;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 // Asks the daemon until it has applied what was just sent, since the command travels through the log and the leader before this node sees it.
 int wait_applied(const std::string& question)
 {
@@ -449,7 +465,7 @@ int cluster_raft_verb(int argc, char** argv)
         }
         command = std::string(sub == "drain" ? "cluster-drain " : "cluster-undrain ") + argv[3] + (force ? " --force" : "");
         std::string data;
-        const int rc = ipc_send(command, data);
+        const int rc = cluster_send(command, data);
         if (rc < 0)
             return ipc_report_failure(rc);
         if (!data.empty())
@@ -524,7 +540,7 @@ int cluster_raft_verb(int argc, char** argv)
     }
 
     std::string data;
-    const int rc = ipc_send(command, data);
+    const int rc = cluster_send(command, data);
     if (rc < 0)
         return ipc_report_failure(rc);
     if (!data.empty())

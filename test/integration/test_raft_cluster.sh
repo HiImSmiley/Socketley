@@ -127,11 +127,13 @@ kill -9 "$(cat "$T/dup.pid")" 2>/dev/null || true; daemon_sweep "$(sock dup)"
 # ─── {node} is a node's own name before the log holds its record ────────────
 # A spec's flags are dry-run with the node's own name, and a founder's record is in the log only once it has been elected: `-p 5{node}` is a
 # port for a node named 8 and nonsense for its hex id, so the dry run in that first second says "invalid port number" if the name is not known.
+# The CLI sends a create refused for want of a leader again until the founder is elected: the first one's dry run had
+# passed, or it would have said "invalid port" at once.
 node_start 8 --raft-listen 127.0.0.1:$((PB + 21)) --raft-init --raft-insecure --raft-name 8
-out=$(as 8 cluster create server own -p "5{node}" --replicas 1 2>&1) && rc=0 || rc=$?
 check '[ "$(role 8)" != leader ]' "the founder was already the leader, so this checks nothing about the first second"
+out=$(as 8 cluster create server own -p "5{node}" --replicas 1 2>&1) && rc=0 || rc=$?
 check '! grep -q "invalid port" <<<"$out"' "a founder named 8 before its record is in the log refused -p 5{node}: exit $rc, said: $out"
-check 'grep -q "no leader is known" <<<"$out"' "the create was not stopped for want of a leader, after its flags passed: exit $rc, said: $out"
+check '[ "$rc" = 0 ] && [ -z "$out" ]' "the create sent again for want of a leader did not go through once the founder was elected: exit $rc, said: $out"
 kill -9 "$(cat "$T/8.pid")" 2>/dev/null || true; daemon_sweep "$(sock 8)"
 
 # ─── kill -9 the leader: a new one within the bound ────────────────────────
@@ -171,13 +173,16 @@ node_start d --raft-listen 127.0.0.1:$((PB+3)) --raft-join 127.0.0.1:$((PB+1)) -
 four() { [ "$(voters "$L2")" = 4 ] && [ "$(voters d)" = 4 ] && [ "$(role d)" = follower ]; }
 check 'wait_for 20 four' "the fourth node did not become a voter within 20 s"
 check 'grep -q "installed a snapshot at" "$T/d.log"' "the fourth node caught up without a snapshot though the leader compacts every 4 entries"
-check 'grep -q "adding .*(d) as a learner" "$T/$L2.log" && grep -q "promoting .*(d) to voter" "$T/$L2.log"' \
+# Asked of every node's log: an election since $L2 took the lead may have put the join in another's hands.
+check 'cat "$T"/[abc].log | grep -q "adding .*(d) as a learner" && cat "$T"/[abc].log | grep -q "promoting .*(d) to voter"' \
       "d was not added as a learner and then promoted"
 check 'wait_for 15 "grep -q \"promoted to voter at [0-9]*, as .*(d)\" $T/d.log"' "d, which joined through a snapshot, never logged its promotion"
 check 'status d | grep -q "voters:.*(a).*" && status d | grep -q "(b)" && status d | grep -q "(c)"' \
       "d's membership book, which arrives in the snapshot, lacks a member's name"
 
 # ─── graceful stop: the leader hands over ───────────────────────────────────
+# The leader now, which an election under load may have made another than $L2.
+check 'wait_for 15 "L2=\$(leader_of a b c d)"' "no leader among a b c d before the graceful stop"
 term_before=$(field "$L2" term)
 rest=()
 for n in a b c d; do [ "$n" != "$L2" ] && rest+=("$n"); done

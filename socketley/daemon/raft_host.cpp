@@ -1239,17 +1239,18 @@ bool raft_host::submit(const std::string& data, std::string& err)
             arm_pump();
             return true;
         case raft::propose_status::busy:
-            err = "the leader has too many uncommitted entries; try again shortly\n";
+            err = "the leader has too many uncommitted entries" + std::string(socketley::cluster::try_again_reply) + "\n";
             return false;
         default:
-            err = "leadership is moving; try again shortly\n";
+            err = "leadership is moving" + std::string(socketley::cluster::try_again_reply) + "\n";
             return false;
         }
     }
     const raft::node_id leader = m_node->leader();
     if (leader == raft::no_node)
     {
-        err = "no leader is known: the cluster has no quorum or an election is running\n";
+        err = "no leader is known: the cluster has no quorum or an election is running" +
+              std::string(socketley::cluster::try_again_reply) + "\n";
         return false;
     }
     link* l = outbound(leader);
