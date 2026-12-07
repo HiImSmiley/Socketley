@@ -320,6 +320,8 @@ TEST_CASE("retention lets go of whole old segments, never the one written last, 
     REQUIRE(l);
     for (int i = 0; i < 12; ++i)
     {
+        // A write slower than 1 ms on a loaded machine hands the next 10 s to the ring; each append here asks anew.
+        h.ring->inline_off_until_ms = 0;
         sl::log::appended out;
         REQUIRE(l->append_copy(batch_of({"old" + std::to_string(i)}, 1000), 0, out));
         h.settle(*l);
@@ -900,6 +902,13 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
     }
     CHECK_FALSE(c->in_turn());
     REQUIRE(c->append(z.data(), static_cast<uint32_t>(z.size()), 0, 0, false, nullptr, out));
+    // Its write landed first: one the ring's workers took on a loaded machine may take longer than the turns below.
+    for (int i = 0; i < 5000 && !c->settled(); ++i)
+    {
+        h.ring->end_of_turn(1700000000000);
+        h.loop.poll_completions(1);
+    }
+    REQUIRE(c->settled());
     for (int i = 0; i < 200; ++i)
     {
         h.ring->end_of_turn(1700000000000);
