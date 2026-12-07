@@ -295,6 +295,11 @@ public:
     }
     // What the database takes on the disk: the page file and the log a recovery would read.
     uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + log_since_checkpoint(); }
+    // What --max-bytes counts: the page file less its free pages, which a write takes before it grows the file, and the log.
+    uint64_t used_bytes() const
+    {
+        return (m_pool ? uint64_t(m_pool->file_pages() - m_pool->free_count()) * page_size : 0) + log_since_checkpoint();
+    }
     const buffer_pool& pool() const { return *m_pool; }
     const root& published() const { return m_versions->current(); }
     // The region other shards read this database's published pages in, null without one.

@@ -7198,10 +7198,11 @@ db_error db_session::room_to_write() const
 {
     const uint64_t cap = m_engine.options().max_bytes;
     const disk_store* st = m_engine.store_if();
-    if (!cap || !st || st->bytes() <= cap)
+    const uint64_t used = st ? st->used_bytes() : 0;
+    if (!cap || used <= cap)
         return {};
-    db_error e{"53100", "could not write: the database holds " + std::to_string(st->bytes()) +
-                            " bytes on the disk, past --max-bytes " + std::to_string(cap)};
+    db_error e{"53100", "could not write: the database's pages and log take " + std::to_string(used) +
+                            " bytes, past --max-bytes " + std::to_string(cap)};
     e.hint = "DELETE, TRUNCATE or DROP what is not needed; the room comes back with the next checkpoint.";
     return e;
 }

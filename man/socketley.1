@@ -28053,8 +28053,12 @@ Postgres, a transaction identifier is unique per database rather than per
 runtime, and pg_prepared_xacts lists the current database's.
 .TP
 .BI \-\-max\-bytes " size"
-The disk the database may take, its page file and the log since the last
-checkpoint.
+The disk the database may take: its page file less the pages freed by
+DROP, DELETE or VACUUM, which later writes take before the file grows, and
+the log since the last checkpoint.
+The page file keeps its size after a DROP;
+.B VACUUM FULL
+gives the freed pages back to the filesystem.
 Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with
 SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room
 comes back with the next checkpoint.
