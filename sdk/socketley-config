@@ -95,6 +95,13 @@ if [ -f "$ROOT/thirdparty/libstemmer/lib/libstemmer.a" ] &&
     LIBS="$LIBS -L$ROOT/thirdparty/libstemmer/lib"
     STEMLIBS="-lstemmer"
 fi
+# A tree with ICU (scripts/build-thirdparty.sh icu) compiled the sql runtime's collations against it: a program links
+# its static libraries too, i18n before the common one and its data last.
+if [ -f "$ROOT/thirdparty/icu/lib/libicui18n.a" ] &&
+   { [ ! -f "$LIBDIR/lib$LIB.a" ] || grep -aq ucol_open "$LIBDIR/lib$LIB.a"; }; then
+    LIBS="$LIBS -L$ROOT/thirdparty/icu/lib"
+    STEMLIBS="$STEMLIBS -licui18n -licuuc -licudata -ldl"
+fi
 if [ "$no_lua" = 1 ]; then
     CFLAGS="$CFLAGS -DSOCKETLEY_NO_LUA"
     LIBS="$LIBS -l$LIB $STEMLIBS -Wl,-Bstatic -luring -Wl,-Bdynamic $TLSLIBS -pthread"
