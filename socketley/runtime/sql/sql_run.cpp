@@ -1874,9 +1874,24 @@ void sql_run::stop()
         // Moved out first: an ending session can reach part_end, which erases from m_part_sessions.
         const auto ranges = std::exchange(m_ranges, {});
         const auto parts = std::exchange(m_part_sessions, {});
+        for (const auto& [key, ps] : parts)
+            if (ps.pinned && m_nodes)
+                m_nodes->pin_lead(ps.pinned, false);
     }
-    // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
-    each_engine([](db::db_engine& e) { e.close(); });
+    // Calls put off to a later turn hold sessions too, and one ending can put off another; their timers find none.
+    const auto drop_put_off = [this] {
+        for (bool more = true; more;)
+        {
+            std::vector<std::function<void()>> put_off;
+            for (auto& [req, t] : m_timers)
+                if (t->f)
+                    put_off.push_back(std::exchange(t->f, nullptr));
+            more = !put_off.empty();
+        }
+    };
+    drop_put_off();
+    // A commit failed by the close puts off its session's answer, which goes before the transactions do.
+    each_engine([&](db::db_engine& e) { e.close(drop_put_off); });
     m_dbs.clear();
     m_mirrors.clear();
     free_retired();

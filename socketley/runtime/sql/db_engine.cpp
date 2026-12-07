@@ -82,7 +82,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     return true;
 }
 
-void db_engine::close()
+void db_engine::close(const std::function<void()>& answered)
 {
     m_closing = true;
     // What it holds goes first: a session of its own still uses the transactions and the store.
@@ -106,6 +106,8 @@ void db_engine::close()
     // A commit's answer releases its locks and its transaction's place: it runs while they are still here.
     if (m_store)
         m_store->fail_pending();
+    if (answered)
+        answered();
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();

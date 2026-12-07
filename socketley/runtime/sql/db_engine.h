@@ -62,7 +62,8 @@ public:
     // The store opened and recovered; the catalog is read (and made, for a new database) on the turns after, and
     // ready() says when it is there.
     bool open(const engine_options& o, socketley::file_io* io, std::string& why);
-    void close();
+    // answered runs once the pending commits are answered, while their transactions are still here.
+    void close(const std::function<void()>& answered = {});
     bool ready() const { return m_ready; }
     // Inside close(): a commit answered as failed now may still be on the disk.
     bool closing() const { return m_closing; }
