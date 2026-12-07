@@ -1851,6 +1851,12 @@ void sql_run::stop()
         answer_ticket(ticket, R"({"ok":false,"code":"57P03","message":"the database system is shutting down"})");
     for (const auto& [fd, backlog] : std::exchange(m_early_handed, {}))
         ::close(fd);
+    // Sessions run here for other shards' ranges and participants hold transactions of the engines the close takes.
+    {
+        // Moved out first: an ending session can reach part_end, which erases from m_part_sessions.
+        const auto ranges = std::exchange(m_ranges, {});
+        const auto parts = std::exchange(m_part_sessions, {});
+    }
     // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
     each_engine([](db::db_engine& e) { e.close(); });
     m_dbs.clear();
