@@ -917,7 +917,10 @@ struct vacuum_statement final : statement
     bool full{false}, freeze{false}, analyze{false}, verbose{false};
     std::vector<std::pair<qname, std::vector<std::string>>> tables;
     // REPACK and CLUSTER: VACUUM FULL's rewrite under their own name, their (...) checked when they run.
-    enum class command : uint8_t { vacuum, repack, cluster } cmd{command::vacuum};
+    // REINDEX: the indexes of `target` ("index", "table", "schema", "database", "system") built again.
+    enum class command : uint8_t { vacuum, repack, cluster, reindex } cmd{command::vacuum};
+    std::string target;
+    bool concurrently{false};   // REINDEX: set from its options when it runs
     std::vector<option> options;
     std::optional<std::string> index;   // USING INDEX name, "" for USING INDEX alone (CLUSTER without USING)
     vacuum_statement() : statement(stmt_kind::vacuum) {}

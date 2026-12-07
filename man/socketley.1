@@ -37192,6 +37192,10 @@ without ORDER BY the rows come in another order.
 A subquery as an argument of GROUPING is refused with 42803, since no two
 subqueries count as the same grouping expression here.
 .IP \(bu 2
+REINDEX builds the indexes it names again from their table's rows, with
+CONCURRENTLY as without it; a primary key is the table's own tree, which
+VACUUM FULL rebuilds, and VERBOSE prints no INFO lines.
+.IP \(bu 2
 GIN indexes (USING gin) serve jsonb's @>, ?, ?| and ?& (jsonb_ops), @>
 (jsonb_path_ops), jsonpath's @? and @@ (both, with the items Postgres draws from
 the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and =

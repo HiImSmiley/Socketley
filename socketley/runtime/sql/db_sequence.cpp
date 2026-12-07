@@ -116,6 +116,11 @@ void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
     int64_t first = d.start;
     if (st == step::row && !read_sequence_state(rv.bytes, first))
         return finish(state, db_error{"XX001", "the state of sequence \"" + name + "\" does not decode"}, 0, 0);
+    if (const int64_t shift = std::exchange(m_slots[state].shift, 0); shift && st == step::row)
+    {
+        const __int128 moved = static_cast<__int128>(first) + shift;
+        first = moved > INT64_MAX ? INT64_MAX : moved < INT64_MIN ? INT64_MIN : static_cast<int64_t>(moved);
+    }
     const int64_t inc = d.increment ? d.increment : 1;
     if (inc > 0 && first > d.max)
     {
@@ -305,6 +310,27 @@ bool block_allocator::set_in(txn& t, tree_id state, const sequence_desc& d, std:
         return false;
     }
     return true;
+}
+
+void block_allocator::rebase(tree_id state, const sequence_desc& d, std::string name, int64_t old_increment)
+{
+    slot& s = m_slots[state];
+    if (s.reserving)
+    {
+        s.waiters.push_back([this, state, d, name = std::move(name), old_increment] { rebase(state, d, name, old_increment); });
+        return;
+    }
+    // A block in hand knows the last value given: setval of it at the new increment, so no value is skipped.
+    if (s.left > 0)
+    {
+        const __int128 last = static_cast<__int128>(s.next) - old_increment;
+        s.left = 0;
+        db_error err;
+        if (last >= d.min && last <= d.max && set(state, d, name, static_cast<int64_t>(last), true, err, {}) == answer::ok)
+            return;
+    }
+    // Otherwise the stored state is the next value at the old increment.
+    s.shift += d.increment - old_increment;
 }
 
 void block_allocator::forget(tree_id state)

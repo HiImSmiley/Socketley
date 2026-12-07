@@ -5560,6 +5560,19 @@ private:
                         continue;
                     }
                     advance();
+                    // SET GENERATED { ALWAYS | BY DEFAULT }: the column's kind, the one option of no sequence.
+                    if (accept("generated"))
+                    {
+                        if (!accept("always"))
+                        {
+                            expect("by");
+                            expect("default");
+                            c.identity.items.push_back(opt("generated", option::kind::word, "by default"));
+                        }
+                        else
+                            c.identity.items.push_back(opt("generated", option::kind::word, "always"));
+                        continue;
+                    }
                     const size_t before = c.identity.items.size();
                     sequence_options(c.identity, false);
                     if (c.identity.items.size() == before)
@@ -6050,6 +6063,46 @@ private:
             if (peek() && !at(tk::semicolon))
                 s->index = col_id();
         }
+        return s;
+    }
+
+    // REINDEX [(...)] {INDEX | TABLE | SCHEMA} [CONCURRENTLY] name, and {DATABASE | SYSTEM} with the name left out.
+    statement_ptr reindex_()
+    {
+        auto s = mk<vacuum_statement>(here());
+        expect("reindex");
+        s->cmd = vacuum_statement::command::reindex;
+        if (at(tk::lparen))
+            s->options = generic_options();
+        for (const char* w : {"index", "table", "schema", "database", "system"})
+            if (accept(w))
+            {
+                s->target = w;
+                break;
+            }
+        if (s->target.empty())
+            fail();
+        // CONCURRENTLY written after the kind is the option given in parentheses.
+        if (kw("concurrently"))
+        {
+            option o;
+            o.loc = peek()->off;
+            o.name = "concurrently";
+            advance();
+            s->options.push_back(std::move(o));
+        }
+        const bool whole = s->target == "database" || s->target == "system";
+        if (whole && (!peek() || at(tk::semicolon)))
+            return s;
+        if (s->target == "schema" || whole)
+        {
+            qname n;
+            n.loc = peek() ? peek()->off : 0;
+            n.parts.push_back(col_id());
+            s->tables.emplace_back(std::move(n), std::vector<std::string>{});
+        }
+        else
+            s->tables.emplace_back(qualified_name(), std::vector<std::string>{});
         return s;
     }
 
@@ -7154,6 +7207,8 @@ private:
             return vacuum_();
         if (w == "repack" || w == "cluster")
             return repack_();
+        if (w == "reindex")
+            return reindex_();
         if (w == "begin" || w == "start" || w == "commit" || w == "end" || w == "rollback" || w == "abort" ||
             w == "savepoint" || w == "release")
             return transaction_();

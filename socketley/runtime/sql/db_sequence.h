@@ -42,6 +42,9 @@ public:
     answer peek(tree_id state, const sequence_desc& d, int64_t& next, db_error& err, std::function<void()> ready);
     // A state written by a transaction (RESTART, TRUNCATE): the block in memory is dropped, the next value read anew.
     void forget(tree_id state);
+    // ALTER SEQUENCE without RESTART committed: the value after the last one given is taken at the new increment and
+    // within the new bounds, as Postgres keeps last_value; the block in hand, reserved under the old ones, is dropped.
+    void rebase(tree_id state, const sequence_desc& d, std::string name, int64_t old_increment);
     // A sequence (or a table's row ids) whose state tree `t` created and has not committed: the values are handed
     // from the state in `t`'s own writes, which commit with the tree or go with it.
     static bool next_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t& out,
@@ -62,6 +65,7 @@ private:
         std::chrono::steady_clock::time_point reserved_at{};   // when the block in hand was asked for
         std::vector<std::function<void()>> waiters;
         db_error failed;        // the reservation's error, handed to the next caller once
+        int64_t shift{0};       // added to the stored state by the next reservation: an increment changed since
     };
     void reserve(tree_id state, sequence_desc d, std::string name);
     void finish(tree_id state, db_error err, int64_t first, int64_t count);

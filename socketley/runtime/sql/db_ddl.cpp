@@ -254,6 +254,7 @@ private:
     bool function_type(const ast::type_name& t, type_ref& out);
     bool truncate(const ast::truncate_statement& s);
     bool vacuum_full(const ast::vacuum_statement& s);
+    bool reindex(const ast::vacuum_statement& s);
     bool cluster_index_of(const relation_desc& r, const std::string& name, oid& out);
     bool comment(const ast::comment_statement& s);
     bool grant(const ast::grant_statement& s);
@@ -5366,6 +5367,121 @@ bool ddl::vacuum_full(const ast::vacuum_statement& s)
     return true;
 }
 
+// REINDEX INDEX and TABLE: each index in a tree of its own filled again from its table's rows, as reindex_index gives
+// it a new relfilenode; a primary key is the table's own tree, which VACUUM FULL rebuilds.
+bool ddl::reindex(const ast::vacuum_statement& s)
+{
+    m_out.tag = "REINDEX";
+    if (s.tables.size() != 1 || (s.target != "index" && s.target != "table"))
+        return fail("XX000", "REINDEX rebuilds the indexes of one table or one index at a time");
+    const ast::qname& n = s.tables[0].first;
+    // By table: the indexes to build again, all of them when the set is empty.
+    std::map<oid, std::set<oid>> todo;
+    const auto add_parts = [&](const auto& self, oid table, const std::set<oid>& parents) -> void {
+        for (const auto& p : m_cur->relations())
+            if (p->partition_of == table)
+            {
+                std::set<oid> mine;
+                for (const index_desc& x : p->indexes)
+                    if (parents.empty() || parents.count(x.parent))
+                        mine.insert(x.id);
+                if (!parents.empty() && mine.empty())
+                    continue;
+                todo[p->id].insert(mine.begin(), mine.end());
+                self(self, p->id, parents.empty() ? std::set<oid>{} : mine);
+            }
+    };
+    // RangeVarGetRelidExtended's errors, which point at no position.
+    const auto relation = [&]() -> const relation_desc* {
+        if (n.parts.size() == 2 && n.parts[0] != "pg_temp" && !m_cur->schema(n.parts[0]))
+            return fail("3F000", "schema \"" + n.parts[0] + "\" does not exist"), nullptr;
+        const relation_desc* r = lookup(n, true, "relation");
+        if (!r && m_err.sqlstate.empty())
+            fail("42P01", "relation \"" + n.last() + "\" does not exist");
+        return r;
+    };
+    const relation_desc* t = nullptr;
+    if (s.target == "index")
+    {
+        const index_desc* x = index_named(n, t);
+        if (!x)
+        {
+            if (const relation_desc* r = relation())
+                return fail("42809", "\"" + r->name + "\" is not an index");
+            return false;
+        }
+        if (bind_error re; !check_relation_rights(m_cx, *t, acl::maintain, re))
+            return fail("42501", "permission denied for index " + x->name);
+        todo[t->id].insert(x->id);
+        if (t->k == relation_desc::kind::partitioned)
+            add_parts(add_parts, t->id, {x->id});
+    }
+    else
+    {
+        t = relation();
+        if (!t)
+        {
+            // An index named where a table is asked for, which pg_class finds under the one name.
+            const relation_desc* owner_rel = nullptr;
+            if (m_err.sqlstate == "42P01" && index_named(n, owner_rel))
+            {
+                m_err = {};
+                return fail("42809", "\"" + n.last() + "\" is not a table or materialized view");
+            }
+            return false;
+        }
+        if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view &&
+            t->k != relation_desc::kind::partitioned && t->k != relation_desc::kind::system)
+            return fail("42809", "\"" + t->name + "\" is not a table or materialized view");
+        if (bind_error re; !check_relation_rights(m_cx, *t, acl::maintain, re))
+            return fail("42501", std::string("permission denied for ") +
+                                     (t->k == relation_desc::kind::materialized_view ? "materialized view " : "table ") + t->name);
+        todo[t->id];
+        if (t->k == relation_desc::kind::partitioned)
+            add_parts(add_parts, t->id, {});
+    }
+    // The catalogs are no trees of their own here: nothing to build.
+    if (t->k == relation_desc::kind::system)
+    {
+        m_out.view = m_cur;
+        return true;
+    }
+    size_t built = 0;
+    for (const auto& [id, which] : todo)
+    {
+        const relation_desc* cur = m_cur->relation(id);
+        if (!cur || cur->k == relation_desc::kind::partitioned)
+            continue;
+        if (!not_in_use(*cur, "REINDEX"))
+            return false;
+        relation_desc r = *cur;
+        const size_t first = m_out.fills.size();
+        for (index_desc& x : r.indexes)
+        {
+            if (!which.empty() && !which.count(x.id))
+                continue;
+            ++built;
+            if (x.primary)
+                continue;
+            m_out.dropped.push_back(x.tree);
+            x.tree = m_env.create_tree();
+            x.valid = true;
+            m_out.fills.push_back({nullptr, x.id});
+        }
+        if (first == m_out.fills.size())
+            continue;
+        put(r);
+        const auto now = shared(r);
+        for (size_t i = first; i < m_out.fills.size(); ++i)
+            m_out.fills[i].table = now;
+    }
+    if (s.target == "table" && built == 0)
+        notice("table \"" + t->name + (s.concurrently ? "\" has no indexes that can be reindexed concurrently"
+                                                      : "\" has no indexes to reindex"));
+    m_out.view = m_cur;
+    return true;
+}
+
 bool ddl::drop_primary_key(relation_desc& r)
 {
     const index_desc* pk = r.primary();
@@ -6183,6 +6299,40 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
             for (column_desc& x : r.columns)
                 if (x.attnum == at)
                     col = &x;
+            break;
+        }
+        case T::set_identity:
+        {
+            if (!column(c.name, false, col))
+                return false;
+            if (col->ident == column_desc::identity::none)
+                return fail("55000", "column \"" + col->name + "\" of relation \"" + r.name + "\" is not an identity column");
+            // SET GENERATED is the column's; the other options are ALTER SEQUENCE's of the sequence it owns.
+            ast::sequence_options rest;
+            for (const ast::option& o : c.identity.items)
+                if (o.name == "generated")
+                    col->ident = o.value == "always" ? column_desc::identity::always : column_desc::identity::by_default;
+                else
+                    rest.items.push_back(o);
+            if (rest.items.empty())
+                break;
+            const relation_desc* seq = nullptr;
+            for (const auto& q : m_cur->relations())
+                if (q->k == relation_desc::kind::sequence && q->sequence && q->sequence->owned_by_relation == r.id &&
+                    q->sequence->owned_by_column == col->attnum)
+                    seq = q.get();
+            if (!seq)
+                return fail("XX000", "no sequence found for the identity column \"" + col->name + "\"");
+            relation_desc sq = *seq;
+            const int64_t increment = sq.sequence->increment;
+            std::optional<int64_t> restart;
+            if (!sequence_from(rest, *sq.sequence, true, &restart))
+                return false;
+            if (restart)
+                m_out.sequence_sets.emplace_back(sq.sequence->state, *restart);
+            else
+                m_out.sequence_rebases.push_back({*sq.sequence, sq.name, increment});
+            put(sq);
             break;
         }
         case T::drop_identity:
@@ -7141,11 +7291,14 @@ bool ddl::alter_sequence(const ast::alter_sequence_statement& s)
     if (!owner(*t))
         return false;
     relation_desc r = *t;
+    const int64_t increment = r.sequence->increment;
     std::optional<int64_t> restart;
     if (!sequence_from(s.options, *r.sequence, true, &restart))
         return false;
     if (restart)
         m_out.sequence_sets.emplace_back(r.sequence->state, *restart);
+    else
+        m_out.sequence_rebases.push_back({*r.sequence, r.name, increment});
     put(r);
     m_out.view = m_cur;
     return true;
@@ -8531,7 +8684,11 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::policy: return policy(static_cast<const ast::policy_statement&>(s));
     case ast::stmt_kind::alter_function: return alter_function(static_cast<const ast::alter_function_statement&>(s));
     case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
-    case ast::stmt_kind::vacuum: return vacuum_full(static_cast<const ast::vacuum_statement&>(s));
+    case ast::stmt_kind::vacuum:
+    {
+        const auto& v = static_cast<const ast::vacuum_statement&>(s);
+        return v.cmd == ast::vacuum_statement::command::reindex ? reindex(v) : vacuum_full(v);
+    }
     case ast::stmt_kind::refresh_matview: return refresh(static_cast<const ast::refresh_statement&>(s));
     case ast::stmt_kind::comment: return comment(static_cast<const ast::comment_statement&>(s));
     case ast::stmt_kind::grant: return grant(static_cast<const ast::grant_statement&>(s));
@@ -8596,7 +8753,7 @@ std::string ddl_command(const ast::statement& s)
     {
         using cmd = ast::vacuum_statement::command;
         const auto c = static_cast<const ast::vacuum_statement&>(s).cmd;
-        return c == cmd::repack ? "REPACK" : c == cmd::cluster ? "CLUSTER" : "VACUUM";
+        return c == cmd::repack ? "REPACK" : c == cmd::cluster ? "CLUSTER" : c == cmd::reindex ? "REINDEX" : "VACUUM";
     }
     case ast::stmt_kind::create_index: return "CREATE INDEX";
     case ast::stmt_kind::create_sequence: return "CREATE SEQUENCE";

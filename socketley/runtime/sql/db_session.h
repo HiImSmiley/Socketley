@@ -484,6 +484,7 @@ private:
     // VACUUM FULL: each table rebuilt in a transaction of its own, then the page file cut to what is in use.
     void vacuum_full(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
     void run_repack(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
+    void run_reindex(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
@@ -569,6 +570,7 @@ private:
     std::vector<std::tuple<oid, std::string, size_t>> m_new_labels;
     bool m_cat_written{false};
     std::vector<tree_id> m_seq_written;   // sequence states the transaction set, their blocks forgotten at commit
+    std::vector<ddl_effect::sequence_rebase> m_seq_rebased;   // sequences it altered, with the increment before
     session_sequences m_seqs;
     notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
     uint64_t m_hub{0};

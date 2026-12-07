@@ -2385,6 +2385,7 @@ void db_session::drop_txn()
     m_cat_view.reset();
     m_savepoints.clear();
     m_seq_written.clear();
+    m_seq_rebased.clear();
     m_notes = notify_pending{};
     end_cursors(false);
 }
@@ -2431,6 +2432,8 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     const bool catalog = m_cat_written;
     auto seqs = std::move(m_seq_written);
     m_seq_written.clear();
+    auto rebased = std::move(m_seq_rebased);
+    m_seq_rebased.clear();
     std::weak_ptr<bool> alive = m_alive;
     const uint64_t written = t->peak_bytes();
     // The change feed renders the rows against the catalog as this transaction left it, its own DDL in it.
@@ -2447,7 +2450,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     }
     // The store that answers the commit is the engine's, so the engine outlives the answer; the session may not.
     db_engine* eng = &m_engine;
-    auto answer = [this, t, catalog, seqs, alive, written, feed_view, enc, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
+    auto answer = [this, t, catalog, seqs, rebased, alive, written, feed_view, enc, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
         // The feed hears every commit in commit order, its session gone or not.
         if (e.sqlstate.empty() && !t->rolled_back() && ts)
         {
@@ -2465,6 +2468,8 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
             m_engine.count_tuples(t->tups(), true);
             for (const tree_id s : seqs)
                 m_engine.sequences().forget(s);
+            for (const auto& r : rebased)
+                m_engine.sequences().rebase(r.now.state, r.now, r.name, r.increment);
             // A session no client listens through (socketley.sql's) still notifies the others, as sender pid 0.
             if (!m_notes.empty())
                 m_engine.notifications().commit(m_hub, m_notes);
@@ -3979,6 +3984,7 @@ void db_session::prepare_txn(const std::string& gid, std::function<void(db_error
         m_cat_view.reset();
         m_savepoints.clear();
         m_seq_written.clear();
+        m_seq_rebased.clear();
         give_back(m_engine, written);
         done({}, "PREPARE TRANSACTION");
     });
@@ -5260,9 +5266,177 @@ void db_session::run_repack(const ast::vacuum_statement& s, std::function<void(d
     });
 }
 
+// REINDEX (ExecReindex): its options and the cases it refuses, then INDEX and TABLE as DDL of the transaction it is
+// in, SCHEMA and DATABASE a table at a time, each in a transaction of its own as ReindexMultipleTables runs them.
+void db_session::run_reindex(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done)
+{
+    bool verbose = false, concurrently = false;
+    for (const ast::option& o : s.options)
+    {
+        if (o.name == "tablespace")
+        {
+            if (o.k == ast::option::kind::none)
+                return done(db_error{"42601", "tablespace requires a parameter"}, {});
+            // pg_default is the one tablespace, where the indexes stay.
+            if (o.value != "pg_default")
+                return done(db_error{"42704", "tablespace \"" + o.value + "\" does not exist"}, {});
+            continue;
+        }
+        if (o.name != "verbose" && o.name != "concurrently")
+        {
+            db_error e{"42601", "unrecognized REINDEX option \"" + o.name + "\""};
+            e.position = o.loc + 1;
+            return done(std::move(e), {});
+        }
+        bool& slot = o.name == "verbose" ? verbose : concurrently;
+        const std::string v = lower(o.value);
+        if (o.k == ast::option::kind::none || v == "true" || v == "on" || v == "1")
+            slot = true;
+        else if (v == "false" || v == "off" || v == "0")
+            slot = false;
+        else
+            return done(db_error{"42601", o.name + " requires a Boolean value"}, {});
+    }
+    // VERBOSE's INFO lines report CPU times of a build this store does not time.
+    (void)verbose;
+    const auto top_only = [this](const std::string& what) {
+        return db_error{"25001", what + (m_pl_command ? " cannot be executed from a function or procedure"
+                                                      : " cannot run inside a transaction block")};
+    };
+    const bool block = m_explicit || m_pl_command;
+    if (block && concurrently)
+        return done(top_only("REINDEX CONCURRENTLY"), {});
+    auto cat = catalog_for_statement();
+    const bind_context cx = binding(*cat);
+    std::string kind = s.target;
+    for (char& c : kind)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (s.target == "index" || s.target == "table")
+    {
+        // A partitioned table's indexes are built a partition at a time, which no transaction block holds.
+        const ast::qname& n = s.tables[0].first;
+        const relation_desc* r = nullptr;
+        if (s.target == "table")
+        {
+            if (n.parts.size() == 1)
+                r = cat->resolve(n.parts[0], cx.search_path);
+            else if (const schema_desc* sc = n.parts.size() == 2 ? find_schema(cx, n.parts[0]) : nullptr)
+                r = cat->relation(sc->id, n.parts[1]);
+        }
+        else
+            for (const auto& o : cat->relations())
+                for (const index_desc& x : o->indexes)
+                    if (x.name == n.last() && !r)
+                        r = o.get();
+        if (r && r->k == relation_desc::kind::partitioned && block)
+        {
+            db_error e = top_only("REINDEX " + kind);
+            const schema_desc* sc = cat->schema(r->schema);
+            e.context = "while reindexing partitioned " + std::string(s.target == "table" ? "table" : "index") + " \"" +
+                        (sc ? sc->name : std::string()) + "." + (s.target == "table" ? r->name : n.last()) + "\"";
+            return done(std::move(e), {});
+        }
+        if (r && r->k == relation_desc::kind::system && concurrently)
+            return done(db_error{"0A000", "cannot reindex system catalogs concurrently"}, {});
+        auto v = std::make_shared<ast::vacuum_statement>();
+        v->cmd = ast::vacuum_statement::command::reindex;
+        v->target = s.target;
+        v->tables.emplace_back(n, std::vector<std::string>{});
+        v->concurrently = concurrently;
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        return run_ddl(*v, [v, done](db_error e, std::string) { done(e, e.sqlstate.empty() ? "REINDEX" : std::string()); });
+    }
+    if (block)
+        return done(top_only("REINDEX " + kind), {});
+    if (s.target == "system" && concurrently)
+        return done(db_error{"0A000", "cannot reindex system catalogs concurrently"}, {});
+    const principal p = who(*cat);
+    oid schema = 0;
+    if (s.target == "schema")
+    {
+        const std::string& name = s.tables[0].first.last();
+        const schema_desc* sc = find_schema(cx, name);
+        if (!sc)
+            return done(db_error{"3F000", "schema \"" + name + "\" does not exist"}, {});
+        if (!p.superuser && !p.has(sc->owner))
+            return done(db_error{"42501", "must be owner of schema " + name}, {});
+        schema = sc->id;
+    }
+    else
+    {
+        if (!s.tables.empty() && s.tables[0].first.last() != m_database)
+            return done(db_error{"0A000", "can only reindex the currently open database"}, {});
+        const database_desc* d = nullptr;
+        auto g = m_cluster ? m_cluster->global_view() : nullptr;
+        if (g)
+            d = g->database(m_database);
+        if (d && !p.superuser && !p.has(d->owner))
+            return done(db_error{"42501", "must be owner of database " + m_database}, {});
+    }
+    // REINDEX SYSTEM: the catalogs are no trees of their own here.
+    auto list = std::make_shared<std::vector<ast::qname>>();
+    if (s.target != "system")
+        for (const auto& r : cat->relations())
+        {
+            const schema_desc* sc = cat->schema(r->schema);
+            if (!sc || r->schema == pg_catalog_namespace || r->schema == information_schema_namespace ||
+                (sc->name.starts_with("pg_temp_") && sc->name != m_temp_name) || (schema && r->schema != schema))
+                continue;
+            if ((r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view) || r->indexes.empty())
+                continue;
+            // A table whose MAINTAIN this role lacks is passed over without a word, as ReindexMultipleTables does.
+            if (bind_error re; !check_relation_rights(cx, *r, acl::maintain, re))
+                continue;
+            ast::qname q;
+            q.parts = {sc->name, r->name};
+            list->push_back(std::move(q));
+        }
+    std::weak_ptr<bool> alive = m_alive;
+    auto at = std::make_shared<size_t>(0);
+    auto step = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_step = step;
+    *step = [this, alive, list, at, weak_step, done, concurrently]() {
+        if (alive.expired())
+            return;
+        auto step = weak_step.lock();
+        if (*at == list->size())
+            return done({}, "REINDEX");
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        auto v = std::make_shared<ast::vacuum_statement>();
+        v->cmd = ast::vacuum_statement::command::reindex;
+        v->target = "table";
+        v->concurrently = concurrently;
+        v->tables.emplace_back((*list)[*at], std::vector<std::string>{});
+        run_ddl(*v, [this, alive, v, at, step, done](db_error e, std::string) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            commit_txn([this, alive, at, step, done](db_error e, bool rolled_back) {
+                if (alive.expired())
+                    return;
+                if (!e.sqlstate.empty())
+                    return done(e, {});
+                if (rolled_back)
+                    return done(db_error{"40001", "REINDEX's transaction was rolled back"}, {});
+                ++*at;
+                m_engine.later([alive, step] {
+                    if (!alive.expired())
+                        (*step)();
+                });
+            });
+        });
+    };
+    (*step)();
+}
+
 void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done, bool rebuilt)
 {
     const auto& s = static_cast<const ast::vacuum_statement&>(st);
+    if (s.cmd == ast::vacuum_statement::command::reindex)
+        return run_reindex(s, std::move(done));
     if (s.cmd != ast::vacuum_statement::command::vacuum && !rebuilt)
         return run_repack(s, std::move(done));
     const std::string tag = s.vacuum ? "VACUUM" : "ANALYZE";
@@ -5957,6 +6131,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                 return done(e, {});
             m_seq_written.push_back(state);
         }
+        m_seq_rebased.insert(m_seq_rebased.end(), eff->sequence_rebases.begin(), eff->sequence_rebases.end());
         if (!eff->added_labels.empty())
             if (const auto base = m_engine.catalog_now())
                 for (const auto& [type, label] : eff->added_labels)
