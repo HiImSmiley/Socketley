@@ -2920,6 +2920,8 @@ bool disk_store::relocate_small(uint32_t limit, std::vector<page_no>& missing, s
         return true;
     });
     m_versions->publish(m_working, std::move(replaced), std::move(young));
+    // Shown before the old pages are freed: a mirror pins the shown version, and VACUUM FULL cuts the freed tail.
+    show_published();
     collect();
     return true;
 }

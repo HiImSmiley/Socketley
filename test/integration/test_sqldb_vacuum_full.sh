@@ -15,6 +15,7 @@
 #   * the shorter file not recorded in control (the restart refuses it or reads past it)
 #   * the old trees' pages kept while a reader holds its lock (no wait), or VACUUM in a transaction block
 #   * a table at the file's start rebuilt past its end and left there (the file grows by VACUUM FULL)
+#   * the moved small trees not shown to the other shards, which then read the cut pages ("files are damaged")
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -146,6 +147,35 @@ ok "$(sql_psql "$P" postgres postgres dense "VACUUM FULL" "SELECT count(*), sum(
 d_after=$(sql_psql "$P" postgres postgres dense "SELECT pg_database_size('dense')")
 echo "  info: dense pg_database_size $d_before -> $d_after"
 ok "$([ "$d_after" -le $((d_before * 11 / 10)) ] && echo kept)" "kept" "the file does not grow by VACUUM FULL"
+
+# ── with shards: the other shards read the moved trees, never the cut pages they left ──
+"$BIN" create sql dbs -p "$((P + 1))" --users "$T/users" --dir "$T/dbs" --shards 4 -s >/dev/null 2>&1 ||
+    { echo "  FAIL: the runtime with shards did not start"; exit 1; }
+sql_ready "$((P + 1))" || { echo "  FAIL: the runtime with shards does not answer"; exit 1; }
+wrong=0; first=
+for i in 1 2 3 4; do
+    sql_psql "$((P + 1))" postgres postgres postgres "CREATE DATABASE v$i" >/dev/null 2>&1
+    timeout 300 "$PSQL" -XAtq "host=127.0.0.1 port=$((P + 1)) user=postgres dbname=v$i" >/dev/null 2>&1 <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, k int, body text, doc jsonb);
+CREATE INDEX t_doc ON t USING gin (doc);
+INSERT INTO t SELECT g, g % 97, repeat('row ' || g || ' ', 30 + g % 400), jsonb_build_object('g', g) FROM generate_series(1, 20000) g;
+CREATE TABLE h (a int, b text);
+INSERT INTO h SELECT g, md5(g::text) FROM generate_series(1, 30000) g;
+CREATE TABLE s (id serial PRIMARY KEY, v text);
+INSERT INTO s (v) SELECT 'v' || g FROM generate_series(1, 100) g;
+CREATE MATERIALIZED VIEW mv AS SELECT k, count(*) c FROM t GROUP BY k;
+DELETE FROM t WHERE id % 10 <> 0;
+DELETE FROM h WHERE a % 7 <> 0;
+VACUUM FULL;
+SQL
+    # Each new connection lands on a shard of its own choosing: twelve reach the owner and its mirrors.
+    for _ in $(seq 12); do
+        got=$(timeout 60 "$PSQL" -XAt "host=127.0.0.1 port=$((P + 1)) user=postgres dbname=v$i" -c "SELECT count(*) FROM h" \
+              -c "SELECT count(*) FROM s" -c "SELECT count(*) FROM t" -c "SELECT sum(c) FROM mv" 2>&1 | tr '\n' ' ')
+        [ "$got" = "4285 100 2000 20000 " ] || { wrong=$((wrong + 1)); first=${first:-$got}; }
+    done
+done
+ok "$wrong${first:+: $first}" "0" "after VACUUM FULL with 4 shards, 48 new connections read every table (4 databases)"
 
 echo ""
 echo "=== $PASS/$TOTAL passed ==="
