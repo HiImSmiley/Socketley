@@ -38,7 +38,10 @@ class sql_nodes;
 class sql_group final : public db::replicated_log
 {
 public:
-    sql_group(sql_nodes& nodes, uint64_t key, std::string name) : m_nodes(nodes), m_key(key), m_name(std::move(name)) {}
+    sql_group(sql_nodes& nodes, uint64_t key, std::string name, uint32_t pref)
+        : m_nodes(nodes), m_key(key), m_name(std::move(name)), m_pref(pref)
+    {
+    }
     bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
                  std::string& message) override;
     void checkpointed(uint64_t index) override;
@@ -70,6 +73,9 @@ private:
     uint64_t m_parts_term{0};
     bool m_led{false};
     int64_t m_lost_ms{0};
+    // The node whose lead this group follows: slot mod nodes for a participant database (plan P3), else no_node for
+    // socketley_global's leader.
+    uint32_t m_pref;
     // Why this node's log of the database could not be written: it takes no more of its commits until a restart.
     std::string m_fatal;
     // Read rounds asked of the leader, by request, each with the time it is given up at.
@@ -116,6 +122,19 @@ public:
     static constexpr uint32_t no_node = UINT32_MAX;
     uint32_t global_leader() const;
     void set_preferred(uint32_t number) { m_preferred = number; }
+    // This node's number, and the number of the node leading `key`'s group (no_node while none is known).
+    uint32_t self() const { return m_nodes.self_node()->number; }
+    // The node every database but the participants follows: socketley_global's leader.
+    uint32_t lead_node() const { return m_groups.count(0) ? global_leader() : m_preferred; }
+    uint32_t leader_number(uint64_t key) const;
+    // The same, but no_node while the lead is still on its way to the node the group follows and that node is up.
+    uint32_t settled_leader(uint64_t key) const;
+    // An op of the shards' protocol run by the same shard of node `to`: `done(false)` when the link is down, the node
+    // went silent, or it did not answer within `wait_ms`.
+    void call(uint32_t to, std::string payload, int64_t wait_ms, std::function<void(bool, std::string_view)> done);
+    void reply(uint32_t to, uint64_t request, std::string_view answer);
+    // Another node's call: the op, answered with reply(from, request, ...).
+    std::function<void(uint32_t from, uint64_t request, std::string_view payload)> on_call;
     // Told when this node becomes or stops being `key`'s leader.
     std::function<void(uint64_t key, bool leader)> on_leadership;
 
@@ -151,6 +170,14 @@ private:
     std::vector<int64_t> m_heard_ms;
     std::string silence(int64_t now_ms) const;
     uint64_t m_next_request{1};
+    struct pending_call
+    {
+        uint32_t to{0};
+        int64_t until_ms{0};
+        std::function<void(bool, std::string_view)> done;
+    };
+    std::map<uint64_t, pending_call> m_calls;
+    void end_calls(bool all);
     uint64_t m_next_cookie{1};
     // A copy on its way here: its file being written, by group.
     struct copy_in

@@ -73,6 +73,9 @@ enum op : uint8_t
     op_part_end = 'E', // that session's participants ended, to every shard
     op_part_outcome = 'O',   // whether a commit over several shards committed, to its database's owner
     op_part_prepared = 'S',  // whether a participant still holds a gid prepared, to the participant's owner
+    op_part_hold = 'B',      // --nodes: a database's commits over several shards held for a reader on another node
+    op_part_unhold = 'b',    // and let go
+    op_part_fresh = 'f',     // --nodes: a database's owner brings its copy up to its leader's commits (ReadIndex)
 };
 
 // The graph's hnsw index of `table` in the owner's catalog: the tree a mirror names may be one an older catalog had.
@@ -458,8 +461,36 @@ void sql_run::ask_rows()
 
 void sql_run::answer_ticket(uint64_t ticket, std::string reply)
 {
+    if (ticket & node_ticket)
+    {
+        const auto it = m_node_calls.find(ticket);
+        if (it == m_node_calls.end())
+            return;
+        if (m_nodes)
+            m_nodes->reply(it->second.first, it->second.second, reply);
+        m_node_calls.erase(it);
+        return;
+    }
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().complete_deferred(ticket, request_status::ok, reply);
+}
+
+void sql_run::node_call(uint32_t from, uint64_t request, std::string_view payload)
+{
+    // Another node may run only what a participant over the nodes needs, nothing of the shards' own bookkeeping.
+    reader r(payload);
+    uint8_t o = 0;
+    if (!r.marker(socketley::sql::shard_marker) || !r.u8(o) ||
+        (o != op_part && o != op_part_end && o != op_part_outcome && o != op_part_prepared && o != op_part_hold &&
+         o != op_part_unhold))
+    {
+        if (m_nodes)
+            m_nodes->reply(from, request, {});
+        return;
+    }
+    const uint64_t ticket = node_ticket | ++m_node_call_seq;
+    m_node_calls[ticket] = {from, request};
+    shard_call(ticket, payload);
 }
 
 void sql_run::shard_call(uint64_t ticket, std::string_view payload)
@@ -630,11 +661,46 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         if (!r.bytes(name, most_row) || !r.u64(key) || !r.bytes(user, 4096) || !r.bytes(sql, most_range) ||
             !r.bytes(copy, most_range) || !r.flag(fresh))
             return answer({"XX000", "a shard's request did not decode"});
-        return part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, 0,
-                         [this, ticket, alive = m_alive](std::string reply) {
-                             if (*alive)
-                                 answer_ticket(ticket, std::move(reply));
-                         });
+        return part_route(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh,
+                          (ticket & node_ticket) != 0, 0, [this, ticket, alive = m_alive](std::string reply) {
+                              if (*alive)
+                                  answer_ticket(ticket, std::move(reply));
+                          });
+    }
+    case op_part_fresh:
+    {
+        std::string name;
+        if (!r.bytes(name, most_row))
+            return answer_ticket(ticket, {});
+        return part_fresh(name, [this, ticket, alive = m_alive](bool ok) {
+            if (*alive)
+                answer_ticket(ticket, ok ? "1" : "0");
+        });
+    }
+    case op_part_hold:
+    case op_part_unhold:
+    {
+        std::string name;
+        uint64_t id = 0;
+        if (!r.bytes(name, most_row) || !r.u64(id))
+            return answer_ticket(ticket, {});
+        // The hold is the database's owner's, whose shared pages its commits wait on.
+        const auto g = global_view();
+        const db::database_desc* d = g ? g->database(name) : nullptr;
+        if (d && owner_of(*d) != m_shard && m_peers)
+            return m_peers->call(owner_of(*d), std::string(payload), [this, ticket, alive = m_alive](bool ok, std::string_view in) {
+                if (*alive)
+                    answer_ticket(ticket, ok ? std::string(in) : std::string());
+            });
+        if (o == op_part_unhold)
+        {
+            part_unhold_here(id);
+            return answer_ticket(ticket, {});
+        }
+        return part_hold_here(std::move(name), id, 0, [this, ticket, alive = m_alive](std::string reply) {
+            if (*alive)
+                answer_ticket(ticket, std::move(reply));
+        });
     }
     case op_part_outcome:
     {
@@ -651,7 +717,10 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         std::string name, gid;
         if (!r.bytes(name, most_row) || !r.bytes(gid, 4096))
             return answer_ticket(ticket, {});
-        return answer_ticket(ticket, std::string(1, static_cast<char>('1' + part_prepared_here(name, gid))));
+        return part_prepared_at(name, gid, (ticket & node_ticket) != 0, [this, ticket, alive = m_alive](int o) {
+            if (*alive)
+                answer_ticket(ticket, std::string(1, static_cast<char>('1' + o)));
+        });
     }
     case op_part_end:
     {
@@ -1826,7 +1895,7 @@ void sql_run::part_run(const std::string& database, uint32_t slot, uint64_t key,
     };
     const uint32_t to = owner_of(*p);
     if (to == m_shard || !m_peers)
-        return part_here(name, key, user, std::move(sql), std::move(copy), fresh, 0, std::move(reply));
+        return part_route(name, key, user, std::move(sql), std::move(copy), fresh, false, 0, std::move(reply));
     writer w(frame(op_part));
     w.bytes(name);
     w.u64(key);
@@ -1909,6 +1978,158 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
     s->run(sql, *sink);
 }
 
+uint64_t sql_run::part_key()
+{
+    return (uint64_t(m_nodes ? m_nodes->self() : 0) << 56) | (uint64_t(m_shard) << 44) | ++m_part_seq;
+}
+
+void sql_run::part_route(std::string name, uint64_t key, std::string user, std::string sql, std::string copy,
+                         bool fresh, bool from_node, int tries, std::function<void(std::string)> answer)
+{
+    const auto g = m_nodes && !m_stopped ? global_view() : nullptr;
+    const db::database_desc* p = g ? g->database(name) : nullptr;
+    if (!p)
+        return part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, 0,
+                         std::move(answer));
+    // A new participant's lead goes to its node first: until then (3 s at most) its sessions wait for it.
+    const uint32_t settled = m_nodes->settled_leader(group_key(*p));
+    const uint32_t to = tries < 300 ? settled : m_nodes->leader_number(group_key(*p));
+    const uint32_t self = m_nodes->self();
+    // A session's participant stays on the node its first statement ran on: a lead moved since ends the transaction.
+    const auto was = m_part_forwarded.find(key);
+    const bool here_before = m_part_sessions.count(key) != 0;
+    if (to != sql_nodes::no_node &&
+        ((from_node && to != self) || (was != m_part_forwarded.end() && was->second != to) || (here_before && to != self)))
+        return answer(encode_part({"57P03", "participant database " + std::to_string(p->part_of) +
+                                                "'s lead moved to another node during this transaction"}, {}));
+    if (to == self)
+        return part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, 0,
+                         std::move(answer));
+    if (to == sql_nodes::no_node)
+    {
+        // No leader known yet, or the lead on its way to its node: an election or the group still opening here.
+        if (tries >= 500)
+            return answer(encode_part({"57P03", "no node leads a participant database of database " +
+                                                    std::to_string(p->part_of)}, {}));
+        after(10, [this, name = std::move(name), key, user = std::move(user), sql = std::move(sql),
+                   copy = std::move(copy), fresh, tries, answer = std::move(answer)]() mutable {
+            part_route(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, false, tries + 1,
+                       std::move(answer));
+        });
+        return;
+    }
+    m_part_forwarded[key] = to;
+    writer w(frame(op_part));
+    w.bytes(name);
+    w.u64(key);
+    w.bytes(user);
+    w.bytes(sql);
+    w.bytes(copy);
+    w.flag(fresh);
+    // A statement there may run long; only a link that went down or a silent node ends the wait early.
+    m_nodes->call(to, w.take(), 3600000, [alive = m_alive, answer = std::move(answer)](bool ok, std::string_view in) {
+        if (*alive)
+            answer(ok && !in.empty() ? std::string(in)
+                                     : encode_part({"57P03", "the node leading a participant database did not answer"}, {}));
+    });
+}
+
+void sql_run::part_hold_leader(const std::string& database, std::function<void(db::db_error, std::function<void()>)> held)
+{
+    if (!m_nodes)
+        return held({}, {});
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(database) : nullptr;
+    uint32_t to = d ? m_nodes->leader_number(group_key(*d)) : sql_nodes::no_node;
+    if (to == sql_nodes::no_node)
+        to = m_nodes->lead_node();
+    if (to == m_nodes->self())
+        return held({}, {});
+    if (to == sql_nodes::no_node)
+        return held({"57P03", "no node leads database \"" + database + "\""}, {});
+    const uint64_t id = (uint64_t(m_nodes->self()) << 56) | (uint64_t(m_shard) << 44) | ++m_part_hold_seq;
+    const auto ask = [&](op o) {
+        writer w(frame(o));
+        w.bytes(database);
+        w.u64(id);
+        return w.take();
+    };
+    m_nodes->call(to, ask(op_part_hold), 65000, [this, alive = m_alive, to, database, release = ask(op_part_unhold),
+                                                 held = std::move(held)](bool ok, std::string_view in) mutable {
+        if (!*alive)
+            return;
+        if (!ok || in != "1")
+            return held({"57P03", "the node leading database \"" + database + "\" did not hold its commits over several "
+                                  "shards for this read"}, {});
+        auto let_go = [this, alive, to, release = std::move(release)] {
+            if (*alive && m_nodes)
+                m_nodes->call(to, release, 10000, [](bool, std::string_view) {});
+        };
+        // This node's copy, which the owner shard's group keeps, has every commit the leader answered before the hold.
+        part_fresh(database, [held = std::move(held), let_go = std::move(let_go)](bool fresh) mutable {
+            if (!fresh)
+            {
+                let_go();
+                return held({"40001", "could not serialize access: this node could not learn its database's leader's "
+                                      "commit index for a read over several shards; try again"}, {});
+            }
+            held({}, std::move(let_go));
+        });
+    });
+}
+
+void sql_run::part_fresh(const std::string& database, std::function<void(bool)> done)
+{
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(database) : nullptr;
+    if (!d || !m_nodes)
+        return done(false);
+    if (owner_of(*d) == m_shard || !m_peers)
+        return m_nodes->read_index(group_key(*d), std::move(done));
+    writer w(frame(op_part_fresh));
+    w.bytes(database);
+    m_peers->call(owner_of(*d), w.take(), [alive = m_alive, done = std::move(done)](bool ok, std::string_view in) {
+        if (*alive)
+            done(ok && in == "1");
+    });
+}
+
+void sql_run::part_hold_here(std::string name, uint64_t id, int tries, std::function<void(std::string)> answer)
+{
+    const auto g = m_stopped ? nullptr : global_view();
+    const db::database_desc* d = g ? g->database(name) : nullptr;
+    const auto it = m_dbs.find(name);
+    // Only the leader's commits over several shards count; a node that lost the lead holds nothing.
+    if (!d || it == m_dbs.end() || !it->second->ready() || (m_nodes && !m_nodes->leads(group_key(*d))))
+        return answer("0");
+    const db::disk_store* st = it->second->store_if();
+    db::shared_pages* sh = st ? st->shared() : nullptr;
+    if (!sh)
+        return answer("1");
+    if (!sh->part_read_begin())
+    {
+        // A commit over several shards is on its way: held once it ends, as a reader here waits.
+        if (tries >= 60000)
+            return answer("0");
+        after(1, [this, name = std::move(name), id, tries, answer = std::move(answer)]() mutable {
+            part_hold_here(std::move(name), id, tries + 1, std::move(answer));
+        });
+        return;
+    }
+    m_part_holds[id] = part_held{it->second, socketley::wall::now_ms()};
+    answer("1");
+}
+
+void sql_run::part_unhold_here(uint64_t id)
+{
+    const auto it = m_part_holds.find(id);
+    if (it == m_part_holds.end())
+        return;
+    if (const db::disk_store* st = it->second.e->store_if(); st && st->shared())
+        st->shared()->part_read_done();
+    m_part_holds.erase(it);
+}
+
 void sql_run::part_end(uint64_t key)
 {
     part_end_here(key);
@@ -1924,6 +2145,17 @@ void sql_run::part_end(uint64_t key)
 
 void sql_run::part_end_here(uint64_t key)
 {
+    if (const auto f = m_part_forwarded.find(key); f != m_part_forwarded.end())
+    {
+        // The sessions on the participant's leading node end there.
+        if (m_nodes)
+        {
+            writer w(frame(op_part_end));
+            w.u64(key);
+            m_nodes->call(f->second, w.take(), 10000, [](bool, std::string_view) {});
+        }
+        m_part_forwarded.erase(f);
+    }
     const auto it = m_part_sessions.find(key);
     if (it == m_part_sessions.end())
         return;
@@ -1941,8 +2173,21 @@ void sql_run::part_end_here(uint64_t key)
 
 void sql_run::part_outcome_here(const std::string& name, const std::string& gid, std::function<void(int)> done)
 {
+    // Asked from another node, which reaches this shard whatever shard owns the database.
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(name) : nullptr;
+    if (d && owner_of(*d) != m_shard && m_peers)
+    {
+        writer w(frame(op_part_outcome));
+        w.bytes(name);
+        w.bytes(gid);
+        return m_peers->call(owner_of(*d), w.take(), [done = std::move(done)](bool ok, std::string_view in) {
+            done(ok && in.size() == 1 ? in[0] - '1' : -1);
+        });
+    }
     const auto it = m_dbs.find(name);
-    if (it == m_dbs.end() || !it->second->ready())
+    // Only the leader's copy has every decision answered; a follower's may not have the last one yet.
+    if (!d || it == m_dbs.end() || !it->second->ready() || (m_nodes && !m_nodes->leads(group_key(*d))))
         return done(-1);
     auto t = it->second->txns().begin(0, db::txn_options{});
     if (db::db_error e = t->statement_begin())
@@ -1970,6 +2215,16 @@ void sql_run::part_resolve_tick()
     if (m_stopped || now_ms - m_part_resolved_ms < 1000)
         return;
     m_part_resolved_ms = now_ms;
+    // Holds of readers on other nodes last one statement: one left by a node that went away is let go.
+    for (auto it = m_part_holds.begin(); it != m_part_holds.end();)
+        if (now_ms - it->second.at_ms > 60000)
+        {
+            if (const db::disk_store* st = it->second.e->store_if(); st && st->shared())
+                st->shared()->part_read_done();
+            it = m_part_holds.erase(it);
+        }
+        else
+            ++it;
     const auto g = global_view();
     if (!g)
         return;
@@ -1979,7 +2234,7 @@ void sql_run::part_resolve_tick()
         if (name.empty() || name.front() != '\x1f' || !e->ready())
             continue;
         const db::database_desc* p = g->database(name);
-        if (!p || owner_of(*p) != m_shard)
+        if (!p || owner_of(*p) != m_shard || (m_nodes && !m_nodes->leads(group_key(*p))))
             continue;
         const db::database_desc* of = nullptr;
         for (const db::database_desc& d : g->databases())
@@ -2001,8 +2256,19 @@ void sql_run::part_resolve_tick()
                     return void(m_part_resolving.erase(gid));
                 part_settle(name, mine, role, outcome == 1);
             };
+            // With --nodes the decision is read where the database leads, whose copy has every commit answered.
+            const uint32_t lead = m_nodes ? m_nodes->lead_node() : sql_nodes::no_node;
             if (!of)
                 settle(0);
+            else if (m_nodes && lead != m_nodes->self())
+            {
+                writer w(frame(op_part_outcome));
+                w.bytes(of->name);
+                w.bytes(decision);
+                m_nodes->call(lead, w.take(), 10000, [settle](bool ok, std::string_view in) {
+                    settle(ok && in.size() == 1 ? in[0] - '1' : -1);
+                });
+            }
             else if (owner_of(*of) == m_shard || !m_peers)
                 part_outcome_here(of->name, decision, settle);
             else
@@ -2023,7 +2289,39 @@ int sql_run::part_prepared_here(const std::string& name, const std::string& gid)
     const auto it = m_dbs.find(name);
     if (it == m_dbs.end() || !it->second->ready())
         return -1;
+    // A follower's copy may not have the leader's last COMMIT PREPARED yet.
+    if (m_nodes)
+    {
+        const auto g = global_view();
+        const db::database_desc* p = g ? g->database(name) : nullptr;
+        if (!p || !m_nodes->leads(group_key(*p)))
+            return -1;
+    }
     return it->second->txns().prepared().contains(db::txn_manager::participant_gid(gid)) ? 1 : 0;
+}
+
+void sql_run::part_prepared_at(const std::string& name, const std::string& gid, bool from_node,
+                               std::function<void(int)> done)
+{
+    const auto g = global_view();
+    const db::database_desc* p = g ? g->database(name) : nullptr;
+    if (!p)
+        return done(g ? 0 : -1);
+    writer w(frame(op_part_prepared));
+    w.bytes(name);
+    w.bytes(gid);
+    const auto back = [done](bool ok, std::string_view in) { done(ok && in.size() == 1 ? in[0] - '1' : -1); };
+    if (m_nodes)
+    {
+        const uint32_t to = m_nodes->leader_number(group_key(*p));
+        if (to == sql_nodes::no_node || (from_node && to != m_nodes->self()))
+            return done(-1);
+        if (to != m_nodes->self())
+            return m_nodes->call(to, w.take(), 10000, back);
+    }
+    if (owner_of(*p) == m_shard || !m_peers)
+        return done(part_prepared_here(name, gid));
+    m_peers->call(owner_of(*p), w.take(), back);
 }
 
 void sql_run::part_sweep_tick(int64_t now_ms)
@@ -2037,7 +2335,7 @@ void sql_run::part_sweep_tick(int64_t now_ms)
     for (auto& [name, e] : m_dbs)
     {
         const db::database_desc* d = name.empty() || name.front() == '\x1f' || !e->ready() ? nullptr : g->database(name);
-        if (d && owner_of(*d) == m_shard)
+        if (d && owner_of(*d) == m_shard && (!m_nodes || m_nodes->leads(group_key(*d))))
             part_sweep(e, d->id);
     }
 }
@@ -2098,22 +2396,8 @@ void sql_run::part_sweep(std::shared_ptr<db::db_engine> e, db::oid id)
                     if (--sw->asked == 0)
                         finish();
                 };
-                const std::string name = db::participant_name(id, s);
                 const std::string gid = sw->rows[i].first.substr(from.size()) + "_" + std::to_string(s);
-                const db::database_desc* p = g->database(name);
-                if (!p)
-                    one(0);
-                else if (owner_of(*p) == m_shard || !m_peers)
-                    one(part_prepared_here(name, gid));
-                else
-                {
-                    writer w(frame(op_part_prepared));
-                    w.bytes(name);
-                    w.bytes(gid);
-                    m_peers->call(owner_of(*p), w.take(), [one](bool ok, std::string_view in) {
-                        one(ok && in.size() == 1 ? in[0] - '1' : -1);
-                    });
-                }
+                part_prepared_at(db::participant_name(id, s), gid, false, one);
             }
     };
     auto read = std::make_shared<std::function<void()>>();

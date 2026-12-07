@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 
@@ -221,6 +222,7 @@ bool sql_nodes::start(std::string& why)
 void sql_nodes::stop()
 {
     m_stopped = true;
+    end_calls(true);
     for (auto& [k, g] : m_groups)
     {
         g->m_group.stop();
@@ -250,7 +252,16 @@ sql_group* sql_nodes::open_group(uint64_t key, const std::string& name, const st
     std::filesystem::create_directories(dir, ec);
     if (ec)
         return why = dir + " could not be made: " + ec.message(), nullptr;
-    auto g = std::make_unique<sql_group>(*this, key, name);
+    // A participant database's name is "\x1f<oid>.<slot>": its slots' leads go round the nodes.
+    uint32_t pref = no_node;
+    if (const size_t dot = name.rfind('.'); !name.empty() && name.front() == '\x1f' && dot != std::string::npos)
+    {
+        uint32_t slot = 0;
+        const auto [end, ec] = std::from_chars(name.data() + dot + 1, name.data() + name.size(), slot);
+        if (ec == std::errc{} && end == name.data() + name.size() && !m_nodes.nodes.empty())
+            pref = slot % static_cast<uint32_t>(m_nodes.nodes.size());
+    }
+    auto g = std::make_unique<sql_group>(*this, key, name, pref);
     g->m_dir = dir + "/raft";
     // Founded alike on every node from the file: the voters it names, the other nodes learners.
     raft::persisted fresh;
@@ -441,6 +452,21 @@ bool sql_nodes::on_frame(uint32_t from, char tag, std::string_view body)
             serve_copy(from, key, cookie);
             return true;
         }
+        case 'P':
+            // `key` is the caller's request here; 'C' and 'H' are the links' own greeting.
+            if (on_call)
+                on_call(from, key, rest);
+            return true;
+        case 'p':
+        {
+            const auto it = m_calls.find(key);
+            if (it == m_calls.end() || it->second.to != from)
+                return true;
+            auto fn = std::move(it->second.done);
+            m_calls.erase(it);
+            fn(true, rest);
+            return true;
+        }
         case 'g':
         {
             uint64_t cookie = 0, offset = 0;
@@ -474,6 +500,8 @@ void sql_nodes::tick()
             g->m_group.tick();
     }
     follow_preferred();
+    if (!m_calls.empty())
+        end_calls(false);
     if (!m_sending.empty())
         send_copies();
     for (auto& [k, g] : m_groups)
@@ -522,17 +550,81 @@ uint32_t sql_nodes::global_leader() const
     return l == raft::no_node ? no_node : static_cast<uint32_t>(l - 1);
 }
 
+uint32_t sql_nodes::leader_number(uint64_t key) const
+{
+    const auto it = m_groups.find(key);
+    if (it == m_groups.end() || !it->second->m_group.is_open())
+        return no_node;
+    const raft::node_id l = it->second->m_group.core().leader();
+    return l == raft::no_node || l - 1 >= m_nodes.nodes.size() ? no_node : static_cast<uint32_t>(l - 1);
+}
+
+uint32_t sql_nodes::settled_leader(uint64_t key) const
+{
+    const uint32_t l = leader_number(key);
+    const auto it = m_groups.find(key);
+    if (l == no_node || it == m_groups.end())
+        return l;
+    const uint32_t pref = it->second->m_pref != no_node ? it->second->m_pref : lead_node();
+    const bool up = pref == self() || (pref != no_node && m_links.up(pref));
+    return pref == no_node || pref == l || !up ? l : no_node;
+}
+
+void sql_nodes::call(uint32_t to, std::string payload, int64_t wait_ms, std::function<void(bool, std::string_view)> done)
+{
+    if (m_stopped || to >= m_nodes.nodes.size() || !m_links.up(to))
+        return done(false, {});
+    const uint64_t request = m_next_request++;
+    socketley::bytes::writer w;
+    w.u64(request);
+    std::string body = w.take();
+    body += payload;
+    m_calls[request] = pending_call{to, socketley::wall::now_ms() + wait_ms, std::move(done)};
+    if (!m_links.send(to, 'P', body))
+    {
+        auto fn = std::move(m_calls[request].done);
+        m_calls.erase(request);
+        fn(false, {});
+    }
+}
+
+void sql_nodes::reply(uint32_t to, uint64_t request, std::string_view answer)
+{
+    socketley::bytes::writer w;
+    w.u64(request);
+    std::string body = w.take();
+    body += answer;
+    if (!m_links.send(to, 'p', body)) {}
+}
+
+void sql_nodes::end_calls(bool all)
+{
+    // Calls past their time, or to a node whose link is down, answered false; all of them when stopping.
+    const int64_t now_ms = socketley::wall::now_ms();
+    std::vector<std::function<void(bool, std::string_view)>> ended;
+    for (auto it = m_calls.begin(); it != m_calls.end();)
+        if (all || now_ms >= it->second.until_ms || !m_links.up(it->second.to))
+        {
+            ended.push_back(std::move(it->second.done));
+            it = m_calls.erase(it);
+        }
+        else
+            ++it;
+    for (auto& fn : ended)
+        fn(false, {});
+}
+
 void sql_nodes::follow_preferred()
 {
-    const uint32_t pref = m_groups.count(0) ? global_leader() : m_preferred;
-    if (pref == no_node || pref == m_nodes.self_node()->number || !m_links.up(pref))
-        return;
-    const raft::node_id to = raft_id(pref);
+    const uint32_t global = m_groups.count(0) ? global_leader() : m_preferred;
+    const uint32_t self = m_nodes.self_node()->number;
     const int64_t now_ms = socketley::wall::now_ms();
     for (auto& [k, g] : m_groups)
     {
-        if (k == 0 || g->m_copying || !g->m_group.is_open())
+        const uint32_t pref = g->m_pref != no_node ? g->m_pref : global;
+        if (k == 0 || pref == no_node || pref == self || !m_links.up(pref) || g->m_copying || !g->m_group.is_open())
             continue;
+        const raft::node_id to = raft_id(pref);
         const raft::node& c = g->m_group.core();
         // Only to a node that holds every committed entry, so the hand-over takes a round trip or two and holds the
         // commits back no longer (a busy log is never matched to its last entry); none while the hold lasts.

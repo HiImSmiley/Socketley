@@ -93,6 +93,12 @@ public:
     virtual void part_end(uint64_t /*key*/) {}
     // A key no other session of the runtime has, for a session's participants.
     virtual uint64_t part_key() { return 0; }
+    // --nodes: `database`'s commits over several shards held on the node that leads it, as part_read_begin holds them
+    // on one node; `held` with the call that lets them go on.
+    virtual void part_hold_leader(const std::string& /*database*/, std::function<void(db_error, std::function<void()>)> held)
+    {
+        held({}, {});
+    }
 };
 
 // A range of another shard's split (exec_options::fragment): the statement as that shard's session runs it, read at its

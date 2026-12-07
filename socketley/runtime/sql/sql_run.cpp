@@ -923,6 +923,9 @@ bool sql_run::start(std::string& why)
             return why = "--nodes: " + why, false;
         // A bulk load's pages are no entry of the log: its rows go into it, as --archive has them.
         m_eo.archived = true;
+        m_nodes->on_call = [this](uint32_t from, uint64_t request, std::string_view payload) {
+            node_call(from, request, payload);
+        };
         m_nodes->on_leadership = [this](uint64_t key, bool leader) {
             if (!leader || m_stopped)
                 return;

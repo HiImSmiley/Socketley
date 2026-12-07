@@ -247,7 +247,10 @@ public:
     void part_run(const std::string& database, uint32_t slot, uint64_t key, const std::string& user, std::string sql,
                   std::string copy, bool fresh, std::function<void(db::db_error, db::routine_answer)> done) override;
     void part_end(uint64_t key) override;
-    uint64_t part_key() override { return (uint64_t(m_shard) << 48) | ++m_part_seq; }
+    // With --nodes the node's number too, since another node's sessions may reach the same participant.
+    uint64_t part_key() override;
+    void part_hold_leader(const std::string& database,
+                          std::function<void(db::db_error, std::function<void()>)> held) override;
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
@@ -553,12 +556,36 @@ private:
     void part_here(std::string name, uint64_t key, std::string user, std::string sql, std::string copy, bool fresh,
                    int tries, std::function<void(std::string)> answer);
     void part_end_here(uint64_t key);
+    // --nodes: a participant statement run where the participant database's group leads, through the node links when
+    // that is another node; one that came from another node runs here or is refused, never sent on.
+    void part_route(std::string name, uint64_t key, std::string user, std::string sql, std::string copy, bool fresh,
+                    bool from_node, int tries, std::function<void(std::string)> answer);
+    std::map<uint64_t, uint32_t> m_part_forwarded;   // session key -> the node its participant sessions run on
+    // Another node's call of an op (sql_nodes::call), answered through answer_ticket by a ticket of node_ticket.
+    static constexpr uint64_t node_ticket = uint64_t{1} << 63;
+    void node_call(uint32_t from, uint64_t request, std::string_view payload);
+    std::map<uint64_t, std::pair<uint32_t, uint64_t>> m_node_calls;   // ticket -> the calling node and its request
+    uint64_t m_node_call_seq{0};
+    // The leader's side of part_hold_leader: database `name`'s commits over several shards held for hold `id`.
+    void part_hold_here(std::string name, uint64_t id, int tries, std::function<void(std::string)> answer);
+    void part_unhold_here(uint64_t id);
+    // `done(true)` once this node's copy of `database` has every commit its leader answered before the call.
+    void part_fresh(const std::string& database, std::function<void(bool)> done);
+    struct part_held
+    {
+        std::shared_ptr<db::db_engine> e;
+        int64_t at_ms{0};
+    };
+    std::map<uint64_t, part_held> m_part_holds;
+    uint64_t m_part_hold_seq{0};
     // Whether gid's commit over several shards committed in database `name` (1), did not (0), or is not known here (-1).
     void part_outcome_here(const std::string& name, const std::string& gid, std::function<void(int)> done);
     // Participants left prepared by a coordinator that went: committed or rolled back as their database decided.
     void part_resolve_tick();
     // Whether participant `name` holds `gid` prepared: 1 yes, 0 no, -1 not known (not open here).
     int part_prepared_here(const std::string& name, const std::string& gid);
+    // The same asked where the participant is: its leading node with --nodes, then its owner shard.
+    void part_prepared_at(const std::string& name, const std::string& gid, bool from_node, std::function<void(int)> done);
     // A database's decisions whose participants have all settled, erased at its owner once a minute.
     void part_sweep_tick(int64_t now_ms);
     void part_sweep(std::shared_ptr<db::db_engine> e, db::oid id);

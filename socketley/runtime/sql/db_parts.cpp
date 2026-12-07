@@ -312,6 +312,30 @@ void db_session::part_statement(std::span<const uint32_t> slots, std::function<v
 
 void db_session::part_hold(std::vector<uint32_t> want, std::function<void(db_error)> go, int tries)
 {
+    // On a node that does not lead the database (an owner or a mirror shard alike) the leader's commits over several
+    // shards are held there, and this node's copy is brought up to that hold; the participants answer from their
+    // leaders.
+    if (tries == 0 && m_cluster)
+    {
+        std::weak_ptr<bool> alive = m_alive;
+        return m_cluster->part_hold_leader(m_database, [this, alive, want = std::move(want), go = std::move(go)](
+                                                           db_error e, std::function<void()> release) mutable {
+            if (alive.expired() || !e.sqlstate.empty())
+            {
+                if (release)
+                    release();
+                if (!alive.expired())
+                    go(std::move(e));
+                return;
+            }
+            if (!release)
+                return part_hold(std::move(want), std::move(go), 1);
+            part_hold(std::move(want), [go = std::move(go), release = std::move(release)](db_error e) mutable {
+                go(std::move(e));
+                release();
+            }, 1);
+        });
+    }
     const disk_store* st = m_engine.store_if();
     shared_pages* sh = st ? st->shared() : nullptr;
     if (sh && !sh->part_read_begin())
