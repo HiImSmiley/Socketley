@@ -3112,6 +3112,9 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
             rows = m_root.subplans[it->second]->rows;
             auto s = make<cte_scan_node>();
             s->subplan = it->second;
+            std::map<outer_key, type_ref> reads;
+            outer_refs(*ce.q, 1, reads);
+            s->correlated = !reads.empty();
             s->out = e.types;
             s->rows = rows;
             s->label = " on " + ce.name + (e.alias != ce.name ? " " + e.alias : "");

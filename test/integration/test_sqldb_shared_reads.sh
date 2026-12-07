@@ -18,7 +18,8 @@
 #     freed meanwhile (or a subquery taking a newer snapshot) instead of saying 72000
 #   * ANALYZE's statistics rows counted as a change of the catalog: a mirror's REPEATABLE READ ends with 40001
 #   * a REPEATABLE READ block moved to the owner with a new snapshot (its second read sees commits its first did not),
-#     or ended where it need not be; one whose state the owner freed going on instead of 40001
+#     or ended where it need not be; one whose state the owner freed going on instead of 40001; one whose snapshot the
+#     mirror could not pin (load, reads_lost) moved without it and reading newer commits
 #   * a write refused on a reading shard instead of moved, or moved without its SET, its prepared statement or its BEGIN
 #   * a mirror's catalog read once: a table made since is "does not exist" there
 #   * DROP DATABASE blind to the other shards' readers
@@ -174,6 +175,21 @@ elif phase == "carry":
         stale.append("usable" if one(c, "SELECT count(*) FROM ticket") == 1 else "broken")
         c.close()
     say("stale", "yes" if "40001" in stale and set(stale) <= {"40001", "read", "usable"} else sorted(set(stale)))
+    # A block whose snapshot the mirror could no longer pin ends with 40001; it never reads on at a newer state.
+    lost = []
+    for _ in range(12):
+        c = connect()
+        c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        first = one(c, "SELECT n FROM ticket")
+        bump(3)
+        c.execute("SET socketley.debug_move = reads_lost")
+        try:
+            lost.append("same" if one(c, "SELECT n FROM ticket") == first else "newer")
+        except psycopg.Error as e:
+            lost.append(e.diag.sqlstate)
+        c.execute("ROLLBACK")
+        c.close()
+    say("lost", "yes" if "40001" in lost and set(lost) <= {"40001", "same"} else sorted(set(lost)))
 
 elif phase == "move":
     res = set()
@@ -278,6 +294,7 @@ mo=$(stat_sum moved_out)
 out=$(run carry)
 check "$out" carried "[(True, True)]"
 check "$out" stale yes
+check "$out" lost yes
 mo3=$(stat_sum moved_out)
 ok "$([ $((mo3 - mo)) -ge 2 ] && echo yes || echo "$((mo3 - mo))")" yes \
    "REPEATABLE READ blocks moved from reading shards to the owner with their snapshot"

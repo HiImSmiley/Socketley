@@ -374,6 +374,9 @@ private:
     std::vector<deferred_fk>* m_deferred_fks{nullptr};
 };
 
+static void inherit_identity(relation_desc& part, const relation_desc& parent);
+static void drop_inherited_identity(relation_desc& part, const relation_desc& parent);
+
 // Whether `q` reads a temporary relation, in its FROM, its subqueries, its CTEs or its set operation's sides.
 static bool reads_temporary(const query& q)
 {
@@ -1832,6 +1835,7 @@ bool ddl::create_table(const ast::create_table_statement& s)
             return false;
         r.partition_of = parent->id;
         link_indexes(r, *parent);
+        inherit_identity(r, *parent);
         std::string code, message, detail;
         if (!bound_fits(*m_cur, *parent, r.bound, r.id, r.name, m_cx.time_zone, code, message, detail))
         {
@@ -2113,6 +2117,33 @@ bool ddl::vector_options(const std::string& method, const std::vector<ast::optio
         out.push_back(o.name + "=" + o.value);
     }
     return true;
+}
+
+// A partition's identity columns are its parent's (Postgres 17): the same kind, numbered from the parent's sequence.
+static void inherit_identity(relation_desc& part, const relation_desc& parent)
+{
+    for (const column_desc& pc : parent.columns)
+        if (!pc.dropped && pc.ident != column_desc::identity::none)
+            for (column_desc& c : part.columns)
+                if (!c.dropped && c.name == pc.name)
+                {
+                    c.ident = pc.ident;
+                    c.default_sql = pc.default_sql;
+                    c.not_null = true;
+                }
+}
+
+// A detached partition's columns lose the identity they had of its parent, and keep their NOT NULL.
+static void drop_inherited_identity(relation_desc& part, const relation_desc& parent)
+{
+    for (const column_desc& pc : parent.columns)
+        if (!pc.dropped && pc.ident != column_desc::identity::none)
+            for (column_desc& c : part.columns)
+                if (!c.dropped && c.name == pc.name && c.default_sql == pc.default_sql)
+                {
+                    c.ident = column_desc::identity::none;
+                    c.default_sql.reset();
+                }
 }
 
 bool ddl::partition_column_options(relation_desc& r, const ast::create_table_statement& s,
@@ -6648,6 +6679,7 @@ bool ddl::attach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
     }
     a.partition_of = parent.id;
     link_indexes(a, parent);
+    inherit_identity(a, parent);
     // Its rows lie in its bound, and a default partition keeps none that now belong to it.
     ddl_effect::validation v;
     v.table = std::make_shared<relation_desc>(a);
@@ -6721,6 +6753,7 @@ bool ddl::detach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
     relation_desc d = *t;
     d.partition_of = 0;
     d.bound = {};
+    drop_inherited_identity(d, parent);
     for (index_desc& x : d.indexes)
         x.parent = 0;
     // Its table's foreign keys stay as its own (sync_fk_clones drops what referenced it through its table).

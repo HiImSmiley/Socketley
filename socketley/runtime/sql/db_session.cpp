@@ -1578,6 +1578,12 @@ session_host::answer db_session::sequence_data(uint32_t seq, std::optional<int64
     // Without SELECT or USAGE the row is NULLs, as Postgres answers it.
     if (db_error denied; !sequence_right(*cat, *r, acl::usage | acl::select, denied))
         return answer::ok;
+    // A mirror holds no block in hand, its committed state is the end of the owner's: the owner answers.
+    if (m_engine.mirror())
+    {
+        err = owner_needed("pg_get_sequence_data");
+        return answer::error;
+    }
     const sequence_desc& d = *r->sequence;
     int64_t next = d.start;
     if (m_txn && m_txn->created_here(d.state))
@@ -1984,18 +1990,53 @@ std::optional<std::string> db_session::view_definition(oid id, const catalog_vie
     return ast::to_sql(*stmts[0]) + ";";
 }
 
+session_host::answer db_session::system_ready(uint32_t relation, db_error& err, std::function<void()> ready)
+{
+    const auto r = system_relation(relation);
+    if (!r || r->name != "pg_sequences" || r->schema != pg_catalog_namespace)
+        return answer::ok;
+    auto cat = catalog_for_statement();
+    // A mirror's committed state is the end of the owner's block in hand: the owner answers.
+    if (m_engine.mirror())
+    {
+        err = owner_needed("pg_sequences");
+        return answer::error;
+    }
+    for (const auto& s : cat->relations())
+        if (s->sequence && !(m_txn && m_txn->created_here(s->sequence->state)))
+        {
+            int64_t next = 0;
+            if (const auto a = static_cast<answer>(m_engine.sequences().peek(s->sequence->state, *s->sequence, next,
+                                                                             err, ready));
+                a != answer::ok)
+                return a;
+        }
+    return answer::ok;
+}
+
 bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                              db_error& err)
 {
-    auto cat0 = catalog_for_statement();
-    // The prepared transactions are the owner's: a reading shard's session reads them there.
+    // The prepared transactions and the replication slots are the owner's: a reading shard's session reads them there.
     if (m_engine.mirror())
-        if (const relation_desc* r = cat0->relation(relation); r && r->name == "pg_prepared_xacts" && r->schema == pg_catalog_namespace)
+        if (const auto r = system_relation(relation);
+            r && r->schema == pg_catalog_namespace &&
+            (r->name == "pg_prepared_xacts" || r->name == "pg_replication_slots" ||
+             r->name == "pg_stat_replication_slots" || r->name == "pg_stat_replication"))
         {
-            err = owner_needed("pg_prepared_xacts");
+            err = owner_needed(r->name);
             return false;
         }
-    const system_context cx = system();
+    system_context cx = system();
+    cx.sequence_last = [this](uint32_t seq) -> std::optional<int64_t> {
+        std::optional<int64_t> last;
+        bool called = false;
+        db_error ignored;
+        // system_ready read every state page, so no peek waits here; one that would is a NULL.
+        if (sequence_data(seq, last, called, ignored, [] {}) != answer::ok || !called)
+            return std::nullopt;
+        return last;
+    };
     if (!db::system_rows(relation, *catalog_for_statement(), cx, out))
     {
         err = db_error{"42P01", "relation " + std::to_string(relation) + " is not a system catalog"};
@@ -3104,7 +3145,8 @@ bool db_session::run_lifted(const plan_text& pt)
         return false;
     }
     const prepared& g = *e->generic;
-    if (m_engine.mirror() && !runs_on_mirror(*g.ast[0]))
+    // socketley.debug_move's reads move from the statement's own path.
+    if (m_engine.mirror() && (!runs_on_mirror(*g.ast[0]) || guc("socketley.debug_move") != "none"))
         return false;
     // The unnamed portal of the last lifted run, unless a run still holds it.
     if (!m_lift_portal || m_lift_portal.use_count() > 1)
@@ -4224,9 +4266,10 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     }
     else if (name == "socketley.debug_move")
     {
-        // reads: every read on a mirror moves; reads_stale: and names a state the owner no longer holds.
+        // reads: every read on a mirror moves; reads_stale: and names a state the owner no longer holds; reads_lost:
+        // and the mirror could not pin its block's snapshot.
         value = lower(value);
-        if (value != "none" && value != "reads" && value != "reads_stale")
+        if (value != "none" && value != "reads" && value != "reads_stale" && value != "reads_lost")
             return db_error{"22023", "invalid value for parameter \"socketley.debug_move\": \"" + value + "\""};
     }
     else if (name == "debug_parallel_query")

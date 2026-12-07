@@ -2640,8 +2640,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             if (r->sequence)
             {
                 const sequence_desc& s = *r->sequence;
+                const std::optional<int64_t> last = cx.sequence_last ? cx.sequence_last(r->id) : std::nullopt;
                 out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), n(s.type.oid), n(s.start),
-                               n(s.min), n(s.max), n(s.increment), b(s.cycle), n(s.cache)});
+                               n(s.min), n(s.max), n(s.increment), b(s.cycle), n(s.cache), last ? n(*last) : null});
             }
     }
     else if (name == "pg_database")

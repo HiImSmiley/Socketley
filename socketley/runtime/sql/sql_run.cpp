@@ -151,6 +151,14 @@ bool client_link::redirect(pg::sql_error& e)
     // were never tracked there, so it ends as a serialization failure, which its client retries.
     std::optional<carried_snapshot> carry = tx_at_start == 'T' ? std::move(carried) : std::nullopt;
     carried.reset();
+    if (carry)
+        exec->debug_carry(*carry);
+    if (carry && carry->lost)
+    {
+        e = refusal("40001", "could not serialize access: this transaction's snapshot on a reading shard is gone and "
+                             "cannot go on at the owning shard");
+        return false;
+    }
     if (carry && carry->serializable)
     {
         e = refusal("40001", "could not serialize access: this transaction read on a reading shard and must go on at "
@@ -734,8 +742,9 @@ bool client_link::hand_over(std::string_view db)
     const db::database_desc* d = g ? g->database(db) : nullptr;
     if (!d || db::row_only(*d) || run.owner_of(*d) == run.m_shard)
         return false;
-    // Read here, on a mirror of the owner's pages, until a statement must write.
-    if (const auto it = run.m_mirrors.find(db); it != run.m_mirrors.end() && it->second->ready())
+    // Read here, on a mirror of the owner's pages, until a statement must write; a walsender's slots are the owner's.
+    if (const auto it = run.m_mirrors.find(db);
+        it != run.m_mirrors.end() && it->second->ready() && !(s && s->replication()))
     {
         // Its keys go to the kernel now, idle as it is, so a move at its first write hands the descriptor, not a relay.
         if (ssl && handshaken && !in_held)

@@ -7,7 +7,7 @@
 #   * a sum read on a follower while transfers commit over the nodes that is not the total (a torn read)
 #   * a write on a follower taken into a participant
 #   * a participant's leading node stopped: its transfers lost on one side, or the table no longer written
-#   * a settled commit's decision kept for good: its participants asked on a node that does not lead them
+#   * a settled commit's decision kept for good once its leader stopped: its participants asked on a node not leading them
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -155,6 +155,10 @@ else
 fi
 
 # ── the decisions of settled commits go at the leader's sweep, its participants asked on the nodes leading them ──
+# The leader drops a decision at its next commit over shards; one whose leader stopped is the next leader's to sweep.
+"$BIN" stop "$D" >/dev/null 2>&1
+UP=$(echo "a b c" | tr ' ' '\n' | grep -v "^$D$" | tr '\n' ' ')
+w "SELECT count(*) FROM acct" >/dev/null
 got=0
 for _ in $(seq 1 150); do got=$(grep -c 'decisions of settled commits over shards erased' "$SOCKETLEY_DLOG"); [ "$got" -gt 0 ] && break; sleep 0.5; done
 ok "$( [ "$got" -gt 0 ] && echo erased || echo "none erased: $(grep -c 'sweep\|op S' "$SOCKETLEY_DLOG")")" "erased" \

@@ -2436,20 +2436,39 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
                 return fail("42P13", "return type mismatch in function declared to return " +
                                          format_type(*m_cx.catalog, result.oid, result.typmod, m_cx.search_path), loc);
             }
+            // GROUP BY, ORDER BY and DISTINCT name targets by their place: those stay, junk, and the row takes copies.
+            std::vector<bool> named(bq->targets.size(), false);
+            for (const uint16_t g : bq->group_by)
+                named[g] = true;
+            for (const auto& set_ : bq->grouping_sets)
+                for (const uint16_t g : set_)
+                    named[g] = true;
+            for (const order_key& o : bq->order_by)
+                named[o.target] = true;
+            for (const order_key& o : bq->distinct_on)
+                named[o.target] = true;
             auto row = make<bound::list>(bound::kind::row);
             for (size_t k2 = 0; k2 < shown.size(); ++k2)
             {
                 const size_t i = shown[k2];
                 row->names.push_back(fields.empty() ? bq->targets[i].name : fields[k2].first);
-                if (!fields.empty() && !coerce(bq->targets[i].e, fields[k2].second, cast_context::assignment, loc))
+                bound::expr_ptr v = named[i] ? clone_shifted(*bq->targets[i].e, 0, true) : std::move(bq->targets[i].e);
+                if (!v)
+                    return fail("0A000", "a grouped or sorted column of a function's result that holds a sub-select or "
+                                         "window call is not supported", loc);
+                if (!fields.empty() && !coerce(v, fields[k2].second, cast_context::assignment, loc))
                     return false;
-                row->args.push_back(std::move(bq->targets[i].e));
+                row->args.push_back(std::move(v));
+                bq->targets[i].junk = true;
+                if (!bq->targets[i].e)
+                    bq->targets[i].e = typed_constant("", {types::int4, -1}, loc, true);
             }
             row->type = result;
             row->loc = loc;
-            bq->targets[shown[0]].e = std::move(row);
-            for (size_t i = shown.size(); i-- > 1;)
-                bq->targets.erase(bq->targets.begin() + static_cast<std::ptrdiff_t>(shown[i]));
+            target_entry te;
+            te.e = std::move(row);
+            te.name = bq->targets[shown[0]].name;
+            bq->targets.push_back(std::move(te));
         }
         else
         {

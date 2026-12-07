@@ -782,6 +782,12 @@ public:
     // value in its text form, NULL as none; 0A000 where the session keeps none.
     virtual bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                              db_error& err);
+    // A system catalog whose rows read state from pages (pg_sequences' last_value): `wait` until they are read.
+    virtual answer system_ready(uint32_t relation, db_error& err, std::function<void()> ready)
+    {
+        (void)relation, (void)err, (void)ready;
+        return answer::ok;
+    }
     // pg_get_publication_tables: per publication named and table it publishes, its OID, the table's, the columns as
     // int2vector text and the row filter (db_pgcatalog's publication_tables).
     virtual bool publication_tables(const std::vector<std::string>& names,

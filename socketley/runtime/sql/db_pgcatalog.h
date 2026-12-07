@@ -91,6 +91,8 @@ struct system_context
     std::function<bool(const std::shared_ptr<const relation_desc>& view, std::vector<bool>& columns)> view_updatable;
     // The relations a view's query names (db_bind's view_references): its _RETURN rule's dependencies in pg_depend.
     std::function<std::vector<oid>(const std::shared_ptr<const relation_desc>& view)> view_refs;
+    // pg_sequences' last_value: the last value given, none before the first or without the right to read it.
+    std::function<std::optional<int64_t>(uint32_t seq)> sequence_last;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

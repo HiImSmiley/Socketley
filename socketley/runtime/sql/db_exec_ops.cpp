@@ -1926,6 +1926,27 @@ stream system_scan_op(const system_scan_node& n, env& e, const row_ref*)
     {
         std::vector<std::vector<std::optional<std::string>>> rows;
         db_error err;
+        if (e.cx.host)
+        {
+            e.host_wait->fired = false;
+            e.host_wait->wake = nullptr;
+            const auto a = e.cx.host->system_ready(n.relation, err, [slot = e.host_wait] {
+                if (slot->wake)
+                    std::exchange(slot->wake, nullptr)();
+                else
+                    slot->fired = true;
+            });
+            if (a == session_host::answer::wait)
+            {
+                co_await wait_awaiter{e, e.host_arm()};
+                continue;
+            }
+            if (a == session_host::answer::error)
+            {
+                e.fail(err);
+                SQL_FAIL();
+            }
+        }
         if (!e.cx.host || !e.cx.host->system_rows(n.relation, rows, err))
         {
             e.fail(err.sqlstate.empty() ? db_error{"0A000", "the system catalogs are not kept here"} : err);
@@ -5558,7 +5579,25 @@ namespace
 
 stream cte_scan_op(const cte_scan_node& n, env& e, const row_ref* outer)
 {
-    (void)outer;
+    if (n.correlated)
+    {
+        // A WITH query reading the outer row is computed again at each rescan, over the row as it is then.
+        const node& sub = *e.p->subplans[n.subplan];
+        for (;;)
+        {
+            stream child = build(sub.kind == node_kind::materialize ? *sub.children[0] : sub, e, outer);
+            for (;;)
+            {
+                const batch* b = co_await child.next();
+                if (e.failed())
+                    SQL_FAIL();
+                if (!b)
+                    break;
+                co_yield b;
+            }
+            co_yield nullptr;
+        }
+    }
     batch out;
     for (;;)
     {

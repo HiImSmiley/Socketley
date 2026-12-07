@@ -518,6 +518,7 @@ struct materialize_node final : node
 struct cte_scan_node final : node
 {
     uint32_t subplan{0};
+    bool correlated{false};   // its query reads an outer row: run again over each one, not kept for the statement
     cte_scan_node() : node(node_kind::cte_scan) {}
 };
 

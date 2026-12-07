@@ -296,6 +296,7 @@ public:
     void notice(const db_error& n) override;
     // A notice or warning to the client unless client_min_messages keeps it back.
     void say(const pg::sql_error& n);
+    answer system_ready(uint32_t relation, db_error& err, std::function<void()> ready) override;
     bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                      db_error& err) override;
     bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,

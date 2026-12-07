@@ -715,9 +715,10 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
     case op_part_prepared:
     {
         std::string name, gid;
-        if (!r.bytes(name, most_row) || !r.bytes(gid, 4096))
+        uint8_t from_node = 0;
+        if (!r.bytes(name, most_row) || !r.bytes(gid, 4096) || (r.left() && !r.u8(from_node)))
             return answer_ticket(ticket, {});
-        return part_prepared_at(name, gid, (ticket & node_ticket) != 0, [this, ticket, alive = m_alive](int o) {
+        return part_prepared_at(name, gid, (ticket & node_ticket) != 0 || from_node, [this, ticket, alive = m_alive](int o) {
             if (*alive)
                 answer_ticket(ticket, std::string(1, static_cast<char>('1' + o)));
         });
@@ -2058,9 +2059,10 @@ void sql_run::part_hold_leader(const std::string& database, std::function<void(d
                                                  held = std::move(held)](bool ok, std::string_view in) mutable {
         if (!*alive)
             return;
+        // No answer, or "0" from a node that no longer leads: the lead moved before this node learned it; a retry finds it.
         if (!ok || in != "1")
-            return held({"57P03", "the node leading database \"" + database + "\" did not hold its commits over several "
-                                  "shards for this read"}, {});
+            return held({"40001", "could not serialize access: this node could not learn whether database \"" + database +
+                                      "\"'s leader holds its commits for a read over several shards; try again"}, {});
         auto let_go = [this, alive, to, release = std::move(release)] {
             if (*alive && m_nodes)
                 m_nodes->call(to, release, 10000, [](bool, std::string_view) {});
@@ -2310,7 +2312,11 @@ void sql_run::part_prepared_at(const std::string& name, const std::string& gid, 
     writer w(frame(op_part_prepared));
     w.bytes(name);
     w.bytes(gid);
+    w.u8(from_node);
     const auto back = [done](bool ok, std::string_view in) { done(ok && in.size() == 1 ? in[0] - '1' : -1); };
+    // The participant's own shard knows which node leads it: only that shard asks another node.
+    if (owner_of(*p) != m_shard && m_peers)
+        return m_peers->call(owner_of(*p), w.take(), back);
     if (m_nodes)
     {
         const uint32_t to = m_nodes->leader_number(group_key(*p));
@@ -2319,9 +2325,7 @@ void sql_run::part_prepared_at(const std::string& name, const std::string& gid, 
         if (to != m_nodes->self())
             return m_nodes->call(to, w.take(), 10000, back);
     }
-    if (owner_of(*p) == m_shard || !m_peers)
-        return done(part_prepared_here(name, gid));
-    m_peers->call(owner_of(*p), w.take(), back);
+    done(part_prepared_here(name, gid));
 }
 
 void sql_run::part_sweep_tick(int64_t now_ms)

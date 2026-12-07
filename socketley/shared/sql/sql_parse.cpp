@@ -7134,6 +7134,8 @@ private:
         }
         if (w == "insert" || w == "update" || w == "delete")
             return preparable();
+        if (w == "merge")
+            fail(here(), "MERGE is not supported: INSERT ... ON CONFLICT DO UPDATE upserts", "0A000");
         if (w == "copy")
             return copy_();
         if (w == "create")

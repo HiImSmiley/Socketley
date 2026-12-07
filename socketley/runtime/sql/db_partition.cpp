@@ -908,6 +908,34 @@ int route_level(const partition_router::level& lv, std::span<const datum> row, s
     return pt.sub ? route_level(*pt.sub, row, nulls, scratch, failed) : pt.leaf;
 }
 
+// Whether the range partitions of a one-column key hold every value from `lo` to `hi` (empty for unbounded), so the
+// default partition holds none of them.
+bool range_covered(const partition_router::level& lv, const std::string& lo, bool lo_incl, const std::string& hi,
+                   bool hi_incl)
+{
+    std::vector<std::pair<const std::string*, const std::string*>> spans;
+    for (const auto& pt : lv.parts)
+        if (pt.bound.k == partition_bound::kind::range && !pt.lower1.empty() && !pt.upper1.empty())
+            spans.emplace_back(&pt.lower1, &pt.upper1);
+    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) { return *a.first < *b.first; });
+    // `at` is the least value still to be covered, itself included unless `at_open`.
+    std::string at = lo.empty() ? std::string(1, tag_min) : lo;
+    bool at_open = !lo.empty() && !lo_incl;
+    const std::string top(1, tag_max);
+    for (const auto& [lower, upper] : spans)
+    {
+        if (hi.empty() ? at == top : (at > hi || (at == hi && (at_open || !hi_incl))))
+            return true;
+        if (*upper <= at)
+            continue;
+        if (*lower > at)
+            return false;
+        at = *upper;   // the upper bound is outside the partition
+        at_open = false;
+    }
+    return hi.empty() ? at == top : (at > hi || (at == hi && (at_open || !hi_incl)));
+}
+
 void prune_level(const partition_router::level& lv, const partition_router::limits& l, std::vector<bool>& keep)
 {
     std::vector<bool> parts(lv.parts.size(), true);
@@ -963,6 +991,7 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
             lo_incl = hi_incl = true;
         }
         if (!lo.empty() || !hi.empty())
+        {
             for (size_t i = 0; i < parts.size(); ++i)
             {
                 const auto& pt = lv.parts[i];
@@ -973,6 +1002,9 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
                 if (!lo.empty() && (lo > pt.upper1 || (lo == pt.upper1 && (pt.upper1_open || !lo_incl))))
                     parts[i] = false;
             }
+            if (lv.default_part >= 0 && lv.key.size() == 1 && range_covered(lv, lo, lo_incl, hi, hi_incl))
+                parts[static_cast<size_t>(lv.default_part)] = false;
+        }
     }
     for (size_t i = 0; i < parts.size(); ++i)
         if (parts[i])
