@@ -1939,6 +1939,13 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
         ps.s = std::make_shared<db::db_session>(*ps.engine, user, name, true);
         ps.s->set_cluster(this);
         ps.s->be_participant();
+        if (m_nodes)
+            if (const auto g = global_view())
+                if (const db::database_desc* p = g->database(name))
+                {
+                    ps.pinned = group_key(*p);
+                    m_nodes->pin_lead(ps.pinned, true);
+                }
         it = m_part_sessions.emplace(key, std::move(ps)).first;
     }
     part_session& ps = it->second;
@@ -1995,7 +2002,8 @@ void sql_run::part_route(std::string name, uint64_t key, std::string user, std::
     if (!p)
         return part_here(std::move(name), key, std::move(user), std::move(sql), std::move(copy), fresh, 0,
                          std::move(answer));
-    // A new participant's lead goes to its node first: until then (3 s at most) its sessions wait for it.
+    // A new participant's lead goes to its node first: until then (3 s at most) its sessions wait for it, and one begun
+    // on the lead before that keeps it until it ends (sql_nodes::pin_lead).
     const uint32_t settled = m_nodes->settled_leader(group_key(*p));
     const uint32_t to = tries < 300 ? settled : m_nodes->leader_number(group_key(*p));
     const uint32_t self = m_nodes->self();
@@ -2168,6 +2176,8 @@ void sql_run::part_end_here(uint64_t key)
     // waiting is answered, so the coordinator's holds over the shards end with it.
     auto s = std::move(it->second);
     m_part_sessions.erase(it);
+    if (s.pinned && m_nodes)
+        m_nodes->pin_lead(s.pinned, false);
     const std::string gone = encode_part({"57P01", "the session that asked ended"}, {});
     if (s.running)
         s.running(gone);

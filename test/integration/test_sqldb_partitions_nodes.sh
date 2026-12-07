@@ -133,6 +133,9 @@ ok "$werr" "" "the writers' transfers commit, at most retried for serialization 
 
 # ── the node leading a participant stops: another takes its lead, the transfers before it stay whole ──
 X=$(parts | awk -v d=$D '$2 != d {print $2; exit}')
+XS=$(parts | awk -v x=$X '$2 == x {print $1; exit}')
+# The commit index of X's participant on node $1.
+xcommit() { "$BIN" $1 nodes 2>/dev/null | tr -d '\037' | awk -F'\t' -v s="$XS" '$1 ~ "^[0-9]+\\." s "$" && $5 > m {m = $5} END {print m + 0}'; }
 if [ -n "$X" ]; then
     before=$(w "SELECT sum(bal) FROM acct")
     "$BIN" stop "$X" >/dev/null 2>&1
@@ -142,9 +145,27 @@ if [ -n "$X" ]; then
     ok "$before|$(w "SELECT count(*), sum(bal) FROM acct")" "60000|60|60000" \
        "node $X, which led a participant, stopped: another leads it and has every row"
     ok "$(w "UPDATE acct SET bal = bal")" "" "and every leaf takes writes again"
+    # A transaction begun while X is away, its participant led elsewhere: X back and caught up would take the lead,
+    # which ended the transaction; the lead stays while the session runs, and goes to X after it.
+    mkfifo "$T/hold.in"
+    ( timeout 120 "$PSQL" -XAtq -v ON_ERROR_STOP=0 "host=127.0.0.1 port=$(port_of $LEAD) user=postgres dbname=postgres" \
+          < "$T/hold.in" > "$T/hold.out" 2>&1 ) & hold=$!
+    exec 7>"$T/hold.in"
+    printf "BEGIN;\nUPDATE acct SET bal = bal + 1 WHERE id = 1;\nUPDATE acct SET bal = bal - 1 WHERE id = 2;\nUPDATE acct SET bal = bal;\nSELECT 'began';\n" >&7
+    for _ in $(seq 1 100); do grep -q began "$T/hold.out" && break; sleep 0.1; done
     "$BIN" start "$X" >/dev/null 2>&1
     UP="a b c"
     sql_ready "$(port_of $X)"
+    L1=$(parts | awk -v s="$XS" '$1 == s {print $2; exit}')
+    for _ in $(seq 1 200); do [ "$(xcommit "$X")" -gt 0 ] && [ "$(xcommit "$X")" -ge "$(xcommit "$L1")" ] && break; sleep 0.1; done
+    # Caught up, X would be handed the lead within a tick or two: waited for, which with the session holding it never comes.
+    for _ in $(seq 1 50); do [ "$(parts | awk -v s="$XS" '$1 == s {print $2; exit}')" = "$X" ] && break; sleep 0.1; done
+    printf "COMMIT;\nSELECT 'done';\n" >&7
+    exec 7>&-
+    wait $hold
+    ok "$(grep -c '^done$' "$T/hold.out")|$(grep ERROR "$T/hold.out" | head -2)" "1|" \
+       "a transaction on participant $XS's lead at $L1 commits after $X, back and caught up, would have taken it"
+    ok "$(w "SELECT sum(bal) FROM acct")" "60000" "and the total is kept"
     got=""; for _ in $(seq 1 120); do got=$(parts | awk -v x=$X '$2 == x' | wc -l | tr -d ' '); [ "$got" -ge 1 ] && break; sleep 0.25; done
     ok "$got" "1" "node $X back: its participant's lead goes back to it"
     transfers $D $X

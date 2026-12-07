@@ -563,6 +563,7 @@ private:
         std::shared_ptr<db::db_session> s;
         std::function<void(std::string)> running;   // the answer of the statement that runs, given once
         std::deque<part_call> queued;               // statements sent while one runs, in the order they came
+        uint64_t pinned{0};                         // the group whose lead it holds here (sql_nodes::pin_lead), 0 none
     };
     std::map<uint64_t, part_session> m_part_sessions;
     uint64_t m_part_seq{0};

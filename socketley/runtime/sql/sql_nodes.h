@@ -74,6 +74,8 @@ private:
     int64_t m_copy_asked_ms{0};
     // Until when this node, leading, hands its lead to no other: one it sends a copy to, or one that did not take it.
     int64_t m_hold_lead_ms{0};
+    // Participant sessions running on this node's lead, which follow_preferred does not hand away under them.
+    uint32_t m_pins{0};
     bool m_led{false};
     int64_t m_lost_ms{0};
     // The node whose lead this group follows: slot mod nodes for a participant database (plan P3), else no_node for
@@ -144,6 +146,8 @@ public:
     uint32_t leader_number(uint64_t key) const;
     // The same, but no_node while the lead is still on its way to the node the group follows and that node is up.
     uint32_t settled_leader(uint64_t key) const;
+    // A participant session on group `key` begins (true) or ends here: while any runs, its lead stays on this node.
+    void pin_lead(uint64_t key, bool on);
     // An op of the shards' protocol run by the same shard of node `to`: `done(false)` when the link is down, the node
     // went silent, or it did not answer within `wait_ms`.
     void call(uint32_t to, std::string payload, int64_t wait_ms, std::function<void(bool, std::string_view)> done);

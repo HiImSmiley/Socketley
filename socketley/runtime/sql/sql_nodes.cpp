@@ -629,6 +629,15 @@ uint32_t sql_nodes::leader_number(uint64_t key) const
     return l == raft::no_node || l - 1 >= m_nodes.nodes.size() ? no_node : static_cast<uint32_t>(l - 1);
 }
 
+void sql_nodes::pin_lead(uint64_t key, bool on)
+{
+    const auto it = m_groups.find(key);
+    if (it == m_groups.end())
+        return;
+    uint32_t& pins = it->second->m_pins;
+    pins = on ? pins + 1 : pins ? pins - 1 : 0;
+}
+
 uint32_t sql_nodes::settled_leader(uint64_t key) const
 {
     const uint32_t l = leader_number(key);
@@ -692,7 +701,9 @@ void sql_nodes::follow_preferred()
     for (auto& [k, g] : m_groups)
     {
         const uint32_t pref = g->m_pref != no_node ? g->m_pref : global;
-        if (k == 0 || pref == no_node || pref == self || !m_links.up(pref) || g->m_copying || !g->m_group.is_open())
+        // Not under a participant session running here: one begun on this lead would end with it.
+        if (k == 0 || pref == no_node || pref == self || !m_links.up(pref) || g->m_copying || !g->m_group.is_open() ||
+            g->m_pins)
             continue;
         const raft::node_id to = raft_id(pref);
         const raft::node& c = g->m_group.core();

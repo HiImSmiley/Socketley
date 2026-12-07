@@ -339,7 +339,8 @@ up "$PB"
 curl -s -o /dev/null -X PUT -H "Authorization: Bearer streamsecret0123456789" -H "Content-Type: application/json" \
     -d '{"s":1}' "http://127.0.0.1:$PB/c/x/y"
 sleep 4.5
-n=$(ls "$T/backups" | grep -c '^sched-.*\.dbbackup$')
+# A backup is written before the oldest goes, so for a moment there are three: the two kept are waited for.
+n=0; for _ in $(seq 1 100); do n=$(ls "$T/backups" | grep -c '^sched-.*\.dbbackup$'); [ "$n" -eq 2 ] && break; sleep 0.05; done
 [ "$n" -eq 2 ] && ok || bad "scheduled backups are taken and the newest --backup-keep kept" "$(ls "$T/backups")"
 stat_at_least sched backups 3 && ok || bad "stats count the backups taken" "$(stat_of sched backups)"
 
