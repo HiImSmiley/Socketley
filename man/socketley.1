@@ -28485,9 +28485,19 @@ accounts sign in; the password never crosses the connection, with or without TLS
 .BI "socketley " name " query " "'statement'" " \fR[\fB\-\-db\fR \fIdatabase\fR] [\fB\-\-user\fR \fIuser\fR] [\fB\-\-json\fR]"
 One statement as socketley.sql runs it, printed as a table or as its JSON.
 .TP
-.BI "socketley " name " psql \fR[\fIdatabase\fR] [\fIuser\fR]"
-psql at the runtime's own address: its unix socket's directory when it has
-one, else its port on loopback.
+.BI "socketley " name " psql\fR|\fBmysql \fR[\fIdatabase\fR] [\fIuser\fR]"
+The client of the runtime's protocol at its own address, by either word: psql,
+or the mysql client for
+.BR "\-\-protocol mysql" ,
+which asks for the password unless
+.B MYSQL_PWD
+gives it. The address is the
+.B \-\-listen
+socket (psql takes its directory, and a socket of another name than
+.BI .s.PGSQL. port
+is refused for psql, which cannot find it), else the
+.B \-\-bind
+address, 127.0.0.1 for 0.0.0.0 and none.
 .TP
 .BI "socketley " name " sessions"
 Every connection: its id, user, database, application, state, address,

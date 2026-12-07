@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
@@ -23,6 +25,9 @@
 #include "../daemon/ipc_client.h"
 #include "../shared/ipc/ipc_framing.h"
 #include "../shared/json/json_doc.h"
+#include "../shared/net/ip_block.h"
+#include "../shared/net/mesh_whois.h"
+#include "../shared/net/unix_listener.h"
 #include "../shared/util/base64.h"
 #include "../shared/util/byte_codec.h"
 #include "../shared/ipc/stream_command.h"
@@ -588,6 +593,137 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
     return 0;
 }
 
+// Where a client of the runtime reaches it: a unix socket's path (mysql) or directory (psql), else a TCP host.
+struct sql_address
+{
+    std::string socket, dir, host, port;
+};
+
+// From `show`: --listen unix:<dir or file> (shard 0's name with shards), else the --bind address, else loopback.
+bool sql_address_of(const socketley::json::jvalue& doc, sql_address& a, std::string& why)
+{
+    a.port = "5432";
+    if (const int64_t port = socketley::json::int_of(doc, "port", 0); port > 0)
+        a.port = std::to_string(port);
+    std::string listen(socketley::json::string_of(doc, "listen"));
+    if (listen.starts_with("unix:"))
+        listen.erase(0, 5);
+    if (!listen.empty())
+    {
+        struct stat st{};
+        if (::stat(listen.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            a.dir = listen;
+            a.socket = listen + "/.s.PGSQL." + a.port;
+            return true;
+        }
+        const long long shards = socketley::json::int_of(doc, "shards", 1);
+        a.socket = socketley::unix_sock::shard_listen_path(listen, 0, shards > 1 ? static_cast<uint32_t>(shards) : 1);
+        // libpq finds a socket by the name Postgres gives it in a directory, so another name is the mysql client's.
+        const size_t slash = a.socket.rfind('/');
+        const std::string_view base = std::string_view(a.socket).substr(slash == std::string::npos ? 0 : slash + 1);
+        if (base.starts_with(".s.PGSQL.") && base.size() > 9 &&
+            base.substr(9).find_first_not_of("0123456789") == std::string_view::npos)
+        {
+            a.dir = slash == std::string::npos || slash == 0 ? std::string(slash == 0 ? "/" : ".") : a.socket.substr(0, slash);
+            a.port = std::string(base.substr(9));
+        }
+        else
+            why = "psql finds a unix socket only as .s.PGSQL.<port> in a directory, and the runtime listens on " +
+                  a.socket + ": --listen unix:<directory> gives it that name";
+        return true;
+    }
+    std::string bind(socketley::json::string_of(doc, "bind"));
+    if (bind.starts_with("mesh:"))
+    {
+        socketley::ip_block v4, v6;
+        char text[INET_ADDRSTRLEN] = {};
+        if (!socketley::net::node_addresses(bind.substr(5), v4, v6) || v4.family != AF_INET ||
+            !::inet_ntop(AF_INET, v4.addr, text, sizeof text))
+        {
+            why = "the runtime binds the address of mesh node " + bind.substr(5) + ", which has none on this machine";
+            return false;
+        }
+        bind = text;
+    }
+    a.host = bind.empty() || bind == "0.0.0.0" ? "127.0.0.1" : bind;
+    return true;
+}
+
+// psql, or the mysql client for a runtime of --protocol mysql, at the runtime's own address: [database] [user].
+int sql_client(const std::string& name, int argc, char** argv)
+{
+    std::string shown;
+    if (const int rc = ipc_send("show " + name, shown); rc != 0)
+        return rc < 0 ? ipc_report_failure(rc) : rc;
+    socketley::json::jvalue doc;
+    if (!socketley::json::json_reader(shown).document(doc))
+    {
+        std::cout << "the runtime's settings could not be read\n";
+        return 2;
+    }
+    sql_address a;
+    std::string why;
+    if (!sql_address_of(doc, a, why))
+    {
+        std::cout << why << "\n";
+        return 1;
+    }
+    const std::string db = argc >= 4 ? argv[3] : "", user = argc >= 5 ? argv[4] : "";
+    std::vector<std::string> words;
+    std::string client;
+    if (socketley::json::string_of(doc, "protocol") == "mysql")
+    {
+        client = "mysql";
+        words = {client};
+        if (!a.socket.empty())
+            words.push_back("--socket=" + a.socket);
+        else
+            words.insert(words.end(), {"--protocol=TCP", "--host=" + a.host, "--port=" + a.port});
+        // Oracle's client fetches the RSA key for a first sign-in without TLS only when told; MariaDB's does it alone.
+        std::string version;
+        if (FILE* f = ::popen("mysql --version 2>/dev/null", "r"))
+        {
+            char buf[256];
+            while (std::fgets(buf, sizeof buf, f))
+                version += buf;
+            if (::pclose(f) == -1) {}
+        }
+        if (a.socket.empty() && version.find("MariaDB") == std::string::npos && !version.empty())
+            words.push_back("--get-server-public-key");
+        if (!user.empty())
+            words.push_back("--user=" + user);
+        // The password is asked for, as psql asks once the runtime wants one; MYSQL_PWD gives it instead.
+        if (!std::getenv("MYSQL_PWD"))
+            words.push_back("--password");
+        if (!db.empty())
+            words.push_back(db);
+    }
+    else
+    {
+        if (!why.empty())
+        {
+            std::cout << why << "\n";
+            return 1;
+        }
+        client = "psql";
+        std::string conninfo = "host=" + (a.dir.empty() ? a.host : a.dir) + " port=" + a.port;
+        if (!db.empty())
+            conninfo += " dbname=" + db;
+        if (!user.empty())
+            conninfo += " user=" + user;
+        words = {client, conninfo};
+    }
+    std::vector<char*> av;
+    for (std::string& w : words)
+        av.push_back(w.data());
+    av.push_back(nullptr);
+    ::execvp(client.c_str(), av.data());
+    std::cout << client << " could not be run: " << std::strerror(errno)
+              << (client == "psql" ? " (install postgresql-client)\n" : " (install default-mysql-client or mariadb-client)\n");
+    return 2;
+}
+
 int run(std::vector<std::string> words)
 {
     std::vector<char*> av;
@@ -705,34 +841,10 @@ int cli_runtime_verb(int argc, char** argv)
     }
     if (type == "stream" && (word == "replay" || word == "dlq"))
         return stream_rounds(name, argc, argv, 2);
-    // psql at the runtime's own address: its unix socket's directory when it has one, else its port on loopback.
-    if (type == "sql" && word == "psql")
-    {
-        std::string shown;
-        if (const int rc = ipc_send("show " + name, shown); rc != 0)
-            return rc < 0 ? ipc_report_failure(rc) : rc;
-        socketley::json::jvalue doc;
-        if (!socketley::json::json_reader(shown).document(doc))
-        {
-            std::cout << "the runtime's settings could not be read\n";
-            return 2;
-        }
-        std::string port(socketley::json::string_of(doc, "port"));
-        for (const auto& [k, v] : doc.members)
-            if (k == "port")
-                port = v.s;
-        const std::string listen(socketley::json::string_of(doc, "listen"));
-        std::string conninfo = "host=" + (listen.empty() ? std::string("127.0.0.1") : listen) + " port=" +
-                               (port.empty() || port == "0" ? std::string("5432") : port);
-        if (argc >= 4)
-            conninfo += " dbname=" + std::string(argv[3]);
-        if (argc >= 5)
-            conninfo += " user=" + std::string(argv[4]);
-        std::vector<char*> av = {const_cast<char*>("psql"), conninfo.data(), nullptr};
-        ::execvp("psql", av.data());
-        std::cout << "psql could not be run: " << std::strerror(errno) << " (install postgresql-client)\n";
-        return 2;
-    }
+    // The client of the runtime's protocol at its own address, whichever of the two words: psql, or mysql for
+    // --protocol mysql.
+    if (type == "sql" && (word == "psql" || word == "mysql"))
+        return sql_client(name, argc, argv);
     if (type == "dns" && word == "log")
         for (int i = 3; i < argc; ++i)
             if (std::string_view(argv[i]) == "--follow")
