@@ -86,6 +86,11 @@ public:
     void set_unresponsive(bool v) { m_unresponsive = v; }
     bool is_unresponsive() const  { return m_unresponsive; }
 
+    // How a worker ended that did not end cleanly on its last stop, set and read on the daemon's thread for `ls`;
+    // stop() clears it.
+    void set_stop_exit(std::string what) { m_stop_exit = std::move(what); }
+    const std::string& stop_exit() const { return m_stop_exit; }
+
     void set_port(uint16_t port);
     uint16_t get_port() const;
 
@@ -1124,6 +1129,7 @@ private:
     // Counted by the daemon's loop and read by the metrics thread.
     std::atomic<unsigned> m_restarts{0};
     bool     m_unresponsive{false};
+    std::string m_stop_exit;
 
     // Bash output settings
     bool m_bash_output = false;

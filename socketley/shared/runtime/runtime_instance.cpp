@@ -346,6 +346,8 @@ bool runtime_instance::start(event_loop& loop)
 
 bool runtime_instance::stop(event_loop& loop)
 {
+    // A new stop says again how its workers ended.
+    m_stop_exit.clear();
     // A failed runtime has nothing armed and no child left -- start() marks it
     // before arming anything, and check_liveness() reaps before it marks -- so
     // stopping one is bookkeeping.  Answering false here made `stop` a silent

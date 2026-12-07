@@ -1147,7 +1147,7 @@ void proxy_supervisor::shutdown()
         // Reaped here if it has already gone and otherwise by the health
         // timer, because the daemon's event-loop thread does not block on a
         // child.
-        if (::waitpid(m_pid, nullptr, WNOHANG) > 0)
+        if (::waitpid(m_pid, &m_stop_status, WNOHANG) > 0)
             m_pid = 0;
 
         // The placeholder stops naming a process the moment this supervisor

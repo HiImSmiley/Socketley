@@ -131,6 +131,20 @@ daemon_start() {
     return 0
 }
 
+# Stop runtime $2 through binary $1 and wait until the daemon has reaped each of its workers; print how the stop ended
+# as `ls --json` names it in last_stop, empty when every worker ended cleanly.
+runtime_stop_reaped() {
+    local bin=$1 name=$2 pids p left="" i
+    pids=$("$bin" stats "$name" 2>/dev/null | sed -n 's/^pid://p; s/^shard_pids://p' | tr ',' ' ')
+    "$bin" stop "$name" >/dev/null 2>&1
+    for i in $(seq 1 150); do
+        left=""; for p in $pids; do [ -e "/proc/$p" ] && left=1; done
+        [ -z "$left" ] && break; sleep 0.1
+    done
+    [ -n "$left" ] && { echo "workers not reaped"; return; }
+    "$bin" ls --json 2>/dev/null | tr '{' '\n' | grep "\"name\":\"$name\"" | sed -n 's/.*"last_stop":"\([^"]*\)".*/\1/p'
+}
+
 # Kill this test's daemon and delete everything it owned, last in cleanup
 # because it removes the state directory -- with a sweep matched on exact
 # process name and this run's socket, since killing $SOCKETLEY_DPID alone
@@ -162,6 +176,12 @@ daemon_stop() {
         # discards, so a leak in the daemon passed the whole Sanitize suite
         # without a trace -- printed, not asserted, exactly as the invariant
         # block above.
+        # A worker that crashed while it stopped, which no answer of the stop can carry: printed the same way.
+        if grep -q "while it stopped" "$SOCKETLEY_DLOG" 2>/dev/null; then
+            echo "  --- workers that did not end cleanly on their stop ---"
+            grep "while it stopped" "$SOCKETLEY_DLOG" | sed 's/^.*runtime /runtime /' | sort | uniq -c | head -20
+        fi
+
         if grep -qE 'Sanitizer:|runtime error:' "$SOCKETLEY_DLOG" 2>/dev/null; then
             echo "  --- sanitizer reports from this test's daemon ---"
             grep -E 'Sanitizer:|runtime error:' "$SOCKETLEY_DLOG" \

@@ -424,6 +424,8 @@ public:
     // the stop path the supervisor is erased in the same statement and nothing
     // ever waited on the child again.
     pid_t release_pid() { const pid_t p = m_pid; m_pid = 0; return p; }
+    // The wait status of a child shutdown() found already gone, or -1.
+    int stop_status() const { return m_stop_status; }
 
 private:
     void   close_control();
@@ -581,6 +583,7 @@ private:
     // See set_shard(): zero and -1 mean the only process serving this runtime,
     // which every unsharded runtime is.
     uint32_t     m_shard_index{0};
+    int          m_stop_status{-1};
     std::vector<int> m_mesh_fds;
     bool         m_meshed{false};
     respawn_handler m_on_respawn;

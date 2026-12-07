@@ -516,6 +516,11 @@ private:
         uint32_t                              clients_block{shard_clients::client_table::invalid_index};
     };
     std::vector<orphan_worker> m_orphan_workers;
+    // waitpid(WNOHANG) on one, false while it runs; an exit other than the stop's own is reported.
+    bool reap_orphan(const orphan_worker& o);
+    // A worker that crashed or exited with an error on its stop: in the log and on the runtime for `ls`; one that had
+    // ended before it (`before`) only in the log.
+    void report_stop_exit(const std::string& runtime, uint32_t shard, int status, bool killed, bool before);
     // An exited worker's block, cleared when the runtime still has the list it wrote.
     void clear_clients_block(const std::string& runtime, uint32_t block);
 

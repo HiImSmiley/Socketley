@@ -17,6 +17,7 @@
 #   * several statements in one packet whose SETs ran twice, once on the mirror and again on the owner
 #   * a session whose state is past 64 KiB (400 prepared statements) ended instead of moved
 #   * KILL that finds only the connections of its own shard
+#   * a shard's worker that crashes on its stop after sessions moved (the snapshots they pinned freed after the stores)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -294,6 +295,9 @@ ok "$(v 'the block moved')" yes "its next read moves it to the owner"
 ok "$(v "a moved block's snapshot")" 0 "the moved block reads on at its snapshot: not another's commit"
 ok "$(v 'after its commit')" 1 "after its COMMIT the other's row"
 ok "$("$BIN" stats db 2>/dev/null | grep -c '^protocol:mysql')" 4 "stats name the protocol on every shard"
+# Stopped seconds after its sessions moved: every shard's worker ends cleanly, where one crashed on snapshots its moved
+# sessions still pinned on stores the stop had closed.
+ok "$(runtime_stop_reaped "$BIN" db)" "" "the runtime stops and every shard's worker ends cleanly"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed, $FAIL failed"

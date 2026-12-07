@@ -7,6 +7,7 @@
 #   * a type whose worker does not start, or starts without answering the daemon's direct command
 #   * a direct command's one slot left taken by a send that failed while the worker was down, so every later
 #     command to that runtime was told it is busy, also once the worker was back (proxy_supervisor send_direct)
+#   * a type whose worker crashes or exits with an error when it is stopped, which `ls` names (report_stop_exit)
 set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -65,8 +66,9 @@ declare -A ARGS=(
   [stream]="-p $((P + 13)) --anonymous --keys $T/rolekeys --dir $T/stream"
   [search]="-p $((P + 14)) --keys $T/rolekeys --dir $T/search"
   [mesh]="--mode control -p $((P + 15)) --bind 127.0.0.1 --stun 0"
+  [sql]="-p $((P + 16)) --bind 127.0.0.1 --dir $T/sql --shards 2"
 )
-TYPES="server client cache web proxy storage sync idp db dns mqtt mail tunnel metrics mcp stream search mesh"
+TYPES="server client cache web proxy storage sync idp db dns mqtt mail tunnel metrics mcp stream search mesh sql"
 answers() { "$BIN" stats "$1" 2>/dev/null | grep -q "^name:$1$"; }
 pid_of() { "$BIN" stats "$1" 2>/dev/null | sed -n 's/^pid://p' | head -1; }
 for t in $TYPES; do
@@ -82,6 +84,12 @@ for t in $TYPES; do "$BIN" stats "$t" >/dev/null 2>&1; done
 for t in $TYPES; do
     back=""; for _ in $(seq 1 150); do answers "$t" && back=1 && break; sleep 0.1; done
     check "and the $t runtime answers again once its worker came back" '[ -n "$back" ]' "$("$BIN" stats "$t" 2>&1 | head -2 | tr '\n' ' ')"
+done
+
+# Every runtime stopped: once the daemon has reaped each worker, none is named in `ls` as one that crashed on its stop.
+for t in $TYPES; do
+    how=$(runtime_stop_reaped "$BIN" "$t")
+    check "the $t runtime stops and its worker ends cleanly" '[ -z "$how" ]' "last stop: $how"
 done
 
 echo "=== Results: $PASS passed, $FAIL failed ==="

@@ -3475,6 +3475,16 @@ outside the process.
 A worker that is stuck without using CPU (blocked rather than spinning) looks
 like an idle one and is not reported.
 .IP
+.BI "(last stop: " how )
+follows the state when a worker did not end cleanly the last time the runtime
+was stopped: it crashed on a signal, exited with an error status, or was killed
+because it did not exit on SIGTERM; a runtime of several shards names the shard.
+The daemon log has the same line.
+The next stop clears it.
+The JSON form reports it in
+.BR last_stop ,
+empty after a clean stop.
+.IP
 The JSON form has a
 .B listen
 field beside

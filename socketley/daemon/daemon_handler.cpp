@@ -489,7 +489,11 @@ std::string state_text(const runtime_instance* inst)
 // The state, and a marker on a replica the cluster placed here, which `ls` must not show as a runtime an operator made.
 std::string state_column(const runtime_instance* inst)
 {
-    return inst->is_cluster_owned() ? state_text(inst) + " [cluster]" : state_text(inst);
+    std::string s = state_text(inst);
+    // A worker that crashed on the last stop, which the stop's own answer could not say.
+    if (!inst->stop_exit().empty())
+        s += " (last stop: " + inst->stop_exit() + ")";
+    return inst->is_cluster_owned() ? s + " [cluster]" : s;
 }
 
 // The same thing for the machine-readable form.
@@ -902,9 +906,13 @@ void daemon_handler::teardown()
     for (auto& [_, shards] : m_proxy_workers)
     for (auto& sup : shards)
     {
+        const std::string runtime = sup->placeholder() ? std::string(sup->placeholder()->get_name()) : std::string{};
         sup->shutdown();
         if (const pid_t p = sup->release_pid(); p > 0)
-            m_orphan_workers.push_back({p, std::chrono::steady_clock::now(), false, std::chrono::seconds(5), {}});
+            m_orphan_workers.push_back({p, std::chrono::steady_clock::now(), false, std::chrono::seconds(5), runtime,
+                                        sup->shard_index()});
+        else if (sup->stop_status() >= 0)
+            report_stop_exit(runtime, sup->shard_index(), sup->stop_status(), false, true);
 
         // Retired here too, so "a supervisor is never destroyed while
         // something still holds it" holds on both paths rather than only on
@@ -922,11 +930,8 @@ void daemon_handler::teardown()
             std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
         while (std::chrono::steady_clock::now() < deadline)
         {
-            bool any_left = false;
-            for (auto& o : m_orphan_workers)
-                if (o.pid > 0 && ::waitpid(o.pid, nullptr, WNOHANG) == 0)
-                    any_left = true;
-            if (!any_left)
+            std::erase_if(m_orphan_workers, [this](const orphan_worker& o) { return reap_orphan(o); });
+            if (m_orphan_workers.empty())
                 break;
             ::usleep(2000);
         }
@@ -2947,6 +2952,7 @@ int daemon_handler::cmd_ls(ipc_connection* conn, const parsed_args& pa)
                                         : "unix:" + socketley::json::escape(listen_path))
                 << "\",\"bind\":\"" << socketley::json::escape(instance->get_bind_spec())
                 << "\",\"status\":\"" << state_str
+                << "\",\"last_stop\":\"" << socketley::json::escape(instance->stop_exit())
                 << "\",\"restarts\":" << instance->restart_count()
                 << ",\"connections\":" << instance->reported_connection_count()
                 << ",\"owner\":\"" << socketley::json::escape(owner)
@@ -10689,6 +10695,8 @@ void daemon_handler::reconcile_proxy_workers()
         sup->shutdown();
         // shutdown() reaps only a child that was already gone, so this is the
         // last moment anything knows the pid.
+        if (sup->stop_status() >= 0)
+            report_stop_exit(runtime, sup->shard_index(), sup->stop_status(), false, true);
         if (const pid_t p = sup->release_pid(); p > 0)
         {
             m_orphan_workers.push_back({p, std::chrono::steady_clock::now(), false,
@@ -11506,10 +11514,8 @@ bool daemon_handler::predecessor_running(const std::string& name)
             ++it;
             continue;
         }
-        const pid_t r = ::waitpid(it->pid, nullptr, WNOHANG);
-        if (r > 0 || (r < 0 && errno == ECHILD))
+        if (reap_orphan(*it))
         {
-            clear_clients_block(it->runtime, it->clients_block);
             it = m_orphan_workers.erase(it);
             continue;
         }
@@ -11517,6 +11523,46 @@ bool daemon_handler::predecessor_running(const std::string& name)
         ++it;
     }
     return running;
+}
+
+bool daemon_handler::reap_orphan(const orphan_worker& o)
+{
+    // ECHILD as well as a positive pid: if it is not ours any more there is
+    // nothing left to wait for, and keeping the entry would mean signalling
+    // a number the kernel is free to hand to somebody else.
+    int status = 0;
+    const pid_t r = ::waitpid(o.pid, &status, WNOHANG);
+    if (r == 0 || (r < 0 && errno != ECHILD))
+        return false;
+    if (r > 0)
+        report_stop_exit(o.runtime, o.clients_block, status, o.killed, false);
+    clear_clients_block(o.runtime, o.clients_block);
+    return true;
+}
+
+void daemon_handler::report_stop_exit(const std::string& runtime, uint32_t shard, int status, bool killed, bool before)
+{
+    // Exit 0 is a clean stop, and SIGTERM the stop's own signal before the worker took it over.
+    if ((WIFEXITED(status) && WEXITSTATUS(status) == 0) || (WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM))
+        return;
+    auto* inst = runtime.empty() ? nullptr : m_manager.get(runtime);
+    std::string what = inst && inst->get_shards() > 1 ? "shard " + std::to_string(shard) + " " : std::string{};
+    if (WIFEXITED(status))
+        what += "exited with status " + std::to_string(WEXITSTATUS(status));
+    else if (killed && WTERMSIG(status) == SIGKILL)
+        what += "was killed when it did not exit on SIGTERM";
+    else
+        what += "was killed by signal " + std::to_string(WTERMSIG(status)) + " (" + strsignal(WTERMSIG(status)) + ")";
+    // A worker shutdown() found already gone ended before the stop, and a SIGKILL the daemon did not send came from
+    // outside the worker: both are logged as check_liveness() logs a death, and neither is the stop's.
+    if (before || (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && !killed))
+    {
+        LOG_WARN(("runtime '" + runtime + "': " + what + (before ? " before its stop" : " from outside, as it stopped")).c_str());
+        return;
+    }
+    LOG_ERROR(("runtime '" + runtime + "': " + what + " while it stopped").c_str());
+    if (inst)
+        inst->set_stop_exit(std::move(what));
 }
 
 void daemon_handler::clear_clients_block(const std::string& runtime, uint32_t block)
@@ -11592,13 +11638,8 @@ void daemon_handler::reap_orphan_workers()
 
     for (auto it = m_orphan_workers.begin(); it != m_orphan_workers.end();)
     {
-        // ECHILD as well as a positive pid: if it is not ours any more there is
-        // nothing left to wait for, and keeping the entry would mean signalling
-        // a number the kernel is free to hand to somebody else.
-        const pid_t r = ::waitpid(it->pid, nullptr, WNOHANG);
-        if (r > 0 || (r < 0 && errno == ECHILD))
+        if (reap_orphan(*it))
         {
-            clear_clients_block(it->runtime, it->clients_block);
             it = m_orphan_workers.erase(it);
             continue;
         }
