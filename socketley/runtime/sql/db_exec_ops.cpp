@@ -7893,6 +7893,25 @@ stream split_op(const node& top, env& e, const row_ref* outer)
     batch out;
     evaluator ev;
     std::vector<evaluator> kev;
+    // Only the part of the tree the scan reads is cut, and a part of a few leaves is not cut at all: a range of rows
+    // that costs less than a trip to another shard runs here, as one.
+    size_t min_leaves = 128;
+    std::string lo, hi;
+    if (sc.range.lower || sc.range.upper || !sc.range.lists.empty())
+    {
+        std::vector<range_check> probes;
+        SQL_TRY_EVAL(open_ranges(sc.range, outer, e, ev, probes));
+        if (probes.empty())
+            min_leaves = SIZE_MAX;   // no key can match: nothing to cut
+        for (size_t i = 0; i < probes.size(); ++i)
+        {
+            std::string a = start_key(probes[i], false), b = start_key(probes[i], true);
+            if (i == 0 || a < lo)
+                lo = std::move(a);
+            if (i == 0 || (!hi.empty() && (b.empty() || b > hi)))
+                hi = std::move(b);
+        }
+    }
     for (;;)
     {
         std::vector<std::string> keys;
@@ -7904,7 +7923,7 @@ stream split_op(const node& top, env& e, const row_ref* outer)
         for (;;)
         {
             auto s = std::make_shared<slot>();
-            const step st = e.t->split_keys(sc.tree, e.opt.split, keys, [s] {
+            const step st = e.t->split_keys(sc.tree, e.opt.split, lo, hi, min_leaves, keys, [s] {
                 if (s->wake)
                     std::exchange(s->wake, nullptr)();
                 else
@@ -7924,6 +7943,8 @@ stream split_op(const node& top, env& e, const row_ref* outer)
                     s->wake = std::move(cb);
             }};
         }
+        if (!keys.empty())
+            ++g_splits;
         split_merge m(top);
         m.rows.types = m.types;
         const size_t n = keys.size() + 1;
@@ -8054,7 +8075,7 @@ stream split_op(const node& top, env& e, const row_ref* outer)
 
 }   // namespace
 
-uint64_t g_ranges_elsewhere = 0, g_ranges_for_others = 0;
+uint64_t g_ranges_elsewhere = 0, g_ranges_for_others = 0, g_splits = 0;
 
 bool split_steady(const node& n)
 {
@@ -8229,6 +8250,7 @@ namespace socketley::sql::db
 
 uint64_t ranges_run_for_others() { return exec::g_ranges_for_others; }
 uint64_t ranges_run_elsewhere() { return exec::g_ranges_elsewhere; }
+uint64_t splits_run() { return exec::g_splits; }
 
 uint64_t plan_print(const node& root, const node* top, uint32_t& index)
 {

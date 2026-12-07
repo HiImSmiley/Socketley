@@ -908,6 +908,11 @@ uint64_t spill_bytes_written();
 // The ranges of splits this process ran for other shards, and those whose rows other shards sent it.
 uint64_t ranges_run_for_others();
 uint64_t ranges_run_elsewhere();
+// The statements this process cut into ranges: a scan the planner expected large and that read more than a few leaves.
+uint64_t splits_run();
+// Whether a run of `p` may cut a scan the planner expects at least `min_rows` rows of into ranges: a plan that writes
+// nothing, with an aggregate or a top-n over one scan.  The session asks the other shards for no other plan.
+bool plan_splits(const plan& p, bool analyze, double min_rows);
 
 // ── index entries ───────────────────────────────────────────────────────────
 

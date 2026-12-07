@@ -71,9 +71,11 @@ bool measure(page_source& s, page_no root, shape& out, page_no& missing);
 // counted); false with `missing`.
 bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing);
 
-// Up to `want` - 1 keys that cut the tree into `want` ranges of about as many leaves, ascending, read from the inner
-// pages above the leaves; fewer when the tree has fewer leaves, none for a single leaf.  False with `missing`.
-bool split_keys(page_source& s, page_no root, size_t want, std::vector<std::string>& out, page_no& missing);
+// Up to `want` - 1 keys that cut the part of the tree in [lo, hi) (empty: open) into ranges of about as many leaves and
+// at least `min_leaves` each, ascending, read from the inner pages above the leaves; none when that part holds fewer
+// than two such ranges.  False with `missing`.
+bool split_keys(page_source& s, page_no root, size_t want, std::string_view lo, std::string_view hi, size_t min_leaves,
+                std::vector<std::string>& out, page_no& missing);
 
 // A scan of one tree from a key, ascending, or descending from the last key at or before it (empty: from the end).
 class cursor

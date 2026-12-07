@@ -444,7 +444,7 @@ stream build(const node& n, env& e, const row_ref* outer);
 std::optional<env::split_plan> split_of(const node& root);
 // Whether `n` and what is below it call nothing volatile, so another shard's run of it reads what this one would.
 bool split_steady(const node& n);
-extern uint64_t g_ranges_elsewhere, g_ranges_for_others;
+extern uint64_t g_ranges_elsewhere, g_ranges_for_others, g_splits;
 // The statement's root, after the plan's `first` subplans (WITH's changes) have each run to their end.
 stream changes_then_root(env& e);
 // The root's rows, then the rows held for partitions on other shards sent there (plan P3).

@@ -14,6 +14,7 @@
 #   * no range ever run elsewhere (every split answered here), or one run for a volatile query
 #   * a statement after another in one query string kept home, or sent with the whole string's text
 #   * a cancel (statement_timeout) that leaves the shards' ranges running or the runtime unable to answer
+#   * the whole tree cut for a range of a few leaves (a prepared BETWEEN $1 AND $2): db_splits counts it
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -105,6 +106,34 @@ ok "$([ "$(stat_sum db_ranges_run_elsewhere)" -gt "$m0" ] && echo yes || echo no
 v0=$(stat_sum db_ranges_run_elsewhere)
 q "SET max_parallel_workers_per_gather = 3" "SELECT count(*) FROM ga WHERE random() >= 0" >/dev/null
 ok "$(stat_sum db_ranges_run_elsewhere)" "$v0" "a volatile query's ranges run where it was asked"
+
+# A prepared range of 100 rows over 300k (the generic plan expects 2/9 of the table, past the split's 50k rows) reads a
+# leaf or two: it runs where it was asked, while the same statement over the whole table is still cut. It is sent the
+# way drivers send it, Parse once and Bind per run (a SQL EXECUTE carries no text the shards could run).
+q "CREATE TABLE gb (id int PRIMARY KEY, b int NOT NULL)" \
+  "INSERT INTO gb SELECT g, g::bigint * 7919 % 100003 FROM generate_series(1, 300000) g" "ANALYZE gb" >/dev/null
+qx() {   # qx <workers> <lo hi>...: the range statement parsed once and bound per pair, over the extended protocol
+    local w=$1; shift
+    { echo "SET max_parallel_workers_per_gather = $w;"
+      echo 'SELECT count(*), sum(b) FROM gb WHERE id BETWEEN $1 AND $2 \parse r'
+      while [ $# -ge 2 ]; do echo "\\bind_named r $1 $2 \\g"; shift 2; done; } |
+        PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 120 "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
+            "host=127.0.0.1 port=$P user=app dbname=r sslmode=disable" -f - 2>&1
+}
+SMALL="150000 150099 1 100 299901 300000 299901 400000 1 100 150000 150099"
+s0=$(stat_sum db_splits); e0=$(stat_sum db_ranges_run_elsewhere)
+small=$(qx 3 $SMALL)
+ok "$(stat_sum db_splits)" "$s0" "a prepared range of 100 rows is not cut into ranges"
+ok "$(stat_sum db_ranges_run_elsewhere)" "$e0" "none of it runs on another shard"
+ok "$small" "$(qx 0 $SMALL)" "its answers are the unsplit ones"
+ok "$(echo "$small" | sed -n 1p)" "100|$(q "SELECT sum(b) FROM gb WHERE id BETWEEN 150000 AND 150099")" \
+   "the first range counts its 100 rows"
+WHOLE="1 300000 100001 300000 1 300000 100001 300000"
+whole=$(qx 3 $WHOLE)
+ok "$(stat_sum db_splits)" "$((s0 + 4))" "the same statement over the whole table is cut into ranges, each run"
+ok "$([ "$(stat_sum db_ranges_run_elsewhere)" -gt "$e0" ] && echo yes || echo no)" yes \
+   "and its ranges run on the other shards"
+ok "$whole" "$(qx 0 $WHOLE)" "its answers are the unsplit ones"
 
 # A cancel ends it with 57014; the runtime answers the next query as before.
 out=$(q "SET max_parallel_workers_per_gather = 3" "SET statement_timeout = 1" \

@@ -406,15 +406,16 @@ public:
     // `stop` bounds the far end (exclusive forward, inclusive in reverse); empty for none.
     std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse, std::string_view stop = {},
                                      bool as_of_statement = false);
-    // Keys cutting tree `t` as this transaction's snapshot holds it into up to `want` ranges (store::split_keys); a
-    // transaction with changes of its own gets none, as its rows are not all in the tree.
-    step split_keys(tree_id t, size_t want, std::vector<std::string>& out, std::function<void()> ready)
+    // Keys cutting the part [lo, hi) of tree `t` as this transaction's snapshot holds it into up to `want` ranges
+    // (store::split_keys); a transaction with changes of its own gets none, as its rows are not all in the tree.
+    step split_keys(tree_id t, size_t want, std::string_view lo, std::string_view hi, size_t min_leaves,
+                    std::vector<std::string>& out, std::function<void()> ready)
     {
         out.clear();
         for (const layer& l : m_layers)
             if (!l.rows.empty() || !l.spilled.empty())
                 return step::row;
-        return m_mgr.m_store.split_keys(m_snap, t, want, out, std::move(ready));
+        return m_mgr.m_store.split_keys(m_snap, t, want, lo, hi, min_leaves, out, std::move(ready));
     }
     // A statement with a change in WITH: its parts read the rows as they were when it began, as under Postgres' one
     // command id for them all; on until the statement ends or fails.

@@ -291,6 +291,20 @@ void session_host::part_statement(std::span<const uint32_t>, std::function<void(
     go({});
 }
 
+// A split only where nothing writes: each range's run reads the tree as the statement's snapshot holds it.
+static bool split_may(const plan& p, bool analyze)
+{
+    return !p.writes && !analyze && p.first.empty() && p.after.empty() && p.root;
+}
+
+bool plan_splits(const plan& p, bool analyze, double min_rows)
+{
+    if (!split_may(p, analyze))
+        return false;
+    const auto sp = exec::split_of(*p.root);
+    return sp && sp->scan->rows >= min_rows;
+}
+
 void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
 {
     m->done = std::move(done);
@@ -343,8 +357,7 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     if (m->e.p->writes_temp)
         m->e.t->writes_checked();
-    // A split only where nothing writes: each range's run reads the tree as the statement's snapshot holds it.
-    const bool may_split = !m->e.p->writes && !m->e.opt.analyze && m->e.p->first.empty() && m->e.p->after.empty();
+    const bool may_split = split_may(*m->e.p, m->e.opt.analyze);
     if (m->e.opt.fragment)
     {
         // Another shard's range: the split's top over the range, which the shard that asked combines.

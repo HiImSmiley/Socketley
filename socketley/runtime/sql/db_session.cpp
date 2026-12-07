@@ -870,6 +870,9 @@ void db_session::split_far(const work& w, const std::vector<std::pair<datum, boo
     const std::string& text = w.p->sql;
     if (!m_cluster || m_mysql || text.empty() || w.p->analyze || !m_txn || m_txn->bytes() || m_trigger_depth)
         return;
+    // A plan the split leaves whole (a point read, a write) gathers no text, parameters or settings for the shards.
+    if (!w.keep || !plan_splits(*w.keep, false, far_split_rows))
+        return;
     const uint32_t shards = m_cluster->split_shards(m_database);
     const uint32_t ways = std::min<uint32_t>(
         shards, static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)));

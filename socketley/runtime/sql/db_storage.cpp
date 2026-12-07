@@ -923,8 +923,8 @@ step disk_store::tree_pages(const snapshot& s, tree_id t, uint64_t& pages, std::
     return step::wait;
 }
 
-step disk_store::split_keys(const snapshot& s, tree_id t, size_t want, std::vector<std::string>& out,
-                              std::function<void()> ready)
+step disk_store::split_keys(const snapshot& s, tree_id t, size_t want, std::string_view lo, std::string_view hi,
+                              size_t min_leaves, std::vector<std::string>& out, std::function<void()> ready)
 {
     out.clear();
     if (!m_broken.empty())
@@ -939,7 +939,7 @@ step disk_store::split_keys(const snapshot& s, tree_id t, size_t want, std::vect
         return step::row;   // not durable yet: one range
     if (st != step::row)
         return st;
-    if (btree::split_keys(src(), rt, want, out, missing))
+    if (btree::split_keys(src(), rt, want, lo, hi, min_leaves, out, missing))
         return step::row;
     if (m_reader)
         return step::error;

@@ -609,7 +609,8 @@ bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing
     return true;
 }
 
-bool split_keys(page_source& s, page_no root, size_t want, std::vector<std::string>& out, page_no& missing)
+bool split_keys(page_source& s, page_no root, size_t want, std::string_view lo, std::string_view hi, size_t min_leaves,
+                std::vector<std::string>& out, page_no& missing)
 {
     out.clear();
     size_t height = 1;
@@ -625,8 +626,15 @@ bool split_keys(page_source& s, page_no root, size_t want, std::vector<std::stri
     }
     if (height == 1 || want < 2)
         return true;
-    // The keys of the leaves' parents, left to right: one per leaf but the first.
-    std::vector<std::string> keys;
+    // The leaves' parents that reach into [lo, hi), left to right, with the run of their keys inside it: each key there
+    // starts a leaf of the part.  Only the keys chosen at the end are copied.
+    struct run
+    {
+        page_no page;
+        uint16_t first, count;
+    };
+    std::vector<run> runs;
+    size_t keys = 0;
     std::vector<std::pair<page_no, size_t>> todo{{root, 1}};
     while (!todo.empty())
     {
@@ -636,18 +644,47 @@ bool split_keys(page_source& s, page_no root, size_t want, std::vector<std::stri
         if (!bytes)
             return missing = p, false;
         const page_view v(bytes);
+        const uint16_t n = v.cells();
         if (depth + 1 == height)
         {
-            for (uint16_t k = 0; k < v.cells(); ++k)
-                keys.emplace_back(v.key(k));
+            uint16_t a = 0;
+            while (a < n && !lo.empty() && v.key(a) <= lo)
+                ++a;
+            uint16_t b = a;
+            while (b < n && (hi.empty() || v.key(b) < hi))
+                ++b;
+            if (b > a)
+            {
+                runs.push_back({p, a, static_cast<uint16_t>(b - a)});
+                keys += b - a;
+            }
             continue;
         }
-        for (int k = static_cast<int>(v.cells()); k-- > -1;)
+        // Child k holds the keys from separator k (-1: from the start) to separator k + 1 (past the last: to the end).
+        for (int k = n; k-- > -1;)
+        {
+            if (k >= 0 && !hi.empty() && v.key(static_cast<uint16_t>(k)) >= hi)
+                continue;
+            if (k + 1 < n && !lo.empty() && v.key(static_cast<uint16_t>(k + 1)) <= lo)
+                continue;
             todo.push_back({child_at(v, k), depth + 1});
+        }
     }
-    const size_t leaves = keys.size() + 1, n = std::min(want, leaves);
-    for (size_t i = 1; i < n; ++i)
-        out.push_back(std::move(keys[i * leaves / n - 1]));
+    const size_t leaves = keys + 1, n = std::min(want, leaves / std::max<size_t>(min_leaves, 1));
+    if (n < 2)
+        return true;
+    size_t at = 0, i = 1, pick = leaves / n - 1;   // the i-th cut is key i * leaves / n - 1 of the part
+    for (const run& r : runs)
+    {
+        for (; i < n && pick < at + r.count; pick = ++i * leaves / n - 1)
+        {
+            const char* bytes = s.page(r.page);
+            if (!bytes)
+                return out.clear(), missing = r.page, false;
+            out.emplace_back(page_view(bytes).key(static_cast<uint16_t>(r.first + (pick - at))));
+        }
+        at += r.count;
+    }
     return true;
 }
 
