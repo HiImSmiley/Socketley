@@ -4592,12 +4592,8 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             bool value_null = false;
             if (r.left() > 0)
                 r.flag(value_null);
-            // Held while its partition moves to another directory, as a Kafka producer retries it: not refused.
             if (dir_moving(name, static_cast<int32_t>(part)))
-            {
-                m_dir_parked.emplace_back(ticket, std::string(payload));
-                return;
-            }
+                return answer("error: partition " + std::to_string(part) + " of " + name + " " + std::string(dir_moving_reply));
             partition* p = local(name, static_cast<int32_t>(part));
             if (!p)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
@@ -5478,6 +5474,8 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
         return relay(owner, w.take());
     }
     partition* p = local(topic, static_cast<int32_t>(part));
+    if (dir_moving(topic, static_cast<int32_t>(part)))
+        return answer("error: partition " + std::to_string(part) + " of " + topic + " " + std::string(dir_moving_reply));
     if (!p)
         return answer("error: partition " + std::to_string(part) + " of " + topic + " is not open here");
     append_one(ticket, *p, key, key_null, value, headers, value_null);

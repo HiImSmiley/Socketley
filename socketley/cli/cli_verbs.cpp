@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "../shared/json/json_doc.h"
 #include "../shared/util/base64.h"
 #include "../shared/util/byte_codec.h"
+#include "../shared/ipc/stream_command.h"
 
 namespace
 {
@@ -453,26 +455,54 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
         constexpr uint32_t most = 500;
         constexpr size_t most_bytes = 1u << 20;
         std::string records;
+        // Where each record of `records` starts, so the ones a moving partition left unwritten are sent again alone.
+        std::vector<size_t> starts;
         uint32_t n = 0;
         const auto send = [&]() {
             if (n == 0)
                 return 0;
-            socketley::bytes::writer w;
-            w.u32(n);
-            std::string command = "stream";
-            ipc_frame::append_arg(command += ' ', name);
-            command += " produce";
-            ipc_frame::append_arg(command += ' ', topic);
-            command += " --batch ";
-            command += socketley::base64::encode(w.take() + records);
-            std::string reply;
-            if (const int rc = ipc_send(command, reply); rc != 0)
+            const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+            for (;;)
             {
-                std::cerr << reply;
-                return rc < 0 ? ipc_report_failure(rc) : rc;
+                socketley::bytes::writer w;
+                w.u32(n);
+                std::string command = "stream";
+                ipc_frame::append_arg(command += ' ', name);
+                command += " produce";
+                ipc_frame::append_arg(command += ' ', topic);
+                command += " --batch ";
+                command += socketley::base64::encode(w.take() + records);
+                std::string reply;
+                const int rc = ipc_send(command, reply);
+                if (rc == 0)
+                    break;
+                constexpr std::string_view unwritten = "\nunwritten ";
+                const size_t un = reply.find(unwritten);
+                if (rc < 0 || un == std::string::npos || reply.find(socketley::stream::dir_moving_reply) == std::string::npos ||
+                    std::chrono::steady_clock::now() >= until)
+                {
+                    std::cerr << reply;
+                    return rc < 0 ? ipc_report_failure(rc) : rc;
+                }
+                std::string again;
+                std::vector<size_t> again_starts;
+                std::istringstream ix(reply.substr(un + unwritten.size()));
+                for (size_t i = 0; ix >> i && i < starts.size();)
+                {
+                    again_starts.push_back(again.size());
+                    again.append(records, starts[i], (i + 1 < starts.size() ? starts[i + 1] : records.size()) - starts[i]);
+                }
+                sent += n - again_starts.size();
+                records = std::move(again);
+                starts = std::move(again_starts);
+                n = static_cast<uint32_t>(starts.size());
+                if (n == 0)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             sent += n;
             records.clear();
+            starts.clear();
             n = 0;
             return 0;
         };
@@ -510,6 +540,7 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
                 r.bytes(headers);
                 r.bytes(line);
             }
+            starts.push_back(records.size());
             records += r.take();
             if (++n >= most || records.size() >= most_bytes)
                 if (const int rc = send(); rc != 0)
@@ -547,7 +578,7 @@ int produce_lines(const std::string& name, int argc, char** argv, std::istream& 
         }
         ipc_frame::append_arg(command += ' ', value);
         std::string reply;
-        if (const int rc = ipc_send(command, reply); rc != 0)
+        if (const int rc = cli_produce_send(command, reply); rc != 0)
         {
             std::cerr << reply;
             return rc < 0 ? ipc_report_failure(rc) : rc;

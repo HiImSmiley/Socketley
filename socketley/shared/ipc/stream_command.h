@@ -165,4 +165,8 @@ inline std::string publish_request(std::string_view topic, std::string_view key,
     return w.take();
 }
 
+// A record for a partition moving between directories is answered this at once, nothing written, and sent again by
+// its sender: the daemon waits on each ask, so one held through the move held every command behind it.
+constexpr std::string_view dir_moving_reply = "is moving to another directory; nothing was written, send it again";
+
 }   // namespace socketley::stream

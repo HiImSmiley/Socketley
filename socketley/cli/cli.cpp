@@ -27,6 +27,7 @@
 #include "../daemon/runtime_schema.h"
 #include "../runtime/worker/worker_main.h"
 #include "../shared/ipc/daemon_client.h"
+#include "../shared/ipc/stream_command.h"
 #include "../shared/persist/paths.h"
 #include <algorithm>
 #include <filesystem>
@@ -1020,7 +1021,8 @@ int cli_forward(int argc, char** argv)
     }
 
     std::string data;
-    int exit_code = ipc_send(command, data);
+    int exit_code = verb == "stream" && argc >= 4 && std::string_view(argv[3]) == "produce" ? cli_produce_send(command, data)
+                                                                                           : ipc_send(command, data);
 
     if (exit_code < 0)
         return ipc_report_failure(exit_code);
@@ -1031,6 +1033,20 @@ int cli_forward(int argc, char** argv)
         cli_print(data);
 
     return exit_code;
+}
+
+int cli_produce_send(const std::string& command, std::string& reply)
+{
+    // Two minutes and 100 ms apart, as a Kafka producer's delivery.timeout.ms and retry.backoff.ms.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    for (;;)
+    {
+        const int rc = ipc_send(command, reply);
+        if (rc <= 0 || reply.find(socketley::stream::dir_moving_reply) == std::string::npos ||
+            std::chrono::steady_clock::now() >= until)
+            return rc;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
 }
 
 // One line of a password, read without echo on a terminal and as it comes from a pipe.

@@ -4755,12 +4755,28 @@ int daemon_handler::cmd_stream(ipc_connection* conn, const parsed_args& pa)
             return -1;
         if (!ask(0, sm::publish_batch_request(topic, batch), reply))
             return 2;
-        for (size_t at = 0; at < reply.size();)
+        // The records refused only because their partition moves between directories are named, the rest written,
+        // so the sender sends those again and no other twice.
+        std::string first_error, moving;
+        size_t index = 0;
+        for (size_t at = 0; at < reply.size(); ++index)
         {
             const size_t nl = std::min(reply.find('\n', at), reply.size());
-            if (std::string_view(reply).substr(at, nl - at).starts_with("error: "))
-                return told(reply.substr(at, nl - at));
+            const std::string_view line = std::string_view(reply).substr(at, nl - at);
             at = nl + 1;
+            if (!line.starts_with("error: "))
+                continue;
+            if (line.find(sm::dir_moving_reply) == std::string_view::npos && first_error.empty())
+                first_error = line;
+            else if (line.find(sm::dir_moving_reply) != std::string_view::npos)
+                moving += (moving.empty() ? "" : " ") + std::to_string(index);
+        }
+        if (!first_error.empty())
+            return told(first_error);
+        if (!moving.empty())
+        {
+            conn->write_buf = "a partition " + std::string(sm::dir_moving_reply) + "\nunwritten " + moving + "\n";
+            return 1;
         }
         done += batch.size();
         batch.clear();

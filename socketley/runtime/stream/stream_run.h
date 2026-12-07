@@ -771,8 +771,6 @@ private:
         std::string error;
     };
     std::vector<dir_move> m_dir_moves;
-    // A produce command for a partition moving between directories, run again once it is placed (ticket, command).
-    std::vector<std::pair<uint64_t, std::string>> m_dir_parked;
     bool dir_moving(std::string_view topic, int32_t index) const;
     void pump_dir_moves(int64_t now_ms);
     bool alter_replica_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, socketley::kafka::reader& r);

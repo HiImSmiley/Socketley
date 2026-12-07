@@ -30,6 +30,8 @@ int cli_stream_dump(int argc, char** argv);
 int cli_stream_check(int argc, char** argv);
 // `stream <stream> replay|dlq ...`, asked in rounds until the daemon says nothing is left.
 int cli_stream_rounds(int argc, char** argv);
+// A stream's produce sent, and sent again while its partition moves between directories, nothing written meanwhile.
+int cli_produce_send(const std::string& command, std::string& reply);
 int cli_stdin_send(char** argv);
 int cli_edit(int argc, char** argv);
 int cli_import(int argc, char** argv);
