@@ -1486,14 +1486,19 @@ TEST_CASE("a prepared point read by the primary key answers as the executor does
     r = both_ways(f, s, "all", two);
     CHECK(r.first.rows[0][1] == "zwei");
 
-    // A column added since: its default for the rows stored before it, under a plan made again.
+    // A column added since: the statement described without it is refused, as Postgres' "cached plan must not change
+    // result type"; one prepared after reads the default for the rows stored before it.
     REQUIRE(f.run(s, "ALTER TABLE pt ADD COLUMN z int DEFAULT 5").state.empty());
     r = both_ways(f, s, "all", one);
+    CHECK(r.first.state == "0A000");
+    CHECK(r.second.state == "0A000");
+    prep(s, "all_z", "SELECT * FROM pt WHERE id = $1", 1);
+    r = both_ways(f, s, "all_z", one);
     same(r, "a column added");
     REQUIRE(r.first.rows.size() == 1);
     CHECK(r.first.rows[0].back() == "5");
     const uint64_t after_alter = s.point_reads();
-    same(both_ways(f, s, "all", one), "a column added, the plan made again");
+    same(both_ways(f, s, "all_z", one), "a column added, read again");
     CHECK(s.point_reads() == after_alter + 1);
 
     // A table dropped in the transaction: the executor's error, not a row.
