@@ -187,13 +187,13 @@ bool fst_reader::read_node(uint64_t at, node& n) const
     return true;
 }
 
-bool fst_reader::read_transition(const node& n, uint32_t, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const
+bool fst_reader::read_transition(uint64_t start, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const
 {
     if (at >= m_b.size())
         return false;
     b = static_cast<uint8_t>(m_b[at++]);
     // A node is written after every node it leads to, so a target lies before it: damaged bytes cannot make a cycle.
-    return get_varint(m_b, at, out) && get_varint(m_b, at, target) && target < n.start;
+    return get_varint(m_b, at, out) && get_varint(m_b, at, target) && target < start;
 }
 
 std::optional<uint64_t> fst_reader::get(std::string_view key) const
@@ -212,7 +212,7 @@ std::optional<uint64_t> fst_reader::get(std::string_view key) const
         {
             uint8_t b = 0;
             uint64_t out = 0, target = 0;
-            if (!read_transition(n, i, b, out, target, p))
+            if (!read_transition(n.start, b, out, target, p))
                 return std::nullopt;
             if (b == static_cast<uint8_t>(c))
             {
@@ -232,36 +232,80 @@ std::optional<uint64_t> fst_reader::get(std::string_view key) const
     return sum + n.final_out;
 }
 
-template <class Visit>
-void fst_reader::walk(uint64_t at, std::string& key, uint64_t sum, int depth, const Visit& visit, bool& go) const
+// (k + b) against the first k.size() + 1 bytes of `bound`, without building k + b.
+static int compare_extended(std::string_view k, uint8_t b, std::string_view bound)
 {
+    if (const int c = k.compare(bound.substr(0, k.size())); c != 0)
+        return c;
+    if (bound.size() == k.size())
+        return 1;
+    const auto o = static_cast<uint8_t>(bound[k.size()]);
+    return b < o ? -1 : b > o ? 1 : 0;
+}
+
+template <class Visit>
+void fst_reader::walk(std::string& key, const Visit& visit) const
+{
+    // One frame per byte below the root, kept on the heap: a key runs to max_key bytes, past any thread's stack.
+    // `sum` between `start` and `p`: adjacent, the two are loaded as one from a node they were stored to apart.
+    struct frame
+    {
+        uint64_t start;
+        uint64_t sum;
+        size_t p;
+        uint32_t i;
+        uint32_t count;
+    };
+    std::vector<frame> open;
+    open.reserve(64);
     node n;
-    if (!go || key.size() > max_key || !read_node(at, n))
+    if (!read_node(m_root, n))
         return;
-    // visit(key, final?, value, child byte or -1) -> 0 skip, 1 descend, 2 stop
-    if (n.final && visit(key, sum + n.final_out, -1, depth) == 2)
-    {
-        go = false;
+    // visit(key, value, child byte or -1) -> 0 skip, 1 descend, 2 stop
+    if (n.final && visit(key, n.final_out, -1) == 2)
         return;
-    }
-    size_t p = n.trans;
-    for (uint32_t i = 0; i < n.count && go; ++i)
+    open.push_back(frame{n.start, 0, n.trans, 0, n.count});
+    while (!open.empty())
     {
-        uint8_t b = 0;
-        uint64_t out = 0, target = 0;
-        if (!read_transition(n, i, b, out, target, p))
-            return;
-        const int what = visit(key, 0, b, depth);
-        if (what == 2)
+        // The cursor in registers, and a new frame written field by field, not copied whole: a load wider than the
+        // stores just before it stalls on store forwarding at every descent.
+        frame& f = open.back();
+        const uint64_t start = f.start, base = f.sum;
+        const uint32_t count = f.count;
+        size_t p = f.p;
+        uint32_t i = f.i;
+        bool down = false;
+        while (i < count)
         {
-            go = false;
-            return;
+            uint8_t b = 0;
+            uint64_t out = 0, target = 0;
+            if (!read_transition(start, b, out, target, p))
+                break;
+            ++i;
+            const int what = visit(key, 0, b);
+            if (what == 2)
+                return;
+            if (what == 0 || key.size() >= max_key || !read_node(target, n))
+                continue;
+            key.push_back(static_cast<char>(b));
+            if (n.final && visit(key, base + out + n.final_out, -1) == 2)
+                return;
+            f.p = p;
+            f.i = i;
+            frame& d = open.emplace_back();
+            d.start = n.start;
+            d.p = n.trans;
+            d.sum = base + out;
+            d.i = 0;
+            d.count = n.count;
+            down = true;
+            break;
         }
-        if (what == 0)
+        if (down)
             continue;
-        key.push_back(static_cast<char>(b));
-        walk(target, key, sum + out, what >= 3 ? what - 3 : depth, visit, go);
-        key.pop_back();
+        open.pop_back();
+        if (!open.empty())
+            key.pop_back();
     }
 }
 
@@ -271,9 +315,8 @@ void fst_reader::range(std::string_view lo, std::string_view hi,
     if (m_b.empty())
         return;
     std::string key;
-    bool go = true;
     uint64_t descents = 0, given = 0;
-    walk(m_root, key, 0, 0, [&](const std::string& k, uint64_t value, int b, int) -> int {
+    walk(key, [&](const std::string& k, uint64_t value, int b) -> int {
         if (b < 0)
         {
             if (k >= lo && (hi.empty() || k < hi))
@@ -287,18 +330,16 @@ void fst_reader::range(std::string_view lo, std::string_view hi,
             return 2;
         // The prefix with this byte: past `hi` where every key under it is, so every later sibling too; below `lo`
         // where every key under it is.
-        std::string p = k;
-        p.push_back(static_cast<char>(b));
         if (!hi.empty())
         {
-            const int c = std::string_view(p).compare(hi.substr(0, p.size()));
-            if (c > 0 || (c == 0 && p.size() >= hi.size()))
+            const int c = compare_extended(k, static_cast<uint8_t>(b), hi);
+            if (c > 0 || (c == 0 && k.size() + 1 >= hi.size()))
                 return 2;
         }
-        if (std::string_view(p).compare(lo.substr(0, p.size())) < 0)
+        if (compare_extended(k, static_cast<uint8_t>(b), lo) < 0)
             return 0;
         return 1;
-    }, go);
+    });
 }
 
 void fst_reader::search(const fst_automaton& a, const std::function<bool(std::string_view, uint64_t)>& fn) const
@@ -308,9 +349,8 @@ void fst_reader::search(const fst_automaton& a, const std::function<bool(std::st
     // The automaton's state at each depth of the walk.
     std::vector<int> states{a.start()};
     std::string key;
-    bool go = true;
     uint64_t descents = 0, given = 0;
-    walk(m_root, key, 0, 0, [&](const std::string& k, uint64_t value, int b, int) -> int {
+    walk(key, [&](const std::string& k, uint64_t value, int b) -> int {
         states.resize(k.size() + 1);
         if (b < 0)
         {
@@ -327,7 +367,7 @@ void fst_reader::search(const fst_automaton& a, const std::function<bool(std::st
         states.resize(k.size() + 2);
         states[k.size() + 1] = next;
         return 1;
-    }, go);
+    });
 }
 
 }   // namespace socketley::search

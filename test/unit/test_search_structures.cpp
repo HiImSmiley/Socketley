@@ -12,6 +12,7 @@
 #include "../../socketley/shared/search/segment.h"
 #include "../../socketley/shared/util/crc.h"
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -109,6 +110,50 @@ TEST_CASE("an FST builder refuses keys out of order, and a reader refuses bytes 
             x.range("", "", [](std::string_view, uint64_t) { return true; });
         }
     }
+}
+
+TEST_CASE("an FST walks a key of the longest length on a small stack, and bounds compare bytes as unsigned")
+{
+    // With its "b" the second key is the longest a builder takes.
+    const std::string longest((1u << 16) - 1, 'a');
+    fst_builder b;
+    REQUIRE(b.add("a", 1));
+    REQUIRE(b.add(longest, 3));
+    REQUIRE(b.add(longest + "b", 4));
+    REQUIRE(b.add("a\x80", 2));
+    REQUIRE(b.add("a\xff", 5));
+    REQUIRE(b.add("b", 6));
+    const std::string bytes = b.finish();
+    fst_reader r;
+    REQUIRE(r.open(bytes));
+    std::vector<uint64_t> all, mid, pre;
+    // A walk that took a frame of the thread's stack per byte overran 256 KiB a few thousand bytes in.
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    struct job
+    {
+        const fst_reader* r;
+        std::vector<uint64_t>* all;
+        std::vector<uint64_t>* mid;
+        std::vector<uint64_t>* pre;
+    } j{&r, &all, &mid, &pre};
+    pthread_t t;
+    REQUIRE(pthread_create(&t, &attr, [](void* p) -> void* {
+        auto& x = *static_cast<job*>(p);
+        x.r->range("", "", [&](std::string_view, uint64_t v) { x.all->push_back(v); return true; });
+        x.r->range("a\x80", "a\xff", [&](std::string_view, uint64_t v) { x.mid->push_back(v); return true; });
+        x.r->search(fst_prefix(std::string(70000, 'a')), [&](std::string_view, uint64_t v) {
+            x.pre->push_back(v);
+            return true;
+        });
+        return nullptr;
+    }, &j) == 0);
+    pthread_join(t, nullptr);
+    pthread_attr_destroy(&attr);
+    CHECK(all == std::vector<uint64_t>{1, 3, 4, 2, 5, 6});
+    CHECK(mid == std::vector<uint64_t>{2});
+    CHECK(pre.empty());
 }
 
 TEST_CASE("postings give back every document, frequency and position, and skip forward to a target")

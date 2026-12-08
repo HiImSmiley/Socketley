@@ -110,10 +110,10 @@ private:
         uint64_t start{0};
     };
     bool read_node(uint64_t at, node& n) const;
-    // The `i`th transition of `n`: false where the bytes are damaged.
-    bool read_transition(const node& n, uint32_t i, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const;
+    // The transition at `at` of the node at `start`: false where the bytes are damaged.
+    bool read_transition(uint64_t start, uint8_t& b, uint64_t& out, uint64_t& target, size_t& at) const;
     template <class Visit>
-    void walk(uint64_t at, std::string& key, uint64_t sum, int depth, const Visit& visit, bool& go) const;
+    void walk(std::string& key, const Visit& visit) const;
 
     std::string_view m_b;
     uint64_t m_root{0};
