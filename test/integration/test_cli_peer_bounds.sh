@@ -47,7 +47,12 @@ python3 "$T/broker.py" "$P" & FAKE=$!
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$P") 2>/dev/null && break; sleep 0.1; done
 "$BIN" create stream q -p "$P" --anonymous --dir "$T/q" >/dev/null 2>&1 || bad "a stream is declared" "$(tail -2 "$SOCKETLEY_DLOG")"
 # Three gigabytes of address space hold everything this command has a use for, and not the 4 GiB the answer names.
-out=$( (ulimit -v 3145728; timeout 20 "$BIN" q check) 2>&1); rc=$?
+# ASan reserves terabytes of shadow at start, so a sanitized build is held to 3 GiB per allocation by ASan itself.
+if nm "$BIN" 2>/dev/null | grep -q __asan_init; then
+    out=$(ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}max_allocation_size_mb=3072" timeout 20 "$BIN" q check 2>&1); rc=$?
+else
+    out=$( (ulimit -v 3145728; timeout 20 "$BIN" q check) 2>&1); rc=$?
+fi
 has "the broker is reported as answering Kafka" "$out" "answers Kafka"
 expect "and the CLI ends by itself, with no room made for 4 GiB" "$rc" "0"
 
