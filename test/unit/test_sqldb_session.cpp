@@ -212,6 +212,8 @@ TEST_CASE("a shard's participant prepares in its own namespace: no max_prepared_
 {
     fixture f;
     using rows = std::vector<std::vector<std::string>>;
+    // Its sessions end before the engine they were made on is opened again below.
+    {
     db::db_session user(*f.e, "app", "app", true);
     REQUIRE(f.run(user, "CREATE TABLE a (id int PRIMARY KEY, v text)").state.empty());
     // max_prepared_transactions is 0, as Postgres' default: a user's PREPARE is refused.
@@ -228,6 +230,7 @@ TEST_CASE("a shard's participant prepares in its own namespace: no max_prepared_
         CHECK(f.run(user, "SELECT count(*) FROM pg_prepared_xacts").rows == rows{{"0"}});
         CHECK(f.run(user, "COMMIT PREPARED 'g'").state == "42704");
         CHECK(f.run(user, "SELECT count(*) FROM a").rows == rows{{"0"}});
+    }
     }
     // Across a restart it is there, still hidden, and a participant's session finishes it.
     f.e.reset();
