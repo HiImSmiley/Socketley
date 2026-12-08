@@ -29,7 +29,6 @@ smb2.session.reauth2	re-authentication as anonymous: the drive admits no anonymo
 smb2.session.reauth3	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth4	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
 smb2.session.reauth5	re-authentication as anonymous: the drive admits no anonymous session (no guest share) and keeps a session's user
-smb2.session.bind1	two connections binding each other's sessions both ways: a connection here is a channel of one session's connection object, not of two (multichannel joins a transport to one connection; not built)
 smb2.session.bind2	two connections binding each other's sessions both ways: a connection here is a channel of one session's connection object, not of two (multichannel joins a transport to one connection; not built)
 smb2.session.bind_invalid_auth	two connections binding each other's sessions both ways (transport 1 under session 2 after transport 2 joined session 1): a connection here is a channel of one session's connection object, not of two
 smb2.session.ntlmssp_bug14932	an NTLMv2 proof that does not verify is LOGON_FAILURE, as Windows answers a wrong proof; INVALID_PARAMETER is smbd's error parsing the odd NTLMv2_CLIENT_CHALLENGE of NetApp's diag tool (bug 14932 was a crash there)
