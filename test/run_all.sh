@@ -141,9 +141,12 @@ run_test() {
 suite_shard_ok || { echo "ERROR: SUITE_SHARD=$SUITE_SHARD is not k/n with 1 <= k <= n"; exit 1; }
 [ -n "${SUITE_SHARD:-}" ] && echo "Shard:          ${SUITE_SHARD%/*} of ${SUITE_SHARD#*/}"
 # The peaks this run's jobs reach, sampled throughout and kept for the next run's reservations.
-MEMDIR=$(mktemp -d)
+MEMDIR=$(mktemp -d); export SUITE_MEM_DIR=$MEMDIR
 suite_mem_sampler "$MEMDIR" & SAMPLER_PID=$!
-trap 'kill "$SAMPLER_PID" 2>/dev/null; cleanup' EXIT
+# A run stopped by a signal ends as one that finished: its daemons swept, its namespaces gone, the peaks it saw kept.
+trap 'kill "$SAMPLER_PID" 2>/dev/null; suite_save_memory "$MEMDIR"; rm -rf "$MEMDIR"; cleanup' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 NS_ROOT=""
 if [ -z "${SUITE_NO_NS:-}" ] && suite_ns_ok; then
     # On what /tmp is, tmpfs or a disk, so a file's syncs cost what they cost when it runs alone.
@@ -181,8 +184,8 @@ echo ""
 # The expectation is read from premake5.lua, because a run started mid-build
 # found two binaries missing and reported 172 passed and exited 0 -- a partial
 # glob being the case that produces a green run rather than an obvious one.
-expected_targets() {   # PREFIX -> the project names premake5.lua defines
-    sed -n "s/^project \"\($1[A-Za-z0-9_]*\)\".*/\1/p" "$ROOT/premake5.lua"
+expected_targets() {   # PREFIX -> the project names premake5.lua defines, search_unit's among them
+    sed -n "s/^\(project\|search_unit\) \"\($1[A-Za-z0-9_]*\)\".*/\2/p" "$ROOT/premake5.lua"
 }
 
 # missing_targets PREFIX  -> names defined by the build but absent from BIN_DIR
@@ -566,10 +569,11 @@ run_one_parallel() {   # file -> its log, exit code and seconds in RESDIR
         break
     done
     echo "$rc" > "$RESDIR/$name.rc"
+    suite_mem_done "$name"
     echo $(( $(date +%s) - t0 )) > "$RESDIR/$name.secs"
     suite_budget_release "$need"
 }
-export -f run_file run_one_parallel suite_mem_need suite_budget_held suite_budget_reserve suite_budget_release
+export -f run_file run_one_parallel suite_mem_need suite_mem_done suite_budget_held suite_budget_reserve suite_budget_release
 export SUITE_MEM_RECORD SUITE_BUDGET_FILE
 export RESDIR
 
@@ -619,7 +623,6 @@ while IFS= read -r script; do
     check_leaked_daemons "$name"
 done < <(sort "$SERIAL_LIST")
 suite_save_durations "$RESDIR"
-kill "$SAMPLER_PID" 2>/dev/null; suite_save_memory "$MEMDIR"; rm -rf "$MEMDIR"
 rm -rf "$PAR_LIST" "$SERIAL_LIST" "$QUIET_LIST" "$RESDIR"
 
 if [ -n "$LEAKED_FILES" ]; then

@@ -288,12 +288,24 @@ suite_mem_sampler() {   # dir
     done
 }
 
+# A job marks its end, so the record tells a peak it reached from one a killed run cut short.
+suite_mem_done() {   # tag
+    [ -n "${SUITE_MEM_DIR:-}" ] && : > "$SUITE_MEM_DIR/$1.done"
+    return 0
+}
+
+# A finished job's peak replaces the one recorded; a job the run was stopped in keeps the larger of the two.
 suite_save_memory() {   # dir -> its <tag>.mem merged into the record
-    local tmp
+    local tmp f t
+    [ -d "$1" ] || return 0
     tmp=$(mktemp "${SUITE_MEM_RECORD}.XXXXXX") || return 0
-    { cat "$SUITE_MEM_RECORD" 2>/dev/null
-      for f in "$1"/*.mem; do [ -f "$f" ] && echo "$(cat "$f") $(basename "$f" .mem)"; done
-    } | awk '{ kb[$2] = $1 } END { for (k in kb) print kb[k], k }' > "$tmp"
+    { awk '{ print $1, $2, "old" }' "$SUITE_MEM_RECORD" 2>/dev/null
+      for f in "$1"/*.mem; do
+          [ -f "$f" ] || continue
+          t=$(basename "$f" .mem)
+          echo "$(cat "$f") $t $([ -f "$1/$t.done" ] && echo done || echo cut)"
+      done
+    } | awk '$3 == "old" || $3 == "done" || $1 > kb[$2] { kb[$2] = $1 } END { for (k in kb) print kb[k], k }' > "$tmp"
     mv -f "$tmp" "$SUITE_MEM_RECORD"
 }
 
@@ -307,7 +319,7 @@ suite_job() {   # name command
 suite_run_jobs() {   # list dir parallel
     local list=$1 dir=$2 par=$3
     export SUITE_JOB_DIR="$dir"
-    export -f suite_mem_need suite_budget_held suite_budget_reserve suite_budget_release suite_ns_run suite_job
+    export -f suite_mem_need suite_mem_done suite_budget_held suite_budget_reserve suite_budget_release suite_ns_run suite_job
     export SUITE_MEM_RECORD SUITE_BUDGET_FILE SUITE_TAG_RUN SOCKETLEY_CONFIG NS_ROOT
     awk -F'\t' '{ print $1 }' "$list" | while IFS= read -r name; do
         printf '%s\0' "$name"
@@ -318,6 +330,7 @@ suite_run_jobs() {   # list dir parallel
         t0=$(date +%s)
         SUITE_FILE_TAG="$SUITE_TAG_RUN/$name" suite_job "$name" "$cmd" > "$SUITE_JOB_DIR/$name.log" 2>&1
         echo $? > "$SUITE_JOB_DIR/$name.rc"
+        suite_mem_done "$name"
         suite_budget_release "$need"
         echo $(( $(date +%s) - t0 )) > "$SUITE_JOB_DIR/$name.secs"' _ {} "$list"
 }
