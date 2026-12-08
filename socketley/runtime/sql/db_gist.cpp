@@ -249,8 +249,6 @@ void z_ranges(const rect& r, int bits, size_t budget, std::vector<std::pair<uint
         const uint64_t s = (1ull << c.size) - 1;
         return c.x <= r.x1 && c.x + s >= r.x0 && c.y <= r.y1 && c.y + s >= r.y0;
     };
-    if (bits == 0)
-        cur = {{0, 0, 0}};
     while (!cur.empty())
     {
         next.clear();
