@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <charconv>
+#include <numeric>
 #include <functional>
 #include <cstdlib>
 #include <map>
@@ -221,7 +222,9 @@ private:
     // 42602 for a label longer than Postgres' NAMEDATALEN allows.
     bool enum_label_fits(const std::string& label, ast::loc_t loc);
     // The columns, composite types' attributes and domains made of a type or its array, as Postgres' DETAIL names each.
-    std::vector<std::pair<const relation_desc*, std::string>> type_users(oid id, oid array, const std::string& name) const;
+    // What depends on a type, each line as Postgres words it; `made` gets the OID of each, the order they were made in.
+    std::vector<std::pair<const relation_desc*, std::string>> type_users(oid id, oid array, const std::string& name,
+                                                                         std::vector<oid>* made = nullptr) const;
     // A table or materialized view column that stores values of the type, itself or inside a composite; false for none.
     bool stored_user(oid id, oid array, const relation_desc*& rel, const column_desc*& col) const;
     // CREATE TYPE name AS (...): a composite type, a relation of kind composite whose columns are its attributes.
@@ -3437,32 +3440,36 @@ bool ddl::stored_user(oid id, oid array, const relation_desc*& rel, const column
     return walk(id, array);
 }
 
-std::vector<std::pair<const relation_desc*, std::string>> ddl::type_users(oid id, oid array, const std::string& name) const
+std::vector<std::pair<const relation_desc*, std::string>> ddl::type_users(oid id, oid array, const std::string& name,
+                                                                         std::vector<oid>* made) const
 {
     std::vector<std::pair<const relation_desc*, std::string>> out;
+    const auto add = [&](oid by, const relation_desc* r, std::string line) {
+        out.emplace_back(r, std::move(line));
+        if (made)
+            made->push_back(by);
+    };
     for (const auto& r : m_cur->relations())
         for (const column_desc& c : r->columns)
             if (!c.dropped && (c.type.oid == id || c.type.oid == array))
-                out.emplace_back(r.get(), "column " + c.name + " of " + relation_kind_name(*r) + " " + r->name +
-                                              " depends on type " + name + (c.type.oid == id ? "" : "[]"));
+                add(r->id, r.get(), "column " + c.name + " of " + relation_kind_name(*r) + " " + r->name +
+                                        " depends on type " + name + (c.type.oid == id ? "" : "[]"));
     for (const domain_desc& d : m_cur->domains())
         if (d.base.oid == id || d.base.oid == array)
-            out.emplace_back(nullptr, "type " + d.name + " depends on type " + name + (d.base.oid == id ? "" : "[]"));
+            add(d.id, nullptr, "type " + d.name + " depends on type " + name + (d.base.oid == id ? "" : "[]"));
     const auto of = [&](type_oid t) { return t && (t == id || t == array); };
     for (const operator_desc& o : m_cur->operators())
         if (of(o.left) || of(o.right) || of(o.result))
-            out.emplace_back(nullptr, operator_text(o) + " depends on type " + name);
+            add(o.id, nullptr, operator_text(o) + " depends on type " + name);
     for (const cast_desc& c : m_cur->casts())
         if (of(c.source) || of(c.target))
-            out.emplace_back(nullptr, cast_text(c.source, c.target) + " depends on type " + name);
+            add(c.id, nullptr, cast_text(c.source, c.target) + " depends on type " + name);
     for (const opclass_desc& c : m_cur->opclasses())
         if (of(c.type))
-            out.emplace_back(nullptr, "operator class " + c.name + " for access method " + c.method + " depends on type " +
-                                          name);
+            add(c.id, nullptr, "operator class " + c.name + " for access method " + c.method + " depends on type " + name);
     for (const function_desc& f : m_cur->functions())
         if (of(f.result.oid) || std::any_of(f.args.begin(), f.args.end(), [&](const auto& a) { return of(a.type.oid); }))
-            out.emplace_back(nullptr, "function " + function_signature(*m_cur, f, m_cx.search_path) + " depends on type " +
-                                          name);
+            add(f.id, nullptr, "function " + function_signature(*m_cur, f, m_cx.search_path) + " depends on type " + name);
     return out;
 }
 
@@ -3636,16 +3643,10 @@ bool ddl::create_base_type(const ast::create_type_statement& s)
         return fail("42501", "must be superuser to create a base type", s.loc);
     if ((shell && !shell->shell()) || other)
         return fail("42710", "type \"" + name + "\" already exists", s.loc);
-    if (shell)
-        d = *shell;
-    else
-    {
-        d.name = name;
-        d.owner = m_cx.user;
-        std::tie(d.id, std::ignore) = enum_oids();
-        if (!d.id)
-            return fail("54000", "this database holds as many user types as it can", s.loc);
-    }
+    if (!shell)
+        return fail("42704", "type \"" + name + "\" does not exist\nHINT:  Create the type as a shell type, then create "
+                             "its I/O functions, then do a full CREATE TYPE.", s.loc);
+    d = *shell;
     std::map<std::string, const ast::create_type_statement::base_param*> given;
     static constexpr std::string_view known[] = {"like", "internallength", "input", "output", "receive", "send",
                                                  "typmod_in", "typmod_out", "analyze", "subscript", "category",
@@ -3881,9 +3882,9 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
         if (it.number == 1)
         {
             if (f->signature().size() != 2)
-                return fail("42P17", "btree comparison functions must have two arguments");
+                return fail("42P17", "ordering comparison functions must have two arguments");
             if (f->result.oid != types::int4)
-                return fail("42P17", "btree comparison functions must return integer");
+                return fail("42P17", "ordering comparison functions must return integer");
         }
         else if (it.number == 99)
         {
@@ -3969,7 +3970,7 @@ bool ddl::drop_opclasses(const ast::drop_statement& s)
     {
         std::string detail;
         for (const auto& u : users)
-            detail += (detail.empty() ? "" : "\n") + "index " + u.second + " depends on operator class " + cls.name +
+            detail += (detail.empty() ? "" : "\n") + std::string("index ") + u.second + " depends on operator class " + cls.name +
                       " for access method " + cls.method;
         return fail("2BP01", "cannot drop operator class " + cls.name + " for access method " + cls.method +
                                  " because other objects depend on it\nDETAIL:  " + detail +
@@ -4115,9 +4116,21 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
 bool ddl::drop_type_users(oid id, oid array, const std::string& what, const std::string& name, bool cascade,
                           ast::loc_t loc)
 {
-    // Postgres reports what depends on the type last found first.
-    auto users = type_users(id, array, name);
-    std::reverse(users.begin(), users.end());
+    // Postgres reports what depends on the type last found first; a base type's dependents in the order they were made.
+    std::vector<oid> made;
+    auto users = type_users(id, array, name, &made);
+    if (const base_type_desc* b = m_cur->base_type(id); b && b->id == id)
+    {
+        std::vector<size_t> order(users.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return made[x] < made[y]; });
+        std::vector<std::pair<const relation_desc*, std::string>> sorted;
+        for (const size_t k : order)
+            sorted.push_back(std::move(users[k]));
+        users = std::move(sorted);
+    }
+    else
+        std::reverse(users.begin(), users.end());
     if (!users.empty() && !cascade)
     {
         std::string detail;
@@ -5768,14 +5781,23 @@ bool ddl::drop_functions(const ast::drop_statement& s)
         for (const opclass_desc& c : m_cur->opclasses())
             for (const auto& [k, fn] : c.functions)
                 if (fn == id)
-                    detail += (detail.empty() ? "" : "\n") + "operator class " + c.name + " for access method " +
+                    detail += (detail.empty() ? "" : "\n") + std::string("operator class ") + c.name + " for access method " +
                               c.method + " depends on function " + text;
         std::vector<oid> types_of;
         for (const base_type_desc& b : m_cur->base_types())
             if (b.input == id || b.output == id || b.receive == id || b.send == id)
             {
                 types_of.push_back(b.id);
-                detail += (detail.empty() ? "" : "\n") + "type " + b.name + " depends on function " + text;
+                detail += (detail.empty() ? "" : "\n") + std::string("type ") + b.name + " depends on function " + text;
+                // And what depends on the type, in the order it was made, but the function itself.
+                std::vector<oid> made;
+                auto over = type_users(b.id, b.array_id, b.name, &made);
+                std::vector<size_t> order(over.size());
+                std::iota(order.begin(), order.end(), size_t{0});
+                std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return made[x] < made[y]; });
+                for (const size_t k : order)
+                    if (!(made[k] == id && over[k].second.starts_with("function ")))
+                        detail += "\n" + over[k].second;
             }
         if (!detail.empty() && !s.cascade)
             return fail("2BP01", "cannot drop function " + text + " because other objects depend on it\nDETAIL:  " +
