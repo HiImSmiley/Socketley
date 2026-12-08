@@ -151,6 +151,26 @@ void gin_entries(const target_table::index& ix, std::span<const type_ref> table_
     for (size_t k = 0; k < ix.columns.size() && k < ix.gin.size(); ++k)
         if (const uint16_t c = ix.columns[k]; !nulls[c])
             gin::value_items(ix.gin[k], static_cast<uint8_t>(k), table_types[c].oid, row[c], keys);
+    // An EXCLUDE's: the parts' values, in the entry and behind its `=` parts' items in the composite key.
+    constexpr size_t max_parts = 32;
+    datum parts[max_parts];
+    bool part_nulls[max_parts];
+    const size_t np = std::min(ix.columns.size(), max_parts);
+    if (ix.exclude)
+    {
+        bool any_null = false;
+        for (size_t k = 0; k < np; ++k)
+        {
+            parts[k] = row[ix.columns[k]];
+            part_nulls[k] = nulls[ix.columns[k]];
+            any_null |= part_nulls[k];
+        }
+        std::string item;
+        if (!any_null)
+            exclusion_item(*ix.exclude, std::span<const datum>(parts, np), item);
+        if (!item.empty())
+            keys.push_back(std::move(item));
+    }
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     for (std::string& k : keys)
@@ -164,6 +184,8 @@ void gin_entries(const target_table::index& ix, std::span<const type_ref> table_
     }
     entry += static_cast<char>(n);
     entry.append(table_key);
+    if (ix.exclude)
+        exclusion_values(*ix.exclude, std::span<const datum>(parts, np), std::span<const bool>(part_nulls, np), entry);
 }
 
 }   // namespace socketley::sql::db
@@ -1634,6 +1656,87 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 co_return false;
             }
         }
+    // The EXCLUDE constraints whose parts' values are new: now, at the statement's end where deferrable, or at the
+    // commit where deferred, as Postgres checks them.
+    if (nw)
+        for (size_t x = 0; x < t.indexes.size(); ++x)
+        {
+            const auto& ix = t.indexes[x];
+            if (!ix.exclude || !new_takes[x] || (old && old_takes[x] && !slot_changed(ix.columns)))
+                continue;
+            const exclusion_spec& spec = *ix.exclude;
+            const std::span<const bool> nulls = nulls_of(*ns, nn_);
+            std::vector<datum> parts(ix.columns.size());
+            std::unique_ptr<bool[]> pn(new bool[ix.columns.size()]());
+            bool any_null = false;
+            for (size_t k = 0; k < ix.columns.size(); ++k)
+            {
+                parts[k] = ns->v[ix.columns[k]];
+                pn[k] = nulls[ix.columns[k]];
+                any_null |= pn[k];
+            }
+            if (any_null)
+                continue;
+            std::string values;
+            exclusion_values(spec, parts, std::span<const bool>(pn.get(), parts.size()), values);
+            std::string names;
+            for (size_t k = 0; k < ix.columns.size(); ++k)
+                names += (k ? ", " : "") + t.slot_names[ix.columns[k]];
+            const std::string mine = "Key (" + names + ")=(" + exclusion_text(spec, values, e.cx.tz) + ")";
+            const std::string message = "conflicting key value violates exclusion constraint \"" + spec.name + "\"";
+            const auto answer = [names, mine, message, spec = ix.exclude, tz = e.cx.tz](db_error err,
+                                                                                        const std::string& other) {
+                if (err.sqlstate == "23P01")
+                    return db_error{"23P01", message,
+                                    mine + " conflicts with existing key (" + names + ")=(" +
+                                        exclusion_text(*spec, other, tz) + ")."};
+                return err;
+            };
+            if (ix.deferrable)
+            {
+                // The row's entry under its composite key, or its grid item's, which a later change may have moved.
+                std::string item;
+                exclusion_item(spec, parts, item);
+                if (item.empty())
+                {
+                    std::vector<std::string> items;
+                    const auto g = static_cast<size_t>(spec.grid);
+                    gin::value_items(spec.cls[g], static_cast<uint8_t>(g), spec.types[g].oid, parts[g], items);
+                    item = items.empty() ? std::string() : items.front();
+                }
+                std::vector<std::string> ek;
+                std::string entry;
+                gin_entries(ix, slot_types, ns->v, nulls, nw->key, ek, entry);
+                txn::deferred_check check = [wt, tree = ix.tree, spec = ix.exclude, values, key = nw->key,
+                                             at = item + nw->key, entry, tz = e.cx.tz, session = e.cx.session,
+                                             answer](std::function<void(db_error)> done) {
+                    auto tx = wt.lock();
+                    if (!tx)
+                        return done({});
+                    exclusion_check(tx, tree, spec, values, {key}, tz, session,
+                                    [done, answer](db_error err, std::string other) { done(answer(std::move(err), other)); },
+                                    at, entry);
+                };
+                if (e.t->deferred(ix.name, true, ix.initially_deferred))
+                    e.t->defer(std::move(check), ix.name, t.tree);
+                else
+                    cs.at_end.push_back(std::move(check));
+                continue;
+            }
+            std::vector<std::string> self{nw->key};
+            if (old && old->key != nw->key)
+                self.push_back(old->key);
+            reply<std::pair<db_error, std::string>> rp;
+            auto sink = rp.sink();
+            exclusion_check(e.t, ix.tree, ix.exclude, std::move(values), std::move(self), e.cx.tz, e.cx.session,
+                            [sink](db_error err, std::string other) { sink({std::move(err), std::move(other)}); });
+            SQL_AWAIT_REPLY(rp);
+            if (db_error err = answer((*rp.v)->first, (*rp.v)->second); !err.sqlstate.empty())
+            {
+                e.fail(err);
+                co_return false;
+            }
+        }
     // The row; the change feed keeps it as stored, both sides, when the transaction captures.
     e.t->changed();
     const bool feed = e.t->captures();
@@ -1716,11 +1819,13 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
         {
             // The keys the row loses and those it gains; both lists come sorted.
             std::vector<std::string> ok, nk;
-            std::string entry;
+            std::string oentry, entry;
             if (old && old_takes[x])
-                gin_entries(ix, slot_types, os->v, nulls_of(*os, on_), old->key, ok, entry);
+                gin_entries(ix, slot_types, os->v, nulls_of(*os, on_), old->key, ok, oentry);
             if (nw && new_takes[x])
                 gin_entries(ix, slot_types, ns->v, nulls_of(*ns, nn_), nw->key, nk, entry);
+            // An EXCLUDE's entry carries the values, which may change under the same keys.
+            const bool same_entry = oentry == entry;
             size_t i = 0, j = 0;
             while (i < ok.size() || j < nk.size())
             {
@@ -1728,8 +1833,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 db_error err;
                 if (c < 0)
                     err = e.t->erase(ix.tree, ok[i++]);
-                else if (c > 0)
-                    err = e.t->put(ix.tree, nk[j++], entry);
+                else if (c > 0 || !same_entry)
+                    err = e.t->put(ix.tree, nk[j++], entry), i += c == 0;
                 else
                     ++i, ++j;
                 if (err)
@@ -2718,7 +2823,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
         cs.load->copy = n.copy;
         cs.load_table = t.tree;
         for (const auto& ix : t.indexes)
-            if (!ix.unique)
+            if (!ix.unique && !ix.exclude)
                 cs.load->indexes.push_back(ix.tree);
     }
     // Without a primary key the rows' key is their row id (int8), which an insert takes from the session.

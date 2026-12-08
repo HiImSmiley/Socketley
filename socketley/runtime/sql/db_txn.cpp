@@ -1691,6 +1691,62 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
         (*shared)(st);
 }
 
+std::unique_ptr<txn_cursor> txn::scan_newest(tree_id t, std::string_view from, std::string_view stop)
+{
+    std::unique_ptr<txn_cursor> c = scan(t, from, false, stop);
+    // A dirty read is no read of the snapshot's: SERIALIZABLE notes nothing for it.
+    c->m_serial = false;
+    if (!c->m_store || m_mgr.mirror())
+        return c;
+    c->m_store.reset();
+    c->m_newest = std::make_shared<snapshot>(m_mgr.m_store.latest());
+    c->m_store = m_mgr.m_store.scan(*c->m_newest, t, from, false);
+    // The rows of commits pending at the log, below the own changes; a common prefix of the range finds them.
+    size_t common = 0;
+    while (common < from.size() && common < stop.size() && from[common] == stop[common])
+        ++common;
+    m_mgr.m_store.pending(t, from.substr(0, common), false, [&](const store::pending_row& r) {
+        if (r.key < from || (!stop.empty() && r.key >= stop))
+            return true;
+        for (const layer& l : m_layers)
+            if (const auto sp = l.spilled.find(t); sp != l.spilled.end())
+            {
+                size_t d = 0, x = 0;
+                if (sp->second->find(r.key, d, x))
+                    return true;
+            }
+        m_depends_lsn = std::max(m_depends_lsn, r.lsn);
+        c->m_own.emplace(std::string(r.key), *r.row);
+        return true;
+    });
+    c->m_fwd = c->m_own.lower_bound(std::string(from));
+    c->m_rev = c->m_own.crend();
+    return c;
+}
+
+void txn::lock_key(tree_id t, std::string_view key, row_mode mode, std::function<void(db_error)> done)
+{
+    if (db_error e = writable())
+        return done(std::move(e));
+    std::weak_ptr<txn> self = weak_from_this();
+    auto after = [self, done](lock_status st) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (st == lock_status::granted && p->m_state != state::active)
+            st = lock_status::canceled;
+        if (st != lock_status::granted)
+            return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
+        done({});
+    };
+    auto shared = std::make_shared<decltype(after)>(std::move(after));
+    const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::row, t, key, static_cast<uint8_t>(mode),
+                                                         lock_wait::block),
+                                                 [shared](lock_status s) { (*shared)(s); });
+    if (st != lock_status::waiting)
+        (*shared)(st);
+}
+
 void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                       std::shared_ptr<std::set<std::string, std::less<>>> skip, std::function<void(db_error)> done,
                       bool probe)

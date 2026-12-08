@@ -47,6 +47,19 @@ double knn_bound(gin::opclass c, const knn_cell& k, double qx, double qy);
 double knn_entry(gin::opclass c, std::string_view key, double qx, double qy, std::string_view& table_key);
 inline bool knn_serves(gin::opclass c) { return c == gin::opclass::point_ops || c == gin::opclass::box_ops; }
 
+// EXCLUDE's locks of a value on a part of class `c` (a range's, a point's or a box's): on a coarse grid every few
+// levels, the cells the value reaches at the finest level where they are at most two per axis in update mode and the
+// cells over them at the coarser levels in key share mode, so two values that may overlap take two locks that
+// conflict.  Each key is appended to `head`; false for a class without a grid (a scalar's).
+struct exclusion_lock
+{
+    std::string key;
+    bool exclusive{false};
+};
+bool exclusion_locks(gin::opclass c, type_oid t, const datum& v, std::string_view head, std::vector<exclusion_lock>& out);
+// The item of a scalar part's value, which prefixes EXCLUDE's composite keys and locks.
+void scalar_key(uint8_t part, type_oid t, const datum& v, std::string& out);
+
 // An index whose parts' values are kept as items of a class: GIN's and GiST's.
 inline bool keyed_items(std::string_view method) { return method == "gin" || method == "gist"; }
 // The class of an index part by the index's method.

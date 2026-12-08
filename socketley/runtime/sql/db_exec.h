@@ -15,6 +15,7 @@
 #include "db_catalog.h"
 #include "db_copy.h"
 #include "db_gin.h"
+#include "db_exclude.h"
 #include "db_hnsw.h"
 #include "db_relstats.h"
 #include "db_locks.h"
@@ -639,8 +640,9 @@ struct target_table
         bool nulls_not_distinct;
         std::optional<program> where;               // a partial index
         std::string name;
-        bool deferrable{false}, initially_deferred{false};   // its UNIQUE constraint's
+        bool deferrable{false}, initially_deferred{false};   // its UNIQUE or EXCLUDE constraint's
         std::vector<gin::opclass> gin;              // a GIN index: each part's class (empty for a B+-tree's)
+        std::shared_ptr<const exclusion_spec> exclude;   // the EXCLUDE constraint it holds
         bool vector{false};                         // hnsw or ivfflat: one entry per row under its table key
     };
     std::vector<index> indexes;
@@ -932,7 +934,7 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
                  std::span<const bool> nulls, std::span<const uint16_t> key_columns, std::string_view table_key,
                  std::string& key, std::string& entry);
 // A GIN index's keys for a table row (db_gin.h), sorted, each with the table key after it; the entry is the table
-// key's length and bytes alone.
+// key's length and bytes, then for an EXCLUDE's index the parts' values (db_exclude.h), whose composite key it gets too.
 void gin_entries(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
                  std::span<const bool> nulls, std::string_view table_key, std::vector<std::string>& keys,
                  std::string& entry);

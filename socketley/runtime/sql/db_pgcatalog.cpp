@@ -635,6 +635,28 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
     {
     case constraint_desc::kind::primary: s = "PRIMARY KEY " + cols(r, c.columns); break;
     case constraint_desc::kind::unique: s = "UNIQUE " + cols(r, c.columns); break;
+    case constraint_desc::kind::exclusion:
+    {
+        // pg_get_constraintdef_worker: the index's method, each part WITH its operator, then its predicate.
+        const index_desc* x = nullptr;
+        for (const index_desc& i : r.indexes)
+            if (i.id == c.index)
+                x = &i;
+        s = "EXCLUDE USING " + (x ? x->method : std::string("gist")) + " (";
+        for (size_t i = 0; x && i < x->columns.size(); ++i)
+        {
+            s += i ? ", " : "";
+            s += x->columns[i] ? quote_ident(r.columns[static_cast<size_t>(x->columns[i] - 1)].name)
+                               : index_expression_text(i < x->exprs.size() ? x->exprs[i] : std::string());
+            if (i < x->opclass.size() && !x->opclass[i].empty())
+                s += " " + x->opclass[i];
+            s += " WITH " + (i < c.exclude_names.size() ? c.exclude_names[i] : std::string("="));
+        }
+        s += ")";
+        if (x && x->where_sql)
+            s += " WHERE (" + *x->where_sql + ")";
+        break;
+    }
     case constraint_desc::kind::check: s = "CHECK (" + c.check_sql.value_or("") + ")"; break;
     case constraint_desc::kind::not_null:
         s = "NOT NULL " + (c.columns.empty() ? std::string() : quote_ident(r.columns[static_cast<size_t>(c.columns[0] - 1)].name));
@@ -2505,17 +2527,20 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                     opt.push_back(static_cast<int16_t>((desc ? 1 : 0) |
                                                        ((k < x.nulls_first.size() ? x.nulls_first[k] : desc) ? 2 : 0)));
                 }
-                bool deferrable = false;
+                bool deferrable = false, exclusion = false;
                 for (const constraint_desc& c : r->constraints)
                     if (c.index == x.id)
+                    {
                         deferrable = c.deferrable;
+                        exclusion = c.k == constraint_desc::kind::exclusion;
+                    }
                 std::string exprs;
                 for (const std::string& e : x.exprs)
                     if (!e.empty())
                         exprs += (exprs.empty() ? "" : ", ") + e;
                 out.push_back({n(x.id), n(r->id), n(static_cast<int64_t>(key.size())),
                                n(static_cast<int64_t>(x.columns.size())), b(x.unique), b(x.nulls_not_distinct),
-                               b(x.primary), b(false), b(!deferrable), b(r->cluster_index == x.id), b(x.valid), b(false),
+                               b(x.primary), b(exclusion), b(!deferrable), b(r->cluster_index == x.id), b(x.valid), b(false),
                                b(true), b(true),
                                b(r->replica_identity == 'i' && r->replica_index == x.id), array(key), array(coll), array(cls), array(opt),
                                exprs.empty() ? null : t(exprs), x.where_sql ? t(*x.where_sql) : null});
@@ -2526,11 +2551,12 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const auto& r : cat.relations())
             for (const constraint_desc& c : r->constraints)
             {
-                const char type = c.k == constraint_desc::kind::primary   ? 'p'
-                                  : c.k == constraint_desc::kind::unique  ? 'u'
-                                  : c.k == constraint_desc::kind::check   ? 'c'
-                                  : c.k == constraint_desc::kind::foreign ? 'f'
-                                                                          : 'n';
+                const char type = c.k == constraint_desc::kind::primary     ? 'p'
+                                  : c.k == constraint_desc::kind::unique    ? 'u'
+                                  : c.k == constraint_desc::kind::check     ? 'c'
+                                  : c.k == constraint_desc::kind::foreign   ? 'f'
+                                  : c.k == constraint_desc::kind::exclusion ? 'x'
+                                                                            : 'n';
                 const bool fk = c.k == constraint_desc::kind::foreign;
                 // A partition's constraint its table's gives it: a foreign key's clone by its parent, a key's through its
                 // attached index (conparentid), a CHECK or NOT NULL by its name; inherited, not its own.
@@ -2559,7 +2585,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                fk ? t(c.match_full ? "f" : "s") : t(" "), b(!inherited), n(inherited ? 1 : 0),
                                b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
                                array(c.columns), fk ? array(c.ref_columns) : null, null, null, null,
-                               c.set_columns.empty() ? null : array(c.set_columns), null,
+                               c.set_columns.empty() ? null : array(c.set_columns),
+                               c.exclude_ops.empty() ? null : array(c.exclude_ops),
                                c.check_sql ? t(*c.check_sql) : null});
             }
         // A domain's NOT NULL and CHECKs: contypid names it, conrelid is 0.
@@ -3076,6 +3103,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const auto& r : cat.relations())
             for (const constraint_desc& c : r->constraints)
             {
+                // The information schema leaves exclusion constraints out, as Postgres' views do.
+                if (c.k == constraint_desc::kind::exclusion)
+                    continue;
                 const std::string sch = schema_name(cat, r->schema);
                 if (name == "table_constraints")
                 {

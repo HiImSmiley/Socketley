@@ -289,6 +289,7 @@ private:
     cursor* m_waiting{nullptr};
     std::string m_run_key, m_run_row;
     void pass_run_key(std::string_view k);
+    std::shared_ptr<snapshot> m_newest;   // scan_newest's snapshot, which the store's cursor reads
     std::unique_ptr<cursor> m_store;
     // Set once the transaction lets the snapshot go: its pages may be freed and used again, so none is read after.
     std::shared_ptr<const bool> m_gone;
@@ -491,6 +492,11 @@ public:
     void when_caught_up(std::function<void()> then);
     // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
     void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe = false);
+    // EXCLUDE's read (Postgres' dirty snapshot, under the constraint's locks): `t` from `from` to `stop` as the newest
+    // state holds it, published, then the commits still pending at the log, then this transaction's own changes.
+    std::unique_ptr<txn_cursor> scan_newest(tree_id t, std::string_view from, std::string_view stop);
+    // A lock on a key of tree `t` that guards no row (EXCLUDE's cells), held to the transaction's end.
+    void lock_key(tree_id t, std::string_view key, row_mode mode, std::function<void(db_error)> done);
     // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
     // made after a savepoint goes with a rollback to it.
     using deferred_check = std::function<void(std::function<void(db_error)>)>;

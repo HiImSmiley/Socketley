@@ -3,6 +3,7 @@
 #include "db_collation.h"
 #include "db_gin.h"
 #include "db_gist.h"
+#include "db_range.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
 #include "db_partition.h"
@@ -1416,7 +1417,145 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         return true;
     }
     case ast::constraint::type::exclude:
-        return fail("0A000", "EXCLUDE constraints are not supported yet", c.loc);
+    {
+        // A GiST index whose parts' operators no two rows may all satisfy (Postgres' index_create from
+        // ComputeIndexAttrs with the exclusion operators).
+        if (c.method != "gist")
+        {
+            if (c.method == "btree" || c.method == "hash" || c.method == "gin" || c.method == "spgist" || c.method == "brin")
+                return fail("0A000", "access method \"" + c.method + "\" is not supported for EXCLUDE constraints yet", c.loc);
+            return fail("42704", "access method \"" + c.method + "\" does not exist", c.loc);
+        }
+        if (r.k == relation_desc::kind::partitioned)
+            return fail("0A000", "EXCLUDE constraints on partitioned tables are not supported yet", c.loc);
+        if (c.not_enforced)
+            return fail("42601", "EXCLUDE constraints cannot be marked NOT ENFORCED", c.enforced_loc ? c.enforced_loc : c.loc);
+        if (!c.include.empty())
+            return fail("0A000", "access method \"gist\" does not support included columns", c.loc);
+        index_desc x;
+        x.method = "gist";
+        const bool btree_gist = m_cx.catalog->extension("btree_gist") != nullptr;
+        constraint_desc d;
+        std::string cols;
+        for (size_t i = 0; i < c.exclude.size(); ++i)
+        {
+            const ast::index_elem& e = c.exclude[i];
+            const ast::loc_t at = e.loc ? e.loc : c.loc;
+            type_oid part_type = 0;
+            if (!e.column.empty())
+            {
+                const column_desc* col = r.column(e.column, m_cx.mysql);
+                if (!col)
+                    return fail("42703", "column \"" + e.column + "\" named in key does not exist", at);
+                x.columns.push_back(col->attnum);
+                x.exprs.emplace_back();
+                cols += (cols.empty() ? "" : "_") + e.column;
+                part_type = col->type.oid;
+            }
+            else
+            {
+                x.columns.push_back(0);
+                x.exprs.push_back(ast::to_sql(*e.e));
+                auto rel = std::make_shared<relation_desc>(r);
+                bound::expr_ptr b;
+                bind_error be;
+                if (!bind_expression(*e.e, rel, m_cx, std::nullopt, b, be, expression_kind::index_expression))
+                {
+                    m_err = be;
+                    return false;
+                }
+                cols += (cols.empty() ? "" : "_") + index_column_name(x.exprs.back());
+                part_type = b->type.oid;
+            }
+            gin::opclass cls{};
+            std::string state, msg;
+            const std::string named = e.opclass.parts.empty() ? std::string() : e.opclass.last();
+            if (!gist::index_class("gist", named, part_type, format_type(part_type, -1), btree_gist, cls, state, msg))
+                return fail(state, msg + (state == "42704" && named.empty()
+                                              ? "\nHINT:  You must specify an operator class for the index or define a "
+                                                "default operator class for the data type."
+                                              : ""));
+            if (e.d != ast::sort_by::dir::none)
+                return fail("0A000", "access method \"gist\" does not support ASC/DESC options", at);
+            if (e.n != ast::sort_by::nulls::none)
+                return fail("0A000", "access method \"gist\" does not support NULLS FIRST/LAST options", at);
+            // The operator: over the part's type on both sides, its own commutator, one the class serves.
+            const std::string& op = i < c.exclude_ops.size() ? c.exclude_ops[i] : std::string("=");
+            resolved res;
+            db_error re;
+            if (!resolve_operator(op, part_type, part_type, res, re) || !res.func)
+                return fail(re.sqlstate.empty() ? "42883" : re.sqlstate, re.message, at);
+            const operator_info* info = nullptr;
+            // The declared operator: its function's, with argument types the part's type is (a range as anyrange).
+            const auto takes = [&](type_oid declared) {
+                const range_shape* rs = range_of(part_type);
+                return declared == part_type || (declared == types::anyrange && rs && rs->oid == part_type) ||
+                       (declared == types::anymultirange && rs && rs->oid != part_type);
+            };
+            for (const operator_info& o : operators())
+                if (o.name == op && o.func == res.func->oid && takes(o.left) && takes(o.right))
+                    info = &o;
+            const pg_operator_row* row = info ? pg_operator_of(info->name, info->left, info->right) : nullptr;
+            const std::string sig = op + "(" + format_type(info ? info->left : part_type, -1) + "," +
+                                    format_type(info ? info->right : part_type, -1) + ")";
+            if (!info || !row || info->commutator != info->name)
+            {
+                fail("42809", "operator " + sig + " is not commutative", at);
+                m_err.detail = "Only commutative operators can be used in exclusion constraints.";
+                return false;
+            }
+            if (!gist::operator_serves(cls, op))
+            {
+                fail("42809", "operator " + sig + " is not a member of operator family \"" +
+                                  gist::class_name(cls, part_type) + "\"", at);
+                m_err.detail = "The exclusion operator must be related to the index operator class for the constraint.";
+                return false;
+            }
+            d.exclude_ops.push_back(row->oid);
+            d.exclude_names.push_back(op);
+            x.desc.push_back(false);
+            x.nulls_first.push_back(false);
+            x.opclass.push_back(named);
+            x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
+        }
+        if (!gin_options(c.with, x.options, true))
+            return false;
+        if (c.e)
+        {
+            x.where_sql = ast::to_sql(*c.e);
+            auto rel = std::make_shared<relation_desc>(r);
+            bound::expr_ptr b;
+            bind_error be;
+            if (!bind_expression(*c.e, rel, m_cx, type_ref{types::bool_, -1}, b, be, expression_kind::index_predicate))
+            {
+                m_err = be;
+                return false;
+            }
+        }
+        x.name = !c.name.empty() ? c.name : choose(r.schema, r.name, cols, "excl", &r);
+        if (name_taken(r.schema, x.name) ||
+            std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
+            return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
+        if (constraint_named(r, x.name))
+            return fail("42710", "constraint \"" + x.name + "\" for relation \"" + r.name + "\" already exists");
+        x.tree = m_env.create_tree();
+        x.id = first_user_oid + x.tree;
+        r.indexes.push_back(x);
+        d.id = m_env.new_oid();
+        d.name = x.name;
+        d.k = constraint_desc::kind::exclusion;
+        d.columns = x.columns;
+        d.index = x.id;
+        d.deferrable = c.deferrable;
+        d.initially_deferred = c.initially_deferred;
+        r.constraints.push_back(d);
+        if (existing)
+        {
+            m_out.fills.push_back({nullptr, x.id});
+            m_out.validations.push_back({nullptr, ddl_effect::validation::kind::exclusion, d.name});
+        }
+        return true;
+    }
     case ast::constraint::type::not_null:
     {
         bool found = true;
@@ -7053,7 +7192,8 @@ bool ddl::alter_index(const ast::alter_table_statement& s)
                     i.name = c.new_name;
             // The constraint the index holds is renamed with it, as RenameRelationInternal does.
             for (constraint_desc& k : r.constraints)
-                if (k.index == id && (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique))
+                if (k.index == id && (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique ||
+                                      k.k == constraint_desc::kind::exclusion))
                     k.name = c.new_name;
             break;
         }
@@ -7622,7 +7762,8 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
             }
             if (!child)
                 m_dropped_kinds.insert({c.name, it->k});
-            if (it->k == constraint_desc::kind::primary || it->k == constraint_desc::kind::unique)
+            if (it->k == constraint_desc::kind::primary || it->k == constraint_desc::kind::unique ||
+                it->k == constraint_desc::kind::exclusion)
                 m_dropped_indexes.insert(it->index);
             const std::string dropped = it->name;
             if (it->k == constraint_desc::kind::foreign && it->parent)
@@ -7666,6 +7807,14 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
                             std::erase_if(ch.constraints, [&](const constraint_desc& x) { return x.name == fk.name; });
                             put(ch);
                         }
+                const oid idx = it->index;
+                for (const index_desc& x : r.indexes)
+                    if (x.id == idx)
+                        m_out.dropped.push_back(x.tree);
+                std::erase_if(r.indexes, [&](const index_desc& x) { return x.id == idx; });
+            }
+            if (it->k == constraint_desc::kind::exclusion)
+            {
                 const oid idx = it->index;
                 for (const index_desc& x : r.indexes)
                     if (x.id == idx)

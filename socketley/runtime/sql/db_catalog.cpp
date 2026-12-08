@@ -246,7 +246,7 @@ std::string encode(const relation_desc& d)
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
     // their ON UPDATE, 15 the replica identity's index, 16 the clustered index, 17 the partitioning and a partition's
     // bound, 18 the indexes' parent index and the constraints' parent constraint.
-    w.u(19);
+    w.u(20);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -393,6 +393,10 @@ std::string encode(const relation_desc& d)
     w.list(d.indexes, [&](const index_desc& x) { w.u(x.parent); });
     w.list(d.constraints, [&](const constraint_desc& c) { w.u(c.parent); });
     w.u(d.place);
+    w.list(d.constraints, [&](const constraint_desc& c) {
+        w.list(c.exclude_ops, [&](oid o) { w.u(o); });
+        w.list(c.exclude_names, [&](const std::string& n) { w.s(n); });
+    });
     return w.out;
 }
 
@@ -400,7 +404,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 19)
+    if (version < 1 || version > 20)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -678,6 +682,20 @@ bool decode(std::string_view row, relation_desc& d)
     }
     if (version >= 19)
         d.place = static_cast<uint32_t>(r.u());
+    if (version >= 20)
+    {
+        if (r.count() != d.constraints.size())
+            return false;
+        for (constraint_desc& c : d.constraints)
+        {
+            c.exclude_ops.resize(r.count());
+            for (oid& o : c.exclude_ops)
+                o = static_cast<oid>(r.u());
+            c.exclude_names.resize(r.count());
+            for (std::string& n : c.exclude_names)
+                n = r.s();
+        }
+    }
     return r.ok && r.at == row.size();
 }
 

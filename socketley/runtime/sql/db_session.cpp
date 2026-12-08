@@ -7148,6 +7148,54 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
                           "Key (" + names + ")=(" + values + ") is still referenced from table \"" + child + "\"."});
         }, first);
     }
+    case ddl_effect::validation::kind::exclusion:
+    {
+        // Each pair of rows the index's predicate takes, the operators of every part between them, as Postgres'
+        // check_exclusion_constraint finds the first row with a conflict.
+        const constraint_desc* c = nullptr;
+        for (const constraint_desc& x : r->constraints)
+            if (x.name == v.constraint && x.k == constraint_desc::kind::exclusion)
+                c = &x;
+        const index_desc* ix = nullptr;
+        for (const index_desc& x : r->indexes)
+            if (c && x.id == c->index)
+                ix = &x;
+        if (!c || !ix || r->k == relation_desc::kind::partitioned)
+            return done({});
+        std::string parts, cond, texts, names;
+        for (size_t i = 0; i < ix->columns.size(); ++i)
+        {
+            const std::string e = ix->columns[i] ? quote(r->columns[static_cast<size_t>(ix->columns[i] - 1)].name)
+                                                 : "(" + (i < ix->exprs.size() ? ix->exprs[i] : std::string()) + ")";
+            const std::string v = "v" + std::to_string(i);
+            const std::string op = i < c->exclude_names.size() ? c->exclude_names[i] : std::string("=");
+            parts += ", " + e + " AS " + v;
+            cond += " AND a." + v + " " + op + " b." + v;
+            texts += (i ? ", " : "") + std::string("a.") + v + "::text";
+            names += (i ? ", " : "") + (ix->columns[i] ? r->columns[static_cast<size_t>(ix->columns[i] - 1)].name
+                                                       : index_expression_text(ix->exprs[i]));
+        }
+        for (size_t i = 0; i < ix->columns.size(); ++i)
+            texts += ", b.v" + std::to_string(i) + "::text";
+        const std::string rows = "(SELECT ctid AS k" + parts + " FROM " + table +
+                                 (ix->where_sql ? " WHERE (" + *ix->where_sql + ")" : std::string()) + ")";
+        sql = "SELECT " + texts + " FROM " + rows + " a, " + rows + " b WHERE a.k <> b.k" + cond + " LIMIT 1";
+        const size_t n = ix->columns.size();
+        auto first = std::make_shared<std::vector<std::optional<std::string>>>();
+        return run_internal_tag(sql, true, [first, n, names, name = v.constraint, done](db_error e, uint64_t rows,
+                                                                                        std::string) {
+            if (!e.sqlstate.empty() || !rows)
+                return done(e);
+            std::string mine, other;
+            for (size_t i = 0; i < n && n + i < first->size(); ++i)
+            {
+                mine += (i ? ", " : "") + (*first)[i].value_or("null");
+                other += (i ? ", " : "") + (*first)[n + i].value_or("null");
+            }
+            done(db_error{"23P01", "could not create exclusion constraint \"" + name + "\"",
+                          "Key (" + names + ")=(" + mine + ") conflicts with key (" + names + ")=(" + other + ")."});
+        }, first);
+    }
     case ddl_effect::validation::kind::foreign:
     {
         const constraint_desc* c = nullptr;

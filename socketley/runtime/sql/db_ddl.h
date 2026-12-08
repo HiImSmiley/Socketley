@@ -64,14 +64,14 @@ struct ddl_effect
         std::map<int16_t, std::string> using_sql;      // by attnum
     };
     std::vector<conversion> conversions;
-    // A constraint added to a table with rows: every row tested before the commit (23514, 23502, 23503).
+    // A constraint added to a table with rows: every row tested before the commit (23514, 23502, 23503, 23P01).
     struct validation
     {
         std::shared_ptr<const relation_desc> table;
         // rows: any row meeting `condition` is the error 23514 `constraint` names (a partition's bound).
         // referenced: `condition` reads the key (`names`) of a row of `table` still referencing a partition detached,
         // the error 23503 `constraint` names.
-        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check, rows, referenced } k{kind::check};
+        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check, rows, referenced, exclusion } k{kind::check};
         std::string constraint;                        // its name (check, foreign), or the column (not_null, domain_*)
         std::string condition{};                       // domain_check: the CHECK over the column; rows: the WHERE
         std::string names{};                           // referenced: the key's columns, for the DETAIL

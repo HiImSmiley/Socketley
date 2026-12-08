@@ -134,9 +134,12 @@ struct constraint_desc
 {
     oid id{0};
     std::string name;
-    enum class kind : uint8_t { primary, unique, check, foreign, not_null } k{kind::check};
+    enum class kind : uint8_t { primary, unique, check, foreign, not_null, exclusion } k{kind::check};
     std::vector<int16_t> columns;
-    oid index{0};                           // primary, unique: the index that holds it
+    oid index{0};                           // primary, unique, exclusion: the index that holds it
+    // exclusion: per part of its index the operator (pg_constraint.conexclop) and its name.
+    std::vector<oid> exclude_ops;
+    std::vector<std::string> exclude_names;
     std::optional<std::string> check_sql;
     // foreign: the referenced relation and its columns (a unique index's), the actions, the deferral.
     oid ref_relation{0};

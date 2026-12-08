@@ -724,6 +724,81 @@ bool accepts(gin::opclass c, std::string_view op, type_oid column, type_oid valu
     }
 }
 
+void scalar_key(uint8_t part, type_oid t, const datum& v, std::string& out) { scalar_item(part, t, v, out); }
+
+bool exclusion_locks(gin::opclass c, type_oid t, const datum& v, std::string_view head, std::vector<exclusion_lock>& out)
+{
+    // Every second level of the grid: a lock per level and per cell at most, sixteen at the most for a value.
+    constexpr int step = 2;
+    const auto add = [&](int level, uint64_t cell, bool exclusive) {
+        exclusion_lock l;
+        l.key.assign(head);
+        l.key += static_cast<char>(level);
+        put_be64(l.key, cell);
+        l.exclusive = exclusive;
+        out.push_back(std::move(l));
+    };
+    if (c == opclass::range_ops || c == opclass::multirange_ops)
+    {
+        span s;
+        if (!value_span(t, v, t, s))
+            return false;
+        if (s.empty)
+        {
+            // An empty range conflicts only with another one (=).
+            exclusion_lock l;
+            l.key.assign(head);
+            l.key += static_cast<char>(0x7f);
+            l.exclusive = true;
+            out.push_back(std::move(l));
+            return true;
+        }
+        bool found = false;
+        for (int level = step; level <= 16; level += step)
+        {
+            const uint64_t a = cell_of(s.lo, level), b = cell_of(s.hi, level);
+            if (!found && level < 16 && b - a > 1)
+                continue;
+            const bool exclusive = !found;
+            found = true;
+            for (uint64_t k = a;; ++k)
+            {
+                add(level, k, exclusive);
+                if (k == b)
+                    break;
+            }
+        }
+        return true;
+    }
+    if (c != opclass::point_ops && c != opclass::box_ops)
+        return false;
+    // A point as the box around it its EPSILON reaches; a box as its own reach.
+    region g;
+    if (c == opclass::point_ops)
+    {
+        const geo_point p = geo_point_of(v.s);
+        g = {p.x - geo::epsilon, p.y - geo::epsilon, p.x + geo::epsilon, p.y + geo::epsilon};
+    }
+    else
+        g = box_reach(geo_box_of(v.s));
+    const uint32_t x0 = coord(g.x0), y0 = coord(g.y0), x1 = coord(g.x1), y1 = coord(g.y1);
+    bool found = false;
+    for (int level = step; level <= 16; level += step)
+    {
+        const int sh = 2 * level;
+        const uint64_t ax = level >= 16 ? 0 : x0 >> sh, bx = level >= 16 ? 0 : x1 >> sh;
+        const uint64_t ay = level >= 16 ? 0 : y0 >> sh, by = level >= 16 ? 0 : y1 >> sh;
+        if (!found && level < 16 && (bx - ax > 1 || by - ay > 1))
+            continue;
+        const bool exclusive = !found;
+        found = true;
+        for (uint64_t x = ax; x <= bx; ++x)
+            for (uint64_t y = ay; y <= by; ++y)
+                add(level, morton(static_cast<uint32_t>(x), static_cast<uint32_t>(y)), exclusive);
+    }
+    return true;
+}
+
 void query(gin::opclass c, uint8_t part, std::string_view op, type_oid t, const datum& value, gin::search& out)
 {
     out = gin::search{};

@@ -5356,6 +5356,32 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                     return fail(state, msg);
                 ix.gin.push_back(c);
             }
+        // An EXCLUDE's index: each part's operator, called on the existing row's value and the new one's.
+        for (const constraint_desc& c : r.constraints)
+            if (c.k == constraint_desc::kind::exclusion && c.index == x.id && !ix.gin.empty())
+            {
+                auto spec = std::make_shared<exclusion_spec>();
+                spec->name = c.name;
+                spec->cls = ix.gin;
+                for (size_t k = 0; k < ix.columns.size(); ++k)
+                {
+                    const type_ref ty = t.slot_types[ix.columns[k]];
+                    const std::string op = k < c.exclude_names.size() ? c.exclude_names[k] : std::string("=");
+                    resolved res;
+                    db_error err;
+                    if (!resolve_operator(op, ty.oid, ty.oid, res, err) || !res.func || !res.func->fn)
+                        return fail("XX000", "the operator of exclusion constraint \"" + c.name + "\" is gone");
+                    spec->types.push_back(type_ref{ty.oid, ty.typmod});
+                    spec->ops.push_back(op);
+                    spec->fns.push_back(res.func);
+                    spec->args.push_back({res.args.size() > 0 ? res.args[0] : ty.oid, res.args.size() > 1 ? res.args[1] : ty.oid});
+                    if (ix.gin[k] == gin::opclass::scalar_ops)
+                        spec->equal.push_back(static_cast<uint8_t>(k));
+                    else if (spec->grid < 0)
+                        spec->grid = static_cast<int>(k);
+                }
+                ix.exclude = std::move(spec);
+            }
         t.indexes.push_back(std::move(ix));
     }
     return true;
