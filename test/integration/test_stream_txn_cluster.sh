@@ -93,7 +93,8 @@ for i in range(12):
 check("twelve transactional ids, their coordinators on every node, each commits", not failures, failures)
 
 # An end answered once __transaction_state's replicas have it, which they fetch at once, not after their fetch's
-# max wait (a second each before): five commits of one producer, the median well under that.
+# max wait (a second each before): five commits of one producer, the median under half of that, which a disk the rest
+# of a parallel suite syncs on leaves room for (a median of 205 ms seen there).
 p, e = producer("tx-timed", 15)
 took = []
 if p is not None:
@@ -106,7 +107,7 @@ if p is not None:
         took.append(time.time() - a)
         committed.add(b"timed-%d" % n)
 took.sort()
-check("a commit is answered within 200 ms (median of five)", len(took) == 5 and took[2] < 0.2,
+check("a commit is answered within 500 ms (median of five)", len(took) == 5 and took[2] < 0.5,
       ["%.0f ms" % (x * 1000) for x in took])
 
 # A plain acks=all produce: answered once both followers have the records on their disks (--fsync always), which

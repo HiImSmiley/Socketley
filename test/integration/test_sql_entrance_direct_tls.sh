@@ -32,7 +32,7 @@ exec 2>&1
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
         if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
-        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; return 1; fi; }
 until_ok() { local n=$1; shift; for _ in $(seq 1 "$n"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
 
 echo "=== Integration: Postgres over 443 through the entrance ==="
@@ -69,8 +69,11 @@ until_ok 100 'table | grep -q "^postgresql pg.example "'
 ok "$(table | grep -x "postgresql pg.example 127.0.0.1:$P" | wc -l | tr -d ' ')" "1" "the table passes pg.example's ALPN postgresql to the runtime's own port"
 
 q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq "$1" -c "$2" 2>&1)"; }
+# What 443 presents for a name, and what the runtime does, when a check of it failed.
+seen() { timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$1" -alpn postgresql </dev/null 2>/dev/null |
+         sed -n 's/^subject=/    443 presents: /p'; table | sed 's/^/    table: /'; tail -8 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'; }
 ok "$(q "host=pg.example port=443 user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem sslnegotiation=direct" "SELECT 'over 443'")" \
-   "in" "psql with sslnegotiation=direct signs in through 443, verifying the runtime's own certificate"
+   "in" "psql with sslnegotiation=direct signs in through 443, verifying the runtime's own certificate" || seen pg.example
 ok "$(q "host=pg.example port=$P user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem" "SELECT 'own port'")" \
    "in" "and the runtime's own port answers alike"
 
@@ -83,7 +86,7 @@ P2=$((SL_PORT_BASE + 1940))
     --users "$T/users" -s >/dev/null 2>&1
 for _ in $(seq 1 1000); do table | grep -q "^postgresql pg2.example " && break; sleep 0.01; done
 ok "$(q "host=pg2.example port=443 user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg2.pem sslnegotiation=direct" "SELECT 'new'")" \
-   "in" "a runtime newer than the table the entrance read last is reached through 443 at once"
+   "in" "a runtime newer than the table the entrance read last is reached through 443 at once" || seen pg2.example
 kill $BUSY 2>/dev/null; wait $BUSY 2>/dev/null
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]

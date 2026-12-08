@@ -116,7 +116,8 @@ done
 for p in $(pids_of "$L"); do grep -qa socketley "/proc/$p/cmdline" 2>/dev/null && kill -9 "$p" 2>/dev/null; done
 "$BIN" stop "$L" >/dev/null 2>&1
 UP=$(echo " a b c " | sed "s/ $L / /" | xargs)
-NL=""; for _ in $(seq 1 100); do NL=$(leader_of shop); [ -n "$NL" ] && break; sleep 0.1; done
+# An election after a kill: a loaded machine can hold it well past its failure timeout.
+NL=""; for _ in $(seq 1 600); do NL=$(leader_of shop); [ -n "$NL" ] && break; sleep 0.1; done
 [ -n "$NL" ] && ok "node $NL leads shop after $L was killed" || bad "a new leader after the kill" "none"
 for n in $UP; do same "survivor $n holds the rows after the kill" "$(sum_of $n)" "$want"; done
 same "writes go on at the new leader" "$(w "UPDATE big SET body = 'after' WHERE id = 150")" ""

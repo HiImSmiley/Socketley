@@ -46,7 +46,12 @@ for n in a b c; do
         >/dev/null 2>&1 || bad "node $n is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 for _ in $(seq 1 120); do "$BIN" ra nodes 2>/dev/null | grep -q controller && break; sleep 0.25; done
-"$BIN" ra topic create t --partitions 6 >/dev/null 2>&1 || bad "a topic of six partitions" ""
+# A controller just elected may not have heard from all three brokers yet: it is asked again until it has.
+made=""; for _ in $(seq 1 240); do
+    out=$("$BIN" ra topic create t --partitions 6 2>&1) && { made=yes; break; }
+    case "$out" in *xist*) made=yes; break ;; esac; sleep 0.25
+done
+[ -n "$made" ] || bad "a topic of six partitions" "$out"
 leads_a() { "$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" && $8=="leader"' | wc -l; }
 for _ in $(seq 1 120); do [ "$(leads_a)" -ge 1 ] && break; sleep 0.25; done
 before=$(leads_a)

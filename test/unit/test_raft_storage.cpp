@@ -27,6 +27,13 @@ namespace raft = socketley::raft;
 namespace st   = socketley::raft::storage;
 namespace fs   = std::filesystem;
 
+// A wait on the ring bounded by the clock, not by turns: a loaded machine's sync can take seconds.
+struct deadline
+{
+    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    bool left() const { return std::chrono::steady_clock::now() < end; }
+};
+
 namespace {
 
 raft::entry make_entry(raft::index_t i, raft::term_t t, std::string data = "")
@@ -342,9 +349,9 @@ struct harness
     std::unique_ptr<raft::node> n;
     raft::index_t applied = 0;
 
-    void drain(int budget_ms = 5000)
+    void drain()
     {
-        for (int i = 0; i < budget_ms && w.busy(); ++i)
+        for (deadline t; t.left() && w.busy();)
             loop.poll_completions(1);
     }
 
@@ -817,7 +824,7 @@ TEST_CASE("a WAL opened on a directory while the last one's rotation is still on
         ok = k;
         called = true;
     }));
-    for (int i = 0; i < 5000 && w2.busy(); ++i)
+    for (deadline t; t.left() && w2.busy();)
         h.loop.poll_completions(1);
     INFO(w2.error());
     CHECK(called);
@@ -873,7 +880,7 @@ TEST_CASE("an entry let go of once applied is read back from the WAL, from the o
                 bool ok = false;
                 if (w.persist(r, n, [&](bool k2) { ok = k2; }))
                 {
-                    for (int i = 0; i < 5000 && w.busy(); ++i)
+                    for (deadline t; t.left() && w.busy();)
                         loop.poll_completions(1);
                     REQUIRE(ok);
                 }

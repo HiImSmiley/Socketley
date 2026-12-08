@@ -142,6 +142,7 @@ case "$LINE" in *"start rb_broken"*) ok ;;
 # ─── 4. The one beside it is untouched ──────────────────────────────────────
 # A restore that refused everything would satisfy all of the above.
 check "the other runtime came back up" "Up" "$(state rb_ok)"
+[ "$(state rb_ok)" = Up ] || { "$BIN" ps -a 2>&1 | sed 's/^/    ps: /'; tail -25 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'; }
 case "$(http_get "$P_OK")" in *STILL-HERE*) ok ;;
     *) bad "and its script is still in force" \
            "got '$(http_get "$P_OK" | tail -1)'" ;; esac

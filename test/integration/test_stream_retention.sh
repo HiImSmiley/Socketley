@@ -35,13 +35,13 @@ for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0
 "$BIN" rt topic create sized --keep forever --config segment.bytes=16384 --config retention.bytes=40000 >/dev/null 2>&1 \
     && ok || bad "sized is made" ""
 
-tally_to_end < <(timeout 150 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
+tally_to_end < <(timeout 300 python3 -u - "$P" "$HERE" "$T" 2>&1 <<'PY'
 import sys, time, os, glob
 port = int(sys.argv[1]); sys.path.insert(0, sys.argv[2]); data = sys.argv[3] + "/data"
 import lib_kafka as k
 def check(name, cond, detail=""):
     print(("ok " if cond else "bad ") + name + ("" if cond else " -- " + str(detail)))
-c = k.Conn(port)
+c = k.Conn(port, timeout=60)  # each produce waits for its sync, which a loaded disk can hold for seconds
 old = int(time.time() * 1000) - 2 * 86400 * 1000
 errs = []
 for i in range(40):

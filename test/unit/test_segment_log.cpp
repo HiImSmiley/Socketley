@@ -24,6 +24,13 @@
 namespace sl = socketley::seglog;
 namespace fs = std::filesystem;
 
+// A wait on the ring bounded by the clock, not by turns: a loaded machine's sync can take seconds.
+struct deadline
+{
+    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    bool left() const { return std::chrono::steady_clock::now() < end; }
+};
+
 namespace
 {
 
@@ -62,7 +69,7 @@ struct harness
     // Every chain the logs have in flight answered.
     void settle(sl::log& l)
     {
-        for (int i = 0; i < 5000; ++i)
+        for (deadline t; t.left();)
         {
             l.end_of_turn(1700000000000);
             loop.poll_completions(1);
@@ -882,7 +889,7 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
     CHECK(a->in_turn());
     CHECK_FALSE(b->in_turn());
     // The owner's turn writes and syncs it, and it is visited no more once nothing is left to do.
-    for (int i = 0; i < 5000 && a->high_watermark() != a->end(); ++i)
+    for (deadline t; t.left() && a->high_watermark() != a->end();)
     {
         h.ring->end_of_turn(1700000000000);
         h.loop.poll_completions(1);
@@ -895,7 +902,7 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
     // synced at once (no sync before it), the second waits out flush_ms after that one.
     std::string y = batch_of({"y"}), z = batch_of({"z"});
     REQUIRE(c->append(y.data(), static_cast<uint32_t>(y.size()), 0, 0, false, nullptr, out));
-    for (int i = 0; i < 5000 && c->in_turn(); ++i)
+    for (deadline t; t.left() && c->in_turn();)
     {
         h.ring->end_of_turn(1700000000000);
         h.loop.poll_completions(1);
@@ -903,7 +910,7 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
     CHECK_FALSE(c->in_turn());
     REQUIRE(c->append(z.data(), static_cast<uint32_t>(z.size()), 0, 0, false, nullptr, out));
     // Its write landed first: one the ring's workers took on a loaded machine may take longer than the turns below.
-    for (int i = 0; i < 5000 && !c->settled(); ++i)
+    for (deadline t; t.left() && !c->settled();)
     {
         h.ring->end_of_turn(1700000000000);
         h.loop.poll_completions(1);
@@ -915,7 +922,7 @@ TEST_CASE("only a log with writes queued is visited at the end of a turn, until 
         h.loop.poll_completions(1);
     }
     CHECK(c->in_turn());
-    for (int i = 0; i < 5000 && c->in_turn(); ++i)
+    for (deadline t; t.left() && c->in_turn();)
     {
         h.ring->end_of_turn(1700000002000);
         h.loop.poll_completions(1);

@@ -118,9 +118,12 @@ q 10.9.0.1 mail.example.lab A >/dev/null
 q 10.9.0.1 mail.example.lab AAAA >/dev/null
 q 10.9.0.3 kidsname.example.lab A >/dev/null
 q 127.0.0.1 plain.example.lab A >/dev/null
-sleep 1.5
-logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
-lines=$(grep -ao 'client=[^ ]* proto=[a-z]* q=[^ ]*' "$logf" 2>/dev/null)
+# The log is written in the order asked: once the last question's line is there, so are the others'.
+lines=""; for _ in $(seq 1 150); do
+    logf=$(find "$HOME" -path '*rs.resolver/queries-0/*' -name '*.log' | head -1)
+    lines=$(grep -ao 'client=[^ ]* proto=[a-z]* q=[^ ]*' "$logf" 2>/dev/null)
+    grep -q 'q=plain.example.lab.' <<<"$lines" && break; sleep 0.1
+done
 lan_lines=$(grep 'q=mail.example.lab.' <<<"$lines")
 has "log=hash: the address not in the line" "$(grep -c 'client=10.9.0.1' <<<"$lan_lines")" "0"
 expect "a hash in its place" "$(grep -c 'client=h:[0-9a-f]\{16\} ' <<<"$lan_lines")" 2

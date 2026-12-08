@@ -123,7 +123,8 @@ import subprocess
 def compressed():
     out = subprocess.run([os.environ["BIN"], "stats", "sel"], capture_output=True, text=True).stdout
     return sum(int(l.split(":")[1]) for l in out.splitlines() if l.startswith("compressed_objects:"))
-end = time.time() + 30
+# Each version is synced where it lies: a loaded disk takes its time over that.
+end = time.time() + 120
 while time.time() < end and compressed() < 2:
     time.sleep(0.5)
 check("the CSV and the JSON are compressed meanwhile", compressed() >= 2, compressed())

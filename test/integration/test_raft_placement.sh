@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemons, sockets, state directories and port window, so it runs beside the others
+# suite: quiet -- times its failovers against 12 s, which a loaded machine stretches
 #
 # ─── WHY THIS FILE EXISTS ───────────────────────────────────────────────────
 # test_raft_cluster proves the cluster forms and elects.  This file proves what
@@ -328,9 +329,13 @@ spare=""; for n in a b c; do [[ " $H " != *" $n "* ]] && spare=$n; done
 pids_before=$(for n in $H; do as "$n" stats api | awk -F: '$1 == "pid" { print $2 }'; done | sort | tr '\n' ' ')
 node_kill "$spare"
 sleep 8
-pids_after=$(for n in $H; do as "$n" stats api | awk -F: '$1 == "pid" { print $2 }'; done | sort | tr '\n' ' ')
+# A holder that is slow to answer is asked again: an empty answer is no restart.
+for _ in $(seq 1 100); do
+    pids_after=$(for n in $H; do as "$n" stats api | awk -F: '$1 == "pid" { print $2 }'; done | sort | tr '\n' ' ')
+    [ "$(wc -w <<<"$pids_after")" = "$(wc -w <<<"$pids_before")" ] && break; sleep 0.2
+done
 check '[ -n "$pids_before" ] && [ "$pids_before" = "$pids_after" ]' "the replicas were restarted when a node holding none was killed ($pids_before -> $pids_after)"
-check '[ "$(count_of "$(holders api $H)")" = 2 ]' "a node holding no replica died and api is no longer served by its two"
+check 'wait_for 20 "[ \$(count_of \"\$(holders api $H)\") = 2 ]"' "a node holding no replica died and api is no longer served by its two"
 start_member "$spare"
 check 'wait_for 20 "[ \"\$(role $spare)\" = follower ]"' "the restarted node $spare did not come back as a follower"
 

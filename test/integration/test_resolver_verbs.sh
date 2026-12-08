@@ -162,14 +162,15 @@ has "with the group's block answer" "$(q 10.9.0.3 www.other.lab A)" "NXDOMAIN"
 expect "the everyone rule gone, everyone else answered" "$(a 127.0.0.1 www.other.lab)" "198.18.1.7"
 has "and the group's rule still in force" "$(q 10.9.0.3 www.other.lab A)" "NXDOMAIN"
 BEFORE_MS=$(date +%s%3N)
-"$BIN" rs block host1.example.lab --for 2s
+# The time of a --for counts from the verb, before the policy's sync, which a loaded disk can hold for seconds.
+"$BIN" rs block host1.example.lab --for 30s
 UNTIL=$(sed -n 's/^deny host1\.example\.lab .*until=\([0-9]*\).*/\1/p' "$T/p.policy")
 expect "--for: in force for its whole time, not to the second before" \
-    "$([ -n "$UNTIL" ] && [ $((UNTIL * 1000)) -ge $((BEFORE_MS + 2000)) ] && echo yes || echo "until=$UNTIL from $BEFORE_MS")" yes
+    "$([ -n "$UNTIL" ] && [ $((UNTIL * 1000)) -ge $((BEFORE_MS + 30000)) ] && echo yes || echo "until=$UNTIL from $BEFORE_MS")" yes
 expect "--for: blocked" "$(a 127.0.0.1 host1.example.lab)" "0.0.0.0"
 has "the time left listed" "$("$BIN" rs block)" "for "
-# It ends within a second of the 2 s from the next whole second; asked until then.
-got=""; for _ in $(seq 1 60); do got=$(a 127.0.0.1 host1.example.lab); [ "$got" = 198.18.0.77 ] && break; sleep 0.1; done
+"$BIN" rs block host1.example.lab --for 1s
+got=""; for _ in $(seq 1 150); do got=$(a 127.0.0.1 host1.example.lab); [ "$got" = 198.18.0.77 ] && break; sleep 0.1; done
 expect "and not once it passed" "$got" "198.18.0.77"
 "$BIN" rs block 'x y' >/dev/null; expect "block of no name: exit 1" "$?" 1
 "$BIN" rs block foo.lab --group nobody >/dev/null; expect "block for a group there is not: exit 1" "$?" 1
@@ -180,10 +181,12 @@ expect "pause: a listed name answered" "$(a 127.0.0.1 ads.example.lab)" "198.18.
 has "the pause a line of the policy" "$(cat "$T/p.policy")" "pause"
 "$BIN" rs resume
 expect "resume: blocked again" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
-"$BIN" rs pause --for 2s --group kids
+# The time of a --for counts from the verb, before the policy's sync, which a loaded disk can hold for seconds.
+"$BIN" rs pause --for 30s --group kids
 has "pause --group: that group's alone" "$(q 10.9.0.3 ads.example.lab A)" "198.18.0.66"
 expect "the others still blocked" "$(a 127.0.0.1 ads.example.lab)" "0.0.0.0"
-got=""; for _ in $(seq 1 60); do got=$(q 10.9.0.3 ads.example.lab A); [[ "$got" == *NXDOMAIN* ]] && break; sleep 0.1; done
+"$BIN" rs pause --for 1s --group kids
+got=""; for _ in $(seq 1 150); do got=$(q 10.9.0.3 ads.example.lab A); [[ "$got" == *NXDOMAIN* ]] && break; sleep 0.1; done
 has "until it passed" "$got" "NXDOMAIN"
 
 # ── group, client, record ───────────────────────────────────────────────────
