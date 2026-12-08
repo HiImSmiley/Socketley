@@ -97,7 +97,9 @@ def info(c):
     d = dict(zip(r[::2], r[1::2])) if isinstance(r, list) else {}
     return d.get("indexing"), d.get("percent_indexed"), d.get("num_docs")
 def wait_built(c, seen):
-    for _ in range(3000):
+    # Five minutes, not thirty seconds: a Sanitize build beside 28 other files indexes 150000 hashes far slower.
+    end = time.monotonic() + 300
+    while time.monotonic() < end:
         ing, part, docs = info(c)
         if ing == 1 and part is not None and 0 <= float(part) < 1: seen.append(float(part))
         if ing == 0: return part, docs

@@ -132,7 +132,9 @@ took=$(( $(date +%s) - started ))
 TOTAL=$((TOTAL+1))
 if [ "$took" -le 10 ]; then PASS=$((PASS+1)); echo "  PASS: stopped after ${took}s"
 else FAIL=$((FAIL+1)); echo "  FAIL: the timeout took ${took}s"; fi
-check "SET statement_timeout = '5s'; SELECT repeat('a', 10000) ~ '(a*)*\1b', (repeat('a', 10000) || 'b') ~ '(a*)*\1b';" 'f|t'
+# Five seconds hold the answer in Release, 25 a sanitized build's (run_sql gives psql 30).
+secs=$([ "$(build_cost)" -gt 1 ] && echo 25 || echo 5)
+check "SET statement_timeout = '${secs}s'; SELECT repeat('a', 10000) ~ '(a*)*\1b', (repeat('a', 10000) || 'b') ~ '(a*)*\1b';" 'f|t'
 check "SELECT regexp_replace('abcabc', '(b)', '[\1]', 'g');" 'a[b]ca[b]c'
 
 echo ""

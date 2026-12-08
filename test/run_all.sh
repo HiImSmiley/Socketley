@@ -28,6 +28,9 @@ echo "Testing binary: $SYS_BIN"
 # processes, so more files fit in memory side by side; a freed block is still held back 16 MiB long in each.
 [ "$SOCKETLEY_CONFIG" = Sanitize ] &&
     export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}quarantine_size_mb=16:malloc_context_size=10:allocator_release_to_os_interval_ms=500"
+# A file's bound in the parallel pass: test_sqldb_load takes 642 s in Release, and a sanitized build runs tens of times slower.
+SUITE_FILE_SECS=${SUITE_FILE_SECS:-$([ "$SOCKETLEY_CONFIG" = Sanitize ] && echo 2700 || echo 900)}
+export SUITE_FILE_SECS
 
 # ─── A port window of this run's own ────────────────────────────────────────
 # The port window is claimed once and exported, held for the whole run so two
@@ -552,7 +555,7 @@ run_one_parallel() {   # file -> its log, exit code and seconds in RESDIR
     # A file that counts the machine's CPUs gets all of them back, whatever cores this pass was given.
     grep -q '^# suite: all-cpus' "$f" && taskset -cp "0-$(( $(nproc --all) - 1 ))" $$ >/dev/null
     while :; do
-        ( unset SL_PORT_BASE; timeout 900 bash -c 'run_file "$1"' _ "$f" ) >"$RESDIR/$name.log" 2>&1
+        ( unset SL_PORT_BASE; timeout "$SUITE_FILE_SECS" bash -c 'run_file "$1"' _ "$f" ) >"$RESDIR/$name.log" 2>&1
         rc=$?
         # A window taken by a file that is still tearing down is a wait, not a
         # failure -- counted as one, it emptied the whole list in seconds.

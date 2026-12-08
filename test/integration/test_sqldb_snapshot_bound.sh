@@ -46,6 +46,8 @@ sql_ready "$P" >/dev/null 2>&1
 cat > "$T/drive.py" <<'PY'
 import sys, time, threading, random, psycopg
 port = int(sys.argv[1])
+# A sanitized build scans tens of times slower: a longer window, and served at all is what it can show.
+slow = int(sys.argv[2]) > 1
 ROWS = 20000
 def say(name, value):
     print(f"{name}|{value}", flush=True)
@@ -59,7 +61,7 @@ c.execute(f"INSERT INTO acct SELECT g, 100, repeat('x', 400) FROM generate_serie
 c.execute("CREATE TABLE ticket (id int PRIMARY KEY, n bigint NOT NULL)")
 c.execute("INSERT INTO ticket VALUES (1, 0)")
 Q = "SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct"
-stop = time.time() + 6
+stop = time.time() + (30 if slow else 6)
 bad, served, ended, other = [], [0], [0], set()
 lock = threading.Lock()
 def writer():
@@ -116,10 +118,10 @@ say("wrong answers", len(bad))
 if bad: say("first wrong", bad[:3])
 say("other errors", sorted(other))
 say("ended", "yes" if ended[0] > 0 else "none")
-say("served", "yes" if served[0] > 20 else served[0])
+say("served", "yes" if served[0] > (0 if slow else 20) else served[0])
 PY
 
-out=$("$PY" "$T/drive.py" "$P" 2>&1)
+out=$("$PY" "$T/drive.py" "$P" "$(build_cost)" 2>&1)
 check() {   # check <name> <want>
     local got
     got=$(printf '%s\n' "$out" | awk -F'|' -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }')

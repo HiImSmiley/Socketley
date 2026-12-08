@@ -29,6 +29,8 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+# RSS under a sanitizer is its shadow, redzones and quarantine, which no bound written for Release holds.
+ok_rss() { if build_sanitized; then echo "  not asserted under $(build_kind): $3 ($1)"; else ok "$@"; fi; }
 . "$HERE/lib_sql.sh"
 # Every statement here moves pages past the cache, and its bound is memory, not time: on a disk other tests keep busy
 # a load of 200k rows passed psql's 30 s.
@@ -119,7 +121,7 @@ ok "$([ "${waiting:-0}" -le "${cached:-0}" ] && echo within || echo "${waiting:-
 "$BIN" big checkpoint >/dev/null 2>&1
 peak=$(( $(kb VmHWM) / 1024 ))
 echo "    RSS ${b0} MB at the start, a peak of ${peak} MB over a load of 3.2M rows of 300 bytes at --cache 256M"
-ok "$([ $((peak - b0)) -lt 1280 ] && echo within || echo "peak $((peak - b0)) MB over the start")" within \
+ok_rss "$([ $((peak - b0)) -lt 1280 ] && echo within || echo "peak $((peak - b0)) MB over the start")" within \
    "a load four times the cache peaks within the cache and 1 GB"
 ok "$(sql_psql "$((P + 1))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM big")" "3200000|960000000" \
    "every row of the large load is there"
@@ -206,9 +208,9 @@ for i in $(seq 1 60); do
 done
 hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$RPID/status") / 1024 ))
 echo "    RSS ${rss} MB $((i / 2)) s after the INSERT, its peak ${hwm} MB"
-ok "$([ "$rss" -lt $((64 + 128)) ] && echo given || echo "${rss} MB")" given \
+ok_rss "$([ "$rss" -lt $((64 + 128)) ] && echo given || echo "${rss} MB")" given \
    "the write set goes back to the system: the worker within the cache and 128 MB"
-ok "$([ "$hwm" -lt 512 ] && echo bounded || echo "${hwm} MB")" bounded \
+ok_rss "$([ "$hwm" -lt 512 ] && echo bounded || echo "${hwm} MB")" bounded \
    "its rows went to pages: the peak under 512 MB, where the write set alone held 1.4 GB"
 ok "$(sql_psql "$((P + 4))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "2000001|600000000" \
    "and every row is there once"
@@ -224,7 +226,7 @@ PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((P + 5)
     -c "INSERT INTO u SELECT g, repeat('x', 300) FROM generate_series(1, 2000000) g" >/dev/null 2>&1
 hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$UPID/status") / 1024 ))
 echo "    peak ${hwm} MB for a write set of 1.4 GB under the default --max-tx-bytes"
-ok "$([ "$hwm" -lt 384 ] && echo bounded || echo "${hwm} MB")" bounded \
+ok_rss "$([ "$hwm" -lt 384 ] && echo bounded || echo "${hwm} MB")" bounded \
    "the default bound moves a write set to pages past 64 MB: the peak under 384 MB"
 ok "$(sql_psql "$((P + 5))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM u")" "2000000|600000000" \
    "and every row of it is there once"

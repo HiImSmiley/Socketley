@@ -31,6 +31,8 @@ BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
+# RSS under a sanitizer is its shadow, redzones and quarantine, which no bound written for Release holds.
+ok_rss() { if build_sanitized; then echo "  not asserted under $(build_kind): $3 ($1)"; else ok "$@"; fi; }
 . "$HERE/lib_sql.sh"
 
 [ -n "$(psql_bin)" ] || { echo "  SKIP: psql is required"; exit 0; }
@@ -125,7 +127,7 @@ ok "$(check)" "$want" "the commit holds every change once, the index with it"
 W=$(wpid)
 hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$W/status" 2>/dev/null || echo 0) / 1024 ))
 echo "    the worker's peak RSS: ${hwm} MB (a write set of ~220 MB, --cache 32M)"
-ok "$([ "$hwm" -gt 0 ] && [ "$hwm" -lt 400 ] && echo bounded || echo "${hwm} MB")" bounded \
+ok_rss "$([ "$hwm" -gt 0 ] && [ "$hwm" -lt 400 ] && echo bounded || echo "${hwm} MB")" bounded \
    "the write sets went to pages: the worker's peak stays under 400 MB, a third of the write set held in memory"
 
 # Killed right after the commit, before a checkpoint: recovery applies the spilled runs from their pages.

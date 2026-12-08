@@ -160,7 +160,8 @@ for k in 1 2 3 4 5; do
     echo "  round $k: killed $([ "$k" -lt 5 ] && echo "at $((k * 20)) % of the UPDATE" || echo "after its answer"), answered $([ "$answered" = 0 ] && echo yes || echo no), the commit $state ($changed rows), recovered at RSS ${rss} MB"
     if [ "${n:-x}" != 800000 ] || { [ "$changed" != 0 ] && [ "$changed" != 200000 ]; } ||
        [ "${sum:-x}" != "$(( ${before:-0} + (${changed:-0} == 200000 ? 200000 : 0) ))" ] ||
-       { [ "$answered" = 0 ] && [ "$state" != whole ]; } || [ "$rss" -ge $((64 + 256)) ]; then
+       { [ "$answered" = 0 ] && [ "$state" != whole ]; } ||
+       { ! build_sanitized && [ "$rss" -ge $((64 + 256)) ]; }; then   # a sanitizer's RSS is its shadow and quarantine
         whole=0
     fi
 done

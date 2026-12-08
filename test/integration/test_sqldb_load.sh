@@ -32,7 +32,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 daemon_isolate sqldb_load
 T="$SOCKETLEY_TMPD"
 P=$((SL_PORT_BASE + 1977))
-N=${LOAD_ROWS:-1000000}
+# A fifth under a sanitizer, which runs the load tens of times slower: 100 MB still past --max-tx-bytes 64M, k still repeats.
+N=${LOAD_ROWS:-$(build_sanitized && echo 200000 || echo 1000000)}
 
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
@@ -76,7 +77,8 @@ ms=$(( ($(date +%s%N) - s) / 1000000 ))
 peak=$(( ($(awk '/^VmHWM/{print $2}' "/proc/$(wpid)/status") - W0) / 1024 ))
 echo "    COPY of $N rows: ${ms} ms, the worker's peak ${peak} MB over its start${out:+, $out}"
 ok "$(check w)" "$N $SUM $N" "a COPY of $N rows past --max-tx-bytes 64M commits every row once"
-ok "$([ "$peak" -lt $((64 + 1024)) ] && echo within || echo "${peak} MB")" within "the load's peak stays within the cache and 1 GiB"
+if build_sanitized; then echo "  not asserted under $(build_kind): the load's peak (${peak} MB), the sanitizer's shadow and quarantine"
+else ok "$([ "$peak" -lt $((64 + 1024)) ] && echo within || echo "${peak} MB")" within "the load's peak stays within the cache and 1 GiB"; fi
 ok "$(q "SELECT id, k, name, d FROM w WHERE id IN (1, $((N / 2)), $N) ORDER BY id" | tr '\n' ' ')" \
    "$(rows 1 1 | tr '\t' '|') $(rows $((N / 2)) $((N / 2)) | tr '\t' '|') $(rows "$N" "$N" | tr '\t' '|') " \
    "rows read by key at its start, middle and end"
