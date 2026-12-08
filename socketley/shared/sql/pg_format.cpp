@@ -527,7 +527,7 @@ struct array_text
     std::vector<bool> nulls;
 };
 
-bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::vector<int32_t>& counts)
+bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::vector<int32_t>& counts, char delim = ',')
 {
     if (depth > 6 || i >= s.size() || s[i] != '{')
         return false;
@@ -551,7 +551,7 @@ bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::v
             return false;
         if (s[i] == '{')
         {
-            if (!parse_array(s, i, depth + 1, a, counts))
+            if (!parse_array(s, i, depth + 1, a, counts, delim))
                 return false;
         }
         else if (s[i] == '"')
@@ -573,7 +573,7 @@ bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::v
         else
         {
             std::string v;
-            while (i < s.size() && s[i] != ',' && s[i] != '}')
+            while (i < s.size() && s[i] != delim && s[i] != '}')
             {
                 if (s[i] == '\\' && i + 1 < s.size())
                     ++i;
@@ -590,7 +590,7 @@ bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::v
             ++i;
         if (i >= s.size())
             return false;
-        if (s[i] == ',')
+        if (s[i] == delim)
         {
             ++i;
             continue;
@@ -647,7 +647,7 @@ bool array_to_binary(uint32_t elem, std::string_view text, std::string& out, boo
     array_text a;
     std::vector<int32_t> counts;
     size_t i = 0;
-    if (!parse_array(text, i, 0, a, counts) || i != text.size())
+    if (!parse_array(text, i, 0, a, counts, elem == 603 ? ';' : ',') || i != text.size())
         return false;
     int64_t total = 1;
     for (const int32_t c : counts)
@@ -688,11 +688,11 @@ bool array_to_binary(uint32_t elem, std::string_view text, std::string& out, boo
     return true;
 }
 
-void quote_element(std::string& out, std::string_view v)
+void quote_element(std::string& out, std::string_view v, char delim = ',')
 {
     bool quote = v.empty() || lower_eq(v, "null");
     for (const char c : v)
-        if (c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n')
+        if (c == '{' || c == '}' || c == delim || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n')
             quote = true;
     if (!quote)
         return void(out.append(v));
@@ -778,13 +778,14 @@ bool array_to_text(std::string_view b, std::string& out, uint32_t as_text = 0)
                 break;
             ++opened;
         }
+        // box's elements are apart by ';', its typdelim.
         if (k > 0)
-            out += ',';
+            out += elem == 603 ? ';' : ',';
         out.append(opened, '{');
         if (nulls[k])
             out += "NULL";
         else
-            quote_element(out, values[k]);
+            quote_element(out, values[k], elem == 603 ? ';' : ',');
         // Advance the index and close what ended.
         for (size_t d = ndim; d-- > 0;)
         {
@@ -808,7 +809,7 @@ constexpr array_pair arrays[] = {
     {3807, 3802}, {1041, 869},  {651, 650},   {791, 790},   {1040, 829},  {775, 774},   {1561, 1560},
     {1563, 1562}, {3221, 3220}, {4073, 4072}, {3905, 3904}, {3907, 3906}, {3909, 3908}, {3911, 3910},
     {3913, 3912}, {3927, 3926}, {6150, 4451}, {6151, 4532}, {6152, 4533}, {6153, 4534}, {6155, 4535},
-    {6157, 4536},
+    {6157, 4536}, {1017, 600},  {1020, 603},
 };
 
 // The subtype of a built-in range or multirange type; 0 for another type.
@@ -1489,6 +1490,28 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
         }
         return true;
     }
+    case 600:   // point
+    case 603:   // box
+    {
+        // point_send and box_send: each coordinate of point_out's or box_out's text as float8send writes it.
+        size_t got = 0;
+        for (size_t i = 0; i < text.size();)
+        {
+            if (text[i] == '(' || text[i] == ')' || text[i] == ',' || text[i] == ' ')
+            {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < text.size() && text[j] != ',' && text[j] != ')')
+                ++j;
+            if (!text_to_binary(701, text.substr(i, j - i), out))
+                return fail();
+            ++got;
+            i = j;
+        }
+        return got == (type == 600 ? 2u : 4u) || fail();
+    }
     case 869:   // inet
     case 650:   // cidr
     {
@@ -1539,6 +1562,25 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     }
     switch (type)
     {
+    case 600:   // point
+    case 603:   // box
+    {
+        // point_recv and box_recv: the coordinates as point_in and box_in read them, which sorts a box's corners.
+        const size_t n = type == 600 ? 2 : 4;
+        if (b.size() != n * 8)
+            return false;
+        std::string x;
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (!binary_to_text(701, b.substr(i * 8, 8), x))
+                return false;
+            out += i % 2 == 0 ? (i ? ",(" : "(") : ",";
+            out += x;
+            if (i % 2 == 1)
+                out += ')';
+        }
+        return true;
+    }
     case 9814:
     case 9816:
     case 9818: return vector_binary_to_text(type, b, out);

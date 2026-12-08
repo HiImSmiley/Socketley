@@ -7,6 +7,7 @@
 
 #include "db_range.h"
 #include "db_bind_internal.h"
+#include "db_geo.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_trigger.h"
@@ -1367,7 +1368,8 @@ const func_info* binder::ordering(type_oid t, std::string_view op_name, ast::loc
     if (op_name.empty())
         if (const auto h = base_type_of(t); h && (h->cmp || h->sortkey) && resolve_operator("<", types::bytea, types::bytea, r, e))
             return r.func;
-    if (!resolve_operator(op_name.empty() ? "<" : op_name, t, t, r, e))
+    // box's < and = compare areas, in no btree class: it has no order, as in Postgres.
+    if ((op_name.empty() && t == types::box) || !resolve_operator(op_name.empty() ? "<" : op_name, t, t, r, e))
     {
         const type_info* ti = type_of(t);
         fail("42883", "could not identify an ordering operator for type " + (ti ? std::string(ti->name) : "?"), loc,
@@ -1381,7 +1383,7 @@ const func_info* binder::equality(type_oid t, ast::loc_t loc)
 {
     resolved r;
     db_error e;
-    if (!resolve_operator("=", t, t, r, e))
+    if (t == types::box || !resolve_operator("=", t, t, r, e))
     {
         const type_info* ti = type_of(t);
         fail("42883", "could not identify an equality operator for type " + (ti ? std::string(ti->name) : "?"), loc);
@@ -4342,6 +4344,19 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 x->ranges.emplace_back(std::move(lo), nullptr);
                 x->slices.push_back(false);
                 x->type = {types::char_, -1};
+                base = std::move(x);
+                continue;
+            }
+            // point[k] is its coordinate k, box[k] its corner k, from 0, as Postgres' fixed arrays.
+            if (is_geometric(base->type.oid) && !s.slice && s.lower)
+            {
+                bound::expr_ptr lo;
+                if (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc))
+                    return false;
+                x->type = {base->type.oid == types::point ? types::float8 : types::point, -1};
+                x->base = std::move(base);
+                x->ranges.emplace_back(std::move(lo), nullptr);
+                x->slices.push_back(false);
                 base = std::move(x);
                 continue;
             }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 
 #include "db_datetime.h"
 #include "db_exec_internal.h"
@@ -1195,6 +1196,21 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                         return dst.set_null(i, true);
                     dst.values[i].s = ev.scratch.copy(static_cast<size_t>(k) < v.size() ? v.substr(static_cast<size_t>(k), 1)
                                                                                          : std::string_view());
+                    dst.set_null(i, false);
+                    return;
+                }
+                if (bt == types::point || bt == types::box)
+                {
+                    // point[k] a coordinate, box[k] a corner, from 0; past them NULL.
+                    const int32_t k = lo.values[i].i32;
+                    const std::string_view v = base.values[i].s.view();
+                    const size_t w = bt == types::point ? sizeof(double) : 2 * sizeof(double);
+                    if (k < 0 || k > 1 || v.size() < 2 * w)
+                        return dst.set_null(i, true);
+                    if (bt == types::point)
+                        std::memcpy(&dst.values[i].f64, v.data() + k * w, w);
+                    else
+                        dst.values[i].s = ev.scratch.copy(v.substr(static_cast<size_t>(k) * w, w));
                     dst.set_null(i, false);
                     return;
                 }

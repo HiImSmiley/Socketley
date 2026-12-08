@@ -503,6 +503,7 @@ struct index_elem
     std::vector<option> opclass_options;
     sort_by::dir d{sort_by::dir::none};
     sort_by::nulls n{sort_by::nulls::none};
+    loc_t loc{0};
 };
 
 struct returning_list
@@ -616,6 +617,10 @@ struct constraint
     std::vector<option> with;     // WITH (fillfactor = 70) of an index constraint
     std::string tablespace;
     std::string using_index;      // PRIMARY KEY / UNIQUE USING INDEX name
+    // EXCLUDE USING method (elem WITH op, ...) [WHERE (e)]
+    std::string method;
+    std::vector<index_elem> exclude;
+    std::vector<std::string> exclude_ops;
 };
 
 struct column_def

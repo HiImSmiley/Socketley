@@ -28,6 +28,7 @@
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
 #include "db_vector.h"
+#include "db_geo.h"
 #include "db_range.h"
 #include "db_json.h"
 #include "db_keys.h"
@@ -114,6 +115,8 @@ const type_info builtin[] = {
     {types::anycompatiblerange, "anycompatiblerange", C::pseudo, false, phys::bytes, 0, 0, -1},
     {types::anycompatiblemultirange, "anycompatiblemultirange", C::pseudo, false, phys::bytes, 0, 0, -1},
     // the range types and their multiranges
+    {types::point, "point", C::geometric, false, phys::bytes, 0, types::point_array, 16},
+    {types::box, "box", C::geometric, false, phys::bytes, 0, types::box_array, 32},
     {types::int4range, "int4range", C::range, false, phys::bytes, 0, types::int4range_array, -1},
     {types::numrange, "numrange", C::range, false, phys::bytes, 0, types::numrange_array, -1},
     {types::tsrange, "tsrange", C::range, false, phys::bytes, 0, types::tsrange_array, -1},
@@ -176,6 +179,8 @@ const type_info builtin[] = {
     {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
     {types::bit_array, "_bit", C::array, false, phys::bytes, types::bit, 0, -1},
     {types::varbit_array, "_varbit", C::array, false, phys::bytes, types::varbit, 0, -1},
+    {types::point_array, "_point", C::array, false, phys::bytes, types::point, 0, -1},
+    {types::box_array, "_box", C::array, false, phys::bytes, types::box, 0, -1},
     {types::int4range_array, "_int4range", C::array, false, phys::bytes, types::int4range, 0, -1},
     {types::numrange_array, "_numrange", C::array, false, phys::bytes, types::numrange, 0, -1},
     {types::tsrange_array, "_tsrange", C::array, false, phys::bytes, types::tsrange, 0, -1},
@@ -790,7 +795,8 @@ constexpr type_io type_ios[] = {
     {3909, 750, 751, 2400, 2401}, {3911, 750, 751, 2400, 2401}, {3913, 750, 751, 2400, 2401},
     {3927, 750, 751, 2400, 2401}, {6150, 750, 751, 2400, 2401}, {6151, 750, 751, 2400, 2401},
     {6152, 750, 751, 2400, 2401}, {6153, 750, 751, 2400, 2401}, {6155, 750, 751, 2400, 2401},
-    {6157, 750, 751, 2400, 2401},
+    {6157, 750, 751, 2400, 2401}, {600, 117, 118, 2428, 2429}, {603, 123, 124, 2484, 2485},
+    {1017, 750, 751, 2400, 2401}, {1020, 750, 751, 2400, 2401},
 };
 
 // Those functions' pg_proc OIDs and their signatures as regprocedure prints them, by OID.
@@ -800,21 +806,22 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {41, "int2vectorout(int2vector)"}, {42, "int4in(cstring)"}, {43, "int4out(integer)"}, {44, "regprocin(cstring)"},
     {45, "regprocout(regproc)"}, {46, "textin(cstring)"}, {47, "textout(text)"}, {48, "tidin(cstring)"},
     {49, "tidout(tid)"}, {54, "oidvectorin(cstring)"}, {55, "oidvectorout(oidvector)"}, {109, "unknownin(cstring)"},
-    {110, "unknownout(unknown)"}, {200, "float4in(cstring)"}, {201, "float4out(real)"}, {214, "float8in(cstring)"},
+    {110, "unknownout(unknown)"}, {117, "point_in(cstring)"}, {118, "point_out(point)"},
+    {123, "box_in(cstring)"}, {124, "box_out(box)"}, {200, "float4in(cstring)"}, {201, "float4out(real)"}, {214, "float8in(cstring)"},
     {215, "float8out(double precision)"}, {321, "json_in(cstring)"}, {322, "json_out(json)"},
     {323, "json_recv(internal)"},
     {324, "json_send(json)"}, {436, "macaddr_in(cstring)"}, {437, "macaddr_out(macaddr)"}, {460, "int8in(cstring)"},
     {461, "int8out(bigint)"}, {750, "array_in(cstring,oid,integer)"}, {751, "array_out(anyarray)"},
     {886, "cash_in(cstring)"}, {887, "cash_out(money)"}, {910, "inet_in(cstring)"}, {911, "inet_out(inet)"},
     {1044, "bpcharin(cstring,oid,integer)"}, {1045, "bpcharout(character)"}, {1046, "varcharin(cstring,oid,integer)"},
-    {1047, "varcharout(character"}, {1084, "date_in(cstring)"}, {1085, "date_out(date)"},
-    {1143, "time_in(cstring,oid,integer)"}, {1144, "time_out(time"}, {1150, "timestamptz_in(cstring,oid,integer)"},
-    {1151, "timestamptz_out(timestamp"}, {1160, "interval_in(cstring,oid,integer)"}, {1161, "interval_out(interval)"},
+    {1047, "varcharout(character varying)"}, {1084, "date_in(cstring)"}, {1085, "date_out(date)"},
+    {1143, "time_in(cstring,oid,integer)"}, {1144, "time_out(time without time zone)"}, {1150, "timestamptz_in(cstring,oid,integer)"},
+    {1151, "timestamptz_out(timestamp with time zone)"}, {1160, "interval_in(cstring,oid,integer)"}, {1161, "interval_out(interval)"},
     {1242, "boolin(cstring)"}, {1243, "boolout(boolean)"}, {1244, "byteain(cstring)"}, {1245, "charin(cstring)"},
-    {1267, "cidr_in(cstring)"}, {1312, "timestamp_in(cstring,oid,integer)"}, {1313, "timestamp_out(timestamp"},
-    {1350, "timetz_in(cstring,oid,integer)"}, {1351, "timetz_out(time"}, {1427, "cidr_out(cidr)"},
+    {1267, "cidr_in(cstring)"}, {1312, "timestamp_in(cstring,oid,integer)"}, {1313, "timestamp_out(timestamp without time zone)"},
+    {1350, "timetz_in(cstring,oid,integer)"}, {1351, "timetz_out(time with time zone)"}, {1427, "cidr_out(cidr)"},
     {1564, "bit_in(cstring,oid,integer)"}, {1565, "bit_out(bit)"}, {1579, "varbit_in(cstring,oid,integer)"},
-    {1580, "varbit_out(bit"}, {1701, "numeric_in(cstring,oid,integer)"}, {1702, "numeric_out(numeric)"},
+    {1580, "varbit_out(bit varying)"}, {1701, "numeric_in(cstring,oid,integer)"}, {1702, "numeric_out(numeric)"},
     {1798, "oidin(cstring)"}, {1799, "oidout(oid)"}, {2212, "regprocedurein(cstring)"},
     {2213, "regprocedureout(regprocedure)"}, {2218, "regclassin(cstring)"}, {2219, "regclassout(regclass)"},
     {2220, "regtypein(cstring)"}, {2221, "regtypeout(regtype)"}, {2290, "record_in(cstring,oid,integer)"},
@@ -830,19 +837,20 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {2414, "textrecv(internal)"}, {2415, "textsend(text)"}, {2416, "unknownrecv(internal)"},
     {2417, "unknownsend(unknown)"}, {2418, "oidrecv(internal)"}, {2419, "oidsend(oid)"},
     {2420, "oidvectorrecv(internal)"}, {2421, "oidvectorsend(oidvector)"}, {2422, "namerecv(internal)"},
-    {2423, "namesend(name)"}, {2424, "float4recv(internal)"}, {2425, "float4send(real)"}, {2426, "precision)"},
-    {2427, "float8recv(internal)"}, {2430, "bpcharrecv(internal,oid,integer)"}, {2431, "bpcharsend(character)"},
-    {2432, "varying)"}, {2433, "varcharrecv(internal,oid,integer)"}, {2434, "charrecv(internal)"},
+    {2423, "namesend(name)"}, {2424, "float4recv(internal)"}, {2425, "float4send(real)"}, {2426, "float8recv(internal)"},
+    {2427, "float8send(double precision)"}, {2428, "point_recv(internal)"},
+    {2429, "point_send(point)"}, {2430, "bpcharrecv(internal,oid,integer)"}, {2431, "bpcharsend(character)"},
+    {2432, "varcharrecv(internal,oid,integer)"}, {2433, "varcharsend(character varying)"}, {2434, "charrecv(internal)"},
     {2435, "charsend(\"char\")"}, {2436, "boolrecv(internal)"}, {2437, "boolsend(boolean)"},
     {2438, "tidrecv(internal)"}, {2439, "tidsend(tid)"}, {2444, "regprocrecv(internal)"},
     {2445, "regprocsend(regproc)"}, {2446, "regprocedurerecv(internal)"}, {2447, "regproceduresend(regprocedure)"},
     {2452, "regclassrecv(internal)"}, {2453, "regclasssend(regclass)"}, {2454, "regtyperecv(internal)"},
     {2455, "regtypesend(regtype)"}, {2456, "bit_recv(internal,oid,integer)"}, {2457, "bit_send(bit)"},
-    {2458, "varbit_recv(internal,oid,integer)"}, {2459, "varbit_send(bit"},
+    {2458, "varbit_recv(internal,oid,integer)"}, {2459, "varbit_send(bit varying)"},
     {2460, "numeric_recv(internal,oid,integer)"}, {2461, "numeric_send(numeric)"}, {2468, "date_recv(internal)"},
-    {2469, "date_send(date)"}, {2470, "without"}, {2471, "time"}, {2472, "timetz_recv(internal,oid,integer)"},
-    {2473, "timetz_send(time"}, {2474, "without"}, {2475, "time"}, {2476, "with"}, {2477, "time"},
-    {2478, "interval_recv(internal,oid,integer)"}, {2479, "interval_send(interval)"}, {2492, "cash_recv(internal)"},
+    {2469, "date_send(date)"}, {2470, "time_recv(internal,oid,integer)"}, {2471, "time_send(time without time zone)"}, {2472, "timetz_recv(internal,oid,integer)"},
+    {2473, "timetz_send(time with time zone)"}, {2474, "timestamp_recv(internal,oid,integer)"}, {2475, "timestamp_send(timestamp without time zone)"}, {2476, "timestamptz_recv(internal,oid,integer)"}, {2477, "timestamptz_send(timestamp with time zone)"},
+    {2478, "interval_recv(internal,oid,integer)"}, {2479, "interval_send(interval)"}, {2484, "box_recv(internal)"}, {2485, "box_send(box)"}, {2492, "cash_recv(internal)"},
     {2493, "cash_send(money)"}, {2494, "macaddr_recv(internal)"}, {2495, "macaddr_send(macaddr)"},
     {2496, "inet_recv(internal)"}, {2497, "inet_send(inet)"}, {2498, "cidr_recv(internal)"},
     {2499, "cidr_send(cidr)"}, {2500, "cstring_recv(internal)"}, {2501, "cstring_send(cstring)"},
@@ -1478,6 +1486,8 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         return array_to_text(info->element, d.s.view(), out, tz);
     if (info && info->cat == category::range)
         return range_to_text(t.oid, d, out, tz);
+    if (info && info->cat == category::geometric)
+        return geo_to_text(t.oid, d, out, tz);
     if (const auto h = base_type_of(t.oid))
     {
         db_error e;
@@ -1901,6 +1911,8 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     if (info->cat == category::range)
         return range_from_text(t.oid, text, a, out, e, tz);
+    if (info->cat == category::geometric)
+        return geo_from_text(t.oid, text, a, out, e);
     if (const auto h = base_type_of(t.oid))
     {
         if (!h->in)
@@ -2237,7 +2249,7 @@ void put_value(type_oid t, const datum& d, std::string& out);
 bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out);
 
 // Whether an array element's text needs quotes: empty, NULL, blanks, or one of {}," \.
-bool needs_quotes(std::string_view s)
+bool needs_quotes(std::string_view s, char delim = ',')
 {
     if (s.empty())
         return true;
@@ -2247,7 +2259,7 @@ bool needs_quotes(std::string_view s)
     if (l == "null")
         return true;
     for (const char c : s)
-        if (c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || std::isspace(static_cast<unsigned char>(c)))
+        if (c == '{' || c == '}' || c == delim || c == '"' || c == '\\' || std::isspace(static_cast<unsigned char>(c)))
             return true;
     return false;
 }
@@ -2325,6 +2337,8 @@ void array_to_text(type_oid elem, std::string_view bytes, std::string& out, cons
     }
     arena a;
     const size_t n = h.count();
+    // box's typdelim is ';', every other type's ','.
+    const char delim = elem == types::box ? ';' : ',';
     // The braces of each dimension open and close where the element's index wraps.
     std::vector<size_t> idx(h.dims.size(), 0);
     for (size_t d = 0; d < h.dims.size(); ++d)
@@ -2344,7 +2358,7 @@ void array_to_text(type_oid elem, std::string_view bytes, std::string& out, cons
             }
             for (size_t k = 0; k < closed; ++k)
                 out += '}';
-            out += ',';
+            out += delim;
             for (size_t k = 0; k < closed; ++k)
                 out += '{';
         }
@@ -2356,7 +2370,7 @@ void array_to_text(type_oid elem, std::string_view bytes, std::string& out, cons
             get_value(elem, bytes, at, a, d);
             std::string s;
             to_text(type_ref{elem, -1}, d, s, tz);
-            if (needs_quotes(s))
+            if (needs_quotes(s, delim))
             {
                 out += '"';
                 for (const char c : s)
@@ -2395,6 +2409,7 @@ bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db
     std::string_view s = strip(text);
     array_head h;
     h.elem = elem;
+    const char delim = elem == types::box ? ';' : ',';
     std::vector<int32_t> given_lb;
     // [1:3]={...}: the bounds first.
     if (!s.empty() && s[0] == '[')
@@ -2463,7 +2478,7 @@ bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db
                 break;
             continue;
         }
-        if (c == ',')
+        if (c == delim)
         {
             ++i;
             expect_item = true;
@@ -2489,7 +2504,7 @@ bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db
         }
         else
         {
-            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != '{')
+            while (i < s.size() && s[i] != delim && s[i] != '}' && s[i] != '{')
             {
                 if (s[i] == '\\' && i + 1 < s.size())
                     ++i;

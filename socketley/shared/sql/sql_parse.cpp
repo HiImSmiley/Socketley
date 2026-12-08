@@ -3480,6 +3480,7 @@ private:
     void index_elem_(index_elem& e)
     {
         full_expr g(*this);
+        e.loc = here();
         if (at(tk::lparen))
             e.e = expr_in_parens();
         else if (at_function())
@@ -4334,8 +4335,40 @@ private:
             c.t = constraint::type::not_null;
             c.columns.push_back(col_id());
         }
-        else if (kw("exclude"))
-            fail(here(), "EXCLUDE constraints are not supported", "0A000");
+        else if (accept("exclude"))
+        {
+            // EXCLUDE [USING method] (elem WITH op, ...) index_parameters [WHERE (predicate)]
+            c.t = constraint::type::exclude;
+            c.method = accept("using") ? col_id() : "btree";
+            expect(tk::lparen);
+            do
+            {
+                c.exclude.emplace_back();
+                index_elem_(c.exclude.back());
+                expect("with");
+                std::string op;
+                if (kw("operator") && at(tk::lparen, 1))
+                {
+                    qname schema;
+                    qualified_op(op, schema);
+                    for (auto it = schema.parts.rbegin(); it != schema.parts.rend(); ++it)
+                        op = *it + "." + op;
+                }
+                else
+                {
+                    const ptok* t = peek();
+                    if (!t || t->k != tk::op || t->sub != op_ok || v() == ":" || v() == ":=")
+                        fail();
+                    op = v();
+                    advance();
+                }
+                c.exclude_ops.push_back(std::move(op));
+            } while (accept(tk::comma));
+            expect(tk::rparen);
+            index_params(c);
+            if (accept("where"))
+                c.e = expr_in_parens();
+        }
         else
             fail();
         bool any = false;

@@ -3,6 +3,7 @@
 #include "db_partition.h"
 #include "db_range.h"
 #include "db_gin.h"
+#include "db_gist.h"
 #include "db_hnsw.h"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <set>
 #include <span>
+#include <tuple>
 
 #include "db_datetime.h"
 #include "db_engine.h"
@@ -60,7 +62,7 @@ char type_align(type_oid o)
     if (const range_shape* r = range_of(o))
         return type_align(r->subtype) == 'd' ? 'd' : 'i';
     const int16_t l = type_len(o);
-    return l == 1 ? 'c' : l == 2 ? 's' : l == 8 ? 'd' : 'i';
+    return l == 1 ? 'c' : l == 2 ? 's' : l == 8 || o == types::point || o == types::box ? 'd' : 'i';
 }
 
 // typstorage: fixed length plain, numeric and the network types main (kept inline, compressed), the rest extended.
@@ -1032,6 +1034,40 @@ constexpr opclass_row btree_opclasses[] = {
     {10055, "oid8_ops", 6460, 6437, true},
 };
 
+// GiST's built-in classes as Postgres 19 numbers them: OID, family, input type, key type.
+struct gist_class_row
+{
+    oid id, family;
+    const char* name;
+    type_oid type, key;
+};
+constexpr gist_class_row gist_classes[] = {
+    {10062, 2593, "box_ops", types::box, 0},
+    {10063, 1029, "point_ops", types::point, types::box},
+    {10080, 3919, "range_ops", types::anyrange, 0},
+    {10084, 6158, "multirange_ops", types::anymultirange, types::anyrange},
+};
+
+// btree_gist's classes, one per type it keys: the type, its class's OID and name.
+std::vector<std::tuple<type_oid, oid, std::string>> gist_scalar_classes()
+{
+    std::vector<std::tuple<type_oid, oid, std::string>> out;
+    std::set<oid> seen;
+    for (const type_oid t : {types::oid, types::int2, types::int4, types::int8, types::float4, types::float8,
+                             types::timestamp, types::timestamptz, types::time, types::timetz, types::date,
+                             types::interval, types::money, types::macaddr, types::text, types::bpchar, types::bytea,
+                             types::numeric, types::bit, types::varbit, types::uuid, types::macaddr8, types::bool_})
+    {
+        gin::opclass c{};
+        std::string state, msg;
+        if (gist::class_for(std::string(), t, std::string(), true, c, state, msg) && seen.insert(gist::class_oid(c, t)).second)
+            out.emplace_back(t, gist::class_oid(c, t), gist::class_name(c, t));
+    }
+    out.emplace_back(types::anyenum, gist::class_oid(gin::opclass::scalar_ops, types::anyenum),
+                     gist::class_name(gin::opclass::scalar_ops, types::anyenum));
+    return out;
+}
+
 // An index part's operator class: the one it names, else its type's default as Postgres picks it.
 oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t, const std::string& method = {})
 {
@@ -1040,6 +1076,12 @@ oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t, co
         gin::opclass c{};
         std::string state, msg;
         return gin::class_for(named, t, std::string(), c, state, msg) ? gin::class_oid(c) : 0;
+    }
+    if (method == "gist")
+    {
+        gin::opclass c{};
+        std::string state, msg;
+        return gist::class_for(named, t, std::string(), true, c, state, msg) ? gist::class_oid(c, t) : 0;
     }
     if (method == "hnsw" || method == "ivfflat" || vec::is_vector_type(t))
         if (const oid v = vec::class_oid(method, named, t))
@@ -2273,7 +2315,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, part_parent ? t(bound_text(*part_parent, r->bound)) : null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "gist" ? 783 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
                                b(false), b(false), t("p"), t(parted ? "I" : "i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
@@ -2339,7 +2381,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            b(i->length > 0 && i->length <= 8),
                            t(pseudo ? "p" : i->cat != category::range ? "b" : is_multirange(o) ? "m" : "r"),
                            ch(pseudo ? 'P' : o == types::char_ ? 'Z' : static_cast<char>(i->cat)),
-                           b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
+                           b(i->preferred), b(true), t(o == types::box || o == types::box_array ? ";" : ","), n(0), n(0),
+                           n(o == types::point ? types::float8 : o == types::box ? types::point : i->element), n(i->array),
+                           n(io[0]), n(io[1]),
                            n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(type_storage(o)), b(false), n(0),
                            n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
         }
@@ -2677,6 +2721,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037),
                            n(c == gin::opclass::array_ops ? 2277 : 3802), b(gin::class_default(c)),
                            n(c == gin::opclass::array_ops ? 2283 : c == gin::opclass::jsonb_ops ? 25 : 23)});
+        // GiST's: the geometric and range classes, btree_gist's beside them once it is created.
+        for (const auto& g : gist_classes)
+            out.push_back({n(g.id), n(783), t(g.name), n(pg_catalog_namespace), n(10), n(g.family), n(g.type), b(true),
+                           n(g.key)});
+        if (cat.extension("btree_gist"))
+            for (const auto& [ty, id, name] : gist_scalar_classes())
+                out.push_back({n(id), n(783), t(name), n(pg_catalog_namespace), n(10), n(id), n(ty), b(true), n(0)});
         // pgvector's, each in a family of its own name.
         if (cat.extension("vector"))
             for (const vec::class_entry& c : vec::catalog_classes())
@@ -2706,6 +2757,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const gin::opclass c : {gin::opclass::array_ops, gin::opclass::jsonb_ops, gin::opclass::jsonb_path_ops})
             out.push_back({n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037), n(2742),
                            t(gin::class_name(c)), n(pg_catalog_namespace), n(10)});
+        for (const auto& g : gist_classes)
+            out.push_back({n(g.family), n(783), t(g.name), n(pg_catalog_namespace), n(10)});
+        if (cat.extension("btree_gist"))
+            for (const auto& [ty, id, name] : gist_scalar_classes())
+                out.push_back({n(id), n(783), t(name), n(pg_catalog_namespace), n(10)});
         if (cat.extension("vector"))
             for (const vec::class_entry& c : vec::catalog_classes())
                 out.push_back({n(c.id), n(c.am), t(c.name), n(pg_catalog_namespace), n(10)});
@@ -2719,6 +2775,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         out.push_back({n(403), t("btree"), n(330), t("i")});
         out.push_back({n(405), t("hash"), n(331), t("i")});
         out.push_back({n(2742), t("gin"), n(333), t("i")});
+        out.push_back({n(783), t("gist"), n(332), t("i")});
         if (cat.extension("vector"))
         {
             out.push_back({n(vec::ivfflat_am), t("ivfflat"), n(0), t("i")});

@@ -45,7 +45,7 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           tid = 27, inet = 869, cidr = 650, int2vector = 22,
                           oidvector = 30, money = 790, macaddr = 829, macaddr8 = 774, bit = 1560, varbit = 1562,
                           pg_lsn = 3220, jsonpath = 4072, oid8 = 6437, internal = 2281,
-                          aclitem = 1033;
+                          aclitem = 1033, point = 600, box = 603;
 // Text compared without regard to case: citext as the extension makes it, and text_ai_ci for MySQL's _ci columns, which
 // also ignores accents; fixed OIDs in the range Postgres leaves unused, where an extension's would be handed out.
 inline constexpr type_oid citext = 9810, text_ai_ci = 9812;
@@ -70,7 +70,7 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           int4range_array = 3905, numrange_array = 3907, tsrange_array = 3909,
                           tstzrange_array = 3911, daterange_array = 3913, int8range_array = 3927,
                           int4multirange_array = 6150, nummultirange_array = 6151, tsmultirange_array = 6152,
-                          tstzmultirange_array = 6153, datemultirange_array = 6155, int8multirange_array = 6157;
+                          tstzmultirange_array = 6153, datemultirange_array = 6155, int8multirange_array = 6157, point_array = 1017, box_array = 1020;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.

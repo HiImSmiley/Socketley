@@ -2,6 +2,7 @@
 #include "db_ddl.h"
 #include "db_collation.h"
 #include "db_gin.h"
+#include "db_gist.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
 #include "db_partition.h"
@@ -172,7 +173,8 @@ private:
     bool create_table(const ast::create_table_statement& s);
     bool create_index(const ast::create_index_statement& s);
     bool index_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
-    bool gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
+    // GIN's reloptions, or with `gist` GiST's (fillfactor, buffering).
+    bool gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out, bool gist = false);
     bool vector_options(const std::string& method, const std::vector<ast::option>& with, std::vector<std::string>& out);
     std::string nextval_text(oid schema, const std::string& name) const;
     void follow_sequence(const relation_desc& before, const relation_desc& after);
@@ -1897,11 +1899,29 @@ bool ddl::create_table(const ast::create_table_statement& s)
 }
 
 // A GIN index's WITH options, as reloptions keeps them: fastupdate and gin_pending_list_limit (64 and up).
-bool ddl::gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out)
+bool ddl::gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out, bool gist)
 {
     for (const ast::option& o : with)
     {
-        if (o.name == "fastupdate")
+        if (gist && o.name == "fillfactor")
+        {
+            int64_t v = 0;
+            const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
+            if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
+                return fail("22023", "invalid value for integer option \"fillfactor\": " + o.value, o.loc);
+            if (v < 10 || v > 100)
+                return fail("22023", "value " + o.value + " out of bounds for option \"fillfactor\"\n"
+                                     "DETAIL:  Valid values are between \"10\" and \"100\".", o.loc);
+        }
+        else if (gist && o.name == "buffering")
+        {
+            if (o.value != "on" && o.value != "off" && o.value != "auto")
+                return fail("22023", "invalid value for enum option \"buffering\": " + o.value +
+                                         "\nDETAIL:  Valid values are \"on\", \"off\", and \"auto\".", o.loc);
+        }
+        else if (gist)
+            return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        else if (o.name == "fastupdate")
         {
             static constexpr std::string_view words[] = {"on", "off", "true", "false", "yes", "no", "1", "0", "t", "f"};
             if (o.k != ast::option::kind::none &&
@@ -2396,7 +2416,8 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
     if (!owner(*t))
         return false;
-    const bool hash = s.method == "hash", gin = s.method == "gin";
+    // gin: an index of items, GIN's or GiST's (db_gist.h).
+    const bool hash = s.method == "hash", gin = gist::keyed_items(s.method), gist_ix = s.method == "gist";
     const bool vector = (s.method == "hnsw" || s.method == "ivfflat") && m_cx.catalog->extension("vector");
     if (!s.method.empty() && s.method != "btree" && !hash && !gin && !vector)
     {
@@ -2423,11 +2444,11 @@ bool ddl::create_index(const ast::create_index_statement& s)
     if (gin)
     {
         if (s.unique)
-            return fail("0A000", "access method \"gin\" does not support unique indexes", s.loc);
+            return fail("0A000", "access method \"" + s.method + "\" does not support unique indexes", s.loc);
         if (!s.include.empty())
-            return fail("0A000", "access method \"gin\" does not support included columns", s.loc);
+            return fail("0A000", "access method \"" + s.method + "\" does not support included columns", s.loc);
         std::vector<std::string> given;
-        if (!gin_options(s.with, given))
+        if (!gin_options(s.with, given, gist_ix))
             return false;
     }
     // A hash index is a B+-tree here, held to what Postgres' hash access method takes: one key, equality alone.
@@ -2497,17 +2518,19 @@ bool ddl::create_index(const ast::create_index_statement& s)
             // The part's class, then its order options, as ComputeIndexAttrs takes them.
             gin::opclass c{};
             std::string state, msg;
-            if (!gin::class_for(e.opclass.parts.empty() ? std::string() : e.opclass.last(), part_type,
-                                format_type(part_type, -1), c, state, msg))
+            if (!gist::index_class(s.method, e.opclass.parts.empty() ? std::string() : e.opclass.last(), part_type,
+                                   format_type(part_type, -1), m_cx.catalog->extension("btree_gist") != nullptr, c,
+                                   state, msg))
                 return fail(state, msg + (state == "42704" && e.opclass.parts.empty()
                                               ? "\nHINT:  You must specify an operator class for the index or define a "
                                                 "default operator class for the data type."
                                               : ""),
                             s.loc);
             if (e.d != ast::sort_by::dir::none)
-                return fail("0A000", "access method \"gin\" does not support ASC/DESC options", s.loc);
+                return fail("0A000", "access method \"" + s.method + "\" does not support ASC/DESC options", e.loc ? e.loc : s.loc);
             if (e.n != ast::sort_by::nulls::none)
-                return fail("0A000", "access method \"gin\" does not support NULLS FIRST/LAST options", s.loc);
+                return fail("0A000", "access method \"" + s.method + "\" does not support NULLS FIRST/LAST options",
+                            e.loc ? e.loc : s.loc);
         }
         if (vector)
         {
@@ -2541,7 +2564,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
     for (const std::string& n : s.include)
         cols += (cols.empty() ? "" : "_") + n;
     if (vector ? !vector_options(s.method, s.with, x.options)
-               : gin ? !gin_options(s.with, x.options) : !index_options(s.with, x.options))
+               : gin ? !gin_options(s.with, x.options, gist_ix) : !index_options(s.with, x.options))
         return false;
     if (vector && s.method == "hnsw")
     {
@@ -7040,8 +7063,9 @@ bool ddl::alter_index(const ast::alter_table_statement& s)
         {
             std::vector<std::string> given;
             const auto ix = std::find_if(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.id == id; });
-            const bool gin = ix != r.indexes.end() && ix->method == "gin";
-            if (c.t == T::set_options && !(gin ? gin_options(c.options, given) : index_options(c.options, given)))
+            const bool gin = ix != r.indexes.end() && gist::keyed_items(ix->method);
+            if (c.t == T::set_options &&
+                !(gin ? gin_options(c.options, given, ix->method == "gist") : index_options(c.options, given)))
                 return false;
             for (index_desc& i : r.indexes)
                 if (i.id == id)

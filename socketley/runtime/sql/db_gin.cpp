@@ -1,4 +1,5 @@
 #include "db_gin.h"
+#include "db_gist.h"
 
 #include <algorithm>
 
@@ -169,6 +170,8 @@ bool class_default(opclass c) { return c != opclass::jsonb_path_ops; }
 
 void value_items(opclass c, uint8_t part, type_oid t, const datum& v, std::vector<std::string>& out)
 {
+    if (gist::is_gist(c))
+        return gist::value_items(c, part, t, v, out);
     if (c == opclass::array_ops)
     {
         arena a;
@@ -201,6 +204,8 @@ void value_items(opclass c, uint8_t part, type_oid t, const datum& v, std::vecto
 
 bool operator_serves(opclass c, std::string_view op)
 {
+    if (gist::is_gist(c))
+        return gist::operator_serves(c, op);
     if (c == opclass::array_ops)
         return op == "@>" || op == "<@" || op == "&&" || op == "=";
     if (c == opclass::jsonb_ops)
@@ -290,6 +295,8 @@ void jsonpath_query(opclass c, uint8_t part, bool exists, std::string_view path,
 void query(opclass c, uint8_t part, std::string_view op, type_oid t, const datum& value, search& out)
 {
     out = search{};
+    if (gist::is_gist(c))
+        return gist::query(c, part, op, t, value, out);
     if (op == "@?" || op == "@@")
         return jsonpath_query(c, part, op == "@?", value.s.view(), out);
     if (c == opclass::array_ops)

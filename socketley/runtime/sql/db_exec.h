@@ -298,6 +298,11 @@ struct vector_scan_node final : node
     program order;                        // the distance, over a row as `columns` give it
     std::optional<program> filter;
     uint32_t yield_at{0};                 // as scan_node's
+    // A GiST index's KNN read instead (point_ops, box_ops): its part's class and place, the column it keys.
+    bool gist{false};
+    gin::opclass gist_cls{};
+    uint8_t part{0};
+    uint16_t column{0};
     vector_scan_node() : node(node_kind::vector_scan) {}
 };
 

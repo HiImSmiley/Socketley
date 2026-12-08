@@ -547,12 +547,13 @@ struct extension_desc
     oid schema{public_namespace};
 };
 
-// The extensions built in (plan 6.2), at the version Postgres 18 ships, with pg_available_extensions' comment.
+// The extensions built in (plan 6.2), at the version Postgres 18 ships (btree_gist Postgres 19's), with pg_available_extensions' comment.
 struct builtin_extension
 {
     std::string_view name, version, comment;
 };
 inline constexpr builtin_extension builtin_extensions[] = {
+    {"btree_gist", "1.9", "support for indexing common datatypes in GiST"},
     {"citext", "1.8", "data type for case-insensitive character strings"},
     {"pgcrypto", "1.3", "cryptographic functions"},
     {"plpgsql", "1.0", "PL/pgSQL procedural language"},

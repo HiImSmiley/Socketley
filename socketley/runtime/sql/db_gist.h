@@ -1,0 +1,60 @@
+#pragma once
+// GiST indexes (plan sqlext_P58 6.4) on the GIN pattern: per value one key in the index's B+-tree, the cell of a
+// hierarchical grid that holds it (a range's bounds on a line, a box's corners in the plane, a point's Z-order code),
+// so a search reads a few key ranges per level and the rows they find are rechecked.  btree_gist's classes key a
+// scalar by its column encoding, for EXCLUDE's `=`.
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_gin.h"
+
+namespace socketley::sql::db::gist
+{
+
+// The class of an index part of type `t`: the one `named`, else the type's default; the scalar classes only with
+// btree_gist created.  False with Postgres' refusal in `sqlstate`/`message`.
+bool class_for(const std::string& named, type_oid t, const std::string& type_name, bool btree_gist,
+               gin::opclass& out, std::string& sqlstate, std::string& message);
+uint32_t class_oid(gin::opclass c, type_oid t);
+std::string class_name(gin::opclass c, type_oid t);
+inline bool is_gist(gin::opclass c) { return c >= gin::opclass::range_ops; }
+
+void value_items(gin::opclass c, uint8_t part, type_oid t, const datum& v, std::vector<std::string>& out);
+bool operator_serves(gin::opclass c, std::string_view op);
+// Whether `column op value` with a value of type `value` is one the class reads (an element beside a range, a box
+// beside a point).
+bool accepts(gin::opclass c, std::string_view op, type_oid column, type_oid value);
+// The key ranges of `column op value`: any_of with `ends` beside `keys`, everything or nothing.
+void query(gin::opclass c, uint8_t part, std::string_view op, type_oid t, const datum& value, gin::search& out);
+
+// KNN (ORDER BY col <-> point) over a point_ops or box_ops part: a best-first walk of its cells by their least
+// distance to the point, a cell read whole once it holds few entries and split in four otherwise.
+struct knn_cell
+{
+    uint8_t level{0};    // a box's level; 0 for points
+    uint8_t size{0};     // log2 of its side in the level's grid
+    uint64_t x{0}, y{0};
+};
+// The cells a walk starts from.
+void knn_roots(gin::opclass c, std::vector<knn_cell>& out);
+// A cell's key range in the part's keys.
+void knn_range(gin::opclass c, uint8_t part, const knn_cell& k, std::string& from, std::string& to);
+// The least distance from `q` to anything a cell's entries hold.
+double knn_bound(gin::opclass c, const knn_cell& k, double qx, double qy);
+// An entry of the index (its B+-tree key): the least distance its cell allows, its table key after the cell.
+double knn_entry(gin::opclass c, std::string_view key, double qx, double qy, std::string_view& table_key);
+inline bool knn_serves(gin::opclass c) { return c == gin::opclass::point_ops || c == gin::opclass::box_ops; }
+
+// An index whose parts' values are kept as items of a class: GIN's and GiST's.
+inline bool keyed_items(std::string_view method) { return method == "gin" || method == "gist"; }
+// The class of an index part by the index's method.
+inline bool index_class(std::string_view method, const std::string& named, type_oid t, const std::string& type_name,
+                        bool btree_gist, gin::opclass& out, std::string& sqlstate, std::string& message)
+{
+    return method == "gist" ? class_for(named, t, type_name, btree_gist, out, sqlstate, message)
+                            : gin::class_for(named, t, type_name, out, sqlstate, message);
+}
+
+}   // namespace socketley::sql::db::gist

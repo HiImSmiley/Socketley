@@ -852,7 +852,8 @@ public:
         return s;
     }
 
-    std::string index_elems(const std::vector<index_elem>& v)
+    // An index's or an EXCLUDE's elements, each with its operator after it (`ops`) for the latter.
+    std::string index_elems(const std::vector<index_elem>& v, const std::vector<std::string>* ops = nullptr)
     {
         std::string s = "(";
         for (size_t i = 0; i < v.size(); ++i)
@@ -878,6 +879,8 @@ public:
                 s += " DESC";
             if (x.n != sort_by::nulls::none)
                 s += x.n == sort_by::nulls::first ? " NULLS FIRST" : " NULLS LAST";
+            if (ops && i < ops->size())
+                s += " WITH " + (*ops)[i];
         }
         return s + ")";
     }
@@ -967,7 +970,11 @@ public:
             break;
         case constraint::type::collate: s += "COLLATE " + name(c.collation); break;
         case constraint::type::on_update: s += "ON UPDATE " + e(*c.e); break;
-        case constraint::type::exclude: break;
+        case constraint::type::exclude:
+            s += "EXCLUDE USING " + ident(c.method) + " " + index_elems(c.exclude, &c.exclude_ops) + index_params(c);
+            if (c.e)
+                s += " WHERE (" + e(*c.e) + ")";
+            break;
         }
         if (c.deferrable)
             s += " DEFERRABLE";

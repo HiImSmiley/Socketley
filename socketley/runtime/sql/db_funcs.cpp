@@ -3373,6 +3373,7 @@ registry& reg()
         register_math(g);
         register_types(g);
         register_ranges(g);
+        register_geo(g);
         vec::register_functions(g);
         register_mysql(g);
         register_estimators(g);

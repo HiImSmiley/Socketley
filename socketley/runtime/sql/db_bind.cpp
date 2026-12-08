@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "db_bind_internal.h"
+#include "db_geo.h"
 #include "db_partition.h"
 #include "db_plan_internal.h"
 #include "db_pgcatalog.h"
@@ -1719,6 +1720,9 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             for (const uint16_t at : set)
                 if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
                     q->group_by.push_back(at);
+        for (const uint16_t at : q->group_by)
+            if (is_geometric(q->targets[at].e->type.oid) && !equality(q->targets[at].e->type.oid, q->targets[at].e->loc))
+                return false;
         if (any_sets)
         {
             for (auto& set : sets)
@@ -1765,8 +1769,12 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     {
         q->distinct = true;
         for (auto& t : q->targets)
+        {
             if (t.e->type.oid == types::unknown && !coerce(t.e, literal_text(), cast_context::implicit, s.loc))
                 return false;
+            if (!t.junk && is_geometric(t.e->type.oid) && !equality(t.e->type.oid, t.e->loc))
+                return false;
+        }
         for (const order_key& k : q->order_by)
             if (q->targets[k.target].junk)
             {
@@ -3166,7 +3174,12 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                             c.loc);
             }
             const type_info* ti = type_of(col->type.oid);
-            if (!ti || !ti->element)
+            // point and box are fixed arrays of float8 and of point, from 0, as Postgres keeps them.
+            const type_oid elem = col->type.oid == types::point ? types::float8
+                                : col->type.oid == types::box  ? types::point
+                                : ti                           ? ti->element
+                                                               : 0;
+            if (!elem)
                 return fail("42804", "cannot subscript type " + format_type(col->type.oid, -1) +
                                          " because it does not support subscripting",
                             c.loc);
@@ -3201,7 +3214,9 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                     return false;
                 args.push_back(std::move(hi));
             }
-            const type_ref want = sub.slice ? col->type : type_ref{ti->element, col->type.typmod};
+            if (sub.slice && is_geometric(col->type.oid))
+                return fail("0A000", "slices of fixed-length arrays not implemented", c.loc);
+            const type_ref want = sub.slice ? col->type : type_ref{elem, is_geometric(col->type.oid) ? -1 : col->type.typmod};
             if (!coerce(v, want, cast_context::assignment, values[k] ? values[k]->loc : c.loc))
                 return false;
             args.push_back(std::move(v));

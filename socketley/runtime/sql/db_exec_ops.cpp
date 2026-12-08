@@ -20,6 +20,8 @@
 #include "db_datetime.h"
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
+#include "db_geo.h"
+#include "db_gist.h"
 #include "db_range.h"
 #include "db_json.h"
 #include "db_jsonpath.h"
@@ -1218,6 +1220,221 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
 // pgvector's ordered read of an hnsw index (vector_scan_node): the graph's nearest keys and the transaction's own,
 // their rows as it sees them, given by the ORDER BY's distance on each; where the graph cannot answer (no query
 // value, other dimensions, own entries on pages) every entry of the index is read instead, which is exact.
+// ORDER BY col <-> point over a GiST index (Postgres' amcanorderbyop): cells, entries and rows in one queue by their
+// least distance, a row given once nothing left in the queue can be nearer; rows whose column is NULL come last.
+stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
+{
+    evaluator qev, fev;
+    batch out;
+    struct item
+    {
+        double d;
+        uint8_t kind;   // 0 a row, 1 an index entry, 2 a cell: at one distance rows go first
+        gist::knn_cell cell;
+        std::string key, row;
+    };
+    const auto later = [](const item& a, const item& b) { return a.d != b.d ? a.d > b.d : a.kind > b.kind; };
+    scan_tally tally(e, n.table, n.index, true);
+    constexpr size_t cell_cap = 32;
+    for (;;)
+    {
+        tally.open();
+        datum qd{};
+        bool qnull = false;
+        SQL_TRY_EVAL(run_scalar(n.query, outer, e, qev, qd, qnull));
+        // A NULL point leaves every distance NULL: any order is the ORDER BY's.
+        const geo_point q = qnull ? geo_point{} : geo_point_of(qd.s);
+        std::vector<item> heap;
+        std::vector<gist::knn_cell> roots;
+        gist::knn_roots(n.gist_cls, roots);
+        for (const gist::knn_cell& c : roots)
+            heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
+        std::make_heap(heap.begin(), heap.end(), later);
+        std::unordered_set<std::string> taken;
+        std::string from, to, trow;
+        arena scratch;
+        const uint16_t want_col[1] = {n.column};
+        uint32_t want = n.yield_at ? n.yield_at : 8;
+        shape(out, n.out);
+        const auto flush = [&]() -> bool { return out.rows >= want; };
+        while (!heap.empty())
+        {
+            std::pop_heap(heap.begin(), heap.end(), later);
+            item it = std::move(heap.back());
+            heap.pop_back();
+            if (it.kind == 0)
+            {
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, it.row, it.key, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (flush())
+                {
+                    tally.read += out.rows;
+                    tally.fetched += out.rows;
+                    if (n.filter)
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                    want = std::min<uint32_t>(batch_rows, want * 2);
+                }
+                continue;
+            }
+            if (it.kind == 1)
+            {
+                if (!taken.insert(it.key).second)
+                    continue;
+                step got;
+                for (;;)
+                {
+                    auto ready = std::make_shared<std::function<void()>>();
+                    got = e.t->get(n.table, it.key, trow, [ready] {
+                        if (*ready)
+                            (*ready)();
+                    }, true);
+                    if (got != step::wait)
+                        break;
+                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                }
+                if (got == step::error)
+                {
+                    e.fail(e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (got == step::end)
+                    continue;
+                // The distance from the row's own value, as the ORDER BY's operator measures it.
+                scratch.clear();
+                datum v{};
+                bool vnull = false;
+                if (!decode_row(n.table_columns, trow, want_col, scratch, std::span<datum>(&v, 1),
+                                std::span<bool>(&vnull, 1), n.missing.get()))
+                {
+                    e.fail("XX001", "a stored row that does not decode");
+                    SQL_FAIL();
+                }
+                double d = 0;
+                if (!vnull && !qnull)
+                    d = n.gist_cls == gin::opclass::point_ops ? geo::distance(geo_point_of(v.s), q)
+                                                              : geo::distance(q, geo_box_of(v.s));
+                if (std::isnan(d))
+                    d = INFINITY;
+                heap.push_back({d, 0, {}, std::move(it.key), std::move(trow)});
+                std::push_heap(heap.begin(), heap.end(), later);
+                continue;
+            }
+            // A cell: its entries once they are few, else its four quarters.
+            gist::knn_range(n.gist_cls, n.part, it.cell, from, to);
+            std::vector<std::string> got_keys;
+            bool more = false;
+            {
+                auto cur = e.t->scan(n.index, from, false, to, true);
+                for (;;)
+                {
+                    std::string_view k, row;
+                    const step st = cur->next(k, row);
+                    if (st == step::wait)
+                    {
+                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        continue;
+                    }
+                    if (st == step::error)
+                    {
+                        e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                        SQL_FAIL();
+                    }
+                    if (st == step::end || k >= std::string_view(to))
+                        break;
+                    if (got_keys.size() == cell_cap && it.cell.size > 0)
+                    {
+                        more = true;
+                        break;
+                    }
+                    got_keys.emplace_back(k);
+                }
+            }
+            if (more)
+            {
+                const uint64_t h = 1ull << (it.cell.size - 1);
+                for (int qd4 = 0; qd4 < 4; ++qd4)
+                {
+                    gist::knn_cell c{it.cell.level, static_cast<uint8_t>(it.cell.size - 1), it.cell.x + (qd4 & 1 ? h : 0),
+                                     it.cell.y + (qd4 & 2 ? h : 0)};
+                    heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
+                    std::push_heap(heap.begin(), heap.end(), later);
+                }
+                continue;
+            }
+            for (const std::string& k : got_keys)
+            {
+                std::string_view table_key;
+                const double d = gist::knn_entry(n.gist_cls, k, q.x, q.y, table_key);
+                heap.push_back({d, 1, {}, std::string(table_key), {}});
+                std::push_heap(heap.begin(), heap.end(), later);
+            }
+            co_await checkpoint_awaiter{e};
+        }
+        // The rows the index does not hold, their column NULL, after every distance.
+        {
+            auto cur = e.t->scan(n.table, {}, false, {}, true);
+            for (;;)
+            {
+                std::string_view k, row;
+                const step st = cur->next(k, row);
+                if (st == step::wait)
+                {
+                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    continue;
+                }
+                if (st == step::error)
+                {
+                    e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (st == step::end)
+                    break;
+                scratch.clear();
+                datum v{};
+                bool vnull = false;
+                if (!decode_row(n.table_columns, row, want_col, scratch, std::span<datum>(&v, 1),
+                                std::span<bool>(&vnull, 1), n.missing.get()))
+                {
+                    e.fail("XX001", "a stored row that does not decode");
+                    SQL_FAIL();
+                }
+                if (!vnull)
+                    continue;
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, row, k, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (out.rows == batch_rows)
+                {
+                    tally.read += out.rows;
+                    tally.fetched += out.rows;
+                    if (n.filter)
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
+        tally.read += out.rows;
+        tally.fetched += out.rows;
+        if (out.rows && n.filter)
+            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator qev, oev, fev;
@@ -1622,10 +1839,13 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                 // Each item's table keys: united, or for a jsonpath's search kept apart for its tree.
                 std::vector<std::string> found;
                 std::vector<std::vector<std::string>> per_item;
-                for (const std::string& item : q.keys)
+                for (size_t ki = 0; ki < q.keys.size(); ++ki)
                 {
+                    const std::string& item = q.keys[ki];
+                    // GiST's keys are the starts of key ranges, each with its end beside it.
+                    const std::string* stop = ki < q.ends.size() ? &q.ends[ki] : nullptr;
                     list.clear();
-                    auto cur = e.t->scan(c.index, item, false, keys::prefix_end(item), true);
+                    auto cur = e.t->scan(c.index, item, false, stop ? *stop : keys::prefix_end(item), true);
                     for (;;)
                     {
                         std::string_view k, row;
@@ -1641,7 +1861,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                             SQL_FAIL();
                         }
                         // The stop bounds the write set's rows, not the pages': past the item ends its rows.
-                        if (st == step::end || !k.starts_with(item))
+                        if (st == step::end || (stop ? k >= std::string_view(*stop) : !k.starts_with(item)))
                             break;
                         std::string_view table_key, values;
                         if (!read_entry(row, table_key, values))
@@ -1656,6 +1876,12 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         per_item.push_back(std::move(list));
                         list.clear();
                         continue;
+                    }
+                    // A key range's rows come by cell before table key.
+                    if (stop)
+                    {
+                        std::sort(list.begin(), list.end());
+                        list.erase(std::unique(list.begin(), list.end()), list.end());
                     }
                     merged.clear();
                     std::set_union(found.begin(), found.end(), list.begin(), list.end(), std::back_inserter(merged));
@@ -8246,7 +8472,9 @@ stream build_op(const node& n, env& e, const row_ref* outer)
                                                        : scan_op(static_cast<const scan_node&>(n), e, outer);
     case node_kind::index_scan: return index_scan_op(static_cast<const index_scan_node&>(n), e, outer);
     case node_kind::gin_scan: return gin_scan_op(static_cast<const gin_scan_node&>(n), e, outer);
-    case node_kind::vector_scan: return vector_scan_op(static_cast<const vector_scan_node&>(n), e, outer);
+    case node_kind::vector_scan:
+        return static_cast<const vector_scan_node&>(n).gist ? gist_knn_op(static_cast<const vector_scan_node&>(n), e, outer)
+                                                             : vector_scan_op(static_cast<const vector_scan_node&>(n), e, outer);
     case node_kind::gin_index: break;
     case node_kind::function_scan: return function_scan_op(static_cast<const function_scan_node&>(n), e, outer);
     case node_kind::values: return values_op(static_cast<const values_node&>(n), e, outer);

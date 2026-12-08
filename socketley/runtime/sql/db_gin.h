@@ -12,7 +12,8 @@
 namespace socketley::sql::db::gin
 {
 
-enum class opclass : uint8_t { array_ops, jsonb_ops, jsonb_path_ops };
+// GIN's classes, then GiST's (db_gist.h), which keep their keys the same way.
+enum class opclass : uint8_t { array_ops, jsonb_ops, jsonb_path_ops, range_ops, multirange_ops, point_ops, box_ops, scalar_ops };
 
 // The class of an index part of type `t`: the one `named`, else the type's default.  False with Postgres' refusal
 // (42704 for no class or no default, 42804 for a class of another type) in `sqlstate`/`message`.
@@ -32,6 +33,7 @@ struct search
 {
     enum class kind : uint8_t { all_of, any_of, everything, nothing, tree } k{kind::all_of};
     std::vector<std::string> keys;      // the item prefixes, sorted and unique
+    std::vector<std::string> ends;      // GiST's: beside each key the end of its key range, which then is no prefix
     // kind::tree (a jsonpath's): ANDs and ORs over the items, a leaf naming its item's place in `keys`.
     struct node
     {

@@ -11,6 +11,7 @@
 #include <set>
 
 #include "db_jsonpath.h"
+#include "db_gist.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_partition.h"
@@ -447,10 +448,14 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
         std::string op = c.op;
         if (side == 1)
         {
-            if (op == "@>" || op == "<@")
-                op = op == "@>" ? "<@" : "@>";
-            else if (op != "&&" && op != "=")
+            // The value on the left: the operator that reads the column first, where there is one.
+            static constexpr std::pair<std::string_view, std::string_view> flipped[] = {
+                {"@>", "<@"}, {"<@", "@>"}, {"&&", "&&"}, {"=", "="}, {"~=", "~="}, {"<<", ">>"}, {">>", "<<"},
+                {"<<|", "|>>"}, {"|>>", "<<|"}, {"<^", ">^"}, {">^", "<^"}, {"-|-", "-|-"}};
+            const auto f = std::find_if(std::begin(flipped), std::end(flipped), [&](const auto& p) { return p.first == op; });
+            if (f == std::end(flipped))
                 continue;
+            op = f->second;
         }
         std::set<uint16_t> used;
         bool opaque = false;
@@ -464,11 +469,19 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
             if (!part || !gin::operator_serves(classes[k], op))
                 continue;
             // The value's type is the one the class reads: the column's, text for ?, text[] for ?| and ?&, jsonpath.
-            const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array
-                                : op == "@?" || op == "@@"           ? types::jsonpath
-                                                                     : col.type.oid;
-            if (other.type.oid != want)
-                continue;
+            if (gist::is_gist(classes[k]))
+            {
+                if (!gist::accepts(classes[k], op, col.type.oid, other.type.oid))
+                    continue;
+            }
+            else
+            {
+                const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array
+                                    : op == "@?" || op == "@@"           ? types::jsonpath
+                                                                         : col.type.oid;
+                if (other.type.oid != want)
+                    continue;
+            }
             out.part = static_cast<uint8_t>(k);
             out.cls = classes[k];
             out.op = std::move(op);
@@ -2046,7 +2059,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // The tree indexes a read may take, each expression part's bound once (shared by equal ones) and named by a
     // column number past the table's.
     const auto tree_index = [&](const index_desc& x) {
-        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !vector_method(x) && !keyed_otherwise(r, x, m_o.bind);
+        return !x.primary && x.valid && !x.where_sql && !gist::keyed_items(x.method) && !vector_method(x) && !keyed_otherwise(r, x, m_o.bind);
     };
     const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
     std::vector<bound::expr_ptr> key_exprs;
@@ -2318,7 +2331,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
         {
-            if (remote || x.method != "gin" || !x.valid || x.where_sql)
+            if (remote || !gist::keyed_items(x.method) || !x.valid || x.where_sql)
                 continue;
             gin_index gi;
             gi.idx = &x;
@@ -2338,8 +2351,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 }
                 else
                     return false;
-                usable = gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), t, std::string(), c, state,
-                                        msg);
+                usable = gist::index_class(x.method, k < x.opclass.size() ? x.opclass[k] : std::string(), t,
+                                           std::string(), true, c, state, msg);
                 gi.classes.push_back(c);
                 gi.exprs.push_back(std::move(b));
             }
@@ -4602,6 +4615,63 @@ bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
         return false;
     const auto rte = static_cast<uint16_t>(cur.base_rte);
     const relation_desc& r = *q.rtable[rte].rel;
+    // A GiST index's point_ops or box_ops part, its column on one side and a point on the other.
+    if (c.op == "<->")
+        for (const index_desc& x : r.indexes)
+        {
+            if (x.method != "gist" || !x.valid || x.where_sql)
+                continue;
+            for (size_t k = 0; k < x.columns.size(); ++k)
+            {
+                if (x.columns[k] <= 0)
+                    continue;
+                const type_oid t = r.columns[static_cast<size_t>(x.columns[k] - 1)].type.oid;
+                gin::opclass cls{};
+                std::string state, msg;
+                if (!gist::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), t, std::string(), true, cls,
+                                     state, msg) ||
+                    !gist::knn_serves(cls))
+                    continue;
+                for (size_t side = 0; side < 2; ++side)
+                {
+                    const bound::expr& col = *c.args[side];
+                    const bound::expr& val = *c.args[1 - side];
+                    const auto* cc = col.k == bound::kind::column ? static_cast<const bound::column*>(&col) : nullptr;
+                    if (!cc || cc->levels_up != 0 || cc->rte != rte || x.columns[k] != static_cast<int16_t>(cc->attno) ||
+                        val.type.oid != types::point)
+                        continue;
+                    std::set<uint16_t> used;
+                    bool opaque = false;
+                    rtes_of(val, used, opaque);
+                    if (opaque || std::any_of(used.begin(), used.end(), [&](uint16_t u) { return !outer_has(outer, u); }))
+                        continue;
+                    auto v = make<vector_scan_node>();
+                    if (!compile(val, outer, v->query) || !compile(e, with_outer(cur.l, outer), v->order))
+                        return false;
+                    v->gist = true;
+                    v->gist_cls = cls;
+                    v->part = static_cast<uint8_t>(k);
+                    v->column = static_cast<uint16_t>(x.columns[k] - 1);
+                    v->index = x.tree;
+                    v->table = s.tree;
+                    v->table_columns = s.table_columns;
+                    v->missing = s.missing;
+                    v->columns = s.columns;
+                    v->filter = std::move(s.filter);
+                    v->out = s.out;
+                    v->rows = s.rows;
+                    v->width = s.width;
+                    v->label = " using " + x.name + s.label;
+                    v->details.push_back("Order By: (" + deparse(col, q) + " " + c.op + " " + deparse(val, q) + ")");
+                    v->details.insert(v->details.end(), s.details.begin(), s.details.end());
+                    forget(&s);
+                    cur.n = std::move(v);
+                    cur.reverse = nullptr;
+                    cur.order.clear();
+                    return true;
+                }
+            }
+        }
     for (const index_desc& x : r.indexes)
     {
         if (x.method != "hnsw" || !x.valid || x.where_sql || x.columns.size() != 1)
@@ -5275,14 +5345,14 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                 return false;
             ix.where = std::move(p);
         }
-        if (x.method == "gin")
+        if (gist::keyed_items(x.method))
             for (size_t k = 0; k < ix.columns.size(); ++k)
             {
                 const type_oid ty = t.slot_types[ix.columns[k]].oid;
                 gin::opclass c{};
                 std::string state, msg;
-                if (!gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), ty, format_type(ty, -1), c,
-                                    state, msg))
+                if (!gist::index_class(x.method, k < x.opclass.size() ? x.opclass[k] : std::string(), ty,
+                                       format_type(ty, -1), true, c, state, msg))
                     return fail(state, msg);
                 ix.gin.push_back(c);
             }
@@ -5631,7 +5701,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 order[k] = k;
             for (const index_desc& x : child->indexes)
             {
-                if (expression_index(x) || x.method == "gin" || vector_method(x) || keyed_otherwise(*child, x, m_o.bind) || x.columns.size() < c.columns.size() ||
+                if (expression_index(x) || gist::keyed_items(x.method) || vector_method(x) || keyed_otherwise(*child, x, m_o.bind) || x.columns.size() < c.columns.size() ||
                     !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
                                          c.columns.begin()))
                     continue;
