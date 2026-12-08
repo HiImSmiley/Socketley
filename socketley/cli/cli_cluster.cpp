@@ -427,8 +427,13 @@ int cluster_raft_verb(int argc, char** argv)
     {
         // The fleet's rolling update: what every node installs, at the same path on each, or where it stands.
         const std::string_view a = argc > 3 ? std::string_view(argv[3]) : std::string_view{};
+        // A start or a resume is sent until this node has applied it (declare), as every other declaration is.
         if (argc == 4 && (a == "--status" || a == "--resume" || a == "--rollback"))
+        {
             command = "cluster-update " + std::string(a);
+            if (a == "--resume")
+                applied = "cluster-update --applied resumed";
+        }
         else if (argc == 5 && a == "--binary")
         {
             char real[4096];
@@ -438,6 +443,7 @@ int cluster_raft_verb(int argc, char** argv)
                 return 1;
             }
             command = std::string("cluster-update binary ") + socketley::cluster::quote_arg(real);
+            applied = "cluster-update --applied " + socketley::cluster::quote_arg(std::string("binary:") + real);
         }
         else if (argc == 5 && a == "--deb")
         {
@@ -464,9 +470,14 @@ int cluster_raft_verb(int argc, char** argv)
                 return 1;
             }
             command = std::string("cluster-update deb ") + socketley::cluster::quote_arg(real) + " " + version;
+            applied = "cluster-update --applied " + socketley::cluster::quote_arg(std::string("deb:") + real);
         }
         else if (argc == 5 && a == "--to")
-            command = std::string("cluster-update release ") + (argv[4][0] == 'v' ? argv[4] + 1 : argv[4]);
+        {
+            const std::string version = argv[4][0] == 'v' ? argv[4] + 1 : argv[4];
+            command = "cluster-update release " + version;
+            applied = "cluster-update --applied " + socketley::cluster::quote_arg(version);
+        }
         else
         {
             std::cout << "usage: cluster update [--binary FILE | --deb FILE | --to VERSION | --status | --resume | --rollback]\n";

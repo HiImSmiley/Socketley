@@ -108,7 +108,7 @@ LOAD=$!
 # ─── the update ─────────────────────────────────────────────────────────────
 out=$(as a cluster update --binary "$T/new" 2>&1) && rc=0 || rc=$?
 if [ "$rc" = 0 ] && [ -z "$out" ]; then ok; else bad "cluster update --binary: exit $rc, said: $out (success is silent)"; fi
-# A cluster command answers once it is proposed, so the update is in the log a moment after the answer.
+# The CLI answers once the node it asked applied the update; the node asked here says it a moment later at most.
 if wait_for 10 'as a cluster update --status 2>/dev/null | has "update to $NEW"'; then ok; else bad "--status does not say the update: $(as a cluster update --status)"; fi
 if wait_for 150 'as a cluster update --status 2>/dev/null | has "done"'; then ok
 else bad "the update did not finish: $(as a cluster update --status 2>&1)"; fi
@@ -120,7 +120,10 @@ done
 order=$(grep -h "updating to $NEW" "$T"/[abc].log | wc -l)
 if [ "$order" = 3 ]; then ok; else bad "$order nodes said they update, not 3"; fi
 last=$(for n in a b c; do printf '%s %s\n' "$(grep -m1 "updating to $NEW" "$T/$n.log" | sed 's/^\[\([0-9:]*\)\].*/\1/')" "$n"; done | sort | tail -1 | awk '{ print $2 }')
-if [ "$last" = "$leader_node" ]; then ok; else bad "the last node updated was $last, not the leader $leader_node"; fi
+# Last in the update's order is the leader when it began, which an election beside a parallel suite may have moved
+# from the one found above: the order --status lists is the update's own.
+planned=$(as a cluster update --status 2>/dev/null | awk '/^  [a-z]+  / { n = $1 } END { print n }')
+if [ "$last" = "$planned" ]; then ok; else bad "the last node updated was $last, not $planned, the leader the update put last (leader before it: $leader_node)"; fi
 if grep -h "is drained" "$T"/[abc].log | head -1 | has .; then ok; else bad "no node was drained for the update"; fi
 sleep 1
 touch "$T/stop"; wait "$LOAD" 2>/dev/null || true; LOAD=""

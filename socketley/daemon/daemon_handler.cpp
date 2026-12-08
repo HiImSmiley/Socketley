@@ -12470,6 +12470,16 @@ int daemon_handler::cmd_cluster_update(ipc_connection* conn, const parsed_args& 
         conn->write_buf = m_raft->rollout_status();
         return 0;
     }
+    // Whether this node applied the update its source or version names, or the resume: the CLI's declare() asks.
+    if (what == "--applied" && pa.count == 3)
+    {
+        std::string w;
+        if (!cl::unquote_arg(pa.args[2], w))
+            return 1;
+        if (w == "resumed")
+            return st.rollout.now != step::halted && st.rollout.now != step::none ? 0 : 1;
+        return st.rollout.now != step::none && (st.rollout.source == w || st.rollout.version == w) ? 0 : 1;
+    }
     cl::command c;
     c.op = cl::op::rollout;
     if (what == "--resume")
