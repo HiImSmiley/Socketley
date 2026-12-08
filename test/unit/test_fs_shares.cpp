@@ -23,10 +23,12 @@ std::string refusal(const char* text)
 
 bool admits(const socketley::storage::share_rule& r, const char* ip)
 {
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    ::inet_pton(AF_INET, ip, &a.sin_addr);
-    return socketley::ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&a));
+    // A sockaddr_storage, as the runtime's peers are: contains() reads as far as the family it names.
+    sockaddr_storage ss{};
+    auto* a = reinterpret_cast<sockaddr_in*>(&ss);
+    a->sin_family = AF_INET;
+    ::inet_pton(AF_INET, ip, &a->sin_addr);
+    return socketley::ip_block::any_contains(r.from, reinterpret_cast<const sockaddr*>(&ss));
 }
 
 }   // namespace

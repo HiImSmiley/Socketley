@@ -24,6 +24,9 @@
 using namespace socketley::sql::db;
 namespace ast = socketley::sql::ast;
 
+// GCC 15 at -O3 without LTO takes the temporaries of the runner's `auto [..] = co_await` for uninitialized.
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+
 #include "sqldb_isolation_specs.inc"
 
 namespace

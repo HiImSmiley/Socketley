@@ -18,8 +18,12 @@ void* operator new(size_t n)
         return p;
     throw std::bad_alloc();
 }
+// free() of what the operator new above took from malloc, which GCC's -O1 reads under ASan as a mismatch.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, size_t) noexcept { std::free(p); }
+#pragma GCC diagnostic pop
 
 // The write queue's coalescing decision, which had no test of its own.
 //

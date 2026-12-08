@@ -165,6 +165,17 @@ workspace "Socketley"
         end
     end
 
+    -- mold where it is installed, for every link but the packaged binaries' in Release (socketley, libsocketley.so,
+    -- socketley-bash.so keep the system's linker, as the package build has no other). A Sanitize test binary of the
+    -- whole core took ld.bfd half a minute and 6-8 GB; mold links it in seconds.
+    if os.outputof then
+        local mold = os.outputof("command -v mold 2>/dev/null")
+        if mold and mold ~= "" then
+            linkoptions { "-fuse-ld=mold" }
+            dev_linker = ""
+        end
+    end
+
     -- Workspace-wide Release hardening (applies to ALL projects)
     -- Dev: for iteration, tests and fuzzing.  No LTO, because LTO runs at every
     -- link no matter how much came out of the cache, and it is half the eight
@@ -269,11 +280,18 @@ workspace "Socketley"
     -- stated sixteen times, and the seventeenth project was the one that mattered.
     -- The per-project filters keep their copies — repeating a flag costs nothing,
     -- and they still carry the symbols/optimize settings that differ per project.
+    -- -O1, as ASan's documentation advises: the suite runs several times faster than at -O0, and every report still
+    -- names its inlined frames by line. -g1 keeps the line tables and function names a report needs and leaves out the
+    -- variables, which were most of the 53 GB a build took.
     filter "configurations:Sanitize"
         defines { "DEBUG" }
         symbols "On"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                       "-fno-sanitize-recover=all" }
+                       "-fno-sanitize-recover=all", "-O1", "-g1" }
+        -- Two warnings of the flow analysis that -O1 turns on read ASan's instrumentation as the code's: 18 at -O1
+        -- (std::regex's own temporaries, doctest's, a %0*lld bounded by its caller), none at Release's -O3, which checks
+        -- the same code without it.
+        buildoptions { "-Wno-maybe-uninitialized", "-Wno-format-truncation" }
         linkoptions { "-fsanitize=address,undefined" }
     -- Not a PIE: its 30 million relocations of the sanitizers' metadata made 0.8 GB of .data private to every process.
     filter { "configurations:Sanitize", "kind:ConsoleApp" }
@@ -329,6 +347,54 @@ workspace "Socketley"
     -- they are included with -isystem and cannot drown out our own diagnostics.
     warnings "Extra"
 
+local glibc = os.outputof and os.outputof("ldd --version 2>/dev/null | head -1") or ""
+local glibc_major, glibc_minor = glibc:match("(%d+)%.(%d+)%s*$")
+relr = glibc_major and (tonumber(glibc_major) > 2 or tonumber(glibc_minor) >= 36)
+
+-- What a test, fuzz or bench binary tests is the core compiled once per configuration, not again for each such binary.
+-- In Release it is socketley_sdk's archive, of which a binary keeps the functions its main reaches (--gc-sections:
+-- test_hash_pool 73 MB, 1.4 MB with it); elsewhere libsocketley_core.so, as a sanitized binary keeps each object it
+-- pulls from an archive whole, its constructor registering every global (930 MB a fuzz target). Such a binary links
+-- without LTO, since the archive holds machine code.
+function links_core()
+    filter "configurations:Release"
+        links { "socketley_sdk" }
+        linkoptions { "-Wl,--gc-sections" }
+    filter "configurations:not Release"
+        links { "socketley_core" }
+        linkoptions { "-Wl,-rpath,'$$ORIGIN'" }
+    filter {}
+    links_core_libs()
+end
+
+-- The libraries the core calls, and no LTO of the binary's own.
+function links_core_libs()
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "luajit", "uring:static" } links(tls_libs())
+    filter "configurations:Release"
+        removebuildoptions { "-flto=auto" }
+        removelinkoptions { "-flto=auto" }
+    filter {}
+end
+
+-- A shared library of a whole archive of the core: listed as a link as well, so make relinks it when the archive moves.
+function core_library(archive)
+    kind "SharedLib"
+    language "C++"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    linkoptions { "-Wl,--whole-archive", "%{cfg.targetdir}/lib" .. archive .. ".a", "-Wl,--no-whole-archive" }
+    links { archive, "luajit_pic", "uring:static" } links(tls_libs())
+    -- Its 10.6 million relative relocations packed (DT_RELR, glibc 2.36 on), 253 MB of table that every test loaded
+    -- become 12.5 MB; a glibc without it cannot load such a library, so it is asked for only where it can.
+    if relr then linkoptions { "-Wl,-z,pack-relative-relocs" } end
+    -- One libstdc++ for the library and the binaries that load it, so an exception or a type is the same in both.
+    filter "configurations:Release"
+        removelinkoptions { "-flto=auto", "-static-libstdc++", "-static-libgcc" }
+    filter {}
+end
+
 project "socketley"
     kind "ConsoleApp"
     language "C++"
@@ -378,6 +444,19 @@ project "socketley"
     -- The bash builtin is a library of its own, loaded by bash.
     removefiles { "socketley/bash/**", "socketley/sdk/**" }
 
+    -- Outside Release the core is socketley_sdk's archive, the one every test links, compiled once; Release compiles it
+    -- here, under LTO, as the package does. An SDK of fewer runtimes (--sdk-runtimes) leaves this binary its own copy.
+    if #sdk_without() == 0 then
+        filter "configurations:not Release"
+            removefiles { "socketley/shared/**", "socketley/runtime/**", "socketley/daemon/**" }
+            links { "socketley_sdk" }
+            linkoptions { "-Wl,--gc-sections" }
+        filter {}
+    end
+    filter "configurations:Release"
+        removelinkoptions { "-fuse-ld=mold" }
+    filter {}
+
     filter "system:linux"
         systemversion "latest"
         defines { "SOCKETLEY_LINUX" }
@@ -399,7 +478,6 @@ project "socketley"
         defines { "DEBUG" }
         symbols "On"
         staticruntime "Off"
-        optimize "Off"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
@@ -432,6 +510,7 @@ project "socketley_bash"
     filter "configurations:Release"
         defines { "NDEBUG", "RELEASE" }
         optimize "Full"
+        removelinkoptions { "-fuse-ld=mold" }
     filter "configurations:Sanitize or configurations:TSan or configurations:Coverage"
         removebuildoptions { "-fsanitize=address,undefined", "-fsanitize=thread", "-fno-sanitize-recover=all",
                              "--coverage", "-fprofile-update=atomic" }
@@ -461,6 +540,7 @@ project "socketley_shared"
         defines { "NDEBUG", "RELEASE" }
         optimize "Full"
         buildoptions { "-fno-lto" }
+        removelinkoptions { "-fuse-ld=mold" }
     filter "configurations:Sanitize"
         defines { "DEBUG" }
         symbols "On"
@@ -527,7 +607,6 @@ project "socketley_sdk"
         defines { "DEBUG" }
         symbols "On"
         staticruntime "Off"
-        optimize "Off"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
@@ -583,8 +662,55 @@ project "socketley_sdk_nolua"
         defines { "DEBUG" }
         symbols "On"
         staticruntime "Off"
-        optimize "Off"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── socketley_sdk_asan: the core as the fuzz targets link it where the configuration is not sanitized ───
+-- Sanitize and TSan build it empty: there the fuzz targets link socketley_sdk, sanitized already.
+
+project "socketley_sdk_asan"
+    kind "StaticLib"
+    pic "On"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+    buildoptions { "-ffunction-sections", "-fdata-sections" }
+    externalincludedirs { "thirdparty/sol2", "thirdparty/luajit" }
+    includedirs { ".", "socketley", "sdk/include/linux" }
+    files {
+        "socketley/shared/**.h", "socketley/shared/**.cpp",
+        "socketley/runtime/**.h", "socketley/runtime/**.cpp",
+        "socketley/daemon/**.h", "socketley/daemon/**.cpp",
+        "socketley/sdk/**.cpp"
+    }
+    filter "system:linux"
+        defines { "SOCKETLEY_LINUX" }
+    filter "configurations:not TSan"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all" }
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    -- Visible, as libsocketley_core_asan.so exports what the fuzz targets call, and at -O1 with its two warnings off, as
+    -- Sanitize is: at -O3 under ASan its 676 objects were a third of a Release build's compile time (4,436 CPU-s).
+    filter "configurations:Release"
+        defines { "NDEBUG", "RELEASE" }
+        symbols "On"
+        buildoptions { "-fno-lto", "-O1", "-g1", "-Wno-maybe-uninitialized", "-Wno-format-truncation" }
+        removebuildoptions { "-fvisibility=hidden" }
+    filter "configurations:Sanitize or TSan"
+        removefiles { "**" }
+    filter {}
+
+-- ─── libsocketley_core.so and libsocketley_core_asan.so: the tests' and fuzz targets' core outside Release ───
+
+project "socketley_core"
+    core_library("socketley_sdk")
+
+project "socketley_core_asan"
+    core_library("socketley_sdk_asan")
+    filter "configurations:not TSan"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
@@ -663,6 +789,8 @@ project "test_cache_store"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "thirdparty/sol2",
@@ -671,9 +799,7 @@ project "test_cache_store"
     }
 
     files {
-        "test/unit/test_cache_store.cpp",
-        "socketley/runtime/cache/cache_store.cpp",
-        "socketley/runtime/cache/cache_store.h"
+        "test/unit/test_cache_store.cpp"
     }
 
     filter "configurations:Debug"
@@ -702,6 +828,8 @@ project "test_cache_slots"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -711,8 +839,7 @@ project "test_cache_slots"
     -- state in it, and a test that had to link the cache runtime could not
     -- assert over all 16384 slots at four shard counts without an event loop.
     files {
-        "test/unit/test_cache_slots.cpp",
-        "socketley/shared/ipc/cache_shard_map.h"
+        "test/unit/test_cache_slots.cpp"
     }
 
     filter "configurations:Debug"
@@ -741,6 +868,8 @@ project "test_shard_stats"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -750,9 +879,7 @@ project "test_shard_stats"
     -- runtime_definitions.h for one constant, so this test links no runtime and
     -- can fork freely.  A test that had to bring up an event loop could not.
     files {
-        "test/unit/test_shard_stats.cpp",
-        "socketley/shared/ipc/shard_stats.h",
-        "socketley/shared/ipc/shard_clients.h"
+        "test/unit/test_shard_stats.cpp"
     }
 
     filter "configurations:Debug"
@@ -784,12 +911,14 @@ project "test_request_call"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_request_call.cpp", "socketley/shared/ipc/request_call.h" }
+    files { "test/unit/test_request_call.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -817,12 +946,14 @@ project "test_fastcgi"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_fastcgi.cpp", "socketley/shared/http/fastcgi.cpp" }
+    files { "test/unit/test_fastcgi.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -962,17 +1093,9 @@ local function search_unit(name)
         cppdialect "C++latest"
         targetdir ("bin/%{cfg.buildcfg}")
         location("%{wks.location}")
+        links_core()
         includedirs { "thirdparty/doctest", "socketley" }
-        files {
-            "test/unit/" .. name .. ".cpp",
-            "socketley/shared/search/**.cpp",
-            "socketley/shared/util/lz4.cpp",
-            "socketley/shared/util/unicode.cpp",
-            "socketley/shared/util/crc.cpp",
-            "socketley/shared/util/regex.cpp",
-        }
-        -- The journal is the runtime's, on the ring; these tests and fuzzers have none.
-        removefiles { "socketley/shared/search/index_journal.cpp" }
+        files { "test/unit/" .. name .. ".cpp" }
         filter "configurations:Debug"
             defines { "DEBUG" }
             symbols "On"
@@ -996,7 +1119,6 @@ search_unit "test_search_structures"
 search_unit "test_search_vectors"
 -- The function documents/edit runs (runtime/search/search_edit.cpp), which reads the library's JSON alone.
 search_unit "test_search_edit"
-    files { "socketley/runtime/search/search_edit.cpp" }
 
 -- ─── Test: flag value parsers ───
 --
@@ -1010,16 +1132,14 @@ project "test_flag_parsers"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_flag_parsers.cpp",
-            -- S18's --storage parser and credentials file, with what it calls: a URL's parse.
-            "socketley/shared/storage/storage_target.cpp",
-            "socketley/shared/persist/secret_file.cpp",
-            "socketley/shared/http/http_url.cpp" }
+    files { "test/unit/test_flag_parsers.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -1047,14 +1167,14 @@ project "test_request_channel"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_request_channel.cpp",
-            "socketley/shared/ipc/request_channel.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp" }
+    files { "test/unit/test_request_channel.cpp" }
 
     links { "uring:static" }
 
@@ -1084,12 +1204,14 @@ project "test_conn_out"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_conn_out.cpp", "socketley/shared/util/spare_buffers.cpp" }
+    files { "test/unit/test_conn_out.cpp" }
 
     links { "uring:static" }
 
@@ -1152,6 +1274,8 @@ project "test_managed_runtime"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -1160,9 +1284,6 @@ project "test_managed_runtime"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_managed_runtime.cpp" }
 
@@ -1192,6 +1313,8 @@ project "test_sql_pg_server"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -1200,9 +1323,6 @@ project "test_sql_pg_server"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sql_pg_server.cpp", "test/unit/pg_test_engine.h" }
 
@@ -1232,9 +1352,11 @@ project "test_sqldb_keys"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley" }
 
-    files { "test/unit/test_sqldb_keys.cpp", "socketley/runtime/sql/db_keys.cpp" }
+    files { "test/unit/test_sqldb_keys.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -1262,20 +1384,12 @@ project "test_sqldb_numeric"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_numeric.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/unit/test_sqldb_numeric.cpp"
     }
 
     filter "configurations:Debug"
@@ -1304,13 +1418,12 @@ project "test_sqldb_datetime"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_datetime.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_datetime.cpp"
+        "test/unit/test_sqldb_datetime.cpp"
     }
 
     filter "configurations:Debug"
@@ -1339,11 +1452,12 @@ project "test_sqldb_notify"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_notify.cpp",
-        "socketley/runtime/sql/db_notify.cpp"
+        "test/unit/test_sqldb_notify.cpp"
     }
 
     filter "configurations:Debug"
@@ -1372,20 +1486,12 @@ project "test_sqldb_types"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_types.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/unit/test_sqldb_types.cpp"
     }
 
     filter "configurations:Debug"
@@ -1414,41 +1520,12 @@ project "test_sqldb_funcs"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_funcs.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "test/unit/test_sqldb_funcs.cpp"
     }
     links { "crypto" }
 
@@ -1478,11 +1555,12 @@ project "test_sqldb_locks"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_locks.cpp",
-        "socketley/runtime/sql/db_locks.cpp"
+        "test/unit/test_sqldb_locks.cpp"
     }
 
     filter "configurations:Debug"
@@ -1511,21 +1589,12 @@ project "test_sqldb_txn"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley", "test/unit" }
 
     files {
-        "test/unit/test_sqldb_txn.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "test/unit/test_sqldb_txn.cpp"
     }
 
     filter "configurations:Debug"
@@ -1554,6 +1623,8 @@ project "test_sqldb_isolation"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -1564,28 +1635,8 @@ project "test_sqldb_isolation"
         "test/unit"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_isolation.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/unit/test_sqldb_isolation.cpp"
     }
 
     filter "configurations:Release"
@@ -1609,6 +1660,8 @@ project "test_sqldb_catalog"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -1618,25 +1671,8 @@ project "test_sqldb_catalog"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_catalog.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/unit/test_sqldb_catalog.cpp"
     }
 
     filter "configurations:Release"
@@ -1660,6 +1696,8 @@ project "test_sqldb_exec"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "test/unit",
@@ -1670,70 +1708,8 @@ project "test_sqldb_exec"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_exec.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/unit/test_sqldb_exec.cpp"
     }
 
     filter "configurations:Release"
@@ -1757,6 +1733,8 @@ project "test_sqldb_session"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "test/unit",
@@ -1767,86 +1745,8 @@ project "test_sqldb_session"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_session.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp",
-        "socketley/runtime/sql/db_ddl.cpp",
-        "socketley/runtime/sql/db_partition.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_engine.cpp",
-        "socketley/runtime/sql/db_txn_prepared.cpp",
-        "socketley/runtime/sql/db_session.cpp",
-        "socketley/runtime/sql/db_parts.cpp",
-        "socketley/runtime/sql/db_ruleutils.cpp",
-        "socketley/runtime/sql/db_plpgsql.cpp",
-        "socketley/runtime/sql/db_pgcatalog.cpp",
-        "socketley/runtime/sql/db_notify.cpp",
-        "socketley/runtime/sql/db_changes.cpp",
-        "socketley/runtime/sql/db_logical.cpp",
-        "socketley/shared/sql/pg_logical.cpp",
-        "socketley/shared/sql/change_event.cpp",
-        "socketley/shared/sql/pg_types.cpp"
+        "test/unit/test_sqldb_session.cpp"
     }
 
     filter "configurations:Release"
@@ -1870,6 +1770,8 @@ project "test_sqldb_plan"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -1879,70 +1781,8 @@ project "test_sqldb_plan"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_plan.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/unit/test_sqldb_plan.cpp"
     }
 
     filter "configurations:Release"
@@ -1957,13 +1797,14 @@ project "test_sqldb_plan"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
-
 project "test_sqldb_rewrite"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
+
+    links_core()
 
     includedirs {
         ".",
@@ -1974,70 +1815,8 @@ project "test_sqldb_rewrite"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_rewrite.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/unit/test_sqldb_rewrite.cpp"
     }
 
     filter "configurations:Release"
@@ -2061,6 +1840,8 @@ project "test_sqldb_stats"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2070,70 +1851,8 @@ project "test_sqldb_stats"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_stats.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/unit/test_sqldb_stats.cpp"
     }
 
     filter "configurations:Release"
@@ -2157,6 +1876,8 @@ project "test_sqldb_ddl"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2166,70 +1887,8 @@ project "test_sqldb_ddl"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_ddl.cpp",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/unit/test_sqldb_ddl.cpp"
     }
 
     filter "configurations:Release"
@@ -2253,10 +1912,11 @@ project "test_sqldb_pages"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley" }
 
-    files { "test/unit/test_sqldb_pages.cpp", "socketley/runtime/sql/db_pages.cpp", "socketley/shared/util/crc.cpp",
-            "socketley/shared/util/lz4.cpp" }
+    files { "test/unit/test_sqldb_pages.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -2284,15 +1944,12 @@ project "test_sqldb_btree"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley" }
 
     files {
-        "test/unit/test_sqldb_btree.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/unit/test_sqldb_btree.cpp"
     }
 
     filter "configurations:Debug"
@@ -2321,9 +1978,11 @@ project "test_sqldb_versions"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs { "thirdparty/doctest", "socketley" }
 
-    files { "test/unit/test_sqldb_versions.cpp", "socketley/runtime/sql/db_versions.cpp" }
+    files { "test/unit/test_sqldb_versions.cpp" }
 
     filter "configurations:Release"
         defines { "NDEBUG" }
@@ -2346,6 +2005,8 @@ project "test_sqldb_wal"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2355,10 +2016,7 @@ project "test_sqldb_wal"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
-    files { "test/unit/test_sqldb_wal.cpp", "socketley/runtime/sql/db_wal.cpp" }
+    files { "test/unit/test_sqldb_wal.cpp" }
 
     filter "configurations:Release"
         defines { "NDEBUG" }
@@ -2381,6 +2039,8 @@ project "test_sqldb_storage"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2390,23 +2050,8 @@ project "test_sqldb_storage"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
-        "test/unit/test_sqldb_storage.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/unit/test_sqldb_storage.cpp"
     }
 
     filter "configurations:Release"
@@ -2430,6 +2075,9 @@ project "test_sql_pg_live"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+    links { "pthread" }
+
     includedirs {
         ".",
         "thirdparty/sol2",
@@ -2437,9 +2085,6 @@ project "test_sql_pg_live"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static", "pthread" } links(tls_libs())
 
     files { "test/unit/pg_live_server.cpp", "test/unit/pg_test_engine.h" }
 
@@ -2464,6 +2109,8 @@ project "test_sql_pg_format"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2472,9 +2119,6 @@ project "test_sql_pg_format"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sql_pg_format.cpp", "test/unit/pg_test_engine.h" }
 
@@ -2504,6 +2148,8 @@ project "test_sql_client"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2512,9 +2158,6 @@ project "test_sql_client"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sql_client.cpp" }
     links { "pthread" }
@@ -2545,14 +2188,15 @@ project "test_sql_pg_wire"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_pg_wire.cpp",
-        "socketley/shared/sql/pg_wire.cpp"
+        "test/unit/test_sql_pg_wire.cpp"
     }
 
     filter "configurations:Debug"
@@ -2581,17 +2225,15 @@ project "test_sql_rules"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_rules.cpp",
-        "socketley/runtime/sql/sql_rules.cpp",
-        "socketley/shared/sql/sql_lex.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/util/unicode.cpp"
+        "test/unit/test_sql_rules.cpp"
     }
 
     filter "configurations:Debug"
@@ -2620,16 +2262,15 @@ project "test_sql_shard_key"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_shard_key.cpp",
-        "socketley/shared/sql/sql_shard_key.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/shared/sql/sql_lex.cpp"
+        "test/unit/test_sql_shard_key.cpp"
     }
 
     filter "configurations:Debug"
@@ -2658,18 +2299,15 @@ project "test_sql_pg_logical"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_pg_logical.cpp",
-        "socketley/shared/sql/pg_logical.cpp",
-        "socketley/shared/sql/pg_repl.cpp",
-        "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/unit/test_sql_pg_logical.cpp"
     }
 
     filter "configurations:Debug"
@@ -2691,13 +2329,14 @@ project "test_sql_pg_logical"
 
 -- ─── Unit: SCRAM as Postgres speaks it, client and server, -PLUS over a real handshake ───
 
-
 project "test_sql_scram"
     kind "ConsoleApp"
     language "C++"
     cppdialect "C++latest"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
+
+    links_core()
 
     includedirs {
         ".",
@@ -2707,9 +2346,6 @@ project "test_sql_scram"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sql_scram.cpp" }
 
@@ -2739,6 +2375,8 @@ project "test_state_json"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2747,9 +2385,6 @@ project "test_state_json"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_state_json.cpp" }
 
@@ -2779,6 +2414,8 @@ project "test_write_queue"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2787,9 +2424,6 @@ project "test_write_queue"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_write_queue.cpp" }
 
@@ -2819,6 +2453,8 @@ project "test_hash_pool"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2827,9 +2463,6 @@ project "test_hash_pool"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_hash_pool.cpp" }
 
@@ -2859,6 +2492,8 @@ project "test_md5_mb"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2867,9 +2502,6 @@ project "test_md5_mb"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_md5_mb.cpp" }
 
@@ -2899,6 +2531,8 @@ project "test_worker_map"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -2907,9 +2541,6 @@ project "test_worker_map"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_worker_map.cpp" }
 
@@ -3176,6 +2807,8 @@ project "test_sdk_engine"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "sdk/include/linux",
@@ -3183,9 +2816,6 @@ project "test_sdk_engine"
         "thirdparty/luajit",
         "socketley"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sdk_engine.cpp" }
 
@@ -3217,6 +2847,8 @@ project "test_sdk_runtime"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "sdk/include/linux",
@@ -3225,9 +2857,6 @@ project "test_sdk_runtime"
         "thirdparty/doctest",
         "socketley"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_sdk_runtime.cpp" }
 
@@ -3298,6 +2927,18 @@ local function fuzz_target_settings()
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    -- The core a fuzz target reaches is sanitized as the target is: Sanitize's and TSan's own, elsewhere
+    -- libsocketley_core_asan.so, since uninstrumented code reports nothing a fuzzer finds there.
+    filter "configurations:Sanitize or TSan"
+        links { "socketley_core" }
+    filter { "configurations:not Sanitize", "configurations:not TSan" }
+        links { "socketley_core_asan" }
+    filter "configurations:Release"
+        removelinkoptions { "-static-libstdc++", "-static-libgcc" }
+    filter {}
+    linkoptions { "-Wl,-rpath,'$$ORIGIN'" }
+    links_core_libs()
+
     filter "configurations:not TSan"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                        "-fno-sanitize-recover=all" }
@@ -3309,16 +2950,19 @@ local function fuzz_target_settings()
         symbols "On"
     filter {}
 
+    -- A report needs the line tables alone, which -g1 keeps.
+    -- Hidden here would give a header's inline statics and vtables a second copy beside the shared core's.
     filter "configurations:Release"
         defines { "NDEBUG" }
         optimize "Full"
         symbols "On"
+        buildoptions { "-g1" }
+        removebuildoptions { "-fvisibility=hidden" }
     filter {}
 
     filter "configurations:Sanitize"
         defines { "DEBUG" }
         symbols "On"
-        optimize "Off"
     filter {}
 end
 
@@ -3333,7 +2977,6 @@ project "fuzz_fastcgi"
 
     files {
         "test/fuzz/fuzz_fastcgi.cpp",
-        "socketley/shared/http/fastcgi.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3351,10 +2994,6 @@ project "fuzz_http_codecs"
 
     files {
         "test/fuzz/fuzz_http_codecs.cpp",
-        "socketley/shared/http/hpack.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/crc.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3372,8 +3011,6 @@ project "fuzz_smb2"
 
     files {
         "test/fuzz/fuzz_smb2.cpp",
-        "socketley/runtime/storage/smb/smb_codec.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3389,8 +3026,6 @@ project "fuzz_ndr_srvsvc"
 
     files {
         "test/fuzz/fuzz_ndr_srvsvc.cpp",
-        "socketley/runtime/storage/smb/smb_rpc.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3406,25 +3041,6 @@ project "fuzz_smb_server"
 
     files {
         "test/fuzz/fuzz_smb_server.cpp",
-        "socketley/runtime/storage/smb/smb_server.cpp",
-        "socketley/runtime/storage/smb/smb_compress.cpp",
-        "socketley/runtime/storage/smb/smb_ifinfo.cpp",
-        "socketley/shared/util/xpress.cpp",
-        "socketley/runtime/storage/smb/smb_codec.cpp",
-        "socketley/runtime/storage/smb/smb_crypto.cpp",
-        "socketley/runtime/storage/smb/smb_info.cpp",
-        "socketley/runtime/storage/smb/smb_rpc.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/crypto/spnego.cpp",
-        "socketley/shared/crypto/smb_kdf.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/storage/fs_handles.cpp",
-        "socketley/shared/crypto/krb5_acceptor.cpp",
-        "socketley/shared/crypto/krb5_codec.cpp",
-        "socketley/shared/crypto/krb5_crypto.cpp",
-        "socketley/shared/util/der.cpp",
-        "socketley/shared/util/spare_buffers.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3441,8 +3057,6 @@ project "fuzz_ntlmssp"
 
     files {
         "test/fuzz/fuzz_ntlmssp.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3459,7 +3073,6 @@ project "fuzz_shares_file"
 
     files {
         "test/fuzz/fuzz_shares_file.cpp",
-        "socketley/runtime/storage/fs_shares.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3475,8 +3088,6 @@ project "fuzz_fs_names"
 
     files {
         "test/fuzz/fuzz_fs_names.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3492,8 +3103,6 @@ project "fuzz_dav_xml"
 
     files {
         "test/fuzz/fuzz_dav_xml.cpp",
-        "socketley/shared/storage/fs_locks.cpp",
-        "socketley/shared/http/dav_xml.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3509,8 +3118,6 @@ project "fuzz_spnego"
 
     files {
         "test/fuzz/fuzz_spnego.cpp",
-        "socketley/shared/crypto/spnego.cpp",
-        "socketley/shared/util/der.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3526,7 +3133,6 @@ project "fuzz_oncrpc"
 
     files {
         "test/fuzz/fuzz_oncrpc.cpp",
-        "socketley/shared/net/oncrpc.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3542,7 +3148,6 @@ project "fuzz_wsd"
 
     files {
         "test/fuzz/fuzz_wsd.cpp",
-        "socketley/shared/net/wsd_soap.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3559,8 +3164,6 @@ project "fuzz_smb_sd"
 
     files {
         "test/fuzz/fuzz_smb_sd.cpp",
-        "socketley/runtime/storage/smb/smb_info.cpp",
-        "socketley/shared/util/unicode.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3578,11 +3181,6 @@ project "fuzz_shard_wire"
 
     files {
         "test/fuzz/fuzz_shard_wire.cpp",
-        "socketley/runtime/storage/shard_wire.cpp",
-        "socketley/runtime/storage/object_format.cpp",
-        "socketley/runtime/storage/checksum.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/crc.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3598,12 +3196,6 @@ project "fuzz_krb5"
 
     files {
         "test/fuzz/fuzz_krb5.cpp",
-        "socketley/shared/crypto/krb5_codec.cpp",
-        "socketley/shared/crypto/krb5_crypto.cpp",
-        "socketley/shared/crypto/krb5_kdc.cpp",
-        "socketley/shared/crypto/krb5_acceptor.cpp",
-        "socketley/shared/crypto/krb5_gss.cpp",
-        "socketley/shared/util/der.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3620,15 +3212,6 @@ project "fuzz_nfs4"
 
     files {
         "test/fuzz/fuzz_nfs4.cpp",
-        "socketley/runtime/storage/nfs/nfs4_server.cpp",
-        "socketley/shared/net/file_send.cpp",
-        "socketley/shared/net/oncrpc.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/storage/fs_handles.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/crypto/krb5_gss.cpp",
-        "socketley/shared/crypto/krb5_crypto.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3645,19 +3228,6 @@ project "fuzz_decoders"
 
     files {
         "test/fuzz/fuzz_decoders.cpp",
-        "socketley/shared/util/der.cpp",
-        "socketley/runtime/mail/imap_utf7.cpp",
-        "socketley/runtime/mail/mail_mime.cpp", "socketley/runtime/mail/mail_html.cpp",
-        "socketley/runtime/mail/mail_compose.cpp",
-        "socketley/runtime/mail/smtp_session.cpp",
-        "socketley/shared/net/idna.cpp",
-        "socketley/shared/net/public_suffix.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/persist/tar_archive.cpp",
-        "socketley/shared/util/gzip.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/crc.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }
@@ -3695,26 +3265,7 @@ project "fuzz_search_tokenizer"
     files {
         "test/fuzz/fuzz_search_tokenizer.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3726,26 +3277,7 @@ project "fuzz_search_filter"
     files {
         "test/fuzz/fuzz_search_filter.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3757,26 +3289,7 @@ project "fuzz_search_query"
     files {
         "test/fuzz/fuzz_search_query.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3788,34 +3301,7 @@ project "fuzz_search_documents"
     files {
         "test/fuzz/fuzz_search_documents.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_es_dsl.cpp",
-        "socketley/runtime/search/search_json.cpp",
-        "socketley/shared/search/aggs.cpp",
-        "socketley/shared/search/query.cpp",
-        "socketley/shared/search/bm25.cpp",
-        "socketley/shared/search/postings.cpp",
-        "socketley/shared/search/regex_terms.cpp",
-        "socketley/shared/util/regex.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3827,27 +3313,7 @@ project "fuzz_search_index_files"
     files {
         "test/fuzz/fuzz_search_index_files.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/search/index_journal_batch.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3859,33 +3325,7 @@ project "fuzz_search_es_bulk"
     files {
         "test/fuzz/fuzz_search_es_bulk.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_es_dsl.cpp",
-        "socketley/shared/search/aggs.cpp",
-        "socketley/shared/search/query.cpp",
-        "socketley/shared/search/bm25.cpp",
-        "socketley/shared/search/postings.cpp",
-        "socketley/shared/search/regex_terms.cpp",
-        "socketley/shared/util/regex.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3897,33 +3337,7 @@ project "fuzz_search_template"
     files {
         "test/fuzz/fuzz_search_template.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_es_dsl.cpp",
-        "socketley/shared/search/aggs.cpp",
-        "socketley/shared/search/query.cpp",
-        "socketley/shared/search/bm25.cpp",
-        "socketley/shared/search/postings.cpp",
-        "socketley/shared/search/regex_terms.cpp",
-        "socketley/shared/util/regex.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3935,9 +3349,7 @@ project "fuzz_search_cdc"
     files {
         "test/fuzz/fuzz_search_cdc.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/search/search_source_reply.cpp",
-        "socketley/runtime/stream/stream_cdc_events.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3949,26 +3361,7 @@ project "fuzz_search_rank_diff"
     files {
         "test/fuzz/fuzz_search_rank_diff.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3980,8 +3373,7 @@ project "fuzz_search_fst"
     files {
         "test/fuzz/fuzz_search_fst.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/fst.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -3993,26 +3385,7 @@ project "fuzz_search_cjk_dict"
     files {
         "test/fuzz/fuzz_search_cjk_dict.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -4024,27 +3397,7 @@ project "fuzz_search_ts_filter"
     files {
         "test/fuzz/fuzz_search_ts_filter.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/ts_filter.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -4056,27 +3409,7 @@ project "fuzz_search_edit"
     files {
         "test/fuzz/fuzz_search_edit.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_edit.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -4088,33 +3421,7 @@ project "fuzz_search_es_dsl"
     files {
         "test/fuzz/fuzz_search_es_dsl.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_es_dsl.cpp",
-        "socketley/shared/search/aggs.cpp",
-        "socketley/shared/search/query.cpp",
-        "socketley/shared/search/bm25.cpp",
-        "socketley/shared/search/postings.cpp",
-        "socketley/shared/search/regex_terms.cpp",
-        "socketley/shared/util/regex.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -4126,30 +3433,7 @@ project "fuzz_search_raft"
     files {
         "test/fuzz/fuzz_search_raft.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/runtime/search/search_cluster_entry.cpp",
-        "socketley/shared/cluster/raft_codec.cpp",
-        "socketley/shared/cluster/raft.cpp",
-        "socketley/shared/cluster/cluster_state.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
 
@@ -4161,29 +3445,9 @@ project "fuzz_search_segment"
     files {
         "test/fuzz/fuzz_search_segment.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
+        "test/fuzz/fuzz_common.h"
     }
     fuzz_target_settings()
-
 
 -- ─── Fuzz: the MQTT codec and broker ───────────────────────────────────────
 --
@@ -4200,11 +3464,7 @@ project "fuzz_mqtt"
     files {
         "test/fuzz/fuzz_mqtt.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mqtt/mqtt_codec.cpp",
-        "socketley/runtime/mqtt/mqtt_topics.cpp",
-        "socketley/runtime/mqtt/mqtt_broker.cpp",
-        "socketley/runtime/mqtt/mqtt_broker_store.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4224,22 +3484,7 @@ project "fuzz_mail"
     files {
         "test/fuzz/fuzz_mail.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mail/smtp_session.cpp",
-        "socketley/runtime/mail/mail_compose.cpp",
-        "socketley/runtime/mail/mail_dkim.cpp",
-        "socketley/runtime/mail/mail_mime.cpp", "socketley/runtime/mail/mail_html.cpp",
-        "socketley/runtime/mail/mail_aliases.cpp",
-        "socketley/runtime/mail/mail_sieve.cpp", "socketley/shared/util/regex.cpp",
-        "socketley/runtime/mail/mail_sieve_store.cpp",
-        "socketley/runtime/mail/managesieve_session.cpp",
-        "socketley/runtime/mail/imap_order.cpp",
-        "socketley/runtime/mail/pop3_session.cpp",
-        "socketley/runtime/mail/mail_mbox.cpp",
-        "socketley/runtime/mail/mail_arc.cpp",
-        "socketley/runtime/mail/mail_srs.cpp",
-        "socketley/runtime/mail/mail_tls_policy.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -4257,9 +3502,7 @@ project "fuzz_h2_session"
     files {
         "test/fuzz/fuzz_h2_session.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/hpack.cpp",
-        "socketley/shared/http/mux_head.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4318,14 +3561,7 @@ project "fuzz_doh"
     files {
         "test/fuzz/fuzz_doh.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/hpack.cpp",
-        "socketley/shared/http/mux_head.cpp",
-        "socketley/shared/http/doh.cpp",
-        "socketley/shared/http/doh_json.cpp",
-        "socketley/shared/dns/text.cpp",
-        "socketley/shared/dns/wire.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4342,9 +3578,7 @@ project "fuzz_h2_client"
     files {
         "test/fuzz/fuzz_h2_client.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/hpack.cpp",
-        "socketley/shared/http/h2_client.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4361,12 +3595,7 @@ project "fuzz_sieve_budget"
     files {
         "test/fuzz/fuzz_sieve_budget.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mail/mail_sieve.cpp", "socketley/shared/util/regex.cpp",
-        "socketley/runtime/mail/mail_compose.cpp",
-        "socketley/runtime/mail/mail_mime.cpp", "socketley/runtime/mail/mail_html.cpp",
-        "socketley/runtime/mail/smtp_session.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -4384,48 +3613,7 @@ project "fuzz_mail_sessions"
     files {
         "test/fuzz/fuzz_mail_sessions.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mail/imap_session.cpp",
-        "socketley/runtime/mail/jmap_session.cpp",
-        "socketley/runtime/mail/jmap_methods.cpp",
-        "socketley/runtime/mail/imap_order.cpp",
-        "socketley/runtime/mail/imap_utf7.cpp",
-        "socketley/runtime/mail/mail_compose.cpp",
-        "socketley/runtime/mail/mail_mime.cpp", "socketley/runtime/mail/mail_html.cpp",
-        "socketley/runtime/mail/mail_text.cpp",
-        "socketley/runtime/mail/smtp_session.cpp",
-        "socketley/runtime/mail/mail_setup.cpp",
-        "socketley/shared/search/aggs.cpp",
-        "socketley/shared/search/analyzer.cpp",
-        "socketley/shared/search/bitmap.cpp",
-        "socketley/shared/search/block_cache.cpp",
-        "socketley/shared/search/bm25.cpp",
-        "socketley/shared/search/cjk_dict.cpp",
-        "socketley/shared/search/dates.cpp",
-        "socketley/shared/search/decompound.cpp",
-        "socketley/shared/search/doc_store.cpp",
-        "socketley/shared/search/embedder.cpp",
-        "socketley/shared/search/filter.cpp",
-        "socketley/shared/search/fst.cpp",
-        "socketley/shared/search/hnsw.cpp",
-        "socketley/shared/search/index.cpp",
-        "socketley/shared/search/language.cpp",
-        "socketley/shared/search/paged_array.cpp",
-        "socketley/shared/search/postings.cpp",
-        "socketley/shared/search/query.cpp",
-        "socketley/shared/search/regex_terms.cpp",
-        "socketley/shared/search/search.cpp",
-        "socketley/shared/search/segment.cpp",
-        "socketley/shared/search/stem.cpp",
-        "socketley/shared/search/text.cpp",
-        "socketley/shared/search/tokenizer.cpp",
-        "socketley/shared/search/unicode_segment.cpp",
-        "socketley/shared/search/vectors.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/regex.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -4490,10 +3678,7 @@ project "fuzz_raft_msg"
     files {
         "test/fuzz/fuzz_raft_msg.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/cluster/raft_codec.cpp",
-        "socketley/shared/cluster/raft.cpp",
-        "socketley/shared/cluster/cluster_state.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4510,8 +3695,7 @@ project "fuzz_cluster_ops"
     files {
         "test/fuzz/fuzz_cluster_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/cluster/cluster_state.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4528,8 +3712,7 @@ project "fuzz_overload"
     files {
         "test/fuzz/fuzz_overload.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/runtime/overload.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4546,8 +3729,7 @@ project "fuzz_link_mux"
     files {
         "test/fuzz/fuzz_link_mux.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/link_mux.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4562,9 +3744,7 @@ project "fuzz_stream_web"
     files {
         "test/fuzz/fuzz_stream_web.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/stream_web_parse.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4581,12 +3761,7 @@ project "fuzz_stream_routes"
     files {
         "test/fuzz/fuzz_stream_routes.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/stream_routes.cpp",
-        "socketley/runtime/stream/stream_cdc_events.cpp",
-        "socketley/shared/ipc/runtime_target.cpp",
-        "socketley/shared/http/http_url.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4603,12 +3778,7 @@ project "fuzz_wireguard"
     files {
         "test/fuzz/fuzz_wireguard.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/wireguard.cpp",
-        "socketley/shared/net/tun_offload.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/crypto/noise_handshake.cpp",
-        "socketley/shared/crypto/noise_transport.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4625,10 +3795,7 @@ project "fuzz_noise"
     files {
         "test/fuzz/fuzz_noise.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/crypto/noise_handshake.cpp",
-        "socketley/shared/crypto/noise_transport.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4645,10 +3812,7 @@ project "fuzz_netlink"
     files {
         "test/fuzz/fuzz_netlink.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/rtnl.cpp",
-        "socketley/shared/net/wg_netlink.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4665,9 +3829,7 @@ project "fuzz_wg_config"
     files {
         "test/fuzz/fuzz_wg_config.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/wg_config.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4682,11 +3844,7 @@ project "fuzz_derp"
     files {
         "test/fuzz/fuzz_derp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/derp_server.cpp",
-        "socketley/runtime/mesh/mesh_disco.cpp",
-        "socketley/shared/crypto/nacl_box.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4703,11 +3861,7 @@ project "fuzz_portmap"
     files {
         "test/fuzz/fuzz_portmap.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/portmap_natpmp.cpp",
-        "socketley/shared/net/portmap_pcp.cpp",
-        "socketley/shared/net/portmap_upnp.cpp",
-        "socketley/shared/net/ssdp.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4722,9 +3876,7 @@ project "fuzz_mesh_policy"
     files {
         "test/fuzz/fuzz_mesh_policy.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mesh/mesh_policy.cpp",
-        "socketley/shared/json/hujson.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4739,12 +3891,7 @@ project "fuzz_mesh_ts2021"
     files {
         "test/fuzz/fuzz_mesh_ts2021.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mesh/mesh_tailscale.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/crypto/noise_handshake.cpp",
-        "socketley/shared/crypto/noise_transport.cpp",
-        "socketley/shared/util/zstd_frame.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4791,8 +3938,7 @@ project "fuzz_mesh_netmap"
     files {
         "test/fuzz/fuzz_mesh_netmap.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mesh/mesh_wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4807,12 +3953,7 @@ project "fuzz_stream_config"
     files {
         "test/fuzz/fuzz_stream_config.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/stream_quota.cpp",
-        "socketley/runtime/stream/stream_acl.cpp",
-        "socketley/runtime/stream/stream_scram.cpp",
-        "socketley/shared/crypto/sasl.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -4829,8 +3970,7 @@ project "fuzz_metrics_otlp"
     files {
         "test/fuzz/fuzz_metrics_otlp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_otlp.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4845,9 +3985,7 @@ project "fuzz_amqp"
     files {
         "test/fuzz/fuzz_amqp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/amqp/amqp_wire.cpp",
-        "socketley/runtime/stream/amqp/amqp10_codec.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4863,9 +4001,7 @@ project "fuzz_sasl_scram"
     files {
         "test/fuzz/fuzz_sasl_scram.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/crypto/sasl.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4880,8 +4016,7 @@ project "fuzz_sql_pg_wire_ops"
     files {
         "test/fuzz/fuzz_sql_pg_wire_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/pg_wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4896,8 +4031,7 @@ project "fuzz_sql_lex_ops"
     files {
         "test/fuzz/fuzz_sql_lex_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/sql_lex.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4912,9 +4046,7 @@ project "fuzz_sql_parse_ops"
     files {
         "test/fuzz/fuzz_sql_parse_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4929,18 +4061,7 @@ project "fuzz_sqldb_copy_ops"
     files {
         "test/fuzz/fuzz_sqldb_copy_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -4951,72 +4072,11 @@ project "fuzz_sqldb_expr_ops"
     cppdialect "C++latest"
 
     includedirs { ".", "socketley", "test/fuzz", "test/unit", "sdk/include/linux" }
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_sqldb_expr_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/sql/db_exec.cpp",
-        "socketley/runtime/sql/db_exec_eval.cpp",
-        "socketley/runtime/sql/db_exec_ops.cpp",
-        "socketley/runtime/sql/db_exec_modify.cpp",
-        "socketley/runtime/sql/db_hnsw.cpp",
-        "socketley/runtime/sql/db_gin.cpp",
-        "socketley/runtime/sql/db_copy.cpp",
-        "socketley/runtime/sql/db_exec_spill.cpp",
-        "socketley/runtime/sql/db_sequence.cpp",
-        "socketley/runtime/sql/db_txn.cpp",
-        "socketley/runtime/sql/db_ssi.cpp",
-        "socketley/runtime/sql/db_locks.cpp",
-        "socketley/runtime/sql/db_json.cpp",
-        "socketley/runtime/sql/db_funcs_json.cpp",
-        "socketley/runtime/sql/db_jsonpath.cpp",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/runtime/sql/db_funcs_array.cpp",
-        "socketley/runtime/sql/db_funcs_time.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_numfmt.cpp",
-        "socketley/runtime/sql/db_funcs_math.cpp",
-        "socketley/runtime/sql/db_funcs_mysql.cpp",
-        "socketley/runtime/sql/db_funcs_types.cpp",
-        "socketley/shared/sql/pg_hash.cpp",
-        "socketley/runtime/sql/db_funcs_vector.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/runtime/sql/db_bind.cpp",
-        "socketley/runtime/sql/db_acl.cpp",
-        "socketley/runtime/sql/db_bind_expr.cpp",
-        "socketley/runtime/sql/db_plan.cpp",
-        "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_catalog.cpp",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp",
-        "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_numeric_math.cpp",
-        "socketley/runtime/sql/db_types.cpp",
-        "socketley/runtime/sql/db_vector.cpp",
-        "socketley/runtime/sql/db_collation.cpp",
-        "socketley/runtime/sql/db_uca900.cpp",
-        "socketley/runtime/sql/db_datetime.cpp",
-        "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp",
-        "socketley/runtime/sql/db_stats.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5031,15 +4091,7 @@ project "fuzz_sql_my_binlog_ops"
     files {
         "test/fuzz/fuzz_sql_my_binlog_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/my_binlog.cpp",
-        "socketley/shared/sql/my_wire.cpp",
-        "socketley/shared/sql/my_gtid.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/unicode.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5054,11 +4106,7 @@ project "fuzz_sql_my_wire_ops"
     files {
         "test/fuzz/fuzz_sql_my_wire_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/my_wire.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5074,8 +4122,7 @@ project "fuzz_sql_my_auth_ops"
     files {
         "test/fuzz/fuzz_sql_my_auth_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/my_auth.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5090,16 +4137,10 @@ project "fuzz_sql_pg_logical_ops"
     files {
         "test/fuzz/fuzz_sql_pg_logical_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/pg_logical.cpp",
-        "socketley/shared/sql/pg_repl.cpp",
-        "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
-
 
 project "fuzz_sql_change_event_ops"
     kind "ConsoleApp"
@@ -5111,11 +4152,7 @@ project "fuzz_sql_change_event_ops"
     files {
         "test/fuzz/fuzz_sql_change_event_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/pg_logical.cpp",
-        "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5130,10 +4167,7 @@ project "fuzz_sqldb_page_ops"
     files {
         "test/fuzz/fuzz_sqldb_page_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5148,9 +4182,7 @@ project "fuzz_sqldb_regex_ops"
     files {
         "test/fuzz/fuzz_sqldb_regex_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/sql/db_regex.cpp",
-        "socketley/shared/util/regex.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5161,25 +4193,11 @@ project "fuzz_sqldb_wal_ops"
     cppdialect "C++latest"
 
     includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_sqldb_wal_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/sql/db_storage.cpp",
-        "socketley/runtime/sql/db_twophase.cpp",
-        "socketley/runtime/sql/db_store.cpp",
-        "socketley/runtime/sql/db_buffer.cpp",
-        "socketley/runtime/sql/db_btree.cpp",
-        "socketley/runtime/sql/db_bulk.cpp",
-        "socketley/runtime/sql/db_pages.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/runtime/sql/db_versions.cpp",
-        "socketley/runtime/sql/db_wal.cpp",
-        "socketley/runtime/sql/db_checkpoint.cpp",
-        "socketley/runtime/sql/db_keys.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5196,13 +4214,7 @@ project "fuzz_sql_pg_server_ops"
         "test/fuzz/fuzz_sql_pg_server_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
-        "test/unit/pg_test_engine.h",
-        "socketley/shared/sql/pg_server.cpp",
-        "socketley/shared/sql/pg_format.cpp",
-        "socketley/shared/sql/pg_auth.cpp",
-        "socketley/shared/sql/pg_wire.cpp",
-        "socketley/shared/crypto/sasl.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/unit/pg_test_engine.h"
     }
 
     fuzz_target_settings()
@@ -5218,15 +4230,10 @@ project "fuzz_sql_pg_auth_ops"
     files {
         "test/fuzz/fuzz_sql_pg_auth_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/sql/pg_auth.cpp",
-        "socketley/shared/sql/pg_wire.cpp",
-        "socketley/shared/crypto/sasl.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
-
 
 project "fuzz_nats"
     kind "ConsoleApp"
@@ -5238,8 +4245,7 @@ project "fuzz_nats"
     files {
         "test/fuzz/fuzz_nats.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/stream_nats_wire.h"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5254,9 +4260,7 @@ project "fuzz_kafka_request"
     files {
         "test/fuzz/fuzz_kafka_request.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/kafka/kafka_messages.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5271,14 +4275,7 @@ project "fuzz_body_coding"
     files {
         "test/fuzz/fuzz_body_coding.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/body_coding.cpp",
-        "socketley/shared/util/brotli.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/gzip.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5293,13 +4290,7 @@ project "fuzz_stream_cluster"
     files {
         "test/fuzz/fuzz_stream_cluster.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/cluster/nodes_file.cpp",
-        "socketley/runtime/stream/stream_consumer_protocol.cpp",
-        "socketley/runtime/stream/stream_txn.cpp",
-        "socketley/runtime/stream/stream_share.cpp",
-        "socketley/runtime/stream/stream_tier_manifest.cpp",
-        "socketley/runtime/stream/stream_mirror_sources.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     links { "crypto" }
@@ -5316,16 +4307,7 @@ project "fuzz_decompress"
     files {
         "test/fuzz/fuzz_decompress.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/persist/segment_log_codec.cpp",
-        "socketley/shared/persist/segment_log_batch.cpp",
-        "socketley/shared/util/gzip.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/snappy.cpp",
-        "socketley/shared/util/zstd.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5340,8 +4322,7 @@ project "fuzz_ftp"
     files {
         "test/fuzz/fuzz_ftp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/storage/ftp/ftp_codec.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5356,8 +4337,7 @@ project "fuzz_xpress"
     files {
         "test/fuzz/fuzz_xpress.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/util/xpress.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5407,21 +4387,7 @@ project "fuzz_ssh"
     files {
         "test/fuzz/fuzz_ssh.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/ssh_transport.cpp",
-        "socketley/shared/net/ssh_auth.cpp",
-        "socketley/shared/net/ssh_connection.cpp",
-        "socketley/shared/crypto/ssh_cert.cpp",
-        "socketley/shared/crypto/ssh_verify.cpp",
-        "socketley/shared/crypto/ed25519.cpp",
-        "socketley/shared/crypto/key_file.cpp",
-        "socketley/shared/crypto/jws.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/crypto/ssh_cipher.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -5437,20 +4403,7 @@ project "fuzz_sftp"
     files {
         "test/fuzz/fuzz_sftp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/storage/sftp/sftp_server.cpp",
-        "socketley/runtime/storage/sftp/scp.cpp",
-        "socketley/shared/net/ssh_connection.cpp",
-        "socketley/shared/net/ssh_transport.cpp",
-        "socketley/shared/crypto/ssh_cipher.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/storage/fs_handles.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/util/unicode.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -5466,22 +4419,7 @@ project "fuzz_rsync"
     files {
         "test/fuzz/fuzz_rsync.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/storage/sftp/rsync_server.cpp",
-        "socketley/runtime/storage/sftp/rsync_wire.cpp",
-        "socketley/shared/storage/block_delta.cpp",
-        "socketley/shared/util/path_filter.cpp",
-        "socketley/shared/net/ssh_connection.cpp",
-        "socketley/shared/net/ssh_transport.cpp",
-        "socketley/shared/crypto/ssh_cipher.cpp",
-        "socketley/shared/crypto/noise_primitives.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/storage/fs_handles.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/util/unicode.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -5497,12 +4435,7 @@ project "fuzz_ssh_cert"
     files {
         "test/fuzz/fuzz_ssh_cert.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/crypto/ssh_cert.cpp",
-        "socketley/shared/crypto/ed25519.cpp",
-        "socketley/shared/crypto/key_file.cpp",
-        "socketley/shared/crypto/jws.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links { "crypto" }
 
@@ -5524,9 +4457,7 @@ project "fuzz_s3_sigv4"
     files {
         "test/fuzz/fuzz_s3_sigv4.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/storage/s3_sigv4.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5546,8 +4477,7 @@ project "fuzz_bucket_policy"
     files {
         "test/fuzz/fuzz_bucket_policy.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/storage/bucket_policy.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5564,15 +4494,7 @@ project "fuzz_dns"
     files {
         "test/fuzz/fuzz_dns.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/wire.cpp",
-        "socketley/runtime/dns/dns_access.cpp",
-        "socketley/runtime/dns/dns_zone.cpp",
-        "socketley/shared/dns/svcb.cpp",
-        "socketley/runtime/dns/dns_answer.cpp",
-        "socketley/runtime/dns/dns_sign.cpp", "socketley/shared/dns/canonical.cpp",
-        "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
-        "socketley/shared/net/dns_feed.cpp", "socketley/shared/persist/paths.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links { "crypto" }
 
@@ -5590,12 +4512,7 @@ project "fuzz_dns_resolver"
     files {
         "test/fuzz/fuzz_dns_resolver.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
-        "socketley/shared/dns/filter.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/dns/resolver.cpp",
-        "socketley/shared/dns/infra.cpp",
-        "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/denial_cache.cpp", "socketley/shared/dns/validator.cpp",
-        "socketley/shared/dns/canonical.cpp", "socketley/shared/dns/policy.cpp", "socketley/shared/dns/text.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links { "crypto" }
 
@@ -5613,10 +4530,7 @@ project "fuzz_dns_cache"
     files {
         "test/fuzz/fuzz_dns_cache.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/cache.cpp",
-        "socketley/shared/dns/wire.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5633,10 +4547,7 @@ project "fuzz_dns_filter"
     files {
         "test/fuzz/fuzz_dns_filter.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/filter.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/dns/wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5653,10 +4564,7 @@ project "fuzz_dns_xfr"
     files {
         "test/fuzz/fuzz_dns_xfr.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/xfr_client.cpp",
-        "socketley/shared/dns/tsig.cpp",
-        "socketley/shared/dns/wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links(tls_libs())
 
@@ -5674,9 +4582,7 @@ project "fuzz_mdns"
     files {
         "test/fuzz/fuzz_mdns.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/net/mdns.cpp",
-        "socketley/shared/dns/wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5693,11 +4599,7 @@ project "fuzz_dns_validator"
     files {
         "test/fuzz/fuzz_dns_validator.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/dns/validator.cpp",
-        "socketley/shared/dns/canonical.cpp",
-        "socketley/shared/dns/message.cpp",
-        "socketley/shared/dns/wire.cpp"
+        "test/fuzz/fuzz_common.h"
     }
     links { "crypto" }
 
@@ -5713,16 +4615,10 @@ project "fuzz_db"
     includedirs { "socketley", "test/fuzz" }
     links { "crypto" }
 
-    files { "socketley/shared/util/crc.cpp",
+    files {
         "test/fuzz/fuzz_db.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/db/db_doc.cpp",
-        "socketley/runtime/db/db_schema.cpp",
-        "socketley/shared/crypto/service_keys.cpp",
-        "socketley/runtime/db/db_store.cpp",
-        "socketley/shared/persist/segment_log_files.cpp",
-        "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5739,10 +4635,7 @@ project "fuzz_mcp"
     files {
         "test/fuzz/fuzz_mcp.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/mcp/mcp_protocol.cpp",
-        "socketley/runtime/mcp/mcp_schema.cpp",
-        "socketley/shared/util/regex.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5759,10 +4652,7 @@ project "fuzz_metrics_chunk"
     files {
         "test/fuzz/fuzz_metrics_chunk.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_chunk.cpp",
-        "socketley/runtime/metrics/metrics_block.cpp",
-        "socketley/shared/util/crc.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5779,8 +4669,7 @@ project "fuzz_metrics_text"
     files {
         "test/fuzz/fuzz_metrics_text.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_text.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5797,10 +4686,7 @@ project "fuzz_metrics_query"
     files {
         "test/fuzz/fuzz_metrics_query.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_query.cpp", "socketley/runtime/metrics/metrics_promql_parse.cpp",
-        "socketley/runtime/metrics/metrics_promql_eval.cpp", "socketley/shared/util/regex.cpp",
-        "socketley/runtime/metrics/metrics_text.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5817,11 +4703,7 @@ project "fuzz_metrics_rules"
     files {
         "test/fuzz/fuzz_metrics_rules.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_rules.cpp",
-        "socketley/runtime/metrics/metrics_query.cpp", "socketley/runtime/metrics/metrics_promql_parse.cpp",
-        "socketley/runtime/metrics/metrics_promql_eval.cpp", "socketley/shared/util/regex.cpp",
-        "socketley/runtime/metrics/metrics_text.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5838,13 +4720,10 @@ project "fuzz_metrics_remote"
     files {
         "test/fuzz/fuzz_metrics_remote.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/metrics/metrics_remote.cpp",
-        "socketley/shared/util/snappy.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
-
 
 -- ─── Fuzz: the storage runtime's parsers of whole inputs ───
 --
@@ -5858,8 +4737,6 @@ project "fuzz_ftp_session"
     cppdialect "C++latest"
 
     includedirs { ".", "socketley", "test/fuzz", "thirdparty/sol2", "thirdparty/luajit", "sdk/include/linux" }
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_ftp_session.cpp",
@@ -5875,8 +4752,6 @@ project "fuzz_storage_parsers"
     cppdialect "C++latest"
 
     includedirs { ".", "socketley", "test/fuzz", "thirdparty/sol2", "thirdparty/luajit", "sdk/include/linux" }
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_storage_parsers.cpp",
@@ -5908,8 +4783,7 @@ project "fuzz_cache_ops"
     files {
         "test/fuzz/fuzz_cache_ops.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/runtime/cache/cache_store.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5933,8 +4807,7 @@ project "fuzz_http_response"
     files {
         "test/fuzz/fuzz_http_response.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/http_framing.h"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5959,8 +4832,7 @@ project "fuzz_proxy_tunnel"
     files {
         "test/fuzz/fuzz_proxy_tunnel.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/http/http_framing.h"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -5993,22 +4865,7 @@ project "fuzz_segment_recover"
     files {
         "test/fuzz/fuzz_segment_recover.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/persist/segment_log.cpp",
-        "socketley/shared/persist/segment_log_batch.cpp",
-        "socketley/shared/persist/segment_log_codec.cpp",
-        "socketley/shared/persist/segment_log_files.cpp",
-        "socketley/shared/persist/segment_log_index.cpp",
-        "socketley/shared/persist/segment_log_recover.cpp",
-        "socketley/shared/loop/event_loop.cpp",
-        "socketley/shared/net/orderly_close.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/gzip.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/snappy.cpp",
-        "socketley/shared/util/zstd.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -6024,9 +4881,7 @@ project "fuzz_event_loop"
     files {
         "test/fuzz/fuzz_event_loop.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
-        "test/fuzz/fuzz_common.h",
-        "socketley/shared/loop/event_loop.cpp",
-        "socketley/shared/net/orderly_close.cpp"
+        "test/fuzz/fuzz_common.h"
     }
 
     fuzz_target_settings()
@@ -6057,9 +4912,6 @@ project "fuzz_http_request"
         "thirdparty/luajit",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_http_request.cpp",
@@ -6108,9 +4960,6 @@ project "fuzz_state_json"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
         "test/fuzz/fuzz_state_json.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
@@ -6134,9 +4983,6 @@ project "fuzz_edit_merge"
         "thirdparty/luajit",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_edit_merge.cpp",
@@ -6162,9 +5008,6 @@ project "fuzz_ws_reassembly"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
         "test/fuzz/fuzz_ws_reassembly.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
@@ -6189,9 +5032,6 @@ project "fuzz_resp_dispatch"
         "sdk/include/linux"
     }
 
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
     files {
         "test/fuzz/fuzz_resp_dispatch.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
@@ -6213,9 +5053,6 @@ project "fuzz_server_ops"
         "thirdparty/luajit",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_server_ops.cpp",
@@ -6239,9 +5076,6 @@ project "fuzz_client_ops"
         "thirdparty/luajit",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_client_ops.cpp",
@@ -6285,9 +5119,6 @@ project "fuzz_proxy_ops"
         "thirdparty/luajit",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files {
         "test/fuzz/fuzz_proxy_ops.cpp",
@@ -6337,6 +5168,8 @@ project "test_conn_transfer"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -6345,9 +5178,6 @@ project "test_conn_transfer"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_conn_transfer.cpp" }
 
@@ -6377,6 +5207,8 @@ project "test_ring_read"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -6385,9 +5217,6 @@ project "test_ring_read"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_ring_read.cpp" }
 
@@ -6417,6 +5246,8 @@ project "test_udp_recv_ladder"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -6425,9 +5256,6 @@ project "test_udp_recv_ladder"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_udp_recv_ladder.cpp" }
 
@@ -6457,15 +5285,14 @@ project "test_loop_kernel_floor"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_loop_kernel_floor.cpp" }
 
@@ -6572,15 +5399,15 @@ project "test_cluster_state"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_cluster_state.cpp",
-        "socketley/shared/cluster/cluster_state.cpp",
-        "socketley/shared/cluster/replica_role.cpp"
+        "test/unit/test_cluster_state.cpp"
     }
 
     filter "configurations:Debug"
@@ -6609,14 +5436,15 @@ project "test_overload"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_overload.cpp",
-        "socketley/shared/runtime/overload.cpp"
+        "test/unit/test_overload.cpp"
     }
 
     filter "configurations:Debug"
@@ -6645,14 +5473,15 @@ project "test_cgroup"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_cgroup.cpp",
-        "socketley/shared/runtime/cgroup.cpp"
+        "test/unit/test_cgroup.cpp"
     }
 
     filter "configurations:Debug"
@@ -6716,12 +5545,14 @@ project "test_unicode"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_unicode.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_unicode.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -6747,12 +5578,14 @@ project "test_unicode_ucd"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_unicode_ucd.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_unicode_ucd.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -6778,12 +5611,14 @@ project "test_der"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_der.cpp", "socketley/shared/util/der.cpp" }
+    files { "test/unit/test_der.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -6809,12 +5644,14 @@ project "test_ntlm"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_ntlm.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_ntlm.cpp" }
 
     links(tls_libs())
 
@@ -6842,12 +5679,14 @@ project "test_spnego"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_spnego.cpp", "socketley/shared/crypto/spnego.cpp", "socketley/shared/util/der.cpp" }
+    files { "test/unit/test_spnego.cpp" }
 
     links(tls_libs())
 
@@ -6875,13 +5714,14 @@ project "test_smb_crypto"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_smb_crypto.cpp", "socketley/shared/crypto/smb_kdf.cpp", "socketley/shared/crypto/spnego.cpp",
-            "socketley/shared/util/der.cpp" }
+    files { "test/unit/test_smb_crypto.cpp" }
 
     links(tls_libs())
 
@@ -6909,12 +5749,14 @@ project "test_xpress"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_xpress.cpp", "socketley/shared/util/xpress.cpp" }
+    files { "test/unit/test_xpress.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -6940,13 +5782,14 @@ project "test_nc_api"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_nc_api.cpp", "socketley/runtime/storage/nextcloud/nc_api.cpp",
-            "socketley/shared/http/dav_xml.cpp" }
+    files { "test/unit/test_nc_api.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -6972,12 +5815,14 @@ project "test_smb_codec"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_smb_codec.cpp", "socketley/runtime/storage/smb/smb_codec.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_smb_codec.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7003,12 +5848,14 @@ project "test_storage_fs_names"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_storage_fs_names.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_storage_fs_names.cpp" }
     -- default_file_id is SHA-256's.
     links(tls_libs())
 
@@ -7036,12 +5883,14 @@ project "test_fs_shares"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_fs_shares.cpp", "socketley/runtime/storage/fs_shares.cpp" }
+    files { "test/unit/test_fs_shares.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7067,12 +5916,14 @@ project "test_storage_fs_handles"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_storage_fs_handles.cpp", "socketley/shared/storage/fs_handles.cpp" }
+    files { "test/unit/test_storage_fs_handles.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7098,12 +5949,14 @@ project "test_krb5"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_krb5.cpp", "socketley/shared/crypto/krb5_codec.cpp", "socketley/shared/crypto/krb5_crypto.cpp", "socketley/shared/crypto/krb5_kdc.cpp", "socketley/shared/crypto/krb5_acceptor.cpp", "socketley/shared/util/der.cpp", "socketley/shared/crypto/krb5_gss.cpp" }
+    files { "test/unit/test_krb5.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -7130,12 +5983,14 @@ project "test_oncrpc"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_oncrpc.cpp", "socketley/shared/net/oncrpc.cpp" }
+    files { "test/unit/test_oncrpc.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7161,12 +6016,14 @@ project "test_wsd"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_wsd.cpp", "socketley/shared/net/wsd_soap.cpp" }
+    files { "test/unit/test_wsd.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -7193,13 +6050,15 @@ project "test_nfs4_server"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
         "test/unit"
     }
 
-    files { "test/unit/test_nfs4_server.cpp", "socketley/runtime/storage/nfs/nfs4_server.cpp", "socketley/shared/net/file_send.cpp", "socketley/shared/net/oncrpc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp", "socketley/shared/crypto/krb5_gss.cpp", "socketley/shared/crypto/krb5_crypto.cpp" }
+    files { "test/unit/test_nfs4_server.cpp" }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -7226,13 +6085,15 @@ project "test_ssh_stack"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
         "test/unit"
     }
 
-    files { "test/unit/test_ssh_stack.cpp", "test/unit/ssh_test_client.h", "socketley/runtime/storage/sftp/sftp_server.cpp", "socketley/runtime/storage/sftp/scp.cpp", "socketley/runtime/storage/sftp/rsync_server.cpp", "socketley/runtime/storage/sftp/rsync_wire.cpp", "socketley/shared/storage/block_delta.cpp", "socketley/shared/util/path_filter.cpp", "socketley/shared/net/ssh_transport.cpp", "socketley/shared/net/ssh_auth.cpp", "socketley/shared/net/ssh_connection.cpp", "socketley/shared/crypto/ssh_cipher.cpp", "socketley/shared/crypto/ssh_cert.cpp", "socketley/shared/crypto/ssh_verify.cpp", "socketley/shared/crypto/ed25519.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/crypto/jws.cpp", "socketley/shared/util/base64.cpp", "socketley/shared/crypto/noise_primitives.cpp", "socketley/shared/util/deflate.cpp", "socketley/shared/util/inflate.cpp", "socketley/shared/util/crc.cpp", "socketley/shared/storage/fs_names.cpp", "socketley/shared/storage/fs_handles.cpp", "socketley/shared/crypto/ntlm.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_ssh_stack.cpp", "test/unit/ssh_test_client.h" }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -7259,12 +6120,14 @@ project "test_smb_info"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_smb_info.cpp", "socketley/runtime/storage/smb/smb_info.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_smb_info.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7290,13 +6153,14 @@ project "test_smb_session_crypto"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_smb_session_crypto.cpp", "socketley/runtime/storage/smb/smb_crypto.cpp",
-            "socketley/runtime/storage/smb/smb_codec.cpp", "socketley/shared/crypto/smb_kdf.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_smb_session_crypto.cpp" }
 
     links(tls_libs())
 
@@ -7324,6 +6188,8 @@ project "test_smb_server"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
@@ -7331,26 +6197,7 @@ project "test_smb_server"
     }
 
     files {
-        "test/unit/test_smb_server.cpp",
-        "socketley/runtime/storage/smb/smb_server.cpp",
-        "socketley/runtime/storage/smb/smb_compress.cpp",
-        "socketley/runtime/storage/smb/smb_ifinfo.cpp",
-        "socketley/shared/util/xpress.cpp",
-        "socketley/runtime/storage/smb/smb_codec.cpp",
-        "socketley/runtime/storage/smb/smb_crypto.cpp",
-        "socketley/runtime/storage/smb/smb_info.cpp",
-        "socketley/runtime/storage/smb/smb_rpc.cpp",
-        "socketley/shared/crypto/ntlm.cpp",
-        "socketley/shared/crypto/spnego.cpp",
-        "socketley/shared/crypto/smb_kdf.cpp",
-        "socketley/shared/storage/fs_names.cpp",
-        "socketley/shared/storage/fs_handles.cpp",
-        "socketley/shared/crypto/krb5_acceptor.cpp",
-        "socketley/shared/crypto/krb5_codec.cpp",
-        "socketley/shared/crypto/krb5_crypto.cpp",
-        "socketley/shared/util/der.cpp",
-        "socketley/shared/util/spare_buffers.cpp",
-        "socketley/shared/util/unicode.cpp"
+        "test/unit/test_smb_server.cpp"
     }
 
     links(tls_libs())
@@ -7379,12 +6226,14 @@ project "test_smb_rpc"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_smb_rpc.cpp", "socketley/runtime/storage/smb/smb_rpc.cpp", "socketley/shared/util/unicode.cpp" }
+    files { "test/unit/test_smb_rpc.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -7441,15 +6290,15 @@ project "test_block_delta"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_block_delta.cpp",
-        "socketley/shared/storage/block_delta.cpp",
-        "socketley/shared/storage/s3_delta.cpp"
+        "test/unit/test_block_delta.cpp"
     }
     links(tls_libs())
 
@@ -7477,14 +6326,15 @@ project "test_path_filter"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_path_filter.cpp",
-        "socketley/shared/util/path_filter.cpp"
+        "test/unit/test_path_filter.cpp"
     }
 
     filter "configurations:Debug"
@@ -7511,14 +6361,15 @@ project "test_storage_fs_locks"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_storage_fs_locks.cpp",
-        "socketley/shared/storage/fs_locks.cpp"
+        "test/unit/test_storage_fs_locks.cpp"
     }
 
     filter "configurations:Debug"
@@ -7545,14 +6396,15 @@ project "test_storage_policy"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_storage_policy.cpp",
-        "socketley/runtime/storage/bucket_policy.cpp"
+        "test/unit/test_storage_policy.cpp"
     }
 
     filter "configurations:Debug"
@@ -7579,6 +6431,8 @@ project "test_compression"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
@@ -7586,19 +6440,7 @@ project "test_compression"
     }
 
     files {
-        "test/unit/test_compression.cpp",
-        "socketley/shared/http/body_coding.cpp",
-        "socketley/shared/util/brotli.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/persist/segment_log_codec.cpp",
-        "socketley/shared/persist/segment_log_batch.cpp",
-        "socketley/shared/util/gzip.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/lz4.cpp",
-        "socketley/shared/util/snappy.cpp",
-        "socketley/shared/util/zstd.cpp"
+        "test/unit/test_compression.cpp"
     }
 
     filter "configurations:Debug"
@@ -7618,14 +6460,15 @@ project "test_sql_lex"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_lex.cpp",
-        "socketley/shared/sql/sql_lex.cpp"
+        "test/unit/test_sql_lex.cpp"
     }
 
     filter "configurations:Debug"
@@ -7645,15 +6488,15 @@ project "test_sql_parse"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_sql_parse.cpp",
-        "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "test/unit/test_sql_parse.cpp"
     }
 
     filter "configurations:Debug"
@@ -7673,6 +6516,8 @@ project "test_sql_my_binlog"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
@@ -7680,14 +6525,7 @@ project "test_sql_my_binlog"
     }
 
     files {
-        "test/unit/test_sql_my_binlog.cpp",
-        "socketley/shared/sql/my_binlog.cpp",
-        "socketley/shared/sql/my_wire.cpp",
-        "socketley/shared/sql/my_gtid.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp"
+        "test/unit/test_sql_my_binlog.cpp"
     }
 
     filter "configurations:Debug"
@@ -7707,6 +6545,8 @@ project "test_sql_my_wire"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -7715,17 +6555,7 @@ project "test_sql_my_wire"
     links { "crypto" }
 
     files {
-        "test/unit/test_sql_my_wire.cpp",
-        "socketley/shared/sql/my_wire.cpp",
-        "socketley/shared/sql/my_auth.cpp",
-        "socketley/shared/sql/my_types.cpp",
-        "socketley/shared/sql/my_gtid.cpp",
-        "socketley/shared/crypto/ed25519.cpp",
-        "socketley/shared/crypto/key_file.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/util/crc.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp"
+        "test/unit/test_sql_my_wire.cpp"
     }
 
     filter "configurations:Debug"
@@ -7745,6 +6575,8 @@ project "test_sasl"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -7753,11 +6585,7 @@ project "test_sasl"
     links { "crypto" }
 
     files {
-        "test/unit/test_sasl.cpp",
-        "socketley/shared/crypto/sasl.cpp",
-        "socketley/runtime/stream/stream_scram.cpp",
-        "socketley/shared/crypto/password_file.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/unit/test_sasl.cpp"
     }
 
     filter "configurations:Debug"
@@ -7784,6 +6612,8 @@ project "test_s3_sigv4"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -7793,11 +6623,6 @@ project "test_s3_sigv4"
 
     files {
         "test/unit/test_s3_sigv4.cpp",
-        "socketley/shared/storage/s3_sigv4.cpp",
-        "socketley/shared/util/base64.cpp",
-        -- The client's signed head (H11), checked against the verify above.
-        "socketley/shared/storage/s3_head.cpp",
-        "socketley/shared/http/http_url.cpp"
     }
 
     filter "configurations:Debug"
@@ -7829,17 +6654,15 @@ project "test_cluster_brain"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_cluster_brain.cpp",
-        "socketley/shared/cluster/cluster_brain.cpp",
-        "socketley/shared/cluster/cluster_state.cpp",
-        "socketley/shared/cluster/replica_role.cpp",
-        "socketley/shared/cluster/raft.cpp"
+        "test/unit/test_cluster_brain.cpp"
     }
 
     filter "configurations:Debug"
@@ -7868,6 +6691,8 @@ project "test_raft_storage"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -7876,9 +6701,6 @@ project "test_raft_storage"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_raft_storage.cpp" }
 
@@ -7908,6 +6730,8 @@ project "test_raft_group"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -7916,9 +6740,6 @@ project "test_raft_group"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_raft_group.cpp" }
 
@@ -7948,6 +6769,8 @@ project "test_segment_log"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -7956,9 +6779,6 @@ project "test_segment_log"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_segment_log.cpp" }
 
@@ -7981,7 +6801,6 @@ project "test_segment_log"
 
 -- ─── Storage: the object store, on a real ring and a real directory ───
 
-
 -- The segment log against a real Kafka 4.4.0's files (test/data/kafka, make_golden.sh)
 project "test_kafka_golden"
     kind "ConsoleApp"
@@ -7989,6 +6808,8 @@ project "test_kafka_golden"
     cppdialect "C++latest"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
+
+    links_core()
 
     includedirs {
         ".",
@@ -7998,9 +6819,6 @@ project "test_kafka_golden"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_kafka_golden.cpp" }
 
@@ -8030,6 +6848,8 @@ project "test_object_store"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8038,9 +6858,6 @@ project "test_object_store"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_object_store.cpp" }
 
@@ -8068,6 +6885,8 @@ project "test_storage_fs_move"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8077,9 +6896,6 @@ project "test_storage_fs_move"
         "sdk/include/linux",
         "test/unit"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_fs_move.cpp" }
 
@@ -8107,6 +6923,8 @@ project "test_storage_fs_write"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8116,9 +6934,6 @@ project "test_storage_fs_write"
         "sdk/include/linux",
         "test/unit"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_fs_write.cpp" }
 
@@ -8146,6 +6961,8 @@ project "test_storage_multipart"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8154,9 +6971,6 @@ project "test_storage_multipart"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_multipart.cpp" }
 
@@ -8184,6 +6998,8 @@ project "test_drive_parts"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8192,9 +7008,6 @@ project "test_drive_parts"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_drive_parts.cpp" }
 
@@ -8222,6 +7035,8 @@ project "test_storage_select"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8230,9 +7045,6 @@ project "test_storage_select"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_select.cpp" }
 
@@ -8260,6 +7072,8 @@ project "test_storage_federation"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8268,9 +7082,6 @@ project "test_storage_federation"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_federation.cpp" }
 
@@ -8298,6 +7109,9 @@ project "test_storage_compression"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+    links { "dl" }
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -8306,9 +7120,6 @@ project "test_storage_compression"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs()) links { "dl" }
 
     files { "test/unit/test_storage_compression.cpp" }
 
@@ -8336,12 +7147,14 @@ project "test_hpack"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_hpack.cpp", "socketley/shared/http/hpack.cpp" }
+    files { "test/unit/test_hpack.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8367,6 +7180,8 @@ project "test_dns"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8374,16 +7189,7 @@ project "test_dns"
 
     files {
         "test/unit/test_dns.cpp", "test/unit/test_dns_iterator.cpp", "test/unit/test_dns_denial_cache.cpp",
-        "test/unit/test_dns_validator.cpp", "socketley/shared/dns/text.cpp",
-        "socketley/shared/dns/wire.cpp", "socketley/shared/dns/message.cpp", "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
-        "socketley/shared/dns/resolver.cpp", "socketley/shared/dns/infra.cpp", "socketley/shared/dns/resolver_validate.cpp", "socketley/shared/dns/denial_cache.cpp",
-        "socketley/shared/dns/validator.cpp",
-        "socketley/runtime/dns/dns_zone.cpp",
-        "socketley/shared/dns/svcb.cpp",
-        "socketley/runtime/dns/dns_answer.cpp",
-        "socketley/runtime/dns/dns_sign.cpp", "socketley/shared/dns/canonical.cpp",
-        "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
-        "socketley/shared/net/dns_feed.cpp", "socketley/shared/persist/paths.cpp"
+        "test/unit/test_dns_validator.cpp"
     }
     links(tls_libs())
 
@@ -8413,6 +7219,8 @@ project "test_dns_core"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8420,25 +7228,7 @@ project "test_dns_core"
 
     files {
         "test/unit/test_dns_core.cpp",
-        "test/unit/test_dns_feeds.cpp",
-        "socketley/shared/dns/tsig.cpp",
-        "socketley/shared/dns/rpz.cpp",
-        "socketley/shared/dns/dnstap.cpp",
-        "socketley/shared/dns/zone_probe.cpp",
-        "socketley/shared/dns/apple_profile.cpp",
-        "socketley/shared/dns/zonemd.cpp",
-        "socketley/shared/dns/canonical.cpp",
-        "socketley/shared/dns/wire.cpp",
-        "socketley/shared/dns/message.cpp",
-        "socketley/shared/dns/special_use.cpp",
-        "socketley/shared/dns/cache.cpp", "socketley/shared/util/crc.cpp",
-        "socketley/shared/dns/filter.cpp",
-        "socketley/shared/util/regex.cpp",
-        "socketley/shared/dns/policy.cpp",
-        "socketley/shared/dns/text.cpp",
-        "socketley/shared/http/doh.cpp",
-        "socketley/shared/http/doh_json.cpp",
-        "socketley/shared/util/base64.cpp"
+        "test/unit/test_dns_feeds.cpp"
     }
     links(tls_libs())
 
@@ -8536,15 +7326,15 @@ project "test_dns_client"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
     files {
-        "test/unit/test_dns_client.cpp",
-        "socketley/shared/net/dns_client.cpp",
-        "socketley/shared/dns/wire.cpp"
+        "test/unit/test_dns_client.cpp"
     }
 
     filter "configurations:Debug"
@@ -8571,6 +7361,8 @@ project "test_storage_inflate"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8578,7 +7370,7 @@ project "test_storage_inflate"
 
     links { "dl" }
 
-    files { "test/unit/test_storage_inflate.cpp", "socketley/shared/util/inflate.cpp" }
+    files { "test/unit/test_storage_inflate.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8604,6 +7396,8 @@ project "test_sync_index"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8612,9 +7406,7 @@ project "test_sync_index"
     -- The index syncs through the loop's file_io, which the ring cases drive themselves.
     links { "dl", "uring:static" }
 
-    files { "socketley/shared/util/crc.cpp", "test/unit/test_sync_index.cpp", "socketley/runtime/sync/sync_index.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp",
-            "socketley/shared/loop/file_io.cpp" }
+    files { "test/unit/test_sync_index.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8640,6 +7432,8 @@ project "test_mutation_journal"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8647,7 +7441,7 @@ project "test_mutation_journal"
 
     links { "dl" }
 
-    files { "socketley/shared/util/crc.cpp", "test/unit/test_mutation_journal.cpp" }
+    files { "test/unit/test_mutation_journal.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8706,6 +7500,8 @@ project "test_hujson"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8713,7 +7509,7 @@ project "test_hujson"
 
     links { "dl" }
 
-    files { "test/unit/test_hujson.cpp", "socketley/shared/json/hujson.cpp" }
+    files { "test/unit/test_hujson.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8739,6 +7535,8 @@ project "test_stun_codec"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8746,7 +7544,7 @@ project "test_stun_codec"
 
     links { "dl" }
 
-    files { "test/unit/test_stun_codec.cpp", "socketley/shared/net/stun_codec.cpp", "socketley/shared/util/crc.cpp" }
+    files { "test/unit/test_stun_codec.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8772,6 +7570,8 @@ project "test_nat_behavior"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8779,7 +7579,7 @@ project "test_nat_behavior"
 
     links { "dl" }
 
-    files { "test/unit/test_nat_behavior.cpp", "socketley/shared/net/nat_behavior.cpp" }
+    files { "test/unit/test_nat_behavior.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8805,6 +7605,8 @@ project "test_child_process"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8812,8 +7614,7 @@ project "test_child_process"
 
     links { "dl", "uring:static" }
 
-    files { "test/unit/test_child_process.cpp", "socketley/shared/loop/child_process.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp" }
+    files { "test/unit/test_child_process.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8839,6 +7640,8 @@ project "test_persist"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8846,9 +7649,7 @@ project "test_persist"
 
     links { "dl", "crypto" }
 
-    files { "test/unit/test_persist.cpp", "socketley/shared/persist/tar_archive.cpp", "socketley/shared/util/deflate.cpp",
-            "socketley/shared/util/inflate.cpp", "socketley/shared/util/gzip.cpp", "socketley/shared/util/crc.cpp",
-            "socketley/shared/crypto/key_file.cpp", "socketley/shared/persist/secret_file.cpp" }
+    files { "test/unit/test_persist.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8874,6 +7675,8 @@ project "test_util"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -8882,7 +7685,7 @@ project "test_util"
     links { "dl" }
     links(tls_libs())
 
-    files { "test/unit/test_util.cpp", "socketley/shared/crypto/service_keys.cpp" }
+    files { "test/unit/test_util.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8934,12 +7737,14 @@ project "test_kafka_codec"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_kafka_codec.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp" }
+    files { "test/unit/test_kafka_codec.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -8965,21 +7770,14 @@ project "test_stream"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_stream.cpp", "socketley/runtime/stream/kafka/kafka_messages.cpp",
-            "socketley/runtime/stream/stream_txn.cpp",
-            "socketley/runtime/stream/stream_groups.cpp", "socketley/runtime/stream/stream_consumer_groups.cpp",
-            "socketley/runtime/stream/stream_consumer_protocol.cpp",
-            "socketley/runtime/stream/stream_topics.cpp",
-            "socketley/shared/util/uuid.cpp",
-            "socketley/runtime/stream/stream_acl.cpp", "socketley/runtime/stream/stream_quota.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",
-            "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp", "socketley/shared/ipc/runtime_target.cpp",
-            "socketley/shared/http/http_url.cpp", "socketley/shared/sql/change_event.cpp",
-            "socketley/shared/sql/pg_types.cpp" }
+    files { "test/unit/test_stream.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9071,6 +7869,8 @@ project "test_scrypt"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9079,9 +7879,6 @@ project "test_scrypt"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_scrypt.cpp" }
 
@@ -9109,6 +7906,8 @@ project "test_https_client"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9117,9 +7916,6 @@ project "test_https_client"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_https_client.cpp" }
 
@@ -9147,6 +7943,8 @@ project "test_storage_shards"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9155,9 +7953,6 @@ project "test_storage_shards"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_shards.cpp" }
 
@@ -9185,6 +7980,8 @@ project "test_storage_crash"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9193,9 +7990,6 @@ project "test_storage_crash"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_storage_crash.cpp" }
 
@@ -9223,6 +8017,8 @@ project "test_h3_pull"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9233,8 +8029,6 @@ project "test_h3_pull"
     }
 
     -- The endpoint is compiled into the test itself, whose cases reach its own structs.
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_h3_pull.cpp" }
 
@@ -9262,6 +8056,8 @@ project "test_outbox"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9270,9 +8066,6 @@ project "test_outbox"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_outbox.cpp" }
 
@@ -9302,6 +8095,8 @@ project "bench_conn_transfer"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/sol2",
@@ -9309,9 +8104,6 @@ project "bench_conn_transfer"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/benchmark/bench_conn_transfer.cpp" }
 
@@ -9332,6 +8124,8 @@ project "test_idp"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -9340,13 +8134,7 @@ project "test_idp"
     -- The account store syncs through the loop's file_io, which the test never opens a ring for.
     links { "crypto", "dl", "uring:static" }
 
-    files { "socketley/shared/util/crc.cpp", "test/unit/test_idp.cpp", "socketley/runtime/idp/idp_logic.cpp", "socketley/runtime/idp/idp_accounts.cpp",
-            "socketley/shared/persist/durable_journal.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
-            "socketley/runtime/idp/idp_shard.cpp", "socketley/runtime/idp/idp_ssh_certs.cpp", "socketley/shared/crypto/jws.cpp",
-            "socketley/shared/crypto/jwt_verify.cpp", "socketley/shared/http/session_verifier.cpp",
-            "socketley/shared/crypto/key_file.cpp", "socketley/shared/crypto/ssh_cert.cpp", "socketley/shared/crypto/ed25519.cpp",
-            "socketley/shared/persist/paths.cpp", "socketley/shared/util/base64.cpp" }
+    files { "test/unit/test_idp.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9372,6 +8160,8 @@ project "test_ssh_ca"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -9379,8 +8169,7 @@ project "test_ssh_ca"
 
     links { "crypto", "dl" }
 
-    files { "test/unit/test_ssh_ca.cpp", "socketley/shared/crypto/ssh_cert.cpp", "socketley/shared/crypto/ed25519.cpp",
-            "socketley/shared/crypto/key_file.cpp", "socketley/shared/crypto/jws.cpp", "socketley/shared/util/base64.cpp" }
+    files { "test/unit/test_ssh_ca.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9406,14 +8195,14 @@ project "test_link_mux"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_link_mux.cpp", "socketley/shared/net/link_mux.cpp", "socketley/runtime/tunnel/tunnel_registry.cpp",
-            "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp",
-            "socketley/shared/persist/paths.cpp" }
+    files { "test/unit/test_link_mux.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9440,13 +8229,14 @@ project "test_noise"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_noise.cpp", "socketley/shared/crypto/noise_primitives.cpp",
-            "socketley/shared/crypto/noise_handshake.cpp", "socketley/shared/crypto/noise_transport.cpp" }
+    files { "test/unit/test_noise.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9473,13 +8263,14 @@ project "test_nacl_box"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_nacl_box.cpp", "socketley/shared/crypto/nacl_box.cpp",
-            "socketley/shared/crypto/noise_primitives.cpp" }
+    files { "test/unit/test_nacl_box.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9506,14 +8297,14 @@ project "test_portmap"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_portmap.cpp", "socketley/shared/net/portmap_natpmp.cpp",
-            "socketley/shared/net/portmap_pcp.cpp", "socketley/shared/net/portmap_upnp.cpp",
-            "socketley/shared/net/ssdp.cpp" }
+    files { "test/unit/test_portmap.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9540,14 +8331,14 @@ project "test_derp"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_derp.cpp", "socketley/shared/crypto/nacl_box.cpp",
-            "socketley/shared/net/derp_server.cpp", "socketley/shared/net/derp_client.cpp",
-            "socketley/shared/crypto/noise_primitives.cpp" }
+    files { "test/unit/test_derp.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9574,19 +8365,16 @@ project "test_mesh"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_mesh.cpp", "socketley/runtime/mesh/mesh_wire.cpp", "socketley/runtime/mesh/mesh_registry.cpp",
-            "socketley/shared/util/base64.cpp", "socketley/shared/net/mesh_whois.cpp", "socketley/shared/persist/paths.cpp",
-            "socketley/shared/persist/durable_journal.cpp", "socketley/shared/util/crc.cpp",
-            "socketley/shared/loop/event_loop.cpp", "socketley/shared/net/orderly_close.cpp", "socketley/shared/loop/file_io.cpp",
-            "socketley/shared/util/zstd_frame.cpp", "socketley/runtime/mesh/mesh_tailscale.cpp",
-            "socketley/shared/crypto/noise_primitives.cpp", "socketley/shared/crypto/noise_handshake.cpp",
-            "socketley/shared/crypto/noise_transport.cpp", "test/unit/test_wireguard.cpp",
-            "socketley/shared/net/wireguard.cpp", "socketley/shared/net/tun_offload.cpp" }
+    files { "test/unit/test_mesh.cpp",
+            "test/unit/test_wireguard.cpp"
+             }
     links { "crypto", "dl", "uring:static" }
 
     filter "configurations:Debug"
@@ -9613,12 +8401,14 @@ project "test_mesh_policy"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_mesh_policy.cpp", "socketley/runtime/mesh/mesh_policy.cpp", "socketley/shared/json/hujson.cpp" }
+    files { "test/unit/test_mesh_policy.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9645,12 +8435,14 @@ project "test_wg_config"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_wg_config.cpp", "socketley/shared/net/wg_config.cpp", "socketley/shared/util/base64.cpp" }
+    files { "test/unit/test_wg_config.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9676,13 +8468,14 @@ project "test_netlink"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_netlink.cpp", "socketley/shared/net/rtnl.cpp", "socketley/shared/net/wg_netlink.cpp", "socketley/shared/net/nft.cpp",
-            "socketley/shared/crypto/noise_primitives.cpp" }
+    files { "test/unit/test_netlink.cpp" }
     links { "crypto", "dl" }
 
     filter "configurations:Debug"
@@ -9709,12 +8502,14 @@ project "test_qr_code"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_qr_code.cpp", "socketley/shared/util/qr_code.cpp" }
+    files { "test/unit/test_qr_code.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9740,16 +8535,14 @@ project "test_mqtt"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_mqtt.cpp", "socketley/runtime/mqtt/mqtt_codec.cpp", "socketley/runtime/mqtt/mqtt_topics.cpp",
-            "socketley/runtime/mqtt/mqtt_auth.cpp", "socketley/shared/crypto/password_file.cpp", "socketley/runtime/mqtt/mqtt_broker.cpp",
-            "socketley/runtime/mqtt/mqtt_broker_store.cpp", "socketley/runtime/mqtt/mqtt_routes.cpp",
-            "socketley/shared/util/base64.cpp", "socketley/shared/http/http_url.cpp",
-            "socketley/shared/ipc/runtime_target.cpp" }
+    files { "test/unit/test_mqtt.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9775,12 +8568,14 @@ project "test_runtime_target"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_runtime_target.cpp", "socketley/shared/ipc/runtime_target.cpp", "socketley/shared/http/http_url.cpp" }
+    files { "test/unit/test_runtime_target.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9806,6 +8601,8 @@ project "test_mail_more"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         ".",
         "thirdparty/doctest",
@@ -9814,9 +8611,6 @@ project "test_mail_more"
         "socketley",
         "sdk/include/linux"
     }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
 
     files { "test/unit/test_mail_more.cpp" }
 
@@ -9844,24 +8638,16 @@ project "test_mail"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "socketley/shared/util/crc.cpp", "test/unit/test_mail.cpp", "socketley/runtime/mail/smtp_session.cpp", "socketley/runtime/mail/mail_compose.cpp",
-            "socketley/runtime/mail/mail_dkim.cpp", "socketley/runtime/mail/mail_aliases.cpp",
-            "socketley/runtime/mail/mail_verify.cpp", "socketley/runtime/mail/mail_arc.cpp",
-            "socketley/shared/dns/wire.cpp", "socketley/runtime/mail/mail_mime.cpp", "socketley/runtime/mail/mail_html.cpp",
-            "test/unit/test_mail_sieve.cpp", "socketley/runtime/mail/mail_sieve.cpp",
-            "socketley/shared/util/regex.cpp",
-            "socketley/shared/util/base64.cpp", "socketley/runtime/mail/mail_tls_policy.cpp",
-            "socketley/shared/net/public_suffix.cpp", "socketley/shared/net/idna.cpp",
-            "socketley/runtime/mail/mail_sieve_store.cpp",
-            "socketley/runtime/mail/managesieve_session.cpp", "socketley/runtime/mail/imap_order.cpp",
-            "socketley/shared/util/deflate.cpp", "socketley/shared/util/inflate.cpp",
-            -- mail_verify asks dns_client; Release's LTO drops the unreferenced call, a Sanitize link does not.
-            "socketley/shared/net/dns_client.cpp" }
+    files { "test/unit/test_mail.cpp",
+            "test/unit/test_mail_sieve.cpp",
+             }
     links(tls_libs())
 
     filter "configurations:Debug"
@@ -9888,6 +8674,8 @@ project "test_db"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
@@ -9895,10 +8683,7 @@ project "test_db"
 
     links { "crypto", "dl" }
 
-    files { "socketley/shared/util/crc.cpp", "test/unit/test_db.cpp", "socketley/runtime/db/db_doc.cpp", "socketley/runtime/db/db_schema.cpp",
-        "socketley/shared/crypto/service_keys.cpp",
-            "socketley/runtime/db/db_store.cpp", "socketley/shared/persist/segment_log_files.cpp", "socketley/runtime/db/db_shard.cpp",
-            "socketley/shared/crypto/jws.cpp", "socketley/shared/crypto/key_file.cpp", "socketley/shared/util/base64.cpp" }
+    files { "test/unit/test_db.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9924,13 +8709,14 @@ project "test_mcp"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_mcp.cpp", "socketley/runtime/mcp/mcp_protocol.cpp", "socketley/runtime/mcp/mcp_schema.cpp",
-            "socketley/shared/util/regex.cpp" }
+    files { "test/unit/test_mcp.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9956,17 +8742,14 @@ project "test_metrics_store"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_metrics_store.cpp", "socketley/runtime/metrics/metrics_chunk.cpp",
-            "socketley/runtime/metrics/metrics_index.cpp", "socketley/runtime/metrics/metrics_block.cpp",
-            "socketley/runtime/metrics/metrics_store.cpp", "socketley/shared/util/regex.cpp",
-            "socketley/runtime/metrics/metrics_query.cpp", "socketley/runtime/metrics/metrics_promql_parse.cpp",
-            "socketley/runtime/metrics/metrics_promql_eval.cpp", "socketley/runtime/metrics/metrics_text.cpp",
-            "socketley/shared/util/crc.cpp" }
+    files { "test/unit/test_metrics_store.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -9993,13 +8776,15 @@ project "test_metrics_text"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
         "test/unit"
     }
 
-    files { "test/unit/test_metrics_text.cpp", "socketley/runtime/metrics/metrics_text.cpp" }
+    files { "test/unit/test_metrics_text.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -10026,16 +8811,15 @@ project "test_metrics_query"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
         "test/unit"
     }
 
-    files { "test/unit/test_metrics_query.cpp",
-            "socketley/runtime/metrics/metrics_query.cpp", "socketley/runtime/metrics/metrics_promql_parse.cpp",
-            "socketley/runtime/metrics/metrics_promql_eval.cpp", "socketley/shared/util/regex.cpp",
-            "socketley/runtime/metrics/metrics_text.cpp" }
+    files { "test/unit/test_metrics_query.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -10054,7 +8838,6 @@ project "test_metrics_query"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
-
 -- The metrics runtime's recording and alerting rules over a real store in a temporary directory.
 project "test_metrics_rules"
     kind "ConsoleApp"
@@ -10063,18 +8846,15 @@ project "test_metrics_rules"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley",
         "test/unit"
     }
 
-    files { "test/unit/test_metrics_rules.cpp", "socketley/runtime/metrics/metrics_rules.cpp",
-            "socketley/runtime/metrics/metrics_query.cpp", "socketley/runtime/metrics/metrics_promql_parse.cpp",
-            "socketley/runtime/metrics/metrics_promql_eval.cpp", "socketley/shared/util/regex.cpp",
-            "socketley/runtime/metrics/metrics_text.cpp", "socketley/runtime/metrics/metrics_store.cpp",
-            "socketley/runtime/metrics/metrics_chunk.cpp", "socketley/runtime/metrics/metrics_index.cpp",
-            "socketley/runtime/metrics/metrics_block.cpp", "socketley/shared/util/crc.cpp" }
+    files { "test/unit/test_metrics_rules.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -10101,13 +8881,14 @@ project "test_metrics_remote"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_metrics_remote.cpp", "socketley/runtime/metrics/metrics_remote.cpp",
-            "socketley/shared/util/snappy.cpp" }
+    files { "test/unit/test_metrics_remote.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -10134,12 +8915,14 @@ project "test_latency_histogram"
     targetdir ("bin/%{cfg.buildcfg}")
     location("%{wks.location}")
 
+    links_core()
+
     includedirs {
         "thirdparty/doctest",
         "socketley"
     }
 
-    files { "test/unit/test_latency_histogram.cpp", "socketley/shared/runtime/metric_catalog.cpp" }
+    files { "test/unit/test_latency_histogram.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
