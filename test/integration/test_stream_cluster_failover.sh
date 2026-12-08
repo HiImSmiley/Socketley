@@ -142,7 +142,7 @@ PY
 }
 # Retried until it answers 0 (a client's retries while a new leader is elected): kreq_ok <node> <op> ...
 kreq_ok() {   # node op ...: the node first, then whichever running node leads
-    local n=$1 out; shift
+    local n=$1 out=""; shift
     for _ in $(seq 1 60); do
         [ -n "$n" ] && out=$(kreq "$(port_of "$n")" "$@") && [ "${out%% *}" = 0 ] && { echo "$out"; return 0; }
         sleep 0.5; n=$(leader $UP)

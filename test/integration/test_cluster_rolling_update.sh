@@ -85,6 +85,10 @@ mkdir -p "$T/www"; echo served > "$T/www/a.txt"
 as a cluster create server svc -p $((PB+10)) --bind "{node.addr}" --http "$T/www" --replicas 2
 where() { as a cluster placement 2>/dev/null | awk '$1 == "svc" { for (i = 6; i <= NF && $i !~ /^\(/; i++) printf "%s ", $i }'; }
 if wait_for 15 '[ "$(where | wc -w)" = 2 ]'; then ok; else bad "svc never got its two replicas"; fi
+# Placed is not yet serving: the load starts once both replicas answer, or its first request counts a start as a loss.
+serving() { local ip k=0; for ip in 127.0.0.1 127.0.0.2 127.0.0.3; do
+    [ "$(curl -s -m 2 "http://$ip:$((PB+10))/a.txt" || true)" = served ] && k=$((k+1)); done; echo "$k"; }
+if wait_for 30 '[ "$(serving)" = 2 ]'; then ok; else bad "svc's two replicas never both answered: $(serving)"; fi
 
 # A client of both replicas, as one with two servers asks the second when the first does not answer.  Five seconds
 # each: a replica that is gone refuses at once, and one second counted a slow answer beside a parallel suite as none.

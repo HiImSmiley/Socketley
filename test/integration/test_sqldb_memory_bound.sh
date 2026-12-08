@@ -198,10 +198,14 @@ sql_psql "$((P + 4))" app app-pw postgres "CREATE TABLE r (a int PRIMARY KEY, c 
 out=$(PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((P + 4)) user=app dbname=postgres sslmode=disable" \
       -c "INSERT INTO r SELECT g, repeat('x', 300) FROM generate_series(1, 2000000) g" 2>&1)
 ok "$(echo "$out" | grep -c 'exceed --max-tx-bytes')" 0 "an INSERT of 2M rows past --max-tx-bytes 256M is not refused"
-sleep 2
-rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$RPID/status") / 1024 ))
+[ "$out" = "INSERT 0 2000000" ] || echo "    the INSERT answered: $(echo "$out" | head -3)"
+# Given back by the worker's own trim after the commit, which a loaded machine runs later: up to 30 s.
+for i in $(seq 1 60); do
+    rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$RPID/status") / 1024 ))
+    [ "$rss" -lt $((64 + 128)) ] && break; sleep 0.5
+done
 hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$RPID/status") / 1024 ))
-echo "    RSS ${rss} MB two seconds after the INSERT, its peak ${hwm} MB"
+echo "    RSS ${rss} MB $((i / 2)) s after the INSERT, its peak ${hwm} MB"
 ok "$([ "$rss" -lt $((64 + 128)) ] && echo given || echo "${rss} MB")" given \
    "the write set goes back to the system: the worker within the cache and 128 MB"
 ok "$([ "$hwm" -lt 512 ] && echo bounded || echo "${hwm} MB")" bounded \
