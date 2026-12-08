@@ -778,11 +778,13 @@ uint16_t connection::grant(uint32_t channel, uint16_t asked)
 
 // ─── Channels (multichannel) ────────────────────────────────────────────────
 
-uint32_t connection::add_channel(send_fn send, send_fn push, std::function<void()> idle, uint64_t session,
-                                 std::string signing_key, uint64_t seq_low, uint64_t seq_high, std::deque<bool> seq_used)
+uint32_t connection::add_channel(std::shared_ptr<connection> origin, send_fn send, send_fn push,
+                                 std::function<void()> idle, uint64_t session, std::string signing_key,
+                                 uint64_t seq_low, uint64_t seq_high, std::deque<bool> seq_used)
 {
     const uint32_t id = m_next_channel++;
     channel_state c;
+    c.origin = std::move(origin);
     c.send = std::move(send);
     c.push = std::move(push);
     c.idle = std::move(idle);
@@ -856,11 +858,22 @@ const std::string& connection::signing_key(uint32_t channel, uint64_t session) c
 
 void connection::notify_idle()
 {
+    // A hook serves its connection's next frames, which may end a channel: this one kept (where a shared_ptr owns
+    // it), the channels found by id.
+    const auto self = weak_from_this().lock();
     if (m_idle && m_primary_alive)
         m_idle();
-    for (auto& [id, ch] : m_channels)
-        if (ch.idle)
-            ch.idle();
+    for (auto it = m_channels.begin(); it != m_channels.end();)
+    {
+        const uint32_t id = it->first;
+        if (it->second.idle)
+        {
+            // The hook's own entry may go while it runs.
+            const std::function<void()> hook = it->second.idle;
+            hook();
+        }
+        it = m_channels.upper_bound(id);
+    }
 }
 
 connection* connection::holder_of(uint64_t sid) const
@@ -1009,8 +1022,8 @@ void connection::finish_binding()
         return;
     // This connection is a channel of the session's from now on: its window goes with it, and its session entry was
     // only the binding's.
-    const uint32_t id = primary->add_channel(m_send, m_push, m_idle, m_bind_sid, std::move(m_bind_key), m_seq_low,
-                                             m_seq_high, m_seq_used);
+    const uint32_t id = primary->add_channel(weak_from_this().lock(), m_send, m_push, m_idle, m_bind_sid,
+                                             std::move(m_bind_key), m_seq_low, m_seq_high, m_seq_used);
     m_sessions.erase(it);
     if (m_cfg.counters)
         ++m_cfg.counters->channels_bound;

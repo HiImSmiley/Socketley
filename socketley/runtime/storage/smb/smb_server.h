@@ -181,8 +181,9 @@ public:
     // Multichannel (MS-SMB2 3.3.5.5): another connection of the client bound to a session of this one is a channel
     // of it, its frames taken here, answered through its own send and push, its message ids its own window (carried
     // over from where it stands), its requests and answers signed with the channel's key.
-    uint32_t add_channel(send_fn send, send_fn push, std::function<void()> idle, uint64_t session,
-                         std::string signing_key, uint64_t seq_low, uint64_t seq_high, std::deque<bool> seq_used);
+    uint32_t add_channel(std::shared_ptr<connection> origin, send_fn send, send_fn push, std::function<void()> idle,
+                         uint64_t session, std::string signing_key, uint64_t seq_low, uint64_t seq_high,
+                         std::deque<bool> seq_used);
     void take_on(uint32_t channel, std::string frame, size_t off = 0);
     // A channel's connection went; the last of all of them going ends the connection as closing() does.
     void channel_gone(uint32_t channel);
@@ -838,6 +839,9 @@ private:
     // The channels bound to this connection's sessions (multichannel), and which one take_on() runs for.
     struct channel_state
     {
+        // The channel's own connection, which its listener lets go at the binding, perhaps inside that connection's
+        // own frame: it lives until the channel goes.
+        std::shared_ptr<connection> origin;
         send_fn send, push;
         std::function<void()> idle;
         uint64_t session{0};
