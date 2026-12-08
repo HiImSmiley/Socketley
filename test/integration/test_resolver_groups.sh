@@ -48,6 +48,12 @@ ip addr add 127.0.0.55/32 dev lo 2>/dev/null
 FAKEDNS_ADDR=127.0.0.55 python3 "$HERE/lib_fake_dns.py" 53 0 normal mail.example.lab=192.0.2.200 \
     sip.example.lab=192.0.2.201 >/dev/null 2>&1 &
 PIDS+=($!)
+# pub.'s server: a name of it answered with a private address, and another the policy names private.
+ip addr add 127.0.0.56/32 dev lo 2>/dev/null
+FAKEDNS_ADDR=127.0.0.56 python3 "$HERE/lib_fake_dns.py" 53 0 normal router.pub=192.168.1.1 www.pub=192.168.1.2 \
+    >/dev/null 2>&1 &
+PIDS+=($!)
+export LAB_ROOT_EXTRA=$'pub. IN NS ns.pub.\nns.pub. IN A 127.0.0.56'
 # Clients: a kid by address, a tablet by MAC under two addresses, someone else by a MAC of no group.
 for a in 10.250.0.40 10.250.0.41 10.250.0.77 10.250.0.78 10.250.0.79; do ip addr add "$a/32" dev lo 2>/dev/null; done
 mac_ok=1
@@ -55,7 +61,6 @@ ip neigh replace 10.250.0.77 lladdr 3c:22:fb:12:34:56 dev lab0 nud permanent 2>/
 ip neigh replace 10.250.0.78 lladdr 3c:22:fb:12:34:56 dev lab0 nud permanent 2>/dev/null || mac_ok=0
 ip neigh replace 10.250.0.79 lladdr 3c:22:fb:99:99:99 dev lab0 nud permanent 2>/dev/null || mac_ok=0
 
-export LAB_EXAMPLE_EXTRA='router IN A 192.168.1.1'
 cat > "$T/p.policy" <<'EOF'
 group kids forward=127.0.0.55
 group guard block-rebinding
@@ -63,7 +68,7 @@ group tablet
 client 10.250.0.40 kids
 client 10.250.0.41 guard
 client 3c:22:fb:12:34:56 tablet
-private www.example.lab
+private www.pub
 deny ads.example.lab group=tablet
 EOF
 
@@ -85,13 +90,14 @@ expect "the other order: the real answer first" "$(q 127.0.0.1 sip.example.lab A
 expect "and the kid still the forwarder's" "$(q 10.250.0.40 sip.example.lab A)" "192.0.2.201"
 
 # ── rebinding ───────────────────────────────────────────────────────────────
-# The lab's addresses are 198.18/15, which is no public address either: every lab name is "private" to the guard.
-r=$(full 10.250.0.41 router.example.lab A)
+# Asked under pub., which the root delegates to a server of no runtime here: the lab's own zones are this machine's,
+# which may answer privately, and were exempt from the check once the resolver had read them.
+r=$(full 10.250.0.41 router.pub A)
 has "block-rebinding withholds a private answer" "$r" "status: NOERROR"
 has "with EDE 17" "$r" "EDE: 17"
-expect "and no address" "$(q 10.250.0.41 router.example.lab A)" ""
-expect "a private name is answered" "$(q 10.250.0.41 www.example.lab A)" "198.18.0.1"
-expect "a client of no such group is answered" "$(q 127.0.0.1 router.example.lab A)" "192.168.1.1"
+expect "and no address" "$(q 10.250.0.41 router.pub A)" ""
+expect "a private name is answered" "$(q 10.250.0.41 www.pub A)" "192.168.1.2"
+expect "a client of no such group is answered" "$(q 127.0.0.1 router.pub A)" "192.168.1.1"
 # A worker publishes its figures every quarter second.
 sleep 1
 n=$("$BIN" stats rs 2>/dev/null | awk -F: '$1=="rebinding_withheld"{s+=$2} END{print s+0}'; )

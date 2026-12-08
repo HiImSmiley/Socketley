@@ -9,7 +9,8 @@
 #   lab_resolv_conf       /etc/resolv.conf of the namespace names 127.0.0.1
 #   lab_zones <dir>       the zone files; $LAB_EXAMPLE_EXTRA and $LAB_OTHER_EXTRA, when set, are added to
 #                         example.lab's and other.lab's (other.lab is never signed, a signed lab's insecure child),
-#                         and $LAB_TLD_EXTRA to lab.'s, for a delegation of a test's own
+#                         $LAB_TLD_EXTRA to lab.'s and $LAB_ROOT_EXTRA to the root's, for a delegation of a test's
+#                         own (under the root, one outside every zone of this machine)
 #   lab_up <dir> [signed] the lab's runtimes created and started; signed: with --dnssec, each parent holding its
 #                         child's DS and <dir>/anchor the root's, for SOCKETLEY_DNS_TRUST_ANCHOR
 #   lab_wait <addr> <port> [udp|tcp]   until something listens there
@@ -165,6 +166,7 @@ lab_up() {
         printf '  IN NS a.root.lab.\nlab. IN NS ns.lab.\nns.lab. IN A 127.0.0.41\n%s\n' "$lab_ds"
         # The reverse zone hangs off the root here, its server named under lab. with no glue: asked for on the way.
         printf '18.198.in-addr.arpa. IN NS ns1.example.lab.\n'
+        if [ -n "${LAB_ROOT_EXTRA:-}" ]; then printf '%s\n' "$LAB_ROOT_EXTRA"; fi
     } > "$d/root.zone"
     "$BIN" create dns labroot -p 53 --bind 127.0.0.40 --zone "$d/root.zone" $sec --proxy none --rrl 0 -s >/dev/null 2>&1
     lab_wait 127.0.0.40 53 || return 1
