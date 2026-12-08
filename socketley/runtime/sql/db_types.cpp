@@ -1,4 +1,5 @@
 #include "db_types.h"
+#include "db_catalog.h"
 #include "db_collation.h"
 #include "db_uca900.h"
 
@@ -681,6 +682,17 @@ bool session_host::call_routine_rows(const function_desc&, eval_context&, std::s
 {
     err = db_error{"0A000", "a function CREATE FUNCTION made needs a session to run"};
     return false;
+}
+
+// session_host's first virtual defined out of line: its vtable and typeinfo go where every user of the class links.
+void session_host::part_call(uint32_t, std::string, std::string, bool, std::function<void(db_error, routine_answer)> done)
+{
+    done({"0A000", "a partition on another shard is reached from a session of the runtime"}, {});
+}
+
+void session_host::part_statement(std::span<const uint32_t>, std::function<void(db_error)> go)
+{
+    go({});
 }
 
 bool session_host::set_setting(std::string_view, std::optional<std::string_view>, bool, std::string&, db_error& err)

@@ -281,16 +281,6 @@ statement_run::~statement_run()
         *m->e.alive = false;
 }
 
-void session_host::part_call(uint32_t, std::string, std::string, bool, std::function<void(db_error, routine_answer)> done)
-{
-    done({"0A000", "a partition on another shard is reached from a session of the runtime"}, {});
-}
-
-void session_host::part_statement(std::span<const uint32_t>, std::function<void(db_error)> go)
-{
-    go({});
-}
-
 // A split only where nothing writes: each range's run reads the tree as the statement's snapshot holds it.
 static bool split_may(const plan& p, bool analyze)
 {
