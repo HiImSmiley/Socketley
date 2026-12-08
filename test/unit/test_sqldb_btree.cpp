@@ -591,7 +591,8 @@ TEST_CASE("a load of long keys closes inner pages at every level and its root re
     std::map<std::string, std::string> want;
     for (uint32_t i = 0; i < 3000; ++i)
     {
-        const std::string k = key_of(i) + std::string(900, 'k');
+        std::string k = key_of(i);
+        k.append(900, 'k');
         const std::string row = std::to_string(i);
         l->add(k, &row);
         want[k] = row;
