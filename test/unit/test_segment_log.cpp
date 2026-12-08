@@ -347,6 +347,10 @@ TEST_CASE("retention lets go of whole old segments, never the one written last, 
     sl::span s;
     CHECK(l->read(0, 100, s) == sl::read_status::out_of_range);
     CHECK(!read_values(*l, l->start()).empty());
+    // The unlinks the retains handed to the ring answered before it goes, as a shard's stop waits for them.
+    for (deadline t; t.left() && !h.ring->drained();)
+        h.loop.poll_completions(1);
+    CHECK(h.ring->drained());
 }
 
 TEST_CASE("a compaction keeps the newest record of each key at its own offset")

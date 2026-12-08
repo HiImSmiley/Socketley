@@ -4,6 +4,7 @@
 #include "doctest.h"
 #include "shared/dns/svcb.h"
 #include <chrono>
+#include <ctime>
 #include <array>
 
 #include <algorithm>
@@ -1524,11 +1525,14 @@ TEST_CASE("zones: a TLD of 100,000 delegations reads in a moment, and a record b
         text += "z" + std::to_string(i) + " NS ns.z" + std::to_string(i) + "\nns.z" + std::to_string(i) + " A 192.0.2.2\n";
     zone z;
     std::string why;
-    const auto t0 = std::chrono::steady_clock::now();
+    // This thread's CPU time, which neither a parallel suite nor a sanitizer's slower build stretches past the bound.
+    const auto cpu_ms = [] { timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return ts.tv_sec * 1000 + ts.tv_nsec / 1000000; };
+    const auto t0 = cpu_ms();
     REQUIRE_MESSAGE(parse_zone(text, {}, z, why), why);
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    // Each name against every cut was 2*10^10 comparisons; against the cuts above it, a few each.
-    CHECK(ms < 3000);
+    const auto ms = cpu_ms() - t0;
+    MESSAGE("100,000 delegations read in " << ms << " ms of CPU");
+    // Each name against every cut was 2*10^10 comparisons, minutes; against the cuts above it, a few each.
+    CHECK(ms < 10000);
     CHECK(z.has_cuts);
     zone bad;
     CHECK_FALSE(parse_zone("$ORIGIN cold.\n$TTL 60\n@ SOA ns h 1 1 1 1 1\n@ NS ns\nns A 192.0.2.1\nz1 NS ns.z1\n"

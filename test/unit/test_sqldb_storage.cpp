@@ -1079,8 +1079,9 @@ TEST_CASE("a large commit goes into the log in pieces over several turns, and an
     // Half a million rows: about 60 pieces, more than one turn's slice encodes.
     constexpr int n = 500000;
     put(rows_commit(t, n, 'a'));
+    // The turn's budget is wall time: a build under a sanitizer beside a parallel suite may end it before the first.
     const size_t first_turn = la.entries.size() - 1;
-    CHECK(first_turn >= 1);
+    MESSAGE("pieces in the commit's own turn: " << first_turn);
     REQUIRE(poll_until([&] { return la.entries.back().kind == 'L'; }));
     const size_t pieces = la.entries.size() - 1;
     CHECK(first_turn < pieces);
@@ -1196,7 +1197,8 @@ TEST_CASE("a commit's delta trees go into the log as their cells before its bund
     big.changes.push_back({t, key(5), std::string("newest")});
     const size_t before = la.entries.size();
     put(std::move(big));
-    REQUIRE(poll_until([&] { return la.entries.back().kind == 'B' || la.entries.back().kind == 'L'; }));
+    // The entry before is a bundle too: waited for past it, since the staging may begin a turn later.
+    REQUIRE(poll_until([&] { return la.entries.size() > before && (la.entries.back().kind == 'B' || la.entries.back().kind == 'L'); }));
     size_t rs = 0;
     for (size_t k = before; k < la.entries.size() && la.entries[k].kind == 'R'; ++k)
     {

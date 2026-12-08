@@ -141,6 +141,12 @@ struct rig
 {
     event_loop loop;
     rig() { REQUIRE(loop.init()); }
+    // A client let go keeps its connection until the ring has answered what it had out: answered before the loop goes.
+    ~rig()
+    {
+        for (int i = 0; i < 200; ++i)
+            loop.poll_completions(1);
+    }
     bool until(const std::function<bool()>& f, int ms = 8000)
     {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);

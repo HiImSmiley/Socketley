@@ -442,7 +442,9 @@ TEST_CASE("a page not in memory: get, missing and the cursor say wait with its n
     CHECK(bt::get(s, root, key_of(2500), row, ts, miss) == db::step::wait);
     CHECK(miss == p);
     std::vector<db::page_no> need;
-    const db::tree_change one{key_of(2500), nullptr, 3};
+    // The change views its key: held here, not in a temporary gone before the call.
+    const std::string hidden_key = key_of(2500);
+    const db::tree_change one{hidden_key, nullptr, 3};
     bt::missing(s, root, std::span<const db::tree_change>(&one, 1), need);
     CHECK(need == std::vector<db::page_no>{p});
     // The cursor stops at it, then goes on where it was.
