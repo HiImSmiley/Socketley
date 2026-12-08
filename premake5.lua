@@ -275,6 +275,9 @@ workspace "Socketley"
         buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                        "-fno-sanitize-recover=all" }
         linkoptions { "-fsanitize=address,undefined" }
+    -- Not a PIE: its 30 million relocations of the sanitizers' metadata made 0.8 GB of .data private to every process.
+    filter { "configurations:Sanitize", "kind:ConsoleApp" }
+        linkoptions { "-no-pie" }
     filter {}
 
     -- Workspace-wide coverage settings (applies to ALL projects).
