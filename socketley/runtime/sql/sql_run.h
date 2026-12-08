@@ -349,6 +349,7 @@ private:
     bool load_users(std::string& why);
     void next_call_step(core_call& c);
     void start_call(core_call& c);   // a call's first step, once its database has read its catalog
+    void arm_later();                // the no-op of m_later_req, once, unless stopped
     // `f` after `ms` on the ring, unless the runtime stops first.
     void after(uint64_t ms, std::function<void()> f);
     // A moved session's snapshot, pinned here for the owner's taking it over: held carried_hold_ms.
@@ -635,6 +636,8 @@ private:
     // Connections whose session took up work again on a later turn, fed at the next loop turn.
     std::vector<std::weak_ptr<client_link>> m_resume;
     std::unordered_map<core_call*, std::unique_ptr<core_call>> m_calls;
+    // Calls whose statement ended, stepped on by the next turn's no-op so the session that answered is left first.
+    std::vector<core_call*> m_call_steps;
 
     user_table m_users;
     // --protocol mysql: caching_sha2_password's verifiers of full sign-ins, each beside the password form it was

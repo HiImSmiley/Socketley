@@ -1070,19 +1070,22 @@ void sql_run::open_global()
     m_global->when_ready([this] { databases_ready(); });
 }
 
+void sql_run::arm_later()
+{
+    if (m_later_armed || m_stopped)
+        return;
+    m_later_req = io_request{};
+    m_later_req.owner = this;
+    m_later_req.type = op_nop;
+    m_later_armed = m_loop.submit_nop(&m_later_req);
+}
+
 bool sql_run::open_engine(db::db_engine& e, const db::engine_options& o, std::string& why)
 {
     std::vector<db::account_role> accounts;
     m_users.each([&](const std::string& name, bool admin) { accounts.push_back({name, admin}); });
     e.set_accounts(std::move(accounts));
-    e.set_waker([this] {
-        if (m_later_armed || m_stopped)
-            return;
-        m_later_req = io_request{};
-        m_later_req.owner = this;
-        m_later_req.type = op_nop;
-        m_later_armed = m_loop.submit_nop(&m_later_req);
-    });
+    e.set_waker([this] { arm_later(); });
     // The engine holds the token its timers check, and lets go of it when it closes.
     auto token = std::make_shared<bool>(true);
     e.hold(token);
@@ -2625,19 +2628,17 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
         m_later_armed = false;
         if (!m_stopped)
         {
-            bool more = false;
+            for (core_call* c : std::exchange(m_call_steps, {}))
+                if (m_calls.contains(c))
+                    next_call_step(*c);
+            bool more = !m_call_steps.empty();
             each_engine([&more](db::db_engine& e) {
                 e.run_later();
                 more = more || e.has_later();
             });
             // What ran asked for more: another turn soon.
-            if (more && !m_later_armed)
-            {
-                m_later_req = io_request{};
-                m_later_req.owner = this;
-                m_later_req.type = op_nop;
-                m_later_armed = m_loop.submit_nop(&m_later_req);
-            }
+            if (more)
+                arm_later();
         }
         return;
     }

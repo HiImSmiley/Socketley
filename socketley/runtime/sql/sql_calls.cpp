@@ -123,11 +123,10 @@ void core_call::complete(std::string_view t)
 
 void core_call::finished()
 {
-    // The next step runs on a later turn, so a session that answered inside the call is not entered again.
-    run.m_loop.after_batch([&r = run, self = this, alive = std::weak_ptr<bool>(run.m_alive)] {
-        if (alive.lock() && r.m_calls.contains(self))
-            r.next_call_step(*self);
-    });
+    // The next step runs on the next turn, never inside the session that answered: after_batch outside a dispatch
+    // ran it at once, and the answer freed the session under its own run_query.
+    run.m_call_steps.push_back(this);
+    run.arm_later();
 }
 
 bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)

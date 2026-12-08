@@ -176,7 +176,8 @@ void console_session::run(std::string_view text, pg::result_sink& sink)
     if (what == "STATS")
     {
         t.names({"key", "value"});
-        std::string_view all = m_run.stats();
+        const std::string held = m_run.stats();
+        std::string_view all = held;
         while (!all.empty())
         {
             const size_t nl = all.find('\n');
