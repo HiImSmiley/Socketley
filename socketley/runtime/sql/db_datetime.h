@@ -18,8 +18,8 @@ struct tz_rules
 {
     struct type
     {
-        int32_t offset;   // seconds east of UTC
-        bool dst;
+        int32_t offset{0};   // seconds east of UTC
+        bool dst{false};
         std::string abbr;
     };
     std::vector<int64_t> at;       // transition instants, UTC seconds, ascending

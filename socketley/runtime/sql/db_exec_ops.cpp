@@ -2305,43 +2305,56 @@ struct run_reader
     bool has{false};
 };
 
-task<bool> advance(env& e, spill_file& f, run_reader& r, const std::vector<type_ref>& types)
+// The run's next row when its block holds the record whole: true with r.has, false when it is short of it or the
+// record does not decode (`bad`, XX001 said).  No coroutine, so a run read row by row costs none per row.
+bool next_buffered(env& e, run_reader& r, const std::vector<type_ref>& types, bool& bad)
 {
     r.has = false;
     r.a.clear();
+    bad = false;
+    // A whole record in the block: its length, then its bytes.
+    uint64_t len = 0;
+    size_t p = r.pos;
+    bool have_len = false;
+    for (int shift = 0; shift < 64 && p < r.block.size(); shift += 7)
+    {
+        const auto b = static_cast<uint8_t>(r.block[p++]);
+        len |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << shift;
+        if (!(b & 0x80))
+        {
+            have_len = true;
+            break;
+        }
+    }
+    if (!have_len || p + len > r.block.size())
+        return false;
+    std::vector<uint16_t> all(types.size());
+    std::iota(all.begin(), all.end(), uint16_t{0});
+    r.vals.assign(types.size(), datum{});
+    const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
+    if (!decode_row(types, std::string_view(r.block).substr(p, len), all, r.a, r.vals,
+                    std::span<bool>(nb.get(), types.size())))
+    {
+        e.fail("XX001", "a spilled row that does not decode");
+        bad = true;
+        return false;
+    }
+    r.nulls.assign(nb.get(), nb.get() + types.size());
+    r.pos = p + len;
+    r.has = true;
+    return true;
+}
+
+// The run's next row, its next block read first when the one held ends inside it; r.has false at the run's end.
+task<bool> advance(env& e, spill_file& f, run_reader& r, const std::vector<type_ref>& types)
+{
     for (;;)
     {
-        // A whole record in the block: its length, then its bytes.
-        uint64_t len = 0;
-        size_t p = r.pos;
-        bool have_len = false;
-        for (int shift = 0; shift < 64 && p < r.block.size(); shift += 7)
-        {
-            const auto b = static_cast<uint8_t>(r.block[p++]);
-            len |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << shift;
-            if (!(b & 0x80))
-            {
-                have_len = true;
-                break;
-            }
-        }
-        if (have_len && p + len <= r.block.size())
-        {
-            std::vector<uint16_t> all(types.size());
-            std::iota(all.begin(), all.end(), uint16_t{0});
-            r.vals.assign(types.size(), datum{});
-            const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
-            if (!decode_row(types, std::string_view(r.block).substr(p, len), all, r.a, r.vals,
-                            std::span<bool>(nb.get(), types.size())))
-            {
-                e.fail("XX001", "a spilled row that does not decode");
-                co_return false;
-            }
-            r.nulls.assign(nb.get(), nb.get() + types.size());
-            r.pos = p + len;
-            r.has = true;
+        bool bad = false;
+        if (next_buffered(e, r, types, bad))
             co_return true;
-        }
+        if (bad)
+            co_return false;
         if (r.read >= r.run.bytes)
             co_return true;   // the run is through
         // The rest of the block kept, the next part of the run behind it.
@@ -2546,8 +2559,13 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             {
                 auto rd = std::make_unique<run_reader>();
                 rd->run = r;
-                if (!co_await advance(e, *file, *rd, spill_types))
-                    SQL_FAIL();
+                if (bool bad = false; !next_buffered(e, *rd, spill_types, bad))
+                {
+                    if (bad)
+                        SQL_FAIL();
+                    if (!co_await advance(e, *file, *rd, spill_types))
+                        SQL_FAIL();
+                }
                 readers.push_back(std::move(rd));
             }
             const size_t nk = n.keys.size();
@@ -2576,8 +2594,13 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
                     co_yield &out;
                     shape(out, n.out);
                 }
-                if (!co_await advance(e, *file, *best, spill_types))
-                    SQL_FAIL();
+                if (bool bad = false; !next_buffered(e, *best, spill_types, bad))
+                {
+                    if (bad)
+                        SQL_FAIL();
+                    if (!co_await advance(e, *file, *best, spill_types))
+                        SQL_FAIL();
+                }
             }
         }
         if (out.rows)
@@ -4548,8 +4571,13 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                 }
                 else
                 {
-                    if (!co_await advance(e, *source->file, *reader, spill_types))
-                        SQL_FAIL();
+                    if (bool bad = false; !next_buffered(e, *reader, spill_types, bad))
+                    {
+                        if (bad)
+                            SQL_FAIL();
+                        if (!co_await advance(e, *source->file, *reader, spill_types))
+                            SQL_FAIL();
+                    }
                     if (reader->has)
                     {
                         size_t at = 0;
