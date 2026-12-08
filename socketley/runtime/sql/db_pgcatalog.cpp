@@ -596,6 +596,13 @@ const char* extension_of_type(type_oid o)
     return nullptr;
 }
 
+// A type of an extension CREATE EXTENSION did not run for: no row of pg_type, nor of pg_cast, pg_operator or pg_proc.
+bool absent_type(const catalog_view& cat, type_oid t)
+{
+    const char* ext = extension_of_type(t);
+    return ext && !cat.extension(ext);
+}
+
 // Whether `r`'s bare name finds it: the session's temporary schema, then the search path, the first to hold the name.
 bool relation_visible(const catalog_view& cat, const system_context& cx, const relation_desc& r)
 {
@@ -3078,6 +3085,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         std::set<uint32_t> seen;
         for (const operator_info& op : operators())
         {
+            if (absent_type(cat, op.left) || absent_type(cat, op.right) || absent_type(cat, op.result))
+                continue;
             const pg_operator_row* pg = pg_operator_of(op.name, op.left, op.right);
             if (!seen.insert(pg ? pg->oid : op.func).second)
                 continue;
@@ -3110,6 +3119,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         // The casts pg_cast holds (not the I/O conversions Postgres makes without a row), with Postgres 19's OIDs.
         for (const cast_info& c : casts())
         {
+            if (absent_type(cat, c.from) || absent_type(cat, c.to))
+                continue;
             const pg_cast_row* pg = pg_cast_of(c.from, c.to);
             const char context = c.context == cast_context::implicit     ? 'i'
                                  : c.context == cast_context::assignment ? 'a'
@@ -3130,7 +3141,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         std::set<uint32_t> seen;
         for (const func_info& f : functions())
         {
-            if (!f.oid || !seen.insert(f.oid).second)
+            if (!f.oid || absent_type(cat, f.result) ||
+                std::any_of(f.args.begin(), f.args.end(), [&](type_oid t) { return absent_type(cat, t); }) ||
+                !seen.insert(f.oid).second)
                 continue;
             std::string argtypes;
             const type_info* last = f.variadic && !f.args.empty() ? info(f.args.back()) : nullptr;

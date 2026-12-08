@@ -58,7 +58,7 @@ SQL
    'CREATE OPERATOR over a sql function, its own commutator, operands cast implicitly, and pg_operator'
 
 ok "$(s <<'SQL'
-CREATE FUNCTION fact(int) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ DECLARE r bigint := 1; BEGIN FOR i IN 2..$1 LOOP r := r * i; END LOOP; RETURN r; END $$;
+CREATE FUNCTION fact(int) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ DECLARE r bigint; BEGIN IF $1 < 2 THEN RETURN 1; END IF; SELECT round(exp(sum(ln(g))))::bigint INTO r FROM generate_series(2, $1) g; RETURN r; END $$;
 CREATE OPERATOR !!! (FUNCTION = fact, RIGHTARG = int);
 SELECT !!! 5, !!! 0;
 CREATE TABLE nums (n int);
@@ -205,7 +205,7 @@ CREATE TABLE mt (m money2);
 INSERT INTO mt VALUES (4);
 SELECT CAST(4 AS money2);
 SQL
-)" 'ERROR:  cast from integer to money2 calls function m_of in language sql, which is applied where CAST names it, not implicitly here HINT:  Write the cast as CAST(value AS type), or make the function LANGUAGE lua. (4)' \
+)" 'ERROR:  cast from integer to money2 calls function m_of in language sql, which is applied where CAST names it, not implicitly here LINE 1: INSERT INTO mt VALUES (4);                                ^ HINT:  Write the cast as CAST(value AS type), or make the function LANGUAGE lua. (4)' \
    'a sql cast function where no CAST is written: refused, and applied where it is'
 
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1

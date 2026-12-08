@@ -5087,7 +5087,7 @@ private:
                 do
                 {
                     const loc_t p = here();
-                    const std::string param = col_id();
+                    const std::string param = name(nm::label);
                     if (!accept_op("="))
                         fail();
                     qname* q = param == "subtype_opclass"        ? &s->subtype_opclass
@@ -5103,7 +5103,15 @@ private:
                         s->subtype = type_();
                     }
                     else if (!q)
-                        fail(p, "type attribute \"" + param + "\" not recognized", "42601");
+                    {
+                        // DefineRange refuses it without a position, after the statement parsed.
+                        s->unknown.push_back(param);
+                        for (int depth = 0; peek() && (depth > 0 || (!at(tk::comma) && !at(tk::rparen)));)
+                        {
+                            depth += at(tk::lparen) ? 1 : at(tk::rparen) ? -1 : 0;
+                            advance();
+                        }
+                    }
                     else
                     {
                         if (!q->parts.empty())
@@ -5112,8 +5120,6 @@ private:
                     }
                 } while (accept(tk::comma));
                 expect(tk::rparen);
-                if (!s->subtype)
-                    fail(here(), "type attribute \"subtype\" is required", "42P17");
                 return s;
             }
             if (!as || !accept("enum"))
@@ -5181,8 +5187,6 @@ private:
                 }
             } while (accept(tk::comma));
             expect(tk::rparen);
-            if (s->function.parts.empty())
-                fail(here(), "operator function must be specified", "42P13");
             return s;
         }
         if (accept("cast"))

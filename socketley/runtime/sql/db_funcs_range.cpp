@@ -434,21 +434,18 @@ ROW_FN(multirange_construct)
         if (Kind == 1)
             ranges_of(*s, s->oid, a[0], ar, rs);
         else
-        {
-            array_value v;
-            array_read(a[0].s, ar, v);
-            for (size_t i = 0; i < v.items.size(); ++i)
+            // VARIADIC: each argument one range, an array spread by the plan.
+            for (size_t i = 0; i < a.size(); ++i)
             {
-                if (v.nulls[i])
+                if (n[i])
                 {
                     e = err("22004", "multirange values cannot contain null members");
                     return false;
                 }
                 range_value r;
-                range_read(s->subtype, v.items[i].s, ar, r);
+                range_read(s->subtype, a[i].s, ar, r);
                 rs.push_back(r);
             }
-        }
     }
     o.s = multirange_write(range_subtype(*s), std::move(rs), *cx.out);
     return true;
@@ -676,15 +673,13 @@ void register_ranges(registry& g)
     add_fn(g, "tstzrange", {timestamptz, timestamptz, text}, tstzrange, range_construct<tstzrange>, false);
     add_fn(g, "daterange", {date, date}, daterange, range_construct<daterange>, false);
     add_fn(g, "daterange", {date, date, text}, daterange, range_construct<daterange>, false);
-    const auto mctor = [&](std::string_view name, type_oid m, type_oid r, type_oid ra, row_fn none, row_fn one,
-                           row_fn many) {
+    const auto mctor = [&](std::string_view name, type_oid m, type_oid r, row_fn none, row_fn one, row_fn many) {
         add_fn(g, name, {}, m, none);
-        add_fn(g, name, {r}, m, one);
-        add_fn(g, name, {ra}, m, many, true, volatility::immutable, true);
+        add_fn(g, name, {r}, m, many, false, volatility::immutable, true);
         add_cast(g, r, m, cast_context::explicit_, one);
     };
 #define MULTIRANGE_CTOR(name, r)                                                                                       \
-    mctor(#name "multirange", name##multirange, r, r##_array, multirange_construct<name##multirange, 0>,             \
+    mctor(#name "multirange", name##multirange, r, multirange_construct<name##multirange, 0>,                        \
           multirange_construct<name##multirange, 1>, multirange_construct<name##multirange, 2>)
     MULTIRANGE_CTOR(int4, int4range);
     MULTIRANGE_CTOR(int8, int8range);

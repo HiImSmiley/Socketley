@@ -1022,6 +1022,7 @@ struct create_type_statement final : statement
     bool range{false};
     std::optional<type_name> subtype;
     qname subtype_opclass, collation, canonical, subtype_diff, multirange_name;
+    std::vector<std::string> unknown;     // AS RANGE's attributes Postgres does not know
     create_type_statement() : statement(stmt_kind::create_type) {}
 };
 

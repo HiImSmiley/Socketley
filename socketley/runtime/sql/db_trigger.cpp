@@ -283,7 +283,8 @@ std::string function_signature(const catalog_view& cat, const function_desc& f, 
     for (const function_desc::arg& a : f.args)
         if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
         {
-            out += (first ? "" : ", ") + type_text(cat, a.type, path);
+            // format_procedure: no blank after the comma.
+            out += (first ? "" : ",") + type_text(cat, a.type, path);
             first = false;
         }
     return out + ")";

@@ -2364,8 +2364,26 @@ bool binder::user_cast(bound::expr_ptr& e, const cast_desc& c, type_ref to, ast:
         return true;
     }
     if (c.method == 'i')
-        return coerce(e, {types::text, -1}, cast_context::explicit_, loc) &&
-               coerce(e, to, cast_context::explicit_, loc);
+    {
+        // Through the text forms by the built-in I/O conversions, not by coerce, which would find this cast again.
+        for (const type_ref step : {type_ref{types::text, -1}, to})
+        {
+            if (e->type.oid == step.oid)
+                continue;
+            const cast_info* how = find_cast(e->type.oid, step.oid);
+            if (!how)
+                return fail("42846", "cannot cast type " + format_type(e->type.oid, -1) + " to " +
+                                         format_type(step.oid, -1), loc);
+            auto k = make<bound::cast>();
+            k->how = how;
+            k->type = step;
+            k->loc = loc;
+            k->explicit_ = true;
+            k->arg = std::move(e);
+            e = std::move(k);
+        }
+        return true;
+    }
     const function_desc* f = m_cx.catalog->function(c.function);
     if (!f)
         return fail("42883", "the function of the " + what + " does not exist", loc);

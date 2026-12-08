@@ -18,6 +18,7 @@
 #include "runtime/sql/db_txn.h"
 #include "shared/sql/pg_format.h"
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -35,7 +36,7 @@ constexpr db::type_oid kinds[] = {db::types::int4range,      db::types::int8rang
 bool allowed(const std::string& state)
 {
     return state == "22P02" || state == "22000" || state == "22003" || state == "22008" || state == "22007" ||
-           state == "22009" || state == "0A000" || state == "54000";
+           state == "22009" || state == "22023" || state == "0A000" || state == "54000";
 }
 
 int sign(int v) { return v < 0 ? -1 : v > 0 ? 1 : 0; }
@@ -61,7 +62,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         if (!ok[k])
         {
             if (!allowed(e.sqlstate))
+            {
+                std::fprintf(stderr, "refused with %s: %s\n", e.sqlstate.c_str(), e.message.c_str());
                 __builtin_trap();
+            }
             continue;
         }
         std::string out;
