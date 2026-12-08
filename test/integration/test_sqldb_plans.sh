@@ -435,6 +435,12 @@ for q in "SELECT count(*) FROM ga" "SELECT * FROM ga WHERE id % 997 = 0" "SELECT
          "SELECT b, t FROM gav WHERE id < 100" "SELECT count(*) FILTER (WHERE f8 > 3), min(t) FROM ga"; do
     same_rows "unread columns: ${q:0:60}" "$q"
 done
+# An EXISTS whose key on this level's side is an expression is a semi join as well, not a subplan per row.
+plan semi_expression "SELECT id FROM ga x WHERE EXISTS (SELECT 1 FROM ga y WHERE y.c = x.c + 1000000007)" \
+    'Hash Semi Join' 'Hash Cond: .*x\.c \+' '!SubPlan'
+plan anti_expression "SELECT id FROM ga x WHERE NOT EXISTS (SELECT 1 FROM ga y WHERE y.b - 1 = x.b + x.a)" \
+    'Hash Anti Join' '!SubPlan'
+same_rows "anti join on an expression" "SELECT id FROM ga x WHERE NOT EXISTS (SELECT 1 FROM ga y WHERE y.b - 1 = x.b + x.a)"
 ins_rows() {   # ins_rows <port>: INSERT ... SELECT of some columns, then the copy read back
     run "$1" -At -c "INSERT INTO gacopy SELECT id, d, t FROM ga WHERE id % 50 = 0" -c "SELECT * FROM gacopy" |
         sort | md5sum | cut -c1-12

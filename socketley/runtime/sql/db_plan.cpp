@@ -626,7 +626,7 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
 // A copy of `e` with each column of `rte` at this level replaced by a copy of that target's expression, and the
 // columns of outer levels moved `shift` further out; null for what cannot be copied (sublinks, aggregates, windows,
 // a volatile call), which then stays where it is.
-bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<target_entry>* targets, uint16_t shift)
+bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<target_entry>* targets, int shift)
 {
     bound::expr_ptr out;
     const auto all = [&](const std::vector<bound::expr_ptr>& from, std::vector<bound::expr_ptr>& to) {
@@ -3820,7 +3820,7 @@ bool planner::semi_join(const query& q, const bound::expr& p, rel_plan& cur, con
     // level out keeps the subplan.
     std::vector<const bound::expr*> conds;
     conjuncts(sq.from.where.get(), conds);
-    std::vector<std::pair<const bound::expr*, bound::column>> corr;   // (inner side, the outer column at level 0)
+    std::vector<std::pair<const bound::expr*, bound::expr_ptr>> corr;   // (inner side, the outer side at level 0)
     std::set<const bound::expr*> taken;
     for (const bound::expr* c : conds)
     {
@@ -3838,16 +3838,19 @@ bool planner::semi_join(const query& q, const bound::expr& p, rel_plan& cur, con
         {
             const bound::expr& o = *call.args[static_cast<size_t>(side)];
             const bound::expr& i = *call.args[static_cast<size_t>(1 - side)];
-            std::map<outer_key, type_ref> irefs;
+            std::map<outer_key, type_ref> irefs, orefs;
             outer_refs(i, 1, irefs);
-            if (o.k != bound::kind::column || !irefs.empty())
+            outer_refs(o, 0, orefs);
+            if (!irefs.empty() || orefs.empty() || o.type.oid != i.type.oid)
                 continue;
-            const auto& oc = static_cast<const bound::column&>(o);
-            if (oc.levels_up != 1 || !cur.rtes.count(oc.rte) || o.type.oid != i.type.oid)
+            // The outer side reads only this level's columns, as Postgres' pull-up of x.c + 1 = y.c takes it.
+            bool here_only = true;
+            for (const auto& [k, t] : orefs)
+                here_only = here_only && std::get<0>(k) == 1 && cur.rtes.count(std::get<1>(k));
+            bound::expr_ptr here = here_only ? substitute(o, -1, nullptr, -1) : nullptr;
+            if (!here)
                 continue;
-            bound::column here = oc;
-            here.levels_up = 0;
-            corr.emplace_back(&i, here);
+            corr.emplace_back(&i, std::move(here));
             taken.insert(c);
             found = true;
         }
@@ -3907,7 +3910,7 @@ bool planner::semi_join(const query& q, const bound::expr& p, rel_plan& cur, con
     for (const auto& [i, o] : corr)
     {
         program pl, pr;
-        if (!compile(o, left_l, pl) || !compile(*i, right_l, pr))
+        if (!compile(*o, left_l, pl) || !compile(*i, right_l, pr))
             return false;
         h->left_keys.push_back(std::move(pl));
         h->right_keys.push_back(std::move(pr));
@@ -3922,7 +3925,7 @@ bool planner::semi_join(const query& q, const bound::expr& p, rel_plan& cur, con
     if (t)
         key(*s.test, *t->e);
     for (const auto& [i, o] : corr)
-        key(o, *i);
+        key(*o, *i);
     m_qualify = false;
     if (keys)
         h->details.push_back("Hash Cond: " + (keys > 1 ? "(" + cond + ")" : cond));
