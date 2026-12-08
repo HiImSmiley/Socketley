@@ -14,7 +14,15 @@
 #include <utility>
 #include <vector>
 
+#include "../../shared/util/build_cost.h"
 #include "db_exec.h"
+
+// GCC makes symmetric transfer a tail call only optimizing at -O2 and up without a sanitizer: elsewhere every await of
+// a step that ends at once left a frame behind, and a 216k-row INSERT's loop overflowed the stack.  There the awaited
+// coroutine runs inside await_suspend, and the awaiting one goes on without suspending when it has already handed up.
+#if defined(SOCKETLEY_BUILD_SANITIZED) || !defined(__OPTIMIZE__)
+#define SOCKETLEY_SQL_INLINE_AWAIT 1
+#endif
 
 namespace socketley::sql::db
 {
@@ -45,6 +53,7 @@ public:
     {
         const batch* value{nullptr};
         bool has_value{false};
+        bool inline_run{false};   // resumed inside next_awaiter::await_suspend, which goes on itself
         std::coroutine_handle<> consumer;
 
         stream get_return_object() { return stream(std::coroutine_handle<promise_type>::from_promise(*this)); }
@@ -56,7 +65,7 @@ public:
             {
                 auto c = h.promise().consumer;
                 h.promise().consumer = nullptr;
-                return c ? c : std::noop_coroutine();
+                return c && !h.promise().inline_run ? c : std::noop_coroutine();
             }
             void await_resume() noexcept {}
         };
@@ -101,11 +110,26 @@ public:
     {
         stream& s;
         bool await_ready() const noexcept { return s.m_h.promise().has_value || s.m_h.done(); }
+#ifdef SOCKETLEY_SQL_INLINE_AWAIT
+        bool await_suspend(std::coroutine_handle<> parent) noexcept
+        {
+            auto& p = s.m_h.promise();
+            p.consumer = parent;
+            p.inline_run = true;
+            s.m_h.resume();
+            p.inline_run = false;
+            if (!p.has_value && !s.m_h.done())
+                return true;
+            p.consumer = nullptr;
+            return false;
+        }
+#else
         std::coroutine_handle<> await_suspend(std::coroutine_handle<> parent) noexcept
         {
             s.m_h.promise().consumer = parent;
             return s.m_h;
         }
+#endif
         const batch* await_resume() noexcept { return s.take(); }
     };
     next_awaiter next() { return next_awaiter{*this}; }
@@ -147,6 +171,7 @@ public:
     struct promise_type
     {
         T value{};
+        bool inline_run{false};   // resumed inside task::await_suspend, which goes on itself
         std::coroutine_handle<> continuation;
         task get_return_object() { return task(std::coroutine_handle<promise_type>::from_promise(*this)); }
         std::suspend_always initial_suspend() noexcept { return {}; }
@@ -156,7 +181,7 @@ public:
             std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept
             {
                 auto c = h.promise().continuation;
-                return c ? c : std::noop_coroutine();
+                return c && !h.promise().inline_run ? c : std::noop_coroutine();
             }
             void await_resume() noexcept {}
         };
@@ -173,11 +198,23 @@ public:
             m_h.destroy();
     }
     bool await_ready() const noexcept { return false; }
+#ifdef SOCKETLEY_SQL_INLINE_AWAIT
+    bool await_suspend(std::coroutine_handle<> parent) noexcept
+    {
+        auto& p = m_h.promise();
+        p.continuation = parent;
+        p.inline_run = true;
+        m_h.resume();
+        p.inline_run = false;
+        return !m_h.done();
+    }
+#else
     std::coroutine_handle<> await_suspend(std::coroutine_handle<> parent) noexcept
     {
         m_h.promise().continuation = parent;
         return m_h;
     }
+#endif
     T await_resume() { return std::move(m_h.promise().value); }
 
 private:
