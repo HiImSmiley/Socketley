@@ -5929,7 +5929,7 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
         rt.subplans_from = static_cast<uint32_t>(m_root.subplans.size());
         if (t.when_sql && !bind(*t.when_sql, type_ref{types::bool_, -1}, rt.when.emplace()))
             return false;
-        if ((t.type & trigger_before) && f->language == "lua")
+        if ((t.type & trigger_before) && f->lua())
         {
             // The session's host runs it with the row by column names, past what the plan compiles.
             rt.lua = routine_info(*f)->routine;

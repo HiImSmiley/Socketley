@@ -431,13 +431,15 @@ struct function_desc
     type_ref result;                        // trigger (2279), void (2278), record for several OUT, or a type
     bool returns_set{false};
     bool procedure{false};
-    std::string language;                   // plpgsql, sql, lua
+    std::string language;                   // plpgsql, sql, lua, luau
     std::string body;
     char volatility{'v'};
     bool strict{false}, security_definer{false}, leakproof{false};
     char parallel{'u'};
     double cost{100}, rows{0};
     std::vector<std::string> config;        // SET name=value
+    // LANGUAGE lua or luau: a function the routine runner calls.
+    bool lua() const { return language == "lua" || language == "luau"; }
     // The input arguments' types, as the signature that names it.
     std::vector<type_oid> signature() const
     {
@@ -512,7 +514,8 @@ public:
                               std::vector<bool>& nulls, bool& skip, db_error& err) = 0;
     // A run that may ask: DO's block, a trigger's function whose result nobody reads, or a procedure with its
     // arguments (cx.types); null with the compiler's error.
-    virtual std::unique_ptr<routine_task> start_block(std::string_view code, db_error& err) = 0;
+    virtual std::unique_ptr<routine_task> start_block(std::string_view language, std::string_view code,
+                                                      db_error& err) = 0;
     virtual std::unique_ptr<routine_task> start_trigger(const function_desc& f, eval_context& cx, const trigger_args& t,
                                                         db_error& err) = 0;
     virtual std::unique_ptr<routine_task> start_call(const function_desc& f, eval_context& cx,
@@ -531,6 +534,8 @@ public:
 inline constexpr oid plpgsql_language_oid = 13681;
 // pg_language's row of LANGUAGE lua.
 inline constexpr oid lua_language_oid = 13700;
+// pg_language's row of LANGUAGE luau, Lua with the compiler, the machine's files and, with --lua-ffi, ffi.
+inline constexpr oid luau_language_oid = 13701;
 // The func_info a call of `f` binds to: one per version of a function (its body, arguments and result), kept for
 // the process so the plans that hold it never outlive it.
 const func_info* routine_info(const function_desc& f);

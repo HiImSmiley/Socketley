@@ -37314,6 +37314,15 @@ sql.query columns (name, type) and rows by column name; the statement's error en
 the block with that error. A function a query calls and a BEFORE ROW trigger
 cannot wait for a statement: sql.* there is 0A000.
 .IP \(bu 2
+LANGUAGE luau is Lua for a superuser's own code, in CREATE FUNCTION, CREATE
+PROCEDURE and DO alike (42501 for anybody else): a state of its own per runtime,
+with io, os, package, load and globals it may write, LuaJIT's compiler where the
+daemon watches the worker's deadline, and require("ffi") only on a runtime made
+with --lua-ffi. It loads no C module and has no debug library. Its values,
+sql.query and sql.exec, the 256 MiB per call and the deadline are LANGUAGE lua's;
+a compiled loop the deadline's hook cannot reach ends the worker, which the
+daemon starts again.
+.IP \(bu 2
 Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT,
 UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres
 fires them (pg_trigger, pg_get_triggerdef, ENABLE and DISABLE TRIGGER, pg_dump).

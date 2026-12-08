@@ -3948,7 +3948,7 @@ bool ddl::create_base_type(const ast::create_type_statement& s)
                                      format_type(*m_cur, result, -1, m_cx.search_path));
         if (f->volatility == 'v')
             notice(std::string("WARNING:  type ") + what + " function " + written + " should not be volatile");
-        if (f->language != "lua")
+        if (!f->lua())
             return fail("0A000", std::string("type ") + what + " function " + written + " is LANGUAGE " + f->language +
                                      "\nHINT:  The sql runtime runs a base type's functions in LANGUAGE lua.");
         out = f->id;
@@ -4110,7 +4110,7 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
         else
             return fail("0A000", "btree support function " + std::to_string(it.number) + " is not supported\nHINT:  The "
                                  "sql runtime takes FUNCTION 1 (the comparison) and its own 99 (a sort key).");
-        if (it.number <= 99 && (f->language != "lua"))
+        if (it.number <= 99 && (!f->lua()))
             return fail("0A000", "function " + f->name + " of operator class " + d.name + " is LANGUAGE " + f->language +
                                      (gist_class ? "\nHINT:  The sql runtime runs a GiST class's functions in LANGUAGE lua."
                                                  : "\nHINT:  The sql runtime orders a type by functions in LANGUAGE lua."));
@@ -5442,9 +5442,9 @@ bool ddl::create_function(const ast::create_function_statement& s)
         lang = "sql";
     if (lang.empty())
         return fail("42P13", "no language specified", s.loc);
-    if (lang == "lua" && !who().superuser)
-        return fail("42501", "permission denied for language lua", s.loc);
-    if (lang != "plpgsql" && lang != "sql" && lang != "lua")
+    if ((lang == "lua" || lang == "luau") && !who().superuser)
+        return fail("42501", "permission denied for language " + lang, s.loc);
+    if (lang != "plpgsql" && lang != "sql" && lang != "lua" && lang != "luau")
     {
         if (lang == "c" || lang == "internal" || lang.starts_with("plpython") || lang.starts_with("plperl") ||
             lang == "pltcl" || lang == "plv8")
@@ -5520,7 +5520,7 @@ bool ddl::create_function(const ast::create_function_statement& s)
         d.body = s.sql_body;
     else
         return fail("42P13", "no function body specified", s.loc);
-    if (lang == "lua")
+    if (lang == "lua" || lang == "luau")
     {
         // What a Lua function takes and gives here: values of concrete types, one at a time.
         if (!s.body)

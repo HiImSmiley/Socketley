@@ -2405,7 +2405,7 @@ bool binder::user_cast(bound::expr_ptr& e, const cast_desc& c, type_ref to, ast:
     const function_desc* f = m_cx.catalog->function(c.function);
     if (!f)
         return fail("42883", "the function of the " + what + " does not exist", loc);
-    if (f->language != "lua")
+    if (!f->lua())
         return fail("0A000", what + " calls function " + f->name + " in language " + f->language +
                                  ", which is applied where CAST names it, not implicitly here", loc,
                     "Write the cast as CAST(value AS type), or make the function LANGUAGE lua.");
@@ -3451,7 +3451,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                 out = typed_constant("", {types::text, -1}, f.loc, true);
                 return true;
             }
-            if (pick->language != "lua")
+            if (!pick->lua())
             {
                 if (pick->returns_set && !srf_placed())
                     return false;
@@ -3884,7 +3884,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         // A cast whose function is in sql or plpgsql is a call of it, bound again over the argument as written.
         if (m_cx.catalog && !m_cx.catalog->casts().empty() && !literal)
             if (const cast_desc* uc = m_cx.catalog->cast(out->type.oid, t.oid); uc && uc->method == 'f')
-                if (const function_desc* f = m_cx.catalog->function(uc->function); f && f->language != "lua")
+                if (const function_desc* f = m_cx.catalog->function(uc->function); f && !f->lua())
                 {
                     const std::vector<type_oid> sig = f->signature();
                     std::string text = "SELECT " + function_sql(f->id) + "(CAST((" + ast::to_sql(*c.arg) + ") AS " +

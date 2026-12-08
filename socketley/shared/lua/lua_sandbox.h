@@ -24,6 +24,10 @@ public:
 
     // The libraries, the allocator and the bounded string.rep; `heap_max` is what one call may allocate.
     void open(int64_t heap_max);
+    // A state for a superuser's code (sql's LANGUAGE luau) with the same allocator, deadline-aware patterns and
+    // string.rep: io, os, package and load besides, the compiler where `compiler`, and require("ffi") where `ffi`.
+    // No debug library, whose sethook would take the deadline's hook away, and no C modules beside ffi.
+    void open_untrusted(int64_t heap_max, bool compiler, bool ffi);
     // Seals the globals: each table behind one read-only proxy (two names of a table share it), the tables named in
     // `plain` only with a locked metatable, which their owner refills per call; a write to a global raises.
     void seal(std::initializer_list<const char*> plain = {});

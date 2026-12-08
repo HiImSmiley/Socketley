@@ -423,14 +423,19 @@ bool row_values(lua_State* L, int at, std::span<const std::string> names, std::s
 
 }   // namespace
 
-void sql_lua_fn::open()
+lua_sandbox& sql_lua_fn::box(std::string_view language)
 {
-    if (m_open)
-        return;
-    m_open = true;
-    m_box.open(heap_max);
+    const size_t i = language == "luau";
+    lua_sandbox& b = m_box[i];
+    if (m_open[i])
+        return b;
+    m_open[i] = true;
+    if (i)
+        b.open_untrusted(heap_max, lua_deadline::watched(), m_ffi);
+    else
+        b.open(heap_max);
     // sql.query and sql.exec, which a run that may ask yields with.
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     lua_createtable(L, 0, 2);
     for (const bool rows : {true, false})
     {
@@ -440,12 +445,15 @@ void sql_lua_fn::open()
         lua_setfield(L, -2, rows ? "query" : "exec");
     }
     lua_setglobal(L, "sql");
-    m_box.seal();
+    // luau's globals stay writable, as a superuser's own state.
+    if (!i)
+        b.seal();
+    return b;
 }
 
 bool sql_lua_fn::compile(const function_desc& f, sol::protected_function& out, db_error& err)
 {
-    open();
+    lua_sandbox& b = box(f.language);
     // The body is the function's: its arguments by their names where Lua can spell them, all of them in `...`.
     std::string text = "return function(...) local ";
     std::string names;
@@ -463,7 +471,7 @@ bool sql_lua_fn::compile(const function_desc& f, sol::protected_function& out, d
         text += n ? names + " = ... " : "_ = nil ";
     text += f.body;
     text += "\nend";
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     const std::string chunk = "=" + f.name;
     if (luaL_loadbuffer(L, text.data(), text.size(), chunk.c_str()) != 0 || lua_pcall(L, 0, 1, 0) != 0)
     {
@@ -493,7 +501,7 @@ bool sql_lua_fn::push_call(const function_desc& f, eval_context& cx, std::span<c
             return false;
         it = m_fns.emplace(&f, std::move(fn)).first;
     }
-    lua_State* L = m_box.state();
+    lua_State* L = box(f.language).state();
     top = lua_gettop(L);
     it->second.push(L);
     for (size_t i = 0; i < args.size(); ++i)
@@ -531,13 +539,13 @@ db_error sql_lua_fn::lua_failure(eval_context& cx, std::string msg)
     return db_error{"38000", std::move(msg)};
 }
 
-bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
+bool sql_lua_fn::run(lua_sandbox& b, eval_context& cx, int nargs, int top, db_error& err)
 {
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     int rc;
     {
         lua_deadline::scope deadline(L, "a LANGUAGE lua function", limit_ms(cx), "sql");
-        lua_sandbox::heap_scope heap(m_box);
+        lua_sandbox::heap_scope heap(b);
         rc = lua_pcall(L, nargs, 1, 0);
     }
     if (rc == 0)
@@ -552,9 +560,10 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
                       datum& out, bool& out_null, db_error& err)
 {
     int top = 0;
-    if (!push_call(f, cx, args, nulls, top, err) || !run(cx, static_cast<int>(args.size()), top, err))
+    lua_sandbox& b = box(f.language);
+    if (!push_call(f, cx, args, nulls, top, err) || !run(b, cx, static_cast<int>(args.size()), top, err))
         return false;
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     const int at = lua_gettop(L);
     bool ok;
     if (f.result.oid == types::record)
@@ -599,9 +608,10 @@ bool sql_lua_fn::call_rows(const function_desc& f, eval_context& cx, std::span<c
                            std::vector<datum>& values, std::vector<bool>& out_nulls, db_error& err)
 {
     int top = 0;
-    if (!push_call(f, cx, args, nulls, top, err) || !run(cx, static_cast<int>(args.size()), top, err))
+    lua_sandbox& b = box(f.language);
+    if (!push_call(f, cx, args, nulls, top, err) || !run(b, cx, static_cast<int>(args.size()), top, err))
         return false;
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     const int at = lua_gettop(L);
     bool ok = true;
     if (!f.returns_set)
@@ -671,13 +681,14 @@ bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const tr
     int top = 0;
     if (!push_call(f, cx, {}, {}, top, err))
         return false;
-    lua_State* L = m_box.state();
+    lua_sandbox& b = box(f.language);
+    lua_State* L = b.state();
     push_trigger(L, cx, t);
     // The new row stays below the call, so what the function changed in it in place is read after.
     lua_pushvalue(L, -1);
     const int kept = top + 1;
     lua_insert(L, kept);
-    if (!run(cx, 3, top + 1, err))
+    if (!run(b, cx, 3, top + 1, err))
     {
         lua_settop(L, top);
         return false;
@@ -715,19 +726,21 @@ bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const tr
 struct sql_lua_fn::task final : routine_task
 {
     sql_lua_fn* owner{nullptr};
+    lua_sandbox* box{nullptr};
     lua_State* th{nullptr};
     int ref{LUA_NOREF};
     int nargs{0};
     bool started{false};
     bool rows{true};   // what the ask it waits on wants: sql.query's rows or sql.exec's count
-    ~task() override { luaL_unref(owner->m_box.state(), LUA_REGISTRYINDEX, ref); }
+    ~task() override { luaL_unref(box->state(), LUA_REGISTRYINDEX, ref); }
 };
 
-std::unique_ptr<routine_task> sql_lua_fn::make_task(int top, int nargs)
+std::unique_ptr<routine_task> sql_lua_fn::make_task(lua_sandbox& b, int top, int nargs)
 {
-    lua_State* L = m_box.state();
+    lua_State* L = b.state();
     auto k = std::make_unique<task>();
     k->owner = this;
+    k->box = &b;
     k->th = lua_newthread(L);
     k->ref = luaL_ref(L, LUA_REGISTRYINDEX);
     k->nargs = nargs;
@@ -736,10 +749,10 @@ std::unique_ptr<routine_task> sql_lua_fn::make_task(int top, int nargs)
     return k;
 }
 
-std::unique_ptr<routine_task> sql_lua_fn::start_block(std::string_view code, db_error& err)
+std::unique_ptr<routine_task> sql_lua_fn::start_block(std::string_view language, std::string_view code, db_error& err)
 {
-    open();
-    lua_State* L = m_box.state();
+    lua_sandbox& b = box(language);
+    lua_State* L = b.state();
     const int top = lua_gettop(L);
     const std::string text = "return function(...) " + std::string(code) + "\nend";
     if (luaL_loadbuffer(L, text.data(), text.size(), "=DO") != 0 || lua_pcall(L, 0, 1, 0) != 0)
@@ -748,7 +761,7 @@ std::unique_ptr<routine_task> sql_lua_fn::start_block(std::string_view code, db_
         lua_settop(L, top);
         return nullptr;
     }
-    return make_task(top, 0);
+    return make_task(b, top, 0);
 }
 
 std::unique_ptr<routine_task> sql_lua_fn::start_trigger(const function_desc& f, eval_context& cx,
@@ -757,8 +770,9 @@ std::unique_ptr<routine_task> sql_lua_fn::start_trigger(const function_desc& f, 
     int top = 0;
     if (!push_call(f, cx, {}, {}, top, err))
         return nullptr;
-    push_trigger(m_box.state(), cx, t);
-    return make_task(top, 3);
+    lua_sandbox& b = box(f.language);
+    push_trigger(b.state(), cx, t);
+    return make_task(b, top, 3);
 }
 
 std::unique_ptr<routine_task> sql_lua_fn::start_call(const function_desc& f, eval_context& cx,
@@ -768,7 +782,7 @@ std::unique_ptr<routine_task> sql_lua_fn::start_call(const function_desc& f, eva
     int top = 0;
     if (!push_call(f, cx, args, nulls, top, err))
         return nullptr;
-    return make_task(top, static_cast<int>(args.size()));
+    return make_task(box(f.language), top, static_cast<int>(args.size()));
 }
 
 namespace
@@ -910,7 +924,7 @@ routine_step sql_lua_fn::resume(routine_task& t, eval_context& cx, const routine
     int rc;
     {
         lua_deadline::scope deadline(th, "a LANGUAGE lua function", limit_ms(cx), "sql");
-        lua_sandbox::heap_scope heap(m_box);
+        lua_sandbox::heap_scope heap(*k.box);
         // Three arguments: sol's 5.1 compatibility layer defines lua_resume with 5.4's signature.
         rc = lua_resume(th, nullptr, nargs);
     }

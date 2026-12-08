@@ -2774,6 +2774,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         out.push_back({n(plpgsql_language_oid), t("plpgsql"), n(10), b(true), b(true), n(13678), n(13679), n(13680), null});
         // Untrusted, as plpython3u: only a superuser makes a function in it.
         out.push_back({n(lua_language_oid), t("lua"), n(10), b(true), b(false), n(0), n(0), n(0), null});
+        out.push_back({n(luau_language_oid), t("luau"), n(10), b(true), b(false), n(0), n(0), n(0), null});
     }
     else if (name == "pg_opfamily")
     {
@@ -3317,7 +3318,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 }
             }
             out.push_back({n(f.id), t(f.name), n(f.schema), n(role_oid(role_catalog(cat, cx.global.get()), f.owner)),
-                           n(f.language == "plpgsql" ? plpgsql_language_oid : f.language == "lua" ? lua_language_oid : 14), t(std::to_string(f.cost)), t(std::to_string(f.rows)),
+                           n(f.language == "plpgsql" ? plpgsql_language_oid : f.language == "lua" ? lua_language_oid : f.language == "luau" ? luau_language_oid : 14), t(std::to_string(f.cost)), t(std::to_string(f.rows)),
                            n(0), n(0), ch(f.procedure ? 'p' : 'f'), b(f.security_definer), b(f.leakproof), b(f.strict),
                            b(f.returns_set), ch(f.volatility), ch(f.parallel), n(nargs), n(ndefaults), n(f.result.oid),
                            t(argtypes), outs ? array(all) : null, outs ? t(modes + "}") : null,

@@ -906,6 +906,7 @@ bool sql_run::start(std::string& why)
     m_eo.max_bytes = m_owner.get_max_bytes();
     m_eo.max_prepared = m_owner.get_max_prepared();
 #ifndef SOCKETLEY_NO_LUA
+    m_lua_fns.set_ffi(m_owner.get_lua_ffi());
     m_eo.routines = &m_lua_fns;
     db::set_type_routines(&m_lua_fns);
 #endif

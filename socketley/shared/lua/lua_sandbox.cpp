@@ -107,6 +107,65 @@ void* lua_sandbox::budgeted_alloc(void* ud, void* ptr, size_t osize, size_t nsiz
     return p;
 }
 
+namespace
+{
+
+// lua_pattern's string functions and the bounded string.rep on the state's `string`.
+void install_string(lua_State* L, int64_t heap_max)
+{
+    lua_getglobal(L, "string");
+    lua_pattern::install(L, -1);
+    lua_getfield(L, -1, "rep");
+    lua_pushnumber(L, static_cast<lua_Number>(heap_max));
+    lua_pushcclosure(L, &bounded_rep, 2);
+    lua_setfield(L, -2, "rep");
+    lua_pop(L, 1);
+}
+
+}   // namespace
+
+void lua_sandbox::open_untrusted(int64_t heap_max, bool compiler, bool ffi)
+{
+    lua_State* L = m_lua.lua_state();
+    m_alloc.max = heap_max;
+    m_alloc.inner = lua_getallocf(L, &m_alloc.inner_ud);
+    lua_setallocf(L, &lua_sandbox::budgeted_alloc, &m_alloc);
+    m_lua.open_libraries(sol::lib::base, sol::lib::package, sol::lib::string, sol::lib::table, sol::lib::math,
+                         sol::lib::io, sol::lib::os, sol::lib::bit32);
+    install_string(L, heap_max);
+    // require finds Lua files on package.path; loadlib and the C searchers would load any shared object.
+    const int top = lua_gettop(L);
+    lua_getglobal(L, "package");
+    lua_pushnil(L);
+    lua_setfield(L, -2, "loadlib");
+    lua_pushliteral(L, "");
+    lua_setfield(L, -2, "cpath");
+    lua_getfield(L, -1, "loaders");
+    if (lua_istable(L, -1))
+        for (int i = static_cast<int>(lua_objlen(L, -1)); i >= 3; --i)
+        {
+            lua_pushnil(L);
+            lua_rawseti(L, -2, i);
+        }
+    lua_settop(L, top);
+    if (ffi)
+    {
+        // The opener's module is its last value; package.loaded.ffi is what require gives.
+        luaopen_ffi(L);
+        lua_getglobal(L, "package");
+        lua_getfield(L, -1, "loaded");
+        lua_pushvalue(L, -3);
+        lua_setfield(L, -2, "ffi");
+        lua_settop(L, top);
+    }
+    // The compiler only where the daemon ends a call a compiled trace keeps from the deadline's hook.
+    if (compiler)
+    {
+        luaopen_jit(L);
+        lua_settop(L, top);
+    }
+}
+
 void lua_sandbox::open(int64_t heap_max)
 {
     lua_State* L = m_lua.lua_state();
@@ -123,13 +182,7 @@ void lua_sandbox::open(int64_t heap_max)
         m_lua[gone] = sol::nil;
 
     // A pattern is matched by one that answers to the deadline, as LuaJIT's backtracks in C where no hook fires.
-    lua_getglobal(L, "string");
-    lua_pattern::install(L, -1);
-    lua_getfield(L, -1, "rep");
-    lua_pushnumber(L, static_cast<lua_Number>(heap_max));
-    lua_pushcclosure(L, &bounded_rep, 2);
-    lua_setfield(L, -2, "rep");
-    lua_pop(L, 1);
+    install_string(L, heap_max);
     // No `jit`: code here is always interpreted and stopped by the deadline's hook, where a compiled trace could only
     // be ended by replacing the worker.
 }

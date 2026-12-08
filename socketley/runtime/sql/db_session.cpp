@@ -1682,7 +1682,7 @@ bool db_session::call_routine(const function_desc& f, eval_context& cx, std::spa
                               std::span<const bool> nulls, datum& out, bool& out_null, db_error& err)
 {
     routine_runner* r = m_engine.options().routines;
-    if (!r || f.language != "lua")
+    if (!r || !f.lua())
     {
         err = db_error{"0A000", "function " + f.name + " in language " + f.language + " cannot be called here"};
         return false;
@@ -1694,7 +1694,7 @@ bool db_session::call_trigger(const function_desc& f, eval_context& cx, const tr
                               std::vector<bool>& nulls, bool& skip, db_error& err)
 {
     routine_runner* r = m_engine.options().routines;
-    if (!r || f.language != "lua")
+    if (!r || !f.lua())
     {
         err = db_error{"0A000", "a trigger function in language " + f.language + " is not supported"};
         return false;
@@ -1708,7 +1708,7 @@ bool db_session::call_routine_rows(const function_desc& f, eval_context& cx, std
                                    std::vector<bool>& out_nulls, db_error& err)
 {
     routine_runner* r = m_engine.options().routines;
-    if (!r || f.language != "lua")
+    if (!r || !f.lua())
     {
         err = db_error{"0A000", "function " + f.name + " in language " + f.language + " cannot be called here"};
         return false;
@@ -8474,19 +8474,19 @@ void db_session::run_do(const ast::statement& st, std::function<void(db_error, s
         m_atomic.pop_back();
         d(std::move(e), std::move(tag));
     };
-    if (s.language == "lua")
+    if (s.language == "lua" || s.language == "luau")
     {
         // An untrusted language: only a superuser runs a block in it, as Postgres' DO checks lanpltrusted.
         routine_runner* lua = m_engine.options().routines;
         if (!lua)
-            return done(db_error{"42704", "language \"lua\" does not exist"}, {});
+            return done(db_error{"42704", "language \"" + s.language + "\" does not exist"}, {});
         auto cat = catalog_for_statement();
         if (!who(*cat).superuser)
-            return done(db_error{"42501", "permission denied for language lua"}, {});
+            return done(db_error{"42501", "permission denied for language " + s.language}, {});
         // A run of its own, which sql.query and sql.exec stop to ask the session for their statements.
         auto r = lua_start();
         db_error e;
-        r->task = lua->start_block(s.code, e);
+        r->task = lua->start_block(s.language, s.code, e);
         if (!r->task)
             return done(e, {});
         return lua_drive(r, nullptr, [this, text = m_query_text, done](db_error e) {
@@ -8938,7 +8938,7 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
     // A trigger dropped by the statement that fired it fires no more.
     if (!f || !rel)
         return done({});
-    if (f->language == "lua")
+    if (f->lua())
     {
         // Its rows from their text, by the table's columns; what it returns an AFTER trigger does not read.
         arena a;
@@ -9659,7 +9659,7 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
                 outs.push_back(j < values.size() ? values[j] : std::nullopt);
         return outs;
     };
-    if (f.language == "lua")
+    if (f.lua())
     {
         routine_runner* lua = m_engine.options().routines;
         if (!lua)

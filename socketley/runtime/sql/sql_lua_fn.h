@@ -29,7 +29,8 @@ public:
                    db::db_error& err) override;
     bool call_trigger(const db::function_desc& f, db::eval_context& cx, const db::trigger_args& t,
                       std::vector<db::datum>& row, std::vector<bool>& nulls, bool& skip, db::db_error& err) override;
-    std::unique_ptr<db::routine_task> start_block(std::string_view code, db::db_error& err) override;
+    std::unique_ptr<db::routine_task> start_block(std::string_view language, std::string_view code,
+                                                  db::db_error& err) override;
     std::unique_ptr<db::routine_task> start_trigger(const db::function_desc& f, db::eval_context& cx,
                                                     const db::trigger_args& t, db::db_error& err) override;
     std::unique_ptr<db::routine_task> start_call(const db::function_desc& f, db::eval_context& cx,
@@ -44,18 +45,22 @@ public:
     // sql.query and sql.exec: the ask of the task running now, which yields with it; an error where none runs.
     static int lua_ask(lua_State* L);
 
+    // LANGUAGE luau's require("ffi"), from the runtime's --lua-ffi, set before its first call.
+    void set_ffi(bool on) { m_ffi = on; }
+
 private:
-    void open();
+    // The state of a language, lua's sandbox or luau's, opened on its first use.
+    lua_sandbox& box(std::string_view language);
     // The function `f` and its arguments pushed above `top`; false with the compiler's error.
     bool push_call(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
                    std::span<const bool> nulls, int& top, db::db_error& err);
     // The function and its `nargs` arguments on the stack run under the deadline and the heap bound, its one result
     // left above `top`; false with the stack back at `top`.
-    bool run(db::eval_context& cx, int nargs, int top, db::db_error& err);
+    bool run(lua_sandbox& b, db::eval_context& cx, int nargs, int top, db::db_error& err);
     // The function `f`'s body as a Lua function, compiled on its first call; false with 42P13 and Lua's words.
     bool compile(const db::function_desc& f, sol::protected_function& out, db::db_error& err);
     // The function and its arguments on the stack above `top` moved onto a thread of their own, a task of them.
-    std::unique_ptr<db::routine_task> make_task(int top, int nargs);
+    std::unique_ptr<db::routine_task> make_task(lua_sandbox& b, int top, int nargs);
     // A Lua error's message as the SQL error it is: out of memory, a deadline, a refused ask, or 38000.
     db::db_error lua_failure(db::eval_context& cx, std::string msg);
     // The deadline left to a call or a resume, in milliseconds.
@@ -67,8 +72,9 @@ private:
     task* m_running{nullptr};          // the task a resume runs now, which sql.* may yield
     db::routine_ask* m_ask{nullptr};   // where that resume's ask goes
 
-    bool m_open{false};
-    lua_sandbox m_box;
+    bool m_open[2]{};
+    bool m_ffi{false};
+    lua_sandbox m_box[2];   // lua's, luau's
     // By the function's description, which db::routine_info keeps for the process, one per version of a function.
     std::unordered_map<const db::function_desc*, sol::protected_function> m_fns;
 };
