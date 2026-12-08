@@ -12,6 +12,7 @@
 
 #include "db_jsonpath.h"
 #include "db_gist.h"
+#include "db_gist_tree.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_partition.h"
@@ -445,7 +446,10 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
         const auto* cc = col.k == bound::kind::column ? &static_cast<const bound::column&>(col) : nullptr;
         if (cc && (cc->levels_up != 0 || cc->rte != rte))
             continue;
-        std::string op = c.op;
+        // A Lua class's operator is read only with its column on the left, its commutator unknown here.
+        if (c.op.empty() && (c.user_op.empty() || side == 1))
+            continue;
+        std::string op = c.op.empty() ? c.user_op : c.op;
         if (side == 1)
         {
             // The value on the left: the operator that reads the column first, where there is one.
@@ -4615,8 +4619,10 @@ bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
         return false;
     const auto rte = static_cast<uint16_t>(cur.base_rte);
     const relation_desc& r = *q.rtable[rte].rel;
-    // A GiST index's point_ops or box_ops part, its column on one side and a point on the other.
-    if (c.op == "<->")
+    // A GiST index's point_ops or box_ops part, its column on one side and a point on the other; or a part of a class
+    // in Lua whose ordering operator it is, over two values of its type.
+    const std::string& op = c.op.empty() ? c.user_op : c.op;
+    if (!op.empty())
         for (const index_desc& x : r.indexes)
         {
             if (x.method != "gist" || !x.valid || x.where_sql)
@@ -4629,16 +4635,18 @@ bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
                 gin::opclass cls{};
                 std::string state, msg;
                 if (!gist::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), t, std::string(), true, cls,
-                                     state, msg) ||
-                    !gist::knn_serves(cls))
+                                     state, msg))
                     continue;
-                for (size_t side = 0; side < 2; ++side)
+                const auto lua = cls == gin::opclass::lua_ops ? gist_tree::class_of(t) : nullptr;
+                if (lua ? !lua->distance || !lua->strategy(op, true) : !gist::knn_serves(cls) || op != "<->")
+                    continue;
+                for (size_t side = 0; side < (c.op.empty() ? 1u : 2u); ++side)
                 {
                     const bound::expr& col = *c.args[side];
                     const bound::expr& val = *c.args[1 - side];
                     const auto* cc = col.k == bound::kind::column ? static_cast<const bound::column*>(&col) : nullptr;
                     if (!cc || cc->levels_up != 0 || cc->rte != rte || x.columns[k] != static_cast<int16_t>(cc->attno) ||
-                        val.type.oid != types::point)
+                        val.type.oid != (lua ? t : types::point))
                         continue;
                     std::set<uint16_t> used;
                     bool opaque = false;
@@ -4662,7 +4670,7 @@ bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
                     v->rows = s.rows;
                     v->width = s.width;
                     v->label = " using " + x.name + s.label;
-                    v->details.push_back("Order By: (" + deparse(col, q) + " " + c.op + " " + deparse(val, q) + ")");
+                    v->details.push_back("Order By: (" + deparse(col, q) + " " + op + " " + deparse(val, q) + ")");
                     v->details.insert(v->details.end(), s.details.begin(), s.details.end());
                     forget(&s);
                     cur.n = std::move(v);
@@ -7306,10 +7314,11 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
     case bound::kind::call:
     {
         const auto& c = static_cast<const bound::call&>(e);
-        if (!c.op.empty() && c.args.size() == 2)
-            return "(" + deparse(*c.args[0], q) + " " + c.op + " " + deparse(*c.args[1], q) + ")";
-        if (!c.op.empty() && c.args.size() == 1)
-            return "(" + c.op + " " + deparse(*c.args[0], q) + ")";
+        const std::string& op = c.op.empty() ? c.user_op : c.op;
+        if (!op.empty() && c.args.size() == 2)
+            return "(" + deparse(*c.args[0], q) + " " + op + " " + deparse(*c.args[1], q) + ")";
+        if (!op.empty() && c.args.size() == 1)
+            return "(" + op + " " + deparse(*c.args[0], q) + ")";
         return std::string(c.func ? c.func->name : "f") + "(" + args(c.args, ", ") + ")";
     }
     case bound::kind::cast: return "(" + deparse(*static_cast<const bound::cast&>(e).arg, q) + ")::" + type_name(e.type);

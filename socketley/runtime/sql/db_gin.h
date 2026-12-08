@@ -13,7 +13,8 @@ namespace socketley::sql::db::gin
 {
 
 // GIN's classes, then GiST's (db_gist.h), which keep their keys the same way.
-enum class opclass : uint8_t { array_ops, jsonb_ops, jsonb_path_ops, range_ops, multirange_ops, point_ops, box_ops, scalar_ops };
+enum class opclass : uint8_t { array_ops, jsonb_ops, jsonb_path_ops, range_ops, multirange_ops, point_ops, box_ops, scalar_ops,
+                               lua_ops };
 
 // The class of an index part of type `t`: the one `named`, else the type's default.  False with Postgres' refusal
 // (42704 for no class or no default, 42804 for a class of another type) in `sqlstate`/`message`.

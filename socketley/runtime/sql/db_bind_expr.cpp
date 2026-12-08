@@ -1468,7 +1468,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates
     {
         const auto& f = static_cast<const bound::call&>(e);
         auto n = std::make_unique<bound::call>();
-        n->func = f.func, n->op = f.op, n->variadic_array = f.variadic_array, n->out_column = f.out_column;
+        n->func = f.func, n->op = f.op, n->user_op = f.user_op, n->variadic_array = f.variadic_array, n->out_column = f.out_column;
         ok = all(f.args, n->args);
         out = std::move(n);
         break;
@@ -2362,9 +2362,13 @@ bool binder::user_operator(const ast::op_expr& o, const bound::expr* l, const bo
         return "CAST((" + ast::to_sql(e) + ") AS " + format_type(cat, t, -1, m_cx.search_path) + ")";
     };
     used = true;
-    return bind_rewritten("SELECT " + fn + "(" + (o.left ? arg(*o.left, pick->left) + ", " : std::string()) +
-                              arg(*o.right, pick->right) + ")",
-                          sc, p, o.loc, out);
+    if (!bind_rewritten("SELECT " + fn + "(" + (o.left ? arg(*o.left, pick->left) + ", " : std::string()) +
+                            arg(*o.right, pick->right) + ")",
+                        sc, p, o.loc, out))
+        return false;
+    if (out && out->k == bound::kind::call)
+        static_cast<bound::call&>(*out).user_op = o.op;
+    return true;
 }
 
 bool binder::user_cast(bound::expr_ptr& e, const cast_desc& c, type_ref to, ast::loc_t loc)

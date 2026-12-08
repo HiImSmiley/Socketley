@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "db_geo.h"
+#include "db_gist_tree.h"
 #include "db_keys.h"
 #include "db_numeric.h"
 #include "db_range.h"
@@ -581,9 +582,12 @@ bool class_for(const std::string& named, type_oid t, const std::string& tname, b
     const range_shape* r = range_of(t);
     const bool multi = r && t != r->oid;
     const scalar_class* sc = btree_gist ? scalar_of(t) : nullptr;
+    const auto lua = gist_tree::class_of(t);
     opclass own{};
     bool has = true;
-    if (r)
+    if (lua)
+        own = opclass::lua_ops;
+    else if (r)
         own = multi ? opclass::multirange_ops : opclass::range_ops;
     else if (t == types::point)
         own = opclass::point_ops;
@@ -604,6 +608,8 @@ bool class_for(const std::string& named, type_oid t, const std::string& tname, b
         out = own;
         return true;
     }
+    if (lua && named == lua->name)
+        return out = opclass::lua_ops, true;
     static constexpr std::pair<std::string_view, opclass> named_classes[] = {
         {"range_ops", opclass::range_ops}, {"multirange_ops", opclass::multirange_ops},
         {"point_ops", opclass::point_ops}, {"box_ops", opclass::box_ops}};
@@ -640,6 +646,11 @@ uint32_t class_oid(gin::opclass c, type_oid t)
     case opclass::multirange_ops: return 10084;
     case opclass::point_ops: return 10063;
     case opclass::box_ops: return 10062;
+    case opclass::lua_ops:
+    {
+        const auto lua = gist_tree::class_of(t);
+        return lua ? lua->id : 0;
+    }
     default:
     {
         const scalar_class* s = scalar_of(t);
@@ -656,6 +667,11 @@ std::string class_name(gin::opclass c, type_oid t)
     case opclass::multirange_ops: return "multirange_ops";
     case opclass::point_ops: return "point_ops";
     case opclass::box_ops: return "box_ops";
+    case opclass::lua_ops:
+    {
+        const auto lua = gist_tree::class_of(t);
+        return lua ? lua->name : std::string();
+    }
     default:
     {
         const scalar_class* s = scalar_of(t);
@@ -680,6 +696,7 @@ void value_items(gin::opclass c, uint8_t part, type_oid t, const datum& v, std::
     }
     case opclass::point_ops: point_items(part, geo_point_of(v.s), k); break;
     case opclass::box_ops: box_item(part, geo_box_of(v.s), k); break;
+    case opclass::lua_ops: return;   // a tree's (db_gist_tree.h), not items
     default: scalar_item(part, t, v, k); break;
     }
     out.push_back(std::move(k));
@@ -699,6 +716,7 @@ bool operator_serves(gin::opclass c, std::string_view op)
     case opclass::box_ops:
         return op == "&&" || op == "@>" || op == "<@" || op == "~=" || op == "<<" || op == "&<" || op == ">>" ||
                op == "&>" || op == "<<|" || op == "&<|" || op == "|>>" || op == "|&>";
+    case opclass::lua_ops: return true;   // by its type's class (accepts)
     default: return op == "=";
     }
 }
@@ -720,6 +738,11 @@ bool accepts(gin::opclass c, std::string_view op, type_oid column, type_oid valu
     }
     case opclass::point_ops: return op == "<@" ? value == types::box : value == types::point;
     case opclass::box_ops: return value == types::box;
+    case opclass::lua_ops:
+    {
+        const auto lua = gist_tree::class_of(column);
+        return lua && value == column && lua->strategy(op, false) != 0;
+    }
     default: return value == column;
     }
 }
@@ -809,6 +832,7 @@ void query(gin::opclass c, uint8_t part, std::string_view op, type_oid t, const 
     case opclass::multirange_ops: range_query(part, op, t, value, out); break;
     case opclass::point_ops: point_query(part, op, t, value, out); break;
     case opclass::box_ops: box_query(part, op, geo_box_of(value.s), out); break;
+    case opclass::lua_ops: out.k = gin::search::kind::everything; break;   // searched as a tree
     default:
     {
         std::string k;

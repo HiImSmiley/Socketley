@@ -94,6 +94,7 @@ struct call final : expr
     const func_info* func{nullptr};
     std::vector<expr_ptr> args;   // casts already wrapped around the arguments that needed them
     std::string op;               // the operator's name when it was one, for EXPLAIN and deparse
+    std::string user_op;          // the name of the operator of CREATE OPERATOR this call of its function came from
     bool variadic_array{false};   // the last argument is VARIADIC arr: its elements are the variadic arguments
     int out_column{-1};           // (srf(...)).col of a set-returning function of several columns: that column
     oid arg_domain{0};            // pg_typeof: the domain its argument was declared with, whose base type it carries

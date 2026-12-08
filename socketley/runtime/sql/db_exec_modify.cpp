@@ -10,6 +10,7 @@
 
 #include "../../shared/util/small_vector.h"
 #include "db_exec_internal.h"
+#include "db_gist_tree.h"
 #include "db_plpgsql.h"
 #include "db_trigger.h"
 #include "db_hnsw.h"
@@ -1824,6 +1825,33 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 gin_entries(ix, slot_types, os->v, nulls_of(*os, on_), old->key, ok, oentry);
             if (nw && new_takes[x])
                 gin_entries(ix, slot_types, ns->v, nulls_of(*ns, nn_), nw->key, nk, entry);
+            // A tree in Lua (db_gist_tree.h): the old value's entry out and the new one's in, where they differ.
+            if (ix.gin.size() == 1 && ix.gin[0] == gin::opclass::lua_ops)
+            {
+                const uint16_t col = ix.columns[0];
+                const bool kept = old && nw && old_takes[x] && new_takes[x] && old->key == nw->key &&
+                                  !slot_changed(ix.columns);
+                const auto lua = gist_tree::class_of(slot_types[col].oid);
+                for (int side = 0; side < 2 && !kept && lua; ++side)
+                {
+                    const table_row* rw = side == 0 ? (old && old_takes[x] ? os : nullptr) : (nw && new_takes[x] ? ns : nullptr);
+                    if (!rw || rw->null[col])
+                        continue;
+                    reply<db_error> rp;
+                    std::string value(rw->v[col].s.view()), tk(side == 0 ? old->key : nw->key);
+                    if (side == 0)
+                        gist_tree::remove(e.t, ix.tree, lua, std::move(value), std::move(tk), rp.sink());
+                    else
+                        gist_tree::insert(e.t, ix.tree, lua, std::move(value), std::move(tk), rp.sink());
+                    SQL_AWAIT_REPLY(rp);
+                    if (db_error err = **rp.v; !err.sqlstate.empty())
+                    {
+                        e.fail(err);
+                        co_return false;
+                    }
+                }
+                continue;
+            }
             // An EXCLUDE's entry carries the values, which may change under the same keys.
             const bool same_entry = oentry == entry;
             size_t i = 0, j = 0;
@@ -2823,7 +2851,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
         cs.load->copy = n.copy;
         cs.load_table = t.tree;
         for (const auto& ix : t.indexes)
-            if (!ix.unique && !ix.exclude)
+            if (!ix.unique && !ix.exclude && !(ix.gin.size() == 1 && ix.gin[0] == gin::opclass::lua_ops))
                 cs.load->indexes.push_back(ix.tree);
     }
     // Without a primary key the rows' key is their row id (int8), which an insert takes from the session.

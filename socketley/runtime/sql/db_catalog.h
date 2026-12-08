@@ -350,6 +350,7 @@ struct opclass_desc
     type_oid type{0};
     bool is_default{false};
     std::vector<std::pair<int16_t, oid>> operators, functions;
+    std::vector<int16_t> ordering;          // the operators FOR ORDER BY (a GiST class's distances), by number
     oid function_of(int16_t n) const
     {
         for (const auto& [k, f] : functions)

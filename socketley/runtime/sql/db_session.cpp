@@ -1,4 +1,5 @@
 #include "db_session.h"
+#include "db_gist_tree.h"
 
 #include <algorithm>
 #include <thread>
@@ -6889,7 +6890,10 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     fs->name = desc->name;
     fs->relation = r->name;
     // The entries in any order, sorted as the load is sealed, which finds a repeated unique value then.
-    fs->load = m_txn->load_tree(desc->tree, false);
+    const bool tree_in_lua = desc->method == "gist" && desc->columns.size() == 1 &&
+                             fs->tt.indexes[fs->ix].gin.size() == 1 &&
+                             fs->tt.indexes[fs->ix].gin[0] == gin::opclass::lua_ops;
+    fs->load = !tree_in_lua && m_txn->load_tree(desc->tree, false);
     fs->table = r->tree;
     if (desc->method == "hnsw")
     {
@@ -7057,6 +7061,42 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                                              stored_key_detail(fs->tt, fs->ix, key, row, cx, m_txn, "is duplicated.")});
                     }
                 }
+            }
+            if (ix.gin.size() == 1 && ix.gin[0] == gin::opclass::lua_ops)
+            {
+                // A tree in Lua (db_gist_tree.h): each row inserted in turn, the loop going on once it is in.
+                const uint16_t c = ix.columns[0];
+                if (ns[c])
+                    continue;
+                struct pending
+                {
+                    bool in_call{true}, done{false};
+                    db_error err;
+                };
+                auto pd = std::make_shared<pending>();
+                gist_tree::insert(m_txn, ix.tree, gist_tree::class_of(fs->types[c].oid), std::string(vals[c].s.view()),
+                                  std::string(key), [this, alive, loop, done, pd](db_error e) {
+                                      if (pd->in_call)
+                                      {
+                                          pd->done = true;
+                                          pd->err = std::move(e);
+                                          return;
+                                      }
+                                      if (alive.expired())
+                                          return;
+                                      if (!e.sqlstate.empty())
+                                          return done(e);
+                                      m_engine.later([alive, loop] {
+                                          if (!alive.expired())
+                                              (*loop)();
+                                      });
+                                  });
+                pd->in_call = false;
+                if (!pd->done)
+                    return;
+                if (!pd->err.sqlstate.empty())
+                    return done(pd->err);
+                continue;
             }
             std::string k, entry;
             if (!ix.gin.empty())

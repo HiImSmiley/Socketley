@@ -5276,6 +5276,7 @@ private:
                         expect("order");
                         expect("by");
                         qualified_name();
+                        it.order_by = true;
                     }
                 }
                 else if (accept("function"))

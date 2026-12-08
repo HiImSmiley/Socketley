@@ -1071,6 +1071,7 @@ struct create_opclass_statement final : statement
         std::optional<std::vector<type_name>> types;   // OPERATOR's (l, r), FUNCTION's argument types
         type_name storage;
         loc_t loc{0};
+        bool order_by{false};                           // OPERATOR n op FOR ORDER BY family
     };
     std::vector<item> items;
     create_opclass_statement() : statement(stmt_kind::create_opclass) {}

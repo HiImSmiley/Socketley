@@ -18,6 +18,7 @@
 #include "../../shared/util/small_vector.h"
 #include "../../shared/util/substr_find.h"
 #include "db_datetime.h"
+#include "db_gist_tree.h"
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
 #include "db_geo.h"
@@ -1242,11 +1243,21 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
         datum qd{};
         bool qnull = false;
         SQL_TRY_EVAL(run_scalar(n.query, outer, e, qev, qd, qnull));
+        // A class in Lua walks its tree: a node's place in the queue the distance of the entry leading to it.
+        const auto lua = n.gist_cls == gin::opclass::lua_ops
+                             ? gist_tree::class_of(n.table_columns[n.column].oid)
+                             : nullptr;
         // A NULL point leaves every distance NULL: any order is the ORDER BY's.
-        const geo_point q = qnull ? geo_point{} : geo_point_of(qd.s);
+        const geo_point q = qnull || lua ? geo_point{} : geo_point_of(qd.s);
         std::vector<item> heap;
         std::vector<gist::knn_cell> roots;
-        gist::knn_roots(n.gist_cls, roots);
+        if (lua)
+        {
+            if (!qnull)
+                heap.push_back({0, 2, gist::knn_cell{0, 0, gist_tree::root_id, 0}, {}, {}});
+        }
+        else
+            gist::knn_roots(n.gist_cls, roots);
         for (const gist::knn_cell& c : roots)
             heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
         std::make_heap(heap.begin(), heap.end(), later);
@@ -1317,13 +1328,69 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     SQL_FAIL();
                 }
                 double d = 0;
-                if (!vnull && !qnull)
+                if (!vnull && !qnull && lua)
+                {
+                    db_error fe;
+                    if (!lua->distance(v, qd, d, fe))
+                    {
+                        e.fail(fe);
+                        SQL_FAIL();
+                    }
+                }
+                else if (!vnull && !qnull)
                     d = n.gist_cls == gin::opclass::point_ops ? geo::distance(geo_point_of(v.s), q)
                                                               : geo::distance(q, geo_box_of(v.s));
                 if (std::isnan(d))
                     d = INFINITY;
                 heap.push_back({d, 0, {}, std::move(it.key), std::move(trow)});
                 std::push_heap(heap.begin(), heap.end(), later);
+                continue;
+            }
+            if (lua)
+            {
+                // A node of the tree: each entry at the distance of its key, a leaf's as a row to read.
+                const std::string at = gist_tree::node_key(it.cell.x);
+                auto cur = e.t->scan(n.index, at, false, at + '\0', true);
+                std::string_view k, row;
+                step st;
+                for (;;)
+                {
+                    st = cur->next(k, row);
+                    if (st != step::wait)
+                        break;
+                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                }
+                if (st == step::error)
+                {
+                    e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (st != step::row || k != at)
+                    continue;
+                gist_tree::node nd;
+                if (!gist_tree::decode(row, nd))
+                {
+                    e.fail("XX001", "a GiST node that does not decode");
+                    SQL_FAIL();
+                }
+                for (size_t i = 0; i < nd.keys.size(); ++i)
+                {
+                    double d = 0;
+                    db_error fe;
+                    if (!lua->distance(gist_tree::value_of(nd.keys[i]), qd, d, fe))
+                    {
+                        e.fail(fe);
+                        SQL_FAIL();
+                    }
+                    if (std::isnan(d))
+                        d = INFINITY;
+                    if (nd.leaf)
+                        heap.push_back({d, 1, {}, std::move(nd.refs[i]), {}});
+                    else
+                        heap.push_back({d, 2, gist::knn_cell{0, 0, gist_tree::child_of(nd.refs[i]), 0}, {}, {}});
+                    std::push_heap(heap.begin(), heap.end(), later);
+                }
+                co_await checkpoint_awaiter{e};
                 continue;
             }
             // A cell: its entries once they are few, else its four quarters.
@@ -1819,6 +1886,68 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                 {
                     arm_none = true;
                     break;
+                }
+                if (c.cls == gin::opclass::lua_ops)
+                {
+                    // A tree in Lua (db_gist_tree.h): down every entry the class's consistent keeps, its leaves' rows.
+                    const auto lua = gist_tree::class_of(c.type);
+                    const int16_t strategy = lua ? lua->strategy(c.op, false) : 0;
+                    std::vector<std::string> found;
+                    std::vector<uint64_t> todo{gist_tree::root_id};
+                    while (lua && !todo.empty())
+                    {
+                        const std::string at = gist_tree::node_key(todo.back());
+                        todo.pop_back();
+                        auto cur = e.t->scan(c.index, at, false, at + '\0', true);
+                        std::string_view k, row;
+                        step st;
+                        for (;;)
+                        {
+                            st = cur->next(k, row);
+                            if (st != step::wait)
+                                break;
+                            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        }
+                        if (st == step::error)
+                        {
+                            e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                            SQL_FAIL();
+                        }
+                        if (st != step::row || k != at)
+                            continue;
+                        gist_tree::node nd;
+                        if (!gist_tree::decode(row, nd))
+                        {
+                            e.fail("XX001", "a GiST node that does not decode");
+                            SQL_FAIL();
+                        }
+                        for (size_t i = 0; i < nd.keys.size(); ++i)
+                        {
+                            bool keep = false;
+                            db_error fe;
+                            if (!lua->consistent(gist_tree::value_of(nd.keys[i]), v, strategy, nd.leaf, keep, fe))
+                            {
+                                e.fail(fe);
+                                SQL_FAIL();
+                            }
+                            if (!keep)
+                                continue;
+                            if (nd.leaf)
+                                found.push_back(std::move(nd.refs[i]));
+                            else
+                                todo.push_back(gist_tree::child_of(nd.refs[i]));
+                        }
+                    }
+                    std::sort(found.begin(), found.end());
+                    found.erase(std::unique(found.begin(), found.end()), found.end());
+                    arm_all = false;
+                    if (found.empty())
+                    {
+                        arm_none = true;
+                        break;
+                    }
+                    unions.push_back(std::move(found));
+                    continue;
                 }
                 gin::search q;
                 gin::query(c.cls, c.part, c.op, c.type, v, q);

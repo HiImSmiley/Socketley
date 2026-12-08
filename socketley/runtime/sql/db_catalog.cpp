@@ -1245,7 +1245,7 @@ void catalog::drop_base_type(oid id, std::vector<catalog_change>& out)
 void catalog::put_opclass(const opclass_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(1);
+    w.u(d.ordering.empty() ? 1 : 2);
     w.u(d.schema);
     w.s(d.name);
     w.s(d.family);
@@ -1258,6 +1258,8 @@ void catalog::put_opclass(const opclass_desc& d, std::vector<catalog_change>& ou
             w.i(x.first);
             w.u(x.second);
         });
+    if (!d.ordering.empty())
+        w.list(d.ordering, [&](int16_t n) { w.i(n); });
     out.push_back({key_of(row_kind::opclass, d.id), w.out});
 }
 
@@ -1604,7 +1606,13 @@ bool type_call(const function_desc& f, std::span<const type_oid> types, std::spa
     eval_context cx{};
     cx.out = &a;
     cx.types = types;
-    const bool nulls[2] = {false, false};
+    // A type's support functions take at most four arguments (GiST's consistent).
+    static constexpr bool nulls[4] = {false, false, false, false};
+    if (args.size() > std::size(nulls))
+    {
+        err = db_error{"XX000", "function " + f.name + " takes more arguments than a type's support function"};
+        return false;
+    }
     bool out_null = false;
     if (!type_routines->call(f, cx, args, std::span<const bool>(nulls, args.size()), out, out_null, err))
         return false;
@@ -1700,6 +1708,98 @@ void register_base_types(const catalog_view& v)
                     k.assign(r.s.view());
                     return true;
                 };
+        }
+        if (const opclass_desc* c = v.default_opclass(b.id, "gist"))
+        {
+            auto g = std::make_shared<base_type_hooks::gist_class>();
+            g->id = c->id;
+            g->name = c->name;
+            const auto fn = [&](int16_t n, type_ref result) -> const function_desc* {
+                const function_desc* f = v.function(c->function_of(n));
+                return f ? type_fn(*f, result) : nullptr;
+            };
+            if (const function_desc* f = fn(1, {types::bool_, -1}))
+                g->consistent = [f, self](const datum& key, const datum& q, int16_t strategy, bool leaf, bool& out,
+                                          db_error& err) {
+                    const type_oid ts[4] = {self, self, types::int2, types::bool_};
+                    datum args[4] = {key, q, datum{}, datum{}};
+                    args[2].i16 = strategy;
+                    args[3].b = leaf;
+                    arena a;
+                    datum r{};
+                    if (!type_call(*f, ts, args, a, r, err))
+                        return false;
+                    out = r.b;
+                    return true;
+                };
+            if (const function_desc* f = fn(2, {self, -1}))
+                g->union_ = [f, self](const datum& x, const datum& y, arena& a, datum& out, db_error& err) {
+                    const type_oid ts[2] = {self, self};
+                    const datum args[2] = {x, y};
+                    return type_call(*f, ts, args, a, out, err);
+                };
+            const auto distance_like = [&](int16_t n) -> std::function<bool(const datum&, const datum&, double&, db_error&)> {
+                const function_desc* f = fn(n, {types::float8, -1});
+                if (!f)
+                    return {};
+                return [f, self](const datum& x, const datum& y, double& out, db_error& err) {
+                    const type_oid ts[2] = {self, self};
+                    const datum args[2] = {x, y};
+                    arena a;
+                    datum r{};
+                    if (!type_call(*f, ts, args, a, r, err))
+                        return false;
+                    out = r.f64;
+                    return true;
+                };
+            };
+            g->penalty = distance_like(5);
+            g->distance = distance_like(8);
+            if (const function_desc* f = fn(7, {types::bool_, -1}))
+                g->same = [f, self](const datum& x, const datum& y, bool& out, db_error& err) {
+                    const type_oid ts[2] = {self, self};
+                    const datum args[2] = {x, y};
+                    arena a;
+                    datum r{};
+                    if (!type_call(*f, ts, args, a, r, err))
+                        return false;
+                    out = r.b;
+                    return true;
+                };
+            if (const function_desc* f = fn(6, {types::int4_array, -1}))
+                g->picksplit = [f, array = b.array_id, self](std::span<const datum> keys, std::vector<bool>& right,
+                                                             db_error& err) {
+                    arena a;
+                    array_value in;
+                    in.elem = self;
+                    in.dims = {static_cast<int32_t>(keys.size())};
+                    in.lbounds = {1};
+                    in.items.assign(keys.begin(), keys.end());
+                    in.nulls.assign(keys.size(), false);
+                    datum arg{};
+                    arg.s = array_write(in, a);
+                    const type_oid ts[1] = {array};
+                    datum r{};
+                    if (!type_call(*f, ts, std::span<const datum>(&arg, 1), a, r, err))
+                        return false;
+                    array_value out;
+                    if (!array_read(r.s, a, out) || out.items.size() != keys.size())
+                    {
+                        err = db_error{"22023", "picksplit function " + f->name + " returned " +
+                                                    std::to_string(out.items.size()) + " sides for " +
+                                                    std::to_string(keys.size()) + " keys"};
+                        return false;
+                    }
+                    right.resize(keys.size());
+                    for (size_t i = 0; i < keys.size(); ++i)
+                        right[i] = !out.nulls[i] && out.items[i].i32 != 0;
+                    return true;
+                };
+            for (const auto& [n, o] : c->operators)
+                if (const operator_desc* od = v.operator_(o))
+                    g->operators.emplace_back(n, od->name);
+            g->ordering = c->ordering;
+            h->gist = std::move(g);
         }
         register_base_type(std::move(h));
     }
@@ -2032,7 +2132,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         reader r{*row};
         opclass_desc d;
         d.id = id;
-        if (r.u() != 1)
+        const uint64_t version = r.u();
+        if (version < 1 || version > 2)
             return false;
         d.schema = static_cast<oid>(r.u());
         d.name = r.s();
@@ -2049,6 +2150,12 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
                 k = static_cast<int16_t>(r.i());
                 f = static_cast<oid>(r.u());
             }
+        }
+        if (version >= 2)
+        {
+            d.ordering.resize(r.count());
+            for (int16_t& n : d.ordering)
+                n = static_cast<int16_t>(r.i());
         }
         if (!r.ok)
             return false;

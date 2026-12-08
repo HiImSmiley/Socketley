@@ -1475,6 +1475,9 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
                                               ? "\nHINT:  You must specify an operator class for the index or define a "
                                                 "default operator class for the data type."
                                               : ""));
+            if (cls == gin::opclass::lua_ops)
+                return fail("0A000", "EXCLUDE over operator class \"" + gist::class_name(cls, part_type) +
+                                         "\" in Lua is not supported yet", at);
             if (e.d != ast::sort_by::dir::none)
                 return fail("0A000", "access method \"gist\" does not support ASC/DESC options", at);
             if (e.n != ast::sort_by::nulls::none)
@@ -2665,6 +2668,10 @@ bool ddl::create_index(const ast::create_index_statement& s)
                                                 "default operator class for the data type."
                                               : ""),
                             s.loc);
+            // A class in Lua keeps a tree of its own (db_gist_tree.h): over one column, of every row.
+            if (c == gin::opclass::lua_ops && (s.elems.size() != 1 || e.column.empty() || s.where))
+                return fail("0A000", "an index of operator class \"" + gist::class_name(c, part_type) +
+                                         "\" is over one column of every row", e.loc ? e.loc : s.loc);
             if (e.d != ast::sort_by::dir::none)
                 return fail("0A000", "access method \"" + s.method + "\" does not support ASC/DESC options", e.loc ? e.loc : s.loc);
             if (e.n != ast::sort_by::nulls::none)
@@ -3974,8 +3981,9 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
         return fail("42704", "access method \"" + s.method + "\" does not exist");
     if (!who().superuser)
         return fail("42501", "must be superuser to create an operator class");
-    if (s.method != "btree")
+    if (s.method != "btree" && s.method != "gist")
         return fail("0A000", "operator classes for access method \"" + s.method + "\" are not supported yet");
+    const bool gist_class = s.method == "gist";
     d.method = s.method;
     d.owner = m_cx.user;
     d.is_default = s.is_default;
@@ -3985,6 +3993,11 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
         return false;
     d.type = t.oid;
     const std::string tname = format_type(*m_cur, t.oid, -1, m_cx.search_path);
+    // A GiST class in Lua keys a base type by values of that type, which its functions take and give.
+    const base_type_desc* base = m_cur->base_type(t.oid);
+    if (gist_class && (!base || base->shell()))
+        return fail("0A000", "operator classes for access method \"gist\" are supported for base types CREATE TYPE made",
+                    s.loc);
     for (const auto& it : s.items)
     {
         using W = ast::create_opclass_statement::item::what;
@@ -3993,15 +4006,19 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
             type_ref st;
             if (!function_type(it.storage, st))
                 return false;
-            if (st.oid != t.oid)
+            if (st.oid != t.oid && !gist_class)
                 return fail("42P17", "storage type cannot be different from data type for access method \"btree\"");
+            if (st.oid != t.oid)
+                return fail("0A000", "a GiST class in Lua keys its type by values of that type: STORAGE is " + tname);
             continue;
         }
         if (it.k == W::op)
         {
-            if (it.number < 1 || it.number > 5)
+            if (it.number < 1 || (!gist_class && it.number > 5))
                 return fail("42P17", "invalid operator number " + std::to_string(it.number) +
                                          ", must be between 1 and 5");
+            if (it.order_by && !gist_class)
+                return fail("42P17", "access method \"btree\" does not support ordering operators");
             type_oid l = t.oid, r = t.oid;
             if (it.types && (!operator_type((*it.types)[0], l) || !operator_type((*it.types)[1], r)))
                 return false;
@@ -4009,8 +4026,12 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
             if (!o || !o->function)
                 return fail("42883", "operator does not exist: " + format_type(*m_cur, l, -1, m_cx.search_path) + " " +
                                          it.name.last() + " " + format_type(*m_cur, r, -1, m_cx.search_path));
-            if (o->result != types::bool_)
+            if (o->result != types::bool_ && !it.order_by)
                 return fail("42P17", "index operators must return boolean");
+            if (it.order_by && o->result != types::float8)
+                return fail("0A000", "an ordering operator of a GiST class in Lua returns double precision");
+            if (it.order_by)
+                d.ordering.push_back(static_cast<int16_t>(it.number));
             for (const auto& [k, x] : d.operators)
                 if (k == it.number)
                     return fail("42710", "operator " + std::to_string(it.number) + "(" + tname + "," + tname +
@@ -4019,8 +4040,10 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
             continue;
         }
         // FUNCTION 1 is btree's comparison; 99 is the sql runtime's own, the key whose bytes order as the type.
-        if (it.number != 99 && (it.number < 1 || it.number > 6))
+        if (!gist_class && it.number != 99 && (it.number < 1 || it.number > 6))
             return fail("42P17", "invalid function number " + std::to_string(it.number) + ", must be between 1 and 6");
+        if (gist_class && (it.number < 1 || it.number > 11))
+            return fail("42P17", "invalid function number " + std::to_string(it.number) + ", must be between 1 and 11");
         std::vector<type_oid> sig;
         if (it.types)
             for (const ast::type_name& tn : *it.types)
@@ -4041,7 +4064,36 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
                 args += (args.empty() ? "" : ", ") + format_type(*m_cur, a, -1, m_cx.search_path);
             return fail("42883", "function " + it.name.last() + "(" + args + ") does not exist");
         }
-        if (it.number == 1)
+        if (gist_class)
+        {
+            // GiST's support functions over values of the type, in Lua: Postgres' take its internal structures.
+            const type_oid T = t.oid, A = base->array_id;
+            struct shape
+            {
+                int number;
+                std::vector<type_oid> args;
+                type_oid result;
+                const char* what;
+            };
+            const shape shapes[] = {{1, {T, T, types::int2, types::bool_}, types::bool_,
+                                     "consistent(key, query, strategy, leaf) returns boolean"},
+                                    {2, {T, T}, T, "union(a, b) returns the type"},
+                                    {5, {T, T}, types::float8, "penalty(key, new) returns double precision"},
+                                    {6, {A}, types::int4_array, "picksplit(keys[]) returns integer[], 1 for each key moved right"},
+                                    {7, {T, T}, types::bool_, "same(a, b) returns boolean"},
+                                    {8, {T, T}, types::float8, "distance(key, query) returns double precision"}};
+            const shape* sh = nullptr;
+            for (const shape& x : shapes)
+                if (x.number == it.number)
+                    sh = &x;
+            if (!sh)
+                return fail("0A000", "gist support function " + std::to_string(it.number) + " is not supported\nHINT:  The "
+                                     "sql runtime takes 1 consistent, 2 union, 5 penalty, 6 picksplit, 7 same and 8 distance.");
+            if (f->signature() != sh->args || f->result.oid != sh->result)
+                return fail("42P17", "gist support function " + std::to_string(it.number) + " of a class in Lua is " +
+                                         sh->what + " over " + tname);
+        }
+        else if (it.number == 1)
         {
             if (f->signature().size() != 2)
                 return fail("42P17", "ordering comparison functions must have two arguments");
@@ -4060,13 +4112,22 @@ bool ddl::create_opclass(const ast::create_opclass_statement& s)
                                  "sql runtime takes FUNCTION 1 (the comparison) and its own 99 (a sort key).");
         if (it.number <= 99 && (f->language != "lua"))
             return fail("0A000", "function " + f->name + " of operator class " + d.name + " is LANGUAGE " + f->language +
-                                     "\nHINT:  The sql runtime orders a type by functions in LANGUAGE lua.");
+                                     (gist_class ? "\nHINT:  The sql runtime runs a GiST class's functions in LANGUAGE lua."
+                                                 : "\nHINT:  The sql runtime orders a type by functions in LANGUAGE lua."));
         for (const auto& [k, x] : d.functions)
             if (k == it.number)
                 return fail("42710", "function " + std::to_string(it.number) + "(" + tname + "," + tname +
                                          ") appears more than once");
         d.functions.emplace_back(static_cast<int16_t>(it.number), f->id);
     }
+    if (gist_class)
+        for (const int16_t need : {1, 2, 5, 6, 7})
+            if (!d.function_of(need))
+                return fail("42P17", "operator class \"" + d.name + "\" of access method gist is missing support function " +
+                                         std::to_string(need));
+    if (gist_class && !d.ordering.empty() && !d.function_of(8))
+        return fail("42P17", "operator class \"" + d.name + "\" of access method gist has an ordering operator and no "
+                             "distance function (8)");
     if (m_cur->opclass(d.schema, d.name, d.method))
         return fail("42710", "operator class \"" + d.name + "\" for access method \"" + d.method + "\" already exists");
     if (d.is_default)

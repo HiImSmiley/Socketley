@@ -3,6 +3,7 @@
 // value in a batch is a 16-byte datum, and casts, operators and functions come from one table each, with Postgres'
 // rules for which one a name and argument types resolve to.  The binder resolves through this file; the executor
 // runs what it resolved.  numeric's arithmetic lives in db_numeric.h.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -511,6 +512,30 @@ struct base_type_hooks
     std::function<bool(const datum& d, std::string& out, db_error& err)> out;
     std::function<bool(const datum& a, const datum& b, int& out, db_error& err)> cmp;   // FUNCTION 1, empty for none
     std::function<bool(const datum& d, std::string& out, db_error& err)> sortkey;      // FUNCTION 99, empty for none
+    // Its default GiST class in Lua: the support functions over values of the type, and its operators by number.
+    struct gist_class
+    {
+        uint32_t id{0};
+        std::string name;
+        std::function<bool(const datum& key, const datum& query, int16_t strategy, bool leaf, bool& out, db_error& err)>
+            consistent;
+        std::function<bool(const datum& a, const datum& b, arena& in, datum& out, db_error& err)> union_;
+        std::function<bool(const datum& key, const datum& add, double& out, db_error& err)> penalty;
+        // Per key whether it goes to the right of the split.
+        std::function<bool(std::span<const datum> keys, std::vector<bool>& right, db_error& err)> picksplit;
+        std::function<bool(const datum& a, const datum& b, bool& out, db_error& err)> same;
+        std::function<bool(const datum& key, const datum& query, double& out, db_error& err)> distance;   // or none
+        std::vector<std::pair<int16_t, std::string>> operators;
+        std::vector<int16_t> ordering;   // the operators FOR ORDER BY
+        int16_t strategy(std::string_view op, bool order_by) const
+        {
+            for (const auto& [n, name] : operators)
+                if (name == op && order_by == (std::find(ordering.begin(), ordering.end(), n) != ordering.end()))
+                    return n;
+            return 0;
+        }
+    };
+    std::shared_ptr<const gist_class> gist;   // null for none
 };
 void register_base_type(std::shared_ptr<const base_type_hooks> h);
 // The hooks of a base type or a shell; null for any other type.
