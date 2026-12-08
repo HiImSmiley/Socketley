@@ -75,6 +75,8 @@ public:
     ~sql_client();
     sql_client(const sql_client&) = delete;
     sql_client& operator=(const sql_client&) = delete;
+    // Expires once the connection is freed, which outlives this client until the ring owes it nothing.
+    std::weak_ptr<const void> lifetime() const;
 
     // One query; with params it is Parse/Bind/Execute/Sync of an unnamed statement, without, a simple Query.  Queries
     // given while one runs wait their turn.  `on_done` is called once, also on error and on close.

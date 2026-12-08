@@ -220,7 +220,7 @@ void metrics_run::stop()
 
 bool metrics_run::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_loop.owner_drained(this) && m_scrape.drained();
 }
 
 void metrics_run::on_loop_turn()

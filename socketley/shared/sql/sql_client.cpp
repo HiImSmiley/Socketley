@@ -1439,6 +1439,11 @@ sql_client::sql_client(event_loop& loop, target t) : m(std::make_unique<impl>())
     m->c->begin();
 }
 
+std::weak_ptr<const void> sql_client::lifetime() const
+{
+    return m->c;
+}
+
 sql_client::~sql_client()
 {
     if (m && m->c)

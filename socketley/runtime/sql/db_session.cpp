@@ -1015,7 +1015,7 @@ db_session::~db_session()
     if (m_hub)
         m_engine.notifications().detach(m_hub);
     m_work.reset();
-    m_portals.clear();
+    drop_portals();
     if (m_txn && !m_txn->finished())
     {
         const uint64_t written = m_txn->peak_bytes();
@@ -3566,7 +3566,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         if (what == "all" || what == "plans")
         {
             m_prepared.clear();
-            m_portals.clear();
+            drop_portals();
         }
         if (what == "all")
         {
@@ -7807,6 +7807,8 @@ bool db_session::bind_portal(std::string_view portal, std::string_view statement
                           err.context;
         return false;
     }
+    if (const auto it = m_portals.find(portal); it != m_portals.end())
+        it->second->running.reset();
     m_portals[std::string(portal)] = std::move(ps);
     return true;
 }
@@ -8198,6 +8200,14 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
     finish({}, tag_of(*ps->st->p, st == point_step::row ? 1 : 0));
 }
 
+// A parked run's callbacks hold its portal, which holds the run: the run goes first, or neither is ever freed.
+void db_session::drop_portals()
+{
+    for (auto& [name, ps] : m_portals)
+        ps->running.reset();
+    m_portals.clear();
+}
+
 void db_session::close(char kind, std::string_view name)
 {
     if (kind == 'S')
@@ -8206,7 +8216,10 @@ void db_session::close(char kind, std::string_view name)
             m_prepared.erase(it);
     }
     else if (const auto it = m_portals.find(name); it != m_portals.end())
+    {
+        it->second->running.reset();
         m_portals.erase(it);
+    }
 }
 
 void db_session::sync()

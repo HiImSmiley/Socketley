@@ -2612,6 +2612,8 @@ void txn::rollback()
 {
     if (finished() || m_state == state::committing)
         return;
+    // The lock waits it cancels answer their statements, which may let go of this transaction before it returns.
+    const auto keep = weak_from_this().lock();   // empty from ~txn, which has no owner left to drop it
     m_prepared.reset();
     m_preparing = false;
     m_loads.clear();
@@ -2638,7 +2640,8 @@ void txn::end_snapshot()
     m_fatal = true;
     if (m_state == state::active)
         m_unreported = err_of("72000", "snapshot too old: the version store reached its bound");
-    // A statement waiting for a lock hears it now; then, as at any error, the changes and locks go.
+    // A statement waiting for a lock hears it now, which may let go of this transaction; then the changes and locks go.
+    const auto keep = weak_from_this().lock();
     m_mgr.m_locks.cancel(m_session);
     m_state = state::aborted;
     m_loads.clear();

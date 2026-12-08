@@ -495,7 +495,7 @@ struct db_scrape::round
 
 void db_scrape::run(uint32_t timeout_ms, db_done done)
 {
-    stop();
+    end_round();
     if (!m_client || m_drop || !m_client->connected())
     {
         m_client = std::make_unique<sql::sql_client>(m_loop, m_t.server);
@@ -931,6 +931,17 @@ db_scrape::~db_scrape()
 }
 
 void db_scrape::stop()
+{
+    end_round();
+    // The run is freed only after the connection, so the worker never ends with its reads still in the ring.
+    if (m_client)
+    {
+        m_ending = m_client->lifetime();
+        m_client.reset();
+    }
+}
+
+void db_scrape::end_round()
 {
     if (m_round)
     {

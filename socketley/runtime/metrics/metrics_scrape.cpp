@@ -279,6 +279,11 @@ void scraper::stop()
     }
 }
 
+bool scraper::drained() const
+{
+    return std::all_of(m_targets.begin(), m_targets.end(), [](const auto& t) { return !t->db || t->db->drained(); });
+}
+
 bool scraper::configure(std::string path, int64_t default_every_ms, std::string& why)
 {
     m_path = std::move(path);

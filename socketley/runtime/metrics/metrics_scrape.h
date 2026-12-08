@@ -79,6 +79,8 @@ public:
     // Whether a scrape is in flight, which the tick then watches.
     bool busy() const;
     void stop();
+    // Every database connection stop() ended is freed.
+    bool drained() const;
 
     size_t size() const { return m_targets.size(); }
     size_t up() const;

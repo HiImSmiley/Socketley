@@ -346,6 +346,7 @@ private:
     // The statements of a simple query, one after the other; each ends with next().
     void next();
     void finish_query();
+    void drop_portals();   // every portal, each parked run first
     void statement_done(const db_error& e, std::string tag);
     void run_statement(const ast::statement& s, std::function<void(db_error, std::string)> done);
     // A statement's parameters from their text, made the types it takes.

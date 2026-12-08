@@ -657,6 +657,21 @@ struct from_binder
     }
 };
 
+// A bound expression about to go: the aggregates and sublinks it registered while it was bound go from `q`'s lists.
+void forget_bound(query& q, const bound::expr& e)
+{
+    const std::function<void(const bound::expr&)> forget = [&](const bound::expr& x) {
+        if (x.k == bound::kind::aggregate)
+            std::erase(q.aggregates, &static_cast<const bound::aggregate&>(x));
+        if (x.k == bound::kind::sublink)
+            std::erase(q.sublinks, static_cast<const bound::sublink&>(x).sub.get());
+        detail::each_child(x, forget);
+    };
+    forget(e);
+    for (size_t k = 0; k < q.aggregates.size(); ++k)
+        q.aggregates[k]->index = static_cast<uint16_t>(k);
+}
+
 // The target index of `e` in `q` (a structurally equal one), adding it as a junk target when it is not there.
 uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 {
@@ -664,17 +679,7 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
         // ORDER BY x COLLATE "C" is not the target x of its column's collation, as Postgres' equal() sees the COLLATE.
         if (same(*q.targets[i].e, *e) && q.targets[i].e->type.coll == e->type.coll)
         {
-            // The copy goes: the aggregates and sublinks it registered while it was bound go from the query's lists.
-            const std::function<void(const bound::expr&)> forget = [&](const bound::expr& x) {
-                if (x.k == bound::kind::aggregate)
-                    std::erase(q.aggregates, &static_cast<const bound::aggregate&>(x));
-                if (x.k == bound::kind::sublink)
-                    std::erase(q.sublinks, static_cast<const bound::sublink&>(x).sub.get());
-                detail::each_child(x, forget);
-            };
-            forget(*e);
-            for (size_t k = 0; k < q.aggregates.size(); ++k)
-                q.aggregates[k]->index = static_cast<uint16_t>(k);
+            forget_bound(q, *e);
             return static_cast<uint16_t>(i);
         }
     target_entry t;
@@ -1650,6 +1655,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         return fail("42809", "record type has not been registered", t.value->loc);
                     return fail("42809", "type " + format_type(whole->type.oid, -1) + " is not composite", t.value->loc);
                 }
+                // Bound once more for each field below; this one only named them.
+                forget_bound(*q, *whole);
                 for (const auto& [fname, ftype] : fields)
                 {
                     target_entry te;

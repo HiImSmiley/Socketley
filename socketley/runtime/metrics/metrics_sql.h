@@ -53,13 +53,18 @@ public:
     void run(uint32_t timeout_ms, db_done done);
     // Ends the round and the connection; `done` is not called after.
     void stop();
+    // Once the connection stop() ended is freed, which waits for what the ring owes it.
+    bool drained() const { return m_ending.expired(); }
 
     struct round;
 
 private:
+    void end_round();
+
     event_loop& m_loop;
     db_target m_t;
     std::unique_ptr<sql::sql_client> m_client;
+    std::weak_ptr<const void> m_ending;
     std::shared_ptr<round> m_round;
     uint64_t m_rounds{0};
     // The connection failed or a round was cut off: the next round opens a new one.
