@@ -1,0 +1,741 @@
+#!/bin/bash
+# suite: isolated -- its own daemon, socket and port window
+# GiST (plan sqlext_P58 6.4): point and box with their operators, gist indexes over ranges, multiranges, points,
+# boxes and btree_gist's scalars, KNN ORDER BY <-> LIMIT, EXCLUDE USING gist with 23P01 and DEFERRABLE, operator
+# classes in Lua over a type of CREATE TYPE, SERIALIZABLE write skew over GiST reads, writers of EXCLUDE waiting
+# for each other, a restart and kill -9 in the middle of inserts that split. Every expected answer of the first
+# part is what Postgres 19.0 gave to the same psql -XAtq (~/socketley-perf/sqlext/pg19cases.sh); the Lua class's
+# answers are checked against the same query without the index in the same block.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * a point or box operator off at an edge, a box kept with its corners unordered, an I/O form unlike box_out
+#   * an index read that misses rows a scan of every row finds (a cell cover too small, an empty or infinite range)
+#   * KNN out of distance order, NULLs not last, or a box's distance taken to its centre
+#   * an EXCLUDE conflict let through, refused with other words, checked per row where DEFERRABLE says the statement
+#   * a Lua class's consistent called without its strategy or leaf, a split losing entries, a delete leaving one
+#   * a GiST read under SERIALIZABLE that records no predicate, so write skew over it commits on both sides
+#   * a writer of EXCLUDE that does not wait for an uncommitted overlapping row, or waits for a far one
+#   * a gist tree or a Lua class lost by a restart, or torn by kill -9 inside a split
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+PSQL=$(pg_tool psql)
+
+daemon_isolate sqldb_gist
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 2404))
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1))
+        if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: sqldb_gist ==="
+sql_users "$T/users" postgres postgres --admin || { echo "  FAIL: no users line written"; exit 1; }
+chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
+sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
+
+export PGPASSWORD=postgres PGCONNECT_TIMEOUT=5 PGSSLMODE=disable
+s() { timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 |
+      sed 's/^psql:<stdin>:[0-9]*: //' | tr '\n' ' ' | sed 's/ $//'; }
+
+ok "$(s <<'SQL'
+SELECT '(1,2)'::point, '1,2'::point, ' ( 1.5 , -2.25 ) '::point, '(1e3,0.1)'::point, '(NaN,inf)'::point, '(-Infinity,1)'::point, '(0.1,0.30000000000000004)'::point;
+SQL
+)" \
+   '(1,2)|(1,2)|(1.5,-2.25)|(1000,0.1)|(NaN,Infinity)|(-Infinity,1)|(0.1,0.30000000000000004)' \
+   'point input in its forms, output with shortest digits, special values'
+
+ok "$(s <<'SQL'
+SELECT '(1,2'::point;
+SELECT '1'::point;
+SELECT '(1,2) x'::point;
+SELECT '(a,2)'::point;
+SELECT '(1;2)'::point;
+SELECT '(1e400,2)'::point;
+SELECT ''::point;
+SQL
+)" \
+   'ERROR:  invalid input syntax for type point: "(1,2" LINE 1: SELECT '\''(1,2'\''::point;                ^ ERROR:  invalid input syntax for type point: "1" LINE 1: SELECT '\''1'\''::point;                ^ ERROR:  invalid input syntax for type point: "(1,2) x" LINE 1: SELECT '\''(1,2) x'\''::point;                ^ ERROR:  invalid input syntax for type point: "(a,2)" LINE 1: SELECT '\''(a,2)'\''::point;                ^ ERROR:  invalid input syntax for type point: "(1;2)" LINE 1: SELECT '\''(1;2)'\''::point;                ^ ERROR:  "1e400" is out of range for type double precision LINE 1: SELECT '\''(1e400,2)'\''::point;                ^ ERROR:  invalid input syntax for type point: "" LINE 1: SELECT '\'''\''::point;                ^' \
+   'malformed points refused as point_in words it'
+
+ok "$(s <<'SQL'
+SELECT '(1,2),(3,4)'::box, '((3,4),(1,2))'::box, '1,2,3,4'::box, '(1,2,3,4)'::box, '(5,1),(2,8)'::box, ' ( ( 0 , 0 ) , ( 1 , 1 ) ) '::box;
+SQL
+)" \
+   '(3,4),(1,2)|(3,4),(1,2)|(3,4),(1,2)|(3,4),(1,2)|(5,8),(2,1)|(1,1),(0,0)' \
+   'box input in its forms, corners normalized to high then low'
+
+ok "$(s <<'SQL'
+SELECT '(1,2),(3,4'::box;
+SELECT '(1,2)'::box;
+SELECT '[(1,2),(3,4)]'::box;
+SELECT '(1,2),(3,4),(5,6)'::box;
+SELECT '((1,2),(3,4)'::box;
+SQL
+)" \
+   'ERROR:  invalid input syntax for type box: "(1,2),(3,4" LINE 1: SELECT '\''(1,2),(3,4'\''::box;                ^ ERROR:  invalid input syntax for type box: "(1,2)" LINE 1: SELECT '\''(1,2)'\''::box;                ^ ERROR:  invalid input syntax for type box: "[(1,2),(3,4)]" LINE 1: SELECT '\''[(1,2),(3,4)]'\''::box;                ^ ERROR:  invalid input syntax for type box: "(1,2),(3,4),(5,6)" LINE 1: SELECT '\''(1,2),(3,4),(5,6)'\''::box;                ^ ERROR:  invalid input syntax for type box: "((1,2),(3,4)" LINE 1: SELECT '\''((1,2),(3,4)'\''::box;                ^' \
+   'malformed boxes refused as box_in words it'
+
+ok "$(s <<'SQL'
+SELECT point(1,2), point(1.5::float4, 2), box(point(3,4), point(1,2)), box(point(1,1)), point(box '(0,0),(2,4)'), box '(0,0),(2,4)'::point, point '(1,2)'::box;
+SELECT point(NULL, 1) IS NULL, box(point(1,2), NULL) IS NULL;
+SQL
+)" \
+   '(1,2)|(1.5,2)|(3,4),(1,2)|(1,1),(1,1)|(1,2)|(1,2)|(1,2),(1,2) t|t' \
+   'constructors and the casts between point and box'
+
+ok "$(s <<'SQL'
+SELECT point(1,2) + point(3,4), point(1,2) - point(3,4), point(1,2) * point(3,4), point(1,2) / point(3,4), point(10,0) / point(0,1);
+SELECT point(1,2) / point(0,0);
+SQL
+)" \
+   '(4,6)|(-2,-2)|(-5,10)|(0.44,0.08)|(0,-10) ERROR:  division by zero' \
+   'point arithmetic, multiplication and division as complex numbers'
+
+ok "$(s <<'SQL'
+SELECT point(0,0) <-> point(3,4), point(1,1) <-> point(1,1), point(0,0) << point(1,0), point(1,0) >> point(0,0), point(0,0) <<| point(0,1), point(0,1) |>> point(0,0), point(0,0) <^ point(0,1), point(0,1) >^ point(0,0);
+SELECT point(0,0) ~= point(0.0000001,0), point(0,0) ~= point(0.001,0), point(0,0) << point(0.0000001,0), point(1,5) ?| point(1,7), point(1,5) ?- point(3,5), point(1,5) ?| point(2,5);
+SQL
+)" \
+   '5|0|t|t|t|t|t|t t|f|f|t|t|f' \
+   'point distance and positions, fuzzy by 1e-6'
+
+ok "$(s <<'SQL'
+SELECT point(1,1) <@ box '(0,0),(2,2)', point(3,1) <@ box '(0,0),(2,2)', box '(0,0),(2,2)' @> point(2,2), point(5,5) <-> box '(0,0),(2,2)', box '(0,0),(2,2)' <-> point(5,5), point(1,1) <-> box '(0,0),(2,2)', point(1,5) <-> box '(0,0),(2,2)';
+SQL
+)" \
+   't|f|t|4.242640687119285|4.242640687119285|0|3' \
+   'point in box, box contains point, distances between points and boxes'
+
+ok "$(s <<'SQL'
+SELECT box '(0,0),(2,2)' && box '(1,1),(3,3)', box '(0,0),(2,2)' && box '(2,2),(3,3)', box '(0,0),(2,2)' && box '(2.1,0),(3,3)', box '(0,0),(4,4)' @> box '(1,1),(2,2)', box '(1,1),(2,2)' <@ box '(0,0),(4,4)', box '(0,0),(4,4)' @> box '(1,1),(5,2)';
+SELECT box '(0,0),(1,1)' << box '(2,0),(3,1)', box '(0,0),(2,1)' << box '(2,0),(3,1)', box '(2,0),(3,1)' >> box '(0,0),(1,1)', box '(0,0),(2,1)' &< box '(1,0),(3,1)', box '(1,0),(3,1)' &> box '(0,0),(2,1)', box '(0,0),(1,1)' <<| box '(0,2),(1,3)', box '(0,2),(1,3)' |>> box '(0,0),(1,1)', box '(0,0),(1,2)' &<| box '(0,0),(1,3)', box '(0,1),(1,3)' |&> box '(0,0),(1,3)', box '(0,0),(1,1)' <^ box '(0,1),(1,2)', box '(0,1),(1,2)' >^ box '(0,0),(1,1)';
+SQL
+)" \
+   't|t|f|t|t|f t|f|t|t|t|t|t|t|t|t|t' \
+   'box relations: overlap, containment, left, right, below, above and their over- forms'
+
+ok "$(s <<'SQL'
+SELECT box '(0,0),(1,1)' ~= box '(1,1),(0,0)', box '(0,0),(1,1)' ~= box '(0,0),(1,2)', box '(0,0),(2,2)' = box '(5,5),(9,6)', box '(0,0),(1,1)' < box '(0,0),(2,2)', box '(0,0),(3,3)' > box '(0,0),(2,2)', box '(0,0),(2,2)' <= box '(0,0),(4,1)', box '(0,0),(2,2)' >= box '(0,0),(4,1)';
+SQL
+)" \
+   't|f|t|t|t|t|t' \
+   'box sameness and the comparisons by area'
+
+ok "$(s <<'SQL'
+SELECT area(box '(0,0),(2,3)'), center(box '(0,0),(2,3)'), @@ box '(0,0),(2,3)', width(box '(0,0),(2,3)'), height(box '(0,0),(2,3)'), box '(0,0),(2,2)' # box '(1,1),(3,3)', box '(0,0),(1,1)' # box '(2,2),(3,3)' IS NULL, bound_box(box '(0,0),(1,1)', box '(2,2),(3,3)'), box '(0,0),(2,2)' <-> box '(4,4),(6,6)';
+SQL
+)" \
+   '6|(1,1.5)|(1,1.5)|2|3|(2,2),(1,1)|t|(3,3),(0,0)|5.656854249492381' \
+   'box functions: area, center, width, height, intersection, bounding box, distance between centers'
+
+ok "$(s <<'SQL'
+SELECT box '(0,0),(1,1)' + point(2,3), box '(0,0),(1,1)' - point(2,3), box '(1,1),(2,2)' * point(2,0), box '(1,1),(2,2)' / point(2,0), box '(1,1),(2,2)' * point(0,1);
+SQL
+)" \
+   '(3,4),(2,3)|(-1,-2),(-2,-3)|(4,4),(2,2)|(1,1),(0.5,0.5)|(-1,2),(-2,1)' \
+   'box translated, scaled and rotated by a point'
+
+ok "$(s <<'SQL'
+CREATE TABLE gq (id int, p point, b box);
+INSERT INTO gq VALUES (1, '(1,2)', '(0,0),(1,1)'), (2, '(3,4)', '(2,2),(5,5)'), (3, NULL, NULL);
+SELECT id, p, b FROM gq ORDER BY id;
+SELECT p FROM gq ORDER BY p;
+SELECT DISTINCT p FROM gq;
+SELECT b FROM gq ORDER BY b;
+SELECT p = p FROM gq;
+SELECT count(*) FROM gq GROUP BY b;
+SQL
+)" \
+   '1|(1,2)|(1,1),(0,0) 2|(3,4)|(5,5),(2,2) 3|| ERROR:  could not identify an ordering operator for type point LINE 1: SELECT p FROM gq ORDER BY p;                                   ^ HINT:  Use an explicit ordering operator or modify the query. ERROR:  could not identify an equality operator for type point LINE 1: SELECT DISTINCT p FROM gq;                         ^ ERROR:  could not identify an ordering operator for type box LINE 1: SELECT b FROM gq ORDER BY b;                                   ^ HINT:  Use an explicit ordering operator or modify the query. ERROR:  operator does not exist: point = point LINE 1: SELECT p = p FROM gq;                  ^ DETAIL:  No operator of that name accepts the given argument types. HINT:  You might need to add explicit type casts. ERROR:  could not identify an equality operator for type box LINE 1: SELECT count(*) FROM gq GROUP BY b;                                          ^' \
+   'no ordering and no equality for point, no ordering for box'
+
+ok "$(s <<'SQL'
+SELECT ARRAY[point(1,2), point(3,4)], ARRAY[box '(0,0),(1,1)', box '(2,2),(3,3)'], '{"(1,2)","(3,4)"}'::point[], '{(1,1),(0,0);(3,3),(2,2)}'::box[], ('{"(1,2)"}'::point[])[1];
+SQL
+)" \
+   '{"(1,2)","(3,4)"}|{(1,1),(0,0);(3,3),(2,2)}|{"(1,2)","(3,4)"}|{(1,1),(0,0);(3,3),(2,2)}|(1,2)' \
+   'arrays of points and boxes, a box array apart by semicolons'
+
+ok "$(s <<'SQL'
+SELECT (point(1,2))[0], (point(1,2))[1], (box '(0,0),(2,3)')[0], (box '(0,0),(2,3)')[1];
+UPDATE gq SET p[0] = 10 WHERE id = 1;
+SELECT p FROM gq WHERE id = 1;
+SQL
+)" \
+   '1|2|(2,3)|(0,0) (10,2)' \
+   'the subscripts of a point and a box'
+
+ok "$(s <<'SQL'
+SELECT typname, typlen, typbyval, typcategory, typdelim, typalign, typstorage, typelem::regtype, typarray::regtype, typinput, typoutput, typreceive, typsend FROM pg_type WHERE oid IN (600, 603, 1017, 1020) ORDER BY oid;
+SELECT pg_typeof(point(1,2)), pg_typeof(box(point(0,0), point(1,1))), format_type(1020, NULL);
+SQL
+)" \
+   'point|16|f|G|,|d|p|double precision|point[]|point_in|point_out|point_recv|point_send box|32|f|G|;|d|p|point|box[]|box_in|box_out|box_recv|box_send _point|-1|f|A|,|d|x|point|-|array_in|array_out|array_recv|array_send _box|-1|f|A|;|d|x|box|-|array_in|array_out|array_recv|array_send point|box|box[]' \
+   'catalog rows of the types'
+
+ok "$(s <<'SQL'
+SELECT point(1,2)::text, box(point(1,2),point(3,4))::text, '(1,2)'::text::point;
+SET extra_float_digits = 0;
+SELECT point(0.1, 1.0/3);
+RESET extra_float_digits;
+SELECT point(0.1, 1.0/3);
+SQL
+)" \
+   '(1,2)|(3,4),(1,2)|(1,2) (0.1,0.333333333333333) (0.1,0.3333333333333333)' \
+   'points and boxes through text and back, extra_float_digits'
+
+ok "$(s <<'SQL'
+CREATE TABLE gr (id int PRIMARY KEY, r int4range);
+INSERT INTO gr SELECT g, int4range(g * 7 % 1000, g * 7 % 1000 + (g % 50) + 1) FROM generate_series(1, 3000) g;
+INSERT INTO gr VALUES (3001, 'empty'), (3002, NULL), (3003, '(,10)'), (3004, '[990,)'), (3005, '(,)');
+CREATE INDEX gr_r ON gr USING gist (r);
+SELECT amname, opcname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam JOIN pg_opclass o ON o.oid = i.indclass[0] WHERE c.relname = 'gr_r';
+SET enable_seqscan = off;
+SELECT count(*) FROM gr WHERE r && int4range(100, 120);
+SELECT count(*) FROM gr WHERE r @> int4range(100, 105);
+SELECT count(*) FROM gr WHERE r <@ int4range(100, 200);
+SELECT count(*) FROM gr WHERE r @> 500;
+SELECT count(*) FROM gr WHERE r << int4range(20, 30);
+SELECT count(*) FROM gr WHERE r >> int4range(980, 990);
+SELECT count(*) FROM gr WHERE r &< int4range(5, 15);
+SELECT count(*) FROM gr WHERE r &> int4range(985, 995);
+SELECT count(*) FROM gr WHERE r -|- int4range(500, 510);
+SELECT count(*) FROM gr WHERE r = int4range(7, 15);
+SELECT count(*) FROM gr WHERE r <@ 'empty'::int4range;
+SELECT count(*) FROM gr WHERE r @> 'empty'::int4range;
+SELECT count(*) FROM gr WHERE int4range(100, 120) && r;
+SELECT count(*) FROM gr WHERE 500 <@ r;
+SELECT id FROM gr WHERE r && int4range(1, 3) ORDER BY id;
+RESET enable_seqscan;
+SELECT count(*) FROM gr WHERE r && int4range(100, 120);
+SQL
+)" \
+   'gist|range_ops 136 67 226 79 13 31 10 46 3 0 1 3004 136 79 143 286 1143 1286 2143 2286 3003 3005 136' \
+   'a gist index over int4range, its catalog rows and what it finds beside a scan of every row'
+
+ok "$(s <<'SQL'
+SET enable_seqscan = off;
+UPDATE gr SET r = int4range(5000, 5010) WHERE id = 1;
+DELETE FROM gr WHERE id = 2;
+INSERT INTO gr VALUES (4000, int4range(5005, 5006));
+SELECT id FROM gr WHERE r && int4range(5000, 5100) ORDER BY id;
+SELECT count(*) FROM gr WHERE r && int4range(14, 15);
+SQL
+)" \
+   '1 3004 3005 4000 39' \
+   'rows written after the index, updated and deleted, found by it'
+
+ok "$(s <<'SQL'
+CREATE TABLE gt (id int, t tstzrange, d daterange, n numrange, m int4multirange);
+INSERT INTO gt SELECT g, tstzrange('2024-01-01'::timestamptz + g * interval '1 hour', '2024-01-01'::timestamptz + (g + 3) * interval '1 hour'), daterange('2024-01-01'::date + g % 300, '2024-01-01'::date + g % 300 + 5), numrange(g / 10.0, g / 10.0 + 1.5), int4multirange(int4range(g, g + 2), int4range(g + 10, g + 12)) FROM generate_series(1, 2000) g;
+CREATE INDEX gt_t ON gt USING gist (t);
+CREATE INDEX gt_d ON gt USING gist (d);
+CREATE INDEX gt_n ON gt USING gist (n);
+CREATE INDEX gt_m ON gt USING gist (m);
+SET enable_seqscan = off;
+SELECT count(*) FROM gt WHERE t && tstzrange('2024-01-03 00:00+00', '2024-01-03 05:00+00');
+SELECT count(*) FROM gt WHERE t @> '2024-01-05 12:30+00'::timestamptz;
+SELECT count(*) FROM gt WHERE d && daterange('2024-03-01', '2024-03-04');
+SELECT count(*) FROM gt WHERE n @> 50.05;
+SELECT count(*) FROM gt WHERE n && numrange(-5, 0.35);
+SELECT count(*) FROM gt WHERE m && int4multirange(int4range(500, 505));
+SELECT count(*) FROM gt WHERE m @> 1500;
+SELECT count(*) FROM gt WHERE m && int4range(700, 701);
+SQL
+)" \
+   '7 3 49 15 3 12 4 4' \
+   'tstzrange and daterange and numrange and a multirange under gist'
+
+ok "$(s <<'SQL'
+CREATE TABLE gp (id int, p point);
+INSERT INTO gp SELECT g, point(g % 97, g % 89 * 1.5) FROM generate_series(1, 5000) g;
+INSERT INTO gp VALUES (5001, point(-1e10, 3)), (5002, NULL), (5003, point(0.5, 0.25));
+CREATE INDEX gp_p ON gp USING gist (p);
+SET enable_seqscan = off;
+SELECT count(*) FROM gp WHERE p <@ box '(10,10),(20,30)';
+SELECT count(*) FROM gp WHERE p << point(3, 0);
+SELECT count(*) FROM gp WHERE p >> point(95, 0);
+SELECT count(*) FROM gp WHERE p <<| point(0, 3);
+SELECT count(*) FROM gp WHERE p |>> point(0, 130);
+SELECT count(*) FROM gp WHERE p ~= point(5, 7.5);
+SELECT id FROM gp WHERE p <@ box '(0,0),(1,1)' ORDER BY id;
+SELECT count(*) FROM gp WHERE box '(10,10),(20,30)' @> p;
+SQL
+)" \
+   '93 157 51 114 112 1 1068 5003 93' \
+   'points under gist: in a box, left of, above, the same'
+
+ok "$(s <<'SQL'
+CREATE TABLE gb (id int, b box);
+INSERT INTO gb SELECT g, box(point(g % 100, g % 70), point(g % 100 + g % 7 + 0.5, g % 70 + g % 5 + 0.5)) FROM generate_series(1, 5000) g;
+INSERT INTO gb VALUES (5001, box '(-1e6,-1e6),(1e6,1e6)'), (5002, NULL);
+CREATE INDEX gb_b ON gb USING gist (b);
+SET enable_seqscan = off;
+SELECT count(*) FROM gb WHERE b && box '(10,10),(12,12)';
+SELECT count(*) FROM gb WHERE b @> box '(10,10),(10.5,10.5)';
+SELECT count(*) FROM gb WHERE b <@ box '(0,0),(30,30)';
+SELECT count(*) FROM gb WHERE b ~= box '(1,1),(2.5,2.5)';
+SELECT count(*) FROM gb WHERE b << box '(5,0),(6,1)';
+SELECT count(*) FROM gb WHERE b &< box '(5,0),(6,1)';
+SELECT count(*) FROM gb WHERE b >> box '(90,0),(95,1)';
+SELECT count(*) FROM gb WHERE b &> box '(95,0),(96,1)';
+SELECT count(*) FROM gb WHERE b <<| box '(0,3),(1,4)';
+SELECT count(*) FROM gb WHERE b &<| box '(0,3),(1,4)';
+SELECT count(*) FROM gb WHERE b |>> box '(0,70),(1,71)';
+SELECT count(*) FROM gb WHERE b |&> box '(0,72),(1,73)';
+SQL
+)" \
+   '33 17 557 8 108 150 200 250 143 143 0 0' \
+   'boxes under gist: overlap, containment, position'
+
+ok "$(s <<'SQL'
+CREATE TABLE gx (i int, r int4range, t text);
+CREATE INDEX ON gx USING gist (i);
+CREATE INDEX ON gx USING gist (r point_ops);
+CREATE INDEX ON gx USING gist (r nosuch_ops);
+CREATE UNIQUE INDEX ON gx USING gist (r);
+CREATE INDEX ON gx USING gist (r DESC);
+CREATE INDEX ON gx USING gist (r) WITH (buffering = maybe);
+CREATE INDEX ON gx USING gist (r) WITH (fastupdate = on);
+CREATE INDEX gx_ok ON gx USING gist (r) WITH (fillfactor = 70, buffering = auto);
+SQL
+)" \
+   'ERROR:  data type integer has no default operator class for access method "gist" HINT:  You must specify an operator class for the index or define a default operator class for the data type. ERROR:  operator class "point_ops" does not accept data type int4range ERROR:  operator class "nosuch_ops" does not exist for access method "gist" ERROR:  access method "gist" does not support unique indexes ERROR:  access method "gist" does not support ASC/DESC options LINE 1: CREATE INDEX ON gx USING gist (r DESC);                                        ^ ERROR:  invalid value for enum option "buffering": maybe DETAIL:  Valid values are "on", "off", and "auto". ERROR:  unrecognized parameter "fastupdate"' \
+   'what gist refuses: a class of another type, a type without one, unique, ASC'
+
+ok "$(s <<'SQL'
+CREATE EXTENSION btree_gist;
+CREATE TABLE gs (room int, during int4range);
+INSERT INTO gs SELECT g % 10, int4range(g, g + 3) FROM generate_series(1, 1000) g;
+CREATE INDEX gs_i ON gs USING gist (room, during);
+SELECT o.opcname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_opclass o ON o.oid = ANY (i.indclass) WHERE c.relname = 'gs_i' ORDER BY 1;
+SET enable_seqscan = off;
+SELECT count(*) FROM gs WHERE room = 3 AND during && int4range(100, 200);
+SELECT count(*) FROM gs WHERE room = 3;
+SQL
+)" \
+   'gist_int4_ops range_ops 10 100' \
+   'btree_gist: a gist index over a scalar beside a range'
+
+ok "$(s <<'SQL'
+CREATE TABLE kp (id int PRIMARY KEY, p point);
+INSERT INTO kp SELECT g, point((g * 7919 % 10007) / 100.0, (g * 104729 % 10009) / 100.0) FROM generate_series(1, 20000) g;
+INSERT INTO kp VALUES (20001, NULL), (20002, point(1e9, 1e9)), (20003, point(-1e9, 5));
+CREATE INDEX kp_p ON kp USING gist (p);
+SELECT id, p <-> point(12.3, 45.6) FROM kp ORDER BY p <-> point(12.3, 45.6) LIMIT 7;
+SELECT string_agg(id::text, ',') FROM (SELECT id FROM kp ORDER BY p <-> point(50, 50) LIMIT 25) s;
+SELECT string_agg(id::text, ',') FROM (SELECT id FROM kp ORDER BY point(99, 1) <-> p LIMIT 25) s;
+SELECT string_agg(id::text, ',') FROM (SELECT id FROM kp WHERE id % 3 = 0 ORDER BY p <-> point(70, 20) LIMIT 10) s;
+SELECT id FROM kp ORDER BY p <-> point(1e9, 1e9) LIMIT 2;
+SELECT id FROM kp ORDER BY p <-> point(50, 50) OFFSET 20001 LIMIT 5;
+EXPLAIN (COSTS OFF) SELECT id FROM kp ORDER BY p <-> '(50,50)'::point LIMIT 3;
+SQL
+)" \
+   '6642|0.3394112549695444 5971|0.4440720662234892 13529|0.4606517122512382 12858|0.8514693182963201 14200|0.896771988857815 18705|0.9998499887483115 7313|1.0667708282475665 3779,15842,3108,16513,10666,4450,11337,8955,15171,9995,8284,17184,2437,9626,18224,17553,12008,5121,2068,1397,14500,9324,18895,7613,16882 15116,14445,2382,7558,8229,1711,3053,15787,9269,9940,1040,8598,3724,10611,16458,16827,16156,17498,15485,11282,4395,18169,4093,4764,3422 11058,19287,5211,17274,13440,7224,4842,19656,2829,13071 20002 671 20002 20001 Limit   ->  Index Scan using kp_p on kp         Order By: (p <-> '\''(50,50)'\''::point)' \
+   'KNN over points: the nearest by a gist index, beside the sort of every row'
+
+ok "$(s <<'SQL'
+BEGIN;
+INSERT INTO kp VALUES (30000, point(12.31, 45.61));
+DELETE FROM kp WHERE id = (SELECT id FROM kp ORDER BY p <-> point(12.3, 45.6) OFFSET 1 LIMIT 1);
+SELECT id FROM kp ORDER BY p <-> point(12.3, 45.6) LIMIT 3;
+ROLLBACK;
+CREATE TABLE kb (id int, b box);
+INSERT INTO kb SELECT g, box(point((g * 7919 % 10007) / 100.0, (g * 104729 % 10009) / 100.0), point((g * 7919 % 10007) / 100.0 + g % 5 / 3.0, (g * 104729 % 10009) / 100.0 + g % 7 / 3.0)) FROM generate_series(1, 10000) g;
+CREATE INDEX kb_b ON kb USING gist (b);
+SELECT string_agg(id::text, ',') FROM (SELECT id FROM kb ORDER BY b <-> point(33.3, 66.6) LIMIT 15) s;
+EXPLAIN (COSTS OFF) SELECT id FROM kb ORDER BY b <-> '(33.3,66.6)'::point LIMIT 3;
+SQL
+)" \
+   '30000 5971 13529 4815,5486,9991,3104,6157,4144,3775,6828,2433,9320,5788,8280,8951,7499,3473 Limit   ->  Index Scan using kb_b on kb         Order By: (b <-> '\''(33.3,66.6)'\''::point)' \
+   'KNN over rows written in the transaction, and over boxes'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex1 (id int, during tsrange, EXCLUDE USING gist (during WITH &&));
+INSERT INTO ex1 VALUES (1, '[2024-01-01 10:00, 2024-01-01 12:00)');
+INSERT INTO ex1 VALUES (2, '[2024-01-01 12:00, 2024-01-01 13:00)');
+INSERT INTO ex1 VALUES (3, '[2024-01-01 11:00, 2024-01-01 11:30)');
+INSERT INTO ex1 VALUES (4, NULL), (5, NULL), (6, 'empty'), (7, 'empty');
+UPDATE ex1 SET during = '[2024-01-01 09:00, 2024-01-01 10:30)' WHERE id = 2;
+UPDATE ex1 SET during = '[2024-01-01 10:00, 2024-01-01 11:00)' WHERE id = 1;
+SELECT id, during FROM ex1 ORDER BY id;
+SELECT conname, contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ex1'::regclass;
+SELECT indexrelid::regclass, indisunique, indisexclusion FROM pg_index WHERE indrelid = 'ex1'::regclass;
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "ex1_during_excl" DETAIL:  Key (during)=(["2024-01-01 11:00:00","2024-01-01 11:30:00")) conflicts with existing key (during)=(["2024-01-01 10:00:00","2024-01-01 12:00:00")). ERROR:  conflicting key value violates exclusion constraint "ex1_during_excl" DETAIL:  Key (during)=(["2024-01-01 09:00:00","2024-01-01 10:30:00")) conflicts with existing key (during)=(["2024-01-01 10:00:00","2024-01-01 12:00:00")). 1|["2024-01-01 10:00:00","2024-01-01 11:00:00") 2|["2024-01-01 12:00:00","2024-01-01 13:00:00") 4| 5| 6|empty 7|empty ex1_during_excl|x|EXCLUDE USING gist (during WITH &&) ex1_during_excl|f|t' \
+   'EXCLUDE USING gist over a range: overlapping rows refused with 23P01 and the two keys'
+
+ok "$(s <<'SQL'
+CREATE TABLE booking (room int, during int4range, CONSTRAINT no_double EXCLUDE USING gist (room WITH =, during WITH &&));
+INSERT INTO booking VALUES (1, '[1,5)'), (2, '[1,5)'), (1, '[5,9)');
+INSERT INTO booking VALUES (1, '[4,6)');
+INSERT INTO booking VALUES (3, '[1,10)'), (3, '[9,12)');
+SELECT * FROM booking ORDER BY room, during;
+UPDATE booking SET during = during + int4range(0, 1) WHERE room = 2;
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'no_double';
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "no_double" DETAIL:  Key (room, during)=(1, [4,6)) conflicts with existing key (room, during)=(1, [1,5)). ERROR:  conflicting key value violates exclusion constraint "no_double" DETAIL:  Key (room, during)=(3, [9,12)) conflicts with existing key (room, during)=(3, [1,10)). 1|[1,5) 1|[5,9) 2|[1,5) EXCLUDE USING gist (room WITH =, during WITH &&)' \
+   'room and period with btree_gist, named, a multi-row insert, a statement that swaps two rows'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex2 (r int4range);
+INSERT INTO ex2 VALUES ('[1,5)'), ('[3,8)');
+ALTER TABLE ex2 ADD CONSTRAINT ex2_x EXCLUDE USING gist (r WITH &&);
+DELETE FROM ex2 WHERE r = '[3,8)';
+ALTER TABLE ex2 ADD CONSTRAINT ex2_x EXCLUDE USING gist (r WITH &&);
+INSERT INTO ex2 VALUES ('[4,6)');
+ALTER TABLE ex2 DROP CONSTRAINT ex2_x;
+INSERT INTO ex2 VALUES ('[4,6)');
+SELECT count(*) FROM ex2;
+SQL
+)" \
+   'ERROR:  could not create exclusion constraint "ex2_x" DETAIL:  Key (r)=([1,5)) conflicts with key (r)=([3,8)). ERROR:  conflicting key value violates exclusion constraint "ex2_x" DETAIL:  Key (r)=([4,6)) conflicts with existing key (r)=([1,5)). 2' \
+   'an EXCLUDE added to a table whose rows conflict, and one whose rows do not'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex3 (r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED);
+INSERT INTO ex3 VALUES ('[1,5)');
+BEGIN;
+INSERT INTO ex3 VALUES ('[3,8)');
+UPDATE ex3 SET r = '[5,8)' WHERE r = '[3,8)';
+COMMIT;
+BEGIN;
+INSERT INTO ex3 VALUES ('[2,3)');
+COMMIT;
+SELECT r FROM ex3 ORDER BY r;
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "ex3_r_excl" DETAIL:  Key (r)=([2,3)) conflicts with existing key (r)=([1,5)). [1,5) [5,8)' \
+   'DEFERRABLE INITIALLY DEFERRED: a conflict in the transaction, checked at its commit'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex4a (a int, r int4range, EXCLUDE USING gist (r WITH <<));
+CREATE TABLE ex4b (j jsonb, EXCLUDE USING gist (j WITH =));
+CREATE TABLE ex4c (r int4range, EXCLUDE USING gist (r WITH =, r WITH -|-));
+CREATE TABLE ex4d (a int, r int4range, EXCLUDE USING gist (r WITH @>));
+CREATE TABLE ex4e (a int, b box, EXCLUDE USING gist (b WITH ~=));
+INSERT INTO ex4e VALUES (1, '(0,0),(1,1)');
+INSERT INTO ex4e VALUES (2, '(1,1),(0,0)');
+INSERT INTO ex4e VALUES (3, '(0,0),(1,1.0000001)');
+INSERT INTO ex4e VALUES (4, '(0,0),(1,1.1)');
+SELECT a FROM ex4e ORDER BY a;
+SQL
+)" \
+   'ERROR:  operator <<(anyrange,anyrange) is not commutative LINE 1: ...BLE ex4a (a int, r int4range, EXCLUDE USING gist (r WITH <<)...                                                              ^ DETAIL:  Only commutative operators can be used in exclusion constraints. ERROR:  data type jsonb has no default operator class for access method "gist" HINT:  You must specify an operator class for the index or define a default operator class for the data type. ERROR:  operator @>(anyrange,anyrange) is not commutative LINE 1: ...BLE ex4d (a int, r int4range, EXCLUDE USING gist (r WITH @>)...                                                              ^ DETAIL:  Only commutative operators can be used in exclusion constraints. ERROR:  conflicting key value violates exclusion constraint "ex4e_b_excl" DETAIL:  Key (b)=((1,1),(0,0)) conflicts with existing key (b)=((1,1),(0,0)). ERROR:  conflicting key value violates exclusion constraint "ex4e_b_excl" DETAIL:  Key (b)=((1,1.0000001),(0,0)) conflicts with existing key (b)=((1,1),(0,0)). 1 4' \
+   'what EXCLUDE refuses: an operator that does not commute, a type without a class, an operator the class lacks'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex5 (active bool, r int4range, EXCLUDE USING gist (r WITH &&) WHERE (active));
+INSERT INTO ex5 VALUES (true, '[1,5)'), (false, '[1,5)'), (false, '[2,3)');
+INSERT INTO ex5 VALUES (true, '[4,7)');
+CREATE TABLE ex6 (p point, EXCLUDE USING gist (p WITH ~=));
+INSERT INTO ex6 VALUES ('(1,1)'), ('(2,2)');
+INSERT INTO ex6 VALUES ('(1.0000001,1)');
+SELECT count(*) FROM ex5;
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "ex5_r_excl" DETAIL:  Key (r)=([4,7)) conflicts with existing key (r)=([1,5)). ERROR:  conflicting key value violates exclusion constraint "ex6_p_excl" DETAIL:  Key (p)=((1.0000001,1)) conflicts with existing key (p)=((1,1)). 3' \
+   'a partial EXCLUDE (WHERE) and EXCLUDE over points'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex7 (id int, r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE);
+CREATE TABLE ex8 (id int, r int4range, EXCLUDE USING gist (r WITH &&));
+INSERT INTO ex7 VALUES (1, '[0,10)'), (2, '[10,20)'), (3, '[20,30)');
+INSERT INTO ex8 SELECT * FROM ex7;
+UPDATE ex7 SET r = int4range(lower(r) + 10, upper(r) + 10);
+UPDATE ex8 SET r = int4range(lower(r) + 10, upper(r) + 10);
+SELECT id, r FROM ex7 ORDER BY id;
+BEGIN;
+SET CONSTRAINTS ex7_r_excl DEFERRED;
+INSERT INTO ex7 VALUES (4, '[15,16)');
+DELETE FROM ex7 WHERE id = 1;
+COMMIT;
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO ex7 VALUES (5, '[25,26)');
+SET CONSTRAINTS ALL IMMEDIATE;
+ROLLBACK;
+SELECT id, r FROM ex7 ORDER BY id;
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "ex8_r_excl" DETAIL:  Key (r)=([10,20)) conflicts with existing key (r)=([10,20)). 1|[10,20) 2|[20,30) 3|[30,40) ERROR:  conflicting key value violates exclusion constraint "ex7_r_excl" DETAIL:  Key (r)=([25,26)) conflicts with existing key (r)=([20,30)). 2|[20,30) 3|[30,40) 4|[15,16)' \
+   'DEFERRABLE checked at the statement'\''s end: a shift of every row passes where a check per row would refuse'
+
+ok "$(s <<'SQL'
+CREATE TABLE ex9 (a int, b int, EXCLUDE USING gist (int4range(a, b) WITH &&));
+INSERT INTO ex9 VALUES (1, 5), (5, 9);
+INSERT INTO ex9 VALUES (8, 12);
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'ex9'::regclass;
+SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = 'ex9'::regclass;
+SELECT conexclop, (SELECT oprname FROM pg_operator WHERE oid = conexclop[1]) FROM pg_constraint WHERE conrelid = 'ex9'::regclass;
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "ex9_int4range_excl" DETAIL:  Key (int4range(a, b))=([8,12)) conflicts with existing key (int4range(a, b))=([5,9)). EXCLUDE USING gist (int4range(a, b) WITH &&) CREATE INDEX ex9_int4range_excl ON public.ex9 USING gist (int4range(a, b)) {3888}|&&' \
+   'EXCLUDE over an expression, and \d'\''s view of the index'
+
+ok "$(s <<'SQL'
+CREATE TYPE span;
+CREATE FUNCTION span_in(cstring) RETURNS span LANGUAGE lua IMMUTABLE STRICT AS $$
+  local s = ...
+  local a, b = string.match(s, '^%s*(-?%d+)%s*,%s*(-?%d+)%s*$')
+  if not a or tonumber(a) > tonumber(b) then error('invalid input syntax for type span: "' .. s .. '"', 0) end
+  return tonumber(a) .. ',' .. tonumber(b)
+$$;
+CREATE FUNCTION span_out(span) RETURNS cstring LANGUAGE lua IMMUTABLE STRICT AS 'return ...';
+CREATE TYPE span (INPUT = span_in, OUTPUT = span_out);
+CREATE FUNCTION span_overlaps(span, span) RETURNS bool LANGUAGE lua IMMUTABLE STRICT AS $$
+  local a, b = ...
+  local al, ah = string.match(a, '(-?%d+),(-?%d+)'); local bl, bh = string.match(b, '(-?%d+),(-?%d+)')
+  return tonumber(al) <= tonumber(bh) and tonumber(bl) <= tonumber(ah)
+$$;
+CREATE FUNCTION span_contains(span, span) RETURNS bool LANGUAGE lua IMMUTABLE STRICT AS $$
+  local a, b = ...
+  local al, ah = string.match(a, '(-?%d+),(-?%d+)'); local bl, bh = string.match(b, '(-?%d+),(-?%d+)')
+  return tonumber(al) <= tonumber(bl) and tonumber(bh) <= tonumber(ah)
+$$;
+CREATE FUNCTION span_dist(span, span) RETURNS float8 LANGUAGE lua IMMUTABLE STRICT AS $$
+  local a, b = ...
+  local al, ah = string.match(a, '(-?%d+),(-?%d+)'); local bl, bh = string.match(b, '(-?%d+),(-?%d+)')
+  al, ah, bl, bh = tonumber(al), tonumber(ah), tonumber(bl), tonumber(bh)
+  if ah < bl then return bl - ah end
+  if bh < al then return al - bh end
+  return 0
+$$;
+CREATE OPERATOR && (FUNCTION = span_overlaps, LEFTARG = span, RIGHTARG = span, COMMUTATOR = &&);
+CREATE OPERATOR @> (FUNCTION = span_contains, LEFTARG = span, RIGHTARG = span);
+CREATE OPERATOR <-> (FUNCTION = span_dist, LEFTARG = span, RIGHTARG = span, COMMUTATOR = <->);
+CREATE FUNCTION span_consistent(span, span, int2, bool) RETURNS bool LANGUAGE lua IMMUTABLE STRICT AS $$
+  local key, q, strategy, leaf = ...
+  local kl, kh = string.match(key, '(-?%d+),(-?%d+)'); local ql, qh = string.match(q, '(-?%d+),(-?%d+)')
+  kl, kh, ql, qh = tonumber(kl), tonumber(kh), tonumber(ql), tonumber(qh)
+  if strategy == 1 then return kl <= qh and ql <= kh end
+  return kl <= ql and qh <= kh
+$$;
+CREATE FUNCTION span_union(span, span) RETURNS span LANGUAGE lua IMMUTABLE STRICT AS $$
+  local a, b = ...
+  local al, ah = string.match(a, '(-?%d+),(-?%d+)'); local bl, bh = string.match(b, '(-?%d+),(-?%d+)')
+  return math.min(tonumber(al), tonumber(bl)) .. ',' .. math.max(tonumber(ah), tonumber(bh))
+$$;
+CREATE FUNCTION span_penalty(span, span) RETURNS float8 LANGUAGE lua IMMUTABLE STRICT AS $$
+  local a, b = ...
+  local al, ah = string.match(a, '(-?%d+),(-?%d+)'); local bl, bh = string.match(b, '(-?%d+),(-?%d+)')
+  al, ah, bl, bh = tonumber(al), tonumber(ah), tonumber(bl), tonumber(bh)
+  return (math.max(ah, bh) - math.min(al, bl)) - (ah - al)
+$$;
+CREATE FUNCTION span_picksplit(span[]) RETURNS int[] LANGUAGE lua IMMUTABLE STRICT AS $$
+  local keys = ...
+  local order = {}
+  for i = 1, #keys do order[i] = i end
+  local function lo(i) return tonumber(string.match(keys[i], '(-?%d+),')) end
+  table.sort(order, function(x, y) return lo(x) < lo(y) end)
+  local side = {}
+  for r, i in ipairs(order) do side[i] = (r > #keys / 2) and 1 or 0 end
+  return side
+$$;
+CREATE FUNCTION span_same(span, span) RETURNS bool LANGUAGE lua IMMUTABLE STRICT AS 'local a, b = ... return a == b';
+CREATE OPERATOR CLASS span_ops DEFAULT FOR TYPE span USING gist AS
+  OPERATOR 1 &&, OPERATOR 2 @>, OPERATOR 15 <-> (span, span) FOR ORDER BY float_ops,
+  FUNCTION 1 span_consistent, FUNCTION 2 span_union, FUNCTION 5 span_penalty, FUNCTION 6 span_picksplit,
+  FUNCTION 7 span_same, FUNCTION 8 span_dist;
+SELECT opcname, opcmethod = (SELECT oid FROM pg_am WHERE amname = 'gist') FROM pg_opclass WHERE opcname = 'span_ops';
+SQL
+)" \
+   'NOTICE:  return type span is only a shell NOTICE:  argument type span is only a shell span_ops|f' \
+   'a base type in Lua and its GiST class'
+
+ok "$(s <<'SQL'
+CREATE TABLE sp (id int PRIMARY KEY, s span);
+INSERT INTO sp SELECT i, (((i * 7) % 1000)::text || ',' || ((i * 7) % 1000 + i % 20)::text)::span FROM generate_series(1, 2000) i;
+INSERT INTO sp VALUES (0, NULL);
+CREATE INDEX sp_s ON sp USING gist (s);
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM sp WHERE s @> '500,502';
+SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM sp WHERE s @> '500,502';
+RESET enable_indexscan; RESET enable_bitmapscan;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT string_agg((s <-> '500,500')::text, ',' ORDER BY s <-> '500,500', id) FROM (SELECT id, s FROM sp ORDER BY s <-> '500,500' LIMIT 8) x;
+EXPLAIN (COSTS OFF) SELECT id FROM sp ORDER BY s <-> '500,500' LIMIT 8;
+SQL
+)" \
+   '44 16 44 16 Aggregate   ->  Bitmap Heap Scan on sp         Recheck Cond: (s && '\''500,510'\''::span)         ->  Bitmap Index Scan on sp_s               Index Cond: (s && '\''500,510'\''::span) 0,0,0,0,0,0,0,0 Limit   ->  Index Scan using sp_s on sp         Order By: (s <-> '\''500,500'\''::span)' \
+   'an index over existing rows, searched, and the same answers without it'
+
+ok "$(s <<'SQL'
+INSERT INTO sp SELECT i, (((i * 13) % 1000)::text || ',' || ((i * 13) % 1000 + 3)::text)::span FROM generate_series(2001, 3000) i;
+DELETE FROM sp WHERE id % 3 = 0;
+UPDATE sp SET s = '505,506' WHERE id % 7 = 1;
+BEGIN; DELETE FROM sp WHERE id < 1500; INSERT INTO sp VALUES (5000, '500,600'); ROLLBACK;
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM sp WHERE s @> '505,506';
+SELECT string_agg((s <-> '1100,1100')::text, ',') FROM (SELECT s FROM sp ORDER BY s <-> '1100,1100' LIMIT 6) x;
+SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM sp WHERE s @> '505,506';
+SELECT string_agg((s <-> '1100,1100')::text, ',') FROM (SELECT s FROM sp ORDER BY s <-> '1100,1100' LIMIT 6) x;
+RESET enable_indexscan; RESET enable_bitmapscan;
+SQL
+)" \
+   '313 293 84,88,88,92,92,92 313 293 84,88,88,92,92,92' \
+   'changes after the index: inserts that split, deletes, updates, a rollback'
+
+ok "$(s <<'SQL'
+CREATE OPERATOR CLASS bad1 FOR TYPE span USING gist AS OPERATOR 1 &&, FUNCTION 1 span_consistent;
+CREATE OPERATOR CLASS bad2 FOR TYPE span USING gist AS OPERATOR 1 &&, FUNCTION 1 span_union;
+CREATE OPERATOR CLASS bad3 FOR TYPE int4 USING gist AS OPERATOR 1 =;
+CREATE INDEX ON sp USING gist (s) WHERE id > 3;
+CREATE TABLE sp2 (a span, b span, EXCLUDE USING gist (a WITH &&));
+SQL
+)" \
+   'ERROR:  operator class "bad1" of access method gist is missing support function 2 ERROR:  gist support function 1 of a class in Lua is consistent(key, query, strategy, leaf) returns boolean over span ERROR:  operator classes for access method "gist" are supported for base types CREATE TYPE made ERROR:  an index of operator class "span_ops" is over one column of every row LINE 1: CREATE INDEX ON sp USING gist (s) WHERE id > 3;                                        ^ ERROR:  EXCLUDE over operator class "span_ops" in Lua is not supported yet LINE 1: ...TE TABLE sp2 (a span, b span, EXCLUDE USING gist (a WITH &&)...                                                              ^' \
+   'what a GiST class in Lua refuses'
+
+
+# ── a restart: the gist indexes, the exclusion and the class in Lua come back ──────────────────────────────────────
+"$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
+sql_ready "$P" >/dev/null || { echo "  FAIL: the runtime does not answer after a restart"; exit 1; }
+ok "$(s <<'SQL'
+SET enable_seqscan = off;
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM gr WHERE r && int4range(100, 120);
+EXPLAIN (COSTS OFF) SELECT count(*) FROM sp WHERE s && '500,510';
+INSERT INTO booking VALUES (1, '[2,3)');
+INSERT INTO sp VALUES (7000, '505,506');
+SELECT count(*) FROM sp WHERE s && '500,510';
+RESET enable_seqscan; SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM sp WHERE s && '500,510';
+SELECT count(*) FROM gr WHERE r && int4range(100, 120);
+SQL
+)" '313 136 Aggregate   ->  Bitmap Heap Scan on sp         Recheck Cond: (s && '\''500,510'\''::span)         ->  Bitmap Index Scan on sp_s               Index Cond: (s && '\''500,510'\''::span) ERROR:  conflicting key value violates exclusion constraint "no_double" DETAIL:  Key (room, during)=(1, [2,3)) conflicts with existing key (room, during)=(1, [1,5)). 314 314 136' 'a restart: the indexes read as before, the exclusion refuses, the Lua class still serves its index'
+
+CONN="host=127.0.0.1 port=$P user=postgres dbname=postgres"
+
+# ── SERIALIZABLE write skew over GiST reads: of two writers that each read where the other writes, one ends ─────────
+s <<'SQL' >/dev/null
+CREATE TABLE sg (r int4range); CREATE INDEX ON sg USING gist (r);
+INSERT INTO sg SELECT int4range(i * 10, i * 10 + 5) FROM generate_series(1, 3000) i;
+CREATE TABLE spt (p point); CREATE INDEX ON spt USING gist (p);
+INSERT INTO spt SELECT point(i % 100, i / 100) FROM generate_series(1, 5000) i;
+SQL
+# skew <read A> <write A> <read B> <write B>: the two interleaved; prints how many of them could not serialize.
+skew() {
+    rm -f "$T/fa" "$T/fb"; mkfifo "$T/fa" "$T/fb"
+    timeout 60 "$PSQL" -XAtq "$CONN" < "$T/fa" > "$T/oa" 2>&1 & local pa=$!
+    timeout 60 "$PSQL" -XAtq "$CONN" < "$T/fb" > "$T/ob" 2>&1 & local pb=$!
+    exec 3>"$T/fa" 4>"$T/fb"
+    echo "BEGIN ISOLATION LEVEL SERIALIZABLE; $1;" >&3; sleep 0.3
+    echo "BEGIN ISOLATION LEVEL SERIALIZABLE; $3;" >&4; sleep 0.3
+    echo "$2;" >&3; sleep 0.3
+    echo "$4;" >&4; sleep 0.3
+    echo "COMMIT;" >&3; sleep 0.3
+    echo "COMMIT;" >&4; sleep 0.3
+    exec 3>&- 4>&-; wait "$pa" "$pb"
+    cat "$T/oa" "$T/ob" | grep -c "could not serialize access due to read/write dependencies"
+}
+ok "$(skew "SELECT count(*) FROM sg WHERE r && '[100,200)'" "INSERT INTO sg VALUES ('[150,151)')" \
+           "SELECT count(*) FROM sg WHERE r && '[140,160)'" "INSERT INTO sg VALUES ('[152,153)')")" 1 \
+   'write skew over overlapping range reads through gist: one side 40001'
+ok "$(skew "SELECT count(*) FROM sg WHERE r && '[100,120)'" "INSERT INTO sg VALUES ('[20000,20001)')" \
+           "SELECT count(*) FROM sg WHERE r && '[25000,25020)'" "INSERT INTO sg VALUES ('[29000,29001)')")" 0 \
+   'range reads far apart: both commit, the predicate is the cells read and not the index'
+ok "$(skew "SELECT count(*) FROM spt WHERE p <@ box '(10,10),(20,20)'" "INSERT INTO spt VALUES (point(15.5,15.5))" \
+           "SELECT count(*) FROM spt WHERE p <@ box '(12,12),(18,18)'" "INSERT INTO spt VALUES (point(16.5,16.5))")" 1 \
+   'write skew over overlapping box reads of points: one side 40001'
+ok "$(skew "SELECT count(*) FROM spt WHERE p <@ box '(1,1),(3,3)'" "INSERT INTO spt VALUES (point(90.5,40.5))" \
+           "SELECT count(*) FROM spt WHERE p <@ box '(80,10),(82,12)'" "INSERT INTO spt VALUES (point(2.5,45.5))")" 0 \
+   'box reads far apart: both commit'
+ok "$(skew "SELECT count(*) FROM (SELECT p FROM spt ORDER BY p <-> point(50.2,20.2) LIMIT 3) x" "INSERT INTO spt VALUES (point(50.3,20.3))" \
+           "SELECT count(*) FROM (SELECT p FROM spt ORDER BY p <-> point(50.25,20.25) LIMIT 3) x" "INSERT INTO spt VALUES (point(50.21,20.21))")" 1 \
+   'write skew over KNN reads: one side 40001'
+ok "$(skew "SELECT count(*) FROM sp WHERE s && '500,510'" "INSERT INTO sp VALUES (9001, '505,506')" \
+           "SELECT count(*) FROM sp WHERE s && '503,508'" "INSERT INTO sp VALUES (9002, '504,505')")" 1 \
+   'write skew over reads of a Lua class: one side 40001'
+ok "$(skew "SELECT count(*) FROM sp WHERE s && '100,105'" "INSERT INTO sp VALUES (9003, '300,301')" \
+           "SELECT count(*) FROM sp WHERE s && '700,705'" "INSERT INTO sp VALUES (9004, '900,901')")" 0 \
+   'reads of a Lua class far apart: both commit'
+
+# ── EXCLUDE writers: one waits for an uncommitted row its value may conflict with, never for a far one ──────────────
+s <<'SQL' >/dev/null
+CREATE TABLE xw (r int4range, EXCLUDE USING gist (r WITH &&));
+CREATE TABLE xb (room int, r int4range, EXCLUDE USING gist (room WITH =, r WITH &&));
+SQL
+# waits <table> <held> <then> <value>: "<ms> <answer>" of an insert of <value> while another transaction holds <held>
+# for 1.5 s and then ends with <then>.
+waits() {
+    printf 'BEGIN;\nINSERT INTO %s VALUES %s;\nSELECT pg_sleep(1.5);\n%s;\n' "$1" "$2" "$3" | s >/dev/null &
+    local h=$!
+    sleep 0.3
+    local t0; t0=$(date +%s%N)
+    local out; out=$(echo "INSERT INTO $1 VALUES $4" | s)
+    local ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    wait "$h"
+    echo "$([ "$ms" -ge 900 ] && echo waited || echo direct) ${out%%DETAIL*}"
+}
+ok "$(waits xw "('[1,5)')" COMMIT "('[3,8)')")" \
+   'waited ERROR:  conflicting key value violates exclusion constraint "xw_r_excl" ' \
+   'an overlapping writer waits for the holder, then 23P01 at its commit'
+ok "$(waits xw "('[10,15)')" ROLLBACK "('[12,18)')")" 'waited ' 'an overlapping writer waits, then inserts after the rollback'
+ok "$(waits xw "('[100,105)')" COMMIT "('[5000,5005)')")" 'direct ' 'a far writer does not wait'
+ok "$(waits xb "(1, '[1,5)')" COMMIT "(2, '[1,5)')")" 'direct ' 'another room in the same period does not wait'
+ok "$(waits xb "(3, '[1,5)')" COMMIT "(3, '[4,9)')")" \
+   'waited ERROR:  conflicting key value violates exclusion constraint "xb_room_r_excl" ' \
+   'the same room, overlapping: waits, then 23P01'
+
+# ── kill -9 in the middle of inserts that split the gist trees: every acknowledged batch whole, the indexes whole ────
+s <<'SQL' >/dev/null
+CREATE TABLE kc (b int, r int4range, s span);
+INSERT INTO kc SELECT 0, int4range(g * 37 % 5000, g * 37 % 5000 + g % 30 + 1), ((g * 37 % 5000)::text || ',' || (g * 37 % 5000 + g % 30)::text)::span FROM generate_series(1, 2000) g;
+CREATE INDEX kc_r ON kc USING gist (r);
+CREATE INDEX kc_s ON kc USING gist (s);
+SQL
+whole=1
+for round in 1 2 3; do
+    base=$((round * 1000))
+    for k in $(seq "$base" $((base + 299))); do
+        echo "INSERT INTO kc SELECT $k, int4range(g * 41 % 5000 + $k % 7, g * 41 % 5000 + $k % 7 + g % 30 + 1), ((g * 41 % 5000 + $k % 7)::text || ',' || (g * 41 % 5000 + $k % 7 + g % 30)::text)::span FROM generate_series(1, 100) g; SELECT 'acked $k';"
+    done | timeout 120 "$PSQL" -XAtq "$CONN" > "$T/acked.$round" 2>&1 &
+    L=$!
+    sleep "1.$((RANDOM % 9))"
+    WPID=$("$BIN" stats db 2>/dev/null | sed -n 's/^pid://p')
+    [ -n "$WPID" ] && kill -9 "$WPID"
+    wait "$L"
+    "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
+    sql_ready "$P" >/dev/null || { echo "  FAIL: no runtime after kill -9 round $round"; exit 1; }
+    acked=$(sed -n 's/^acked //p' "$T/acked.$round" | paste -sd, -)
+    nacked=$(sed -n 's/^acked //p' "$T/acked.$round" | wc -l)
+    got=$(s <<SQL
+SELECT count(*) FROM (SELECT b FROM kc GROUP BY b HAVING count(*) <> CASE WHEN b = 0 THEN 2000 ELSE 100 END) x;
+SELECT count(DISTINCT b) FROM kc WHERE b IN (${acked:-(-1)});
+SET enable_seqscan = off;
+SELECT count(*) FROM kc WHERE r && '[1000,1100)'; SELECT count(*) FROM kc WHERE s && '1000,1100';
+SELECT count(*) FROM kc WHERE r @> 4321; SELECT count(*) FROM kc WHERE s && '4321,4321';
+RESET enable_seqscan; SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM kc WHERE r && '[1000,1100)'; SELECT count(*) FROM kc WHERE s && '1000,1100';
+SELECT count(*) FROM kc WHERE r @> 4321; SELECT count(*) FROM kc WHERE s && '4321,4321';
+SQL
+)
+    read -r torn nfound i1 i2 i3 i4 q1 q2 q3 q4 <<<"$got"
+    echo "  round $round: $nacked batches acknowledged, $nfound of them there, $torn torn; index $i1 $i2 $i3 $i4, scan $q1 $q2 $q3 $q4"
+    if [ "$torn" != 0 ] || [ "$nfound" != "$nacked" ] || [ "$nacked" -lt 1 ] || [ "$i1 $i2 $i3 $i4" != "$q1 $q2 $q3 $q4" ]; then
+        whole=0
+    fi
+done
+ok "$whole" 1 'kill -9 inside inserts that split: every acknowledged batch whole, the gist and Lua trees find what a scan finds'
+echo ""
+echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]
