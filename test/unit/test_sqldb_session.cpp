@@ -6,6 +6,7 @@
 #include "doctest.h"
 
 #include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <regex>
@@ -655,7 +656,9 @@ TEST_CASE("a COPY of ten times the rows takes about ten times as long, with and 
         for (const int n : {10000, 100000})
         {
             answer a;
-            const auto t0 = std::chrono::steady_clock::now();
+            // This thread's CPU time, which a loaded machine's preemption of a run of milliseconds does not stretch.
+            const auto cpu = [] { timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; };
+            const double t0 = cpu();
             s.run("COPY acc FROM STDIN", a);
             f.pump([&] { return a.copying; });
             std::string chunk;
@@ -674,11 +677,12 @@ TEST_CASE("a COPY of ten times the rows takes about ten times as long, with and 
             f.pump([&] { return a.done; });
             REQUIRE(a.state.empty());
             base += n;
-            took.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            took.push_back(cpu() - t0);
         }
         MESSAGE(std::string(pk ? "with" : "without") << " a key: 10000 rows " << took[0] << " s, 100000 rows " << took[1] << " s");
-        // Each row's lock was searched for among all the transaction's before: a hundred times as long.
-        CHECK(took[1] < took[0] * 30);
+        // Each row's lock was searched for among all the transaction's before: a hundred times as long, where ten
+        // times the rows take 15 to 24 times the CPU once the larger table is past the caches.
+        CHECK(took[1] < took[0] * 60);
     }
 }
 
