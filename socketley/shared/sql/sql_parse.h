@@ -457,7 +457,7 @@ enum class stmt_kind : uint8_t
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock, wait,
     create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
-    publication, create_collation,
+    publication, create_collation, create_operator, create_cast,
 };
 
 struct statement
@@ -778,7 +778,8 @@ struct drop_statement final : statement
 {
     std::string object;   // "table", "index", "sequence", "view", "materialized view", "schema", "type", ...
     std::vector<qname> names;
-    // DROP FUNCTION: per name its argument types when written, as (type, ...); DROP TRIGGER: the table it is ON.
+    // DROP FUNCTION: per name its argument types when written, as (type, ...); DROP TRIGGER: the table it is ON;
+    // DROP OPERATOR: per operator its left (NONE as no parts) and right type; DROP CAST: its source and target.
     std::vector<std::optional<std::vector<type_name>>> signatures;
     qname on;
     bool if_exists{false}, cascade{false}, restrict{false}, concurrently{false};
@@ -1009,14 +1010,43 @@ struct create_extension_statement final : statement
     create_extension_statement() : statement(stmt_kind::create_extension) {}
 };
 
-// CREATE TYPE name AS ENUM ('label', ...) or AS (attribute type [COLLATE c], ...); the parser refuses the others.
+// CREATE TYPE name AS ENUM ('label', ...), AS (attribute type [COLLATE c], ...) or AS RANGE (SUBTYPE = t, ...); the
+// parser refuses the others.
 struct create_type_statement final : statement
 {
     qname name;
     bool composite{false};
     std::vector<std::string> labels;
     std::vector<column_def> attributes;   // a composite type's, COLLATE their one constraint
+    // AS RANGE's parameters: those not given have no parts.
+    bool range{false};
+    std::optional<type_name> subtype;
+    qname subtype_opclass, collation, canonical, subtype_diff, multirange_name;
     create_type_statement() : statement(stmt_kind::create_type) {}
+};
+
+// CREATE OPERATOR [schema.]op (FUNCTION = f, LEFTARG = t, RIGHTARG = t, COMMUTATOR = op, NEGATOR = op, RESTRICT = f,
+// JOIN = f, HASHES, MERGES).
+struct create_operator_statement final : statement
+{
+    qname name;                          // its schema (if written) and the operator as the last part
+    qname function, restrict_, join;
+    std::optional<type_name> left, right;
+    qname commutator, negator;           // an operator, OPERATOR(schema.op) or bare, the last part the symbol
+    bool hashes{false}, merges{false};
+    std::vector<std::string> unknown;    // attributes Postgres does not know, warned of
+    create_operator_statement() : statement(stmt_kind::create_operator) {}
+};
+
+// CREATE CAST (source AS target) WITH FUNCTION f[(types)] | WITHOUT FUNCTION | WITH INOUT [AS ASSIGNMENT | AS IMPLICIT].
+struct create_cast_statement final : statement
+{
+    type_name source, target;
+    enum class method : uint8_t { function, binary, inout } how{method::function};
+    qname function;
+    std::optional<std::vector<type_name>> signature;
+    char context{'e'};                   // e explicit, a assignment, i implicit
+    create_cast_statement() : statement(stmt_kind::create_cast) {}
 };
 
 // CREATE DOMAIN name [AS] type, then DEFAULT, COLLATE, NOT NULL, NULL and CHECK as a column takes them.

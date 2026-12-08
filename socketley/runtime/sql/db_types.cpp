@@ -28,6 +28,7 @@
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
 #include "db_vector.h"
+#include "db_range.h"
 #include "db_json.h"
 #include "db_keys.h"
 #include "db_txn.h"
@@ -108,6 +109,23 @@ const type_info builtin[] = {
     {types::anycompatible, "anycompatible", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anycompatiblearray, "anycompatiblearray", C::pseudo, false, phys::bytes, 0, 0, -1},
     {types::anycompatiblenonarray, "anycompatiblenonarray", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anyrange, "anyrange", C::pseudo, false, phys::bytes, 0, 0, -1},
+    {types::anymultirange, "anymultirange", C::pseudo, false, phys::bytes, 0, 0, -1},
+    {types::anycompatiblerange, "anycompatiblerange", C::pseudo, false, phys::bytes, 0, 0, -1},
+    {types::anycompatiblemultirange, "anycompatiblemultirange", C::pseudo, false, phys::bytes, 0, 0, -1},
+    // the range types and their multiranges
+    {types::int4range, "int4range", C::range, false, phys::bytes, 0, types::int4range_array, -1},
+    {types::numrange, "numrange", C::range, false, phys::bytes, 0, types::numrange_array, -1},
+    {types::tsrange, "tsrange", C::range, false, phys::bytes, 0, types::tsrange_array, -1},
+    {types::tstzrange, "tstzrange", C::range, false, phys::bytes, 0, types::tstzrange_array, -1},
+    {types::daterange, "daterange", C::range, false, phys::bytes, 0, types::daterange_array, -1},
+    {types::int8range, "int8range", C::range, false, phys::bytes, 0, types::int8range_array, -1},
+    {types::int4multirange, "int4multirange", C::range, false, phys::bytes, 0, types::int4multirange_array, -1},
+    {types::nummultirange, "nummultirange", C::range, false, phys::bytes, 0, types::nummultirange_array, -1},
+    {types::tsmultirange, "tsmultirange", C::range, false, phys::bytes, 0, types::tsmultirange_array, -1},
+    {types::tstzmultirange, "tstzmultirange", C::range, false, phys::bytes, 0, types::tstzmultirange_array, -1},
+    {types::datemultirange, "datemultirange", C::range, false, phys::bytes, 0, types::datemultirange_array, -1},
+    {types::int8multirange, "int8multirange", C::range, false, phys::bytes, 0, types::int8multirange_array, -1},
     // their arrays
     {types::bool_array, "_bool", C::array, false, phys::bytes, types::bool_, 0, -1},
     {types::bytea_array, "_bytea", C::array, false, phys::bytes, types::bytea, 0, -1},
@@ -158,6 +176,18 @@ const type_info builtin[] = {
     {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
     {types::bit_array, "_bit", C::array, false, phys::bytes, types::bit, 0, -1},
     {types::varbit_array, "_varbit", C::array, false, phys::bytes, types::varbit, 0, -1},
+    {types::int4range_array, "_int4range", C::array, false, phys::bytes, types::int4range, 0, -1},
+    {types::numrange_array, "_numrange", C::array, false, phys::bytes, types::numrange, 0, -1},
+    {types::tsrange_array, "_tsrange", C::array, false, phys::bytes, types::tsrange, 0, -1},
+    {types::tstzrange_array, "_tstzrange", C::array, false, phys::bytes, types::tstzrange, 0, -1},
+    {types::daterange_array, "_daterange", C::array, false, phys::bytes, types::daterange, 0, -1},
+    {types::int8range_array, "_int8range", C::array, false, phys::bytes, types::int8range, 0, -1},
+    {types::int4multirange_array, "_int4multirange", C::array, false, phys::bytes, types::int4multirange, 0, -1},
+    {types::nummultirange_array, "_nummultirange", C::array, false, phys::bytes, types::nummultirange, 0, -1},
+    {types::tsmultirange_array, "_tsmultirange", C::array, false, phys::bytes, types::tsmultirange, 0, -1},
+    {types::tstzmultirange_array, "_tstzmultirange", C::array, false, phys::bytes, types::tstzmultirange, 0, -1},
+    {types::datemultirange_array, "_datemultirange", C::array, false, phys::bytes, types::datemultirange, 0, -1},
+    {types::int8multirange_array, "_int8multirange", C::array, false, phys::bytes, types::int8multirange, 0, -1},
     {types::timetz_array, "_timetz", C::array, false, phys::bytes, types::timetz, 0, -1},
     // An array of records (array_agg over rows) is an array here; pg_type lists it as the pseudo-type it is.
     {2287, "_record", C::array, false, phys::bytes, types::record, 0, -1},
@@ -754,7 +784,11 @@ constexpr type_io type_ios[] = {
     {2277, 2296, 2297, 2502, 2503}, {2278, 2298, 2299, 3120, 3121}, {2283, 2312, 2313, 0, 0},
     {2287, 750, 751, 2400, 2401}, {2776, 2777, 2778, 0, 0}, {2950, 2952, 2953, 2961, 2962},
     {2951, 750, 751, 2400, 2401}, {3500, 3504, 3505, 0, 0}, {3802, 3806, 3804, 3805, 3803},
-    {3807, 750, 751, 2400, 2401},
+    {3807, 750, 751, 2400, 2401}, {3905, 750, 751, 2400, 2401}, {3907, 750, 751, 2400, 2401},
+    {3909, 750, 751, 2400, 2401}, {3911, 750, 751, 2400, 2401}, {3913, 750, 751, 2400, 2401},
+    {3927, 750, 751, 2400, 2401}, {6150, 750, 751, 2400, 2401}, {6151, 750, 751, 2400, 2401},
+    {6152, 750, 751, 2400, 2401}, {6153, 750, 751, 2400, 2401}, {6155, 750, 751, 2400, 2401},
+    {6157, 750, 751, 2400, 2401},
 };
 
 // Those functions' pg_proc OIDs and their signatures as regprocedure prints them, by OID.
@@ -816,11 +850,14 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {3121, "void_send(void)"}, {3446, "macaddr8_recv(internal)"}, {3447, "macaddr8_send(macaddr8)"},
     {3506, "enum_in(cstring,oid)"}, {3507, "enum_out(anyenum)"}, {3532, "enum_recv(internal,oid)"},
     {3533, "enum_send(anyenum)"}, {3803, "jsonb_send(jsonb)"}, {3804, "jsonb_out(jsonb)"},
-    {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"},
+    {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"}, {3834, "range_in(cstring,oid,integer)"},
+    {3835, "range_out(anyrange)"}, {3836, "range_recv(internal,oid,integer)"}, {3837, "range_send(anyrange)"},
     {4084, "regnamespacein(cstring)"}, {4085, "regnamespaceout(regnamespace)"},
     {4087, "regnamespacerecv(internal)"}, {4088, "regnamespacesend(regnamespace)"}, {4092, "regroleout(regrole)"},
     {4094, "regrolerecv(internal)"}, {4095, "regrolesend(regrole)"}, {4098, "regrolein(cstring)"},
-    {4110, "macaddr8_in(cstring)"}, {4111, "macaddr8_out(macaddr8)"}, {6438, "oid8in(cstring)"},
+    {4110, "macaddr8_in(cstring)"}, {4111, "macaddr8_out(macaddr8)"}, {4229, "multirange_in(cstring,oid,integer)"},
+    {4230, "multirange_out(anymultirange)"}, {4231, "multirange_recv(internal,oid,integer)"},
+    {4232, "multirange_send(anymultirange)"}, {6438, "oid8in(cstring)"},
     {6439, "oid8out(oid8)"}, {6440, "oid8recv(internal)"}, {6441, "oid8send(oid8)"}, {6485, "regdatabasein(cstring)"},
     {6486, "regdatabaseout(regdatabase)"}, {6488, "regdatabaserecv(internal)"}, {6489, "regdatabasesend(regdatabase)"},
 };
@@ -831,6 +868,8 @@ std::array<uint32_t, 4> type_io_procs(type_oid t, bool is_enum)
 {
     if (is_enum)
         return {3506, 3507, 3532, 3533};
+    if (const range_shape* r = range_of(t))
+        return t == r->oid ? std::array<uint32_t, 4>{3834, 3835, 3836, 3837} : std::array<uint32_t, 4>{4229, 4230, 4231, 4232};
     for (const type_io& x : type_ios)
         if (x.type == t)
             return {x.procs[0], x.procs[1], x.procs[2], x.procs[3]};
@@ -1358,6 +1397,8 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     }
     if (info && info->cat == category::array)
         return array_to_text(info->element, d.s.view(), out, tz);
+    if (info && info->cat == category::range)
+        return range_to_text(t.oid, d, out, tz);
     if (is_row_type(t.oid))
     {
         // record_out: (a,b,) with a NULL left empty, a value quoted where it is empty or holds a blank or one of "\(),.
@@ -1770,6 +1811,8 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         }
         return record_from_text(*sh, text, a, out, e, tz);
     }
+    if (info->cat == category::range)
+        return range_from_text(t.oid, text, a, out, e, tz);
     if (info->cat == category::enumeration)
     {
         const enum_values* l = enum_labels(t.oid);
@@ -2510,6 +2553,13 @@ bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
 
 }   // namespace
 
+void value_write(type_oid t, const datum& d, std::string& out) { put_value(t, d, out); }
+
+bool value_read(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
+{
+    return get_value(t, s, at, a, out);
+}
+
 bool array_read(bytes_view bytes, arena& a, array_value& out)
 {
     array_head h;
@@ -3196,6 +3246,12 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
                 vec::key_bytes(types[i].oid, v.s.view(), k);
                 keys::put_bytes(out, k, d);
             }
+            else if (range_of(types[i].oid))
+            {
+                std::string k;
+                range_key(types[i].oid, v, k);
+                keys::put_bytes(out, k, d);
+            }
             else if (types[i].oid == types::jsonb)
             {
                 // jsonb's order and equality, not its text's: 25 and 25.0 are one key.
@@ -3363,6 +3419,8 @@ int compare(type_oid t, const datum& a, const datum& b)
     }
     if (vec::is_vector_type(t))
         return vec::compare(t, a.s.view(), b.s.view());
+    if (range_of(t))
+        return range_compare(t, a, b);
     if (t == types::bpchar)
     {
         const int c = unpad(a.s).compare(unpad(b.s));
@@ -3524,6 +3582,8 @@ uint64_t hash(type_oid t, const datum& d)
     }
     if (vec::is_vector_type(t))
         return vec::hash(t, d.s.view());
+    if (range_of(t))
+        return range_hash(t, d);
     if (t == types::bpchar)
         return hash_bytes(unpad(d.s));
     if (ci_text(t))

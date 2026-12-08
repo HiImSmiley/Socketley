@@ -10,6 +10,7 @@
 
 #include "../../shared/util/unicode.h"
 #include "db_collation.h"
+#include "db_range.h"
 #include "db_keys.h"
 #include "db_txn.h"
 #include "../../shared/util/byte_codec.h"
@@ -128,7 +129,8 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9, domain = 10, function = 11, publication = 12, collation = 13, refs = 14
+    extension = 9, domain = 10, function = 11, publication = 12, collation = 13, refs = 14, range_type = 15,
+    operator_ = 16, cast = 17
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -684,7 +686,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
     keys::reader r(key);
     int64_t kind = 0, o = 0;
     // The newest kind bounds what a key may name.
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::refs) || o < 0 ||
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::cast) || o < 0 ||
         o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
@@ -842,6 +844,54 @@ const domain_desc* catalog_view::domain(oid schema_id, std::string_view name) co
     for (const domain_desc& d : m_domains)
         if (d.schema == schema_id && d.name == name)
             return &d;
+    return nullptr;
+}
+
+const range_desc* catalog_view::range_type(oid id) const
+{
+    for (const range_desc& r : m_ranges)
+        if (r.id == id || r.array_id == id || r.multi_id == id || r.multi_array_id == id)
+            return &r;
+    return nullptr;
+}
+
+const operator_desc* catalog_view::operator_(oid id) const
+{
+    for (const operator_desc& o : m_operators)
+        if (o.id == id)
+            return &o;
+    return nullptr;
+}
+
+const operator_desc* catalog_view::operator_(oid schema_id, std::string_view name, type_oid left, type_oid right) const
+{
+    for (const operator_desc& o : m_operators)
+        if (o.schema == schema_id && o.name == name && o.left == left && o.right == right)
+            return &o;
+    return nullptr;
+}
+
+bool catalog_view::has_operator(std::string_view name) const
+{
+    for (const operator_desc& o : m_operators)
+        if (o.name == name)
+            return true;
+    return false;
+}
+
+const cast_desc* catalog_view::cast(type_oid source, type_oid target) const
+{
+    for (const cast_desc& c : m_casts)
+        if (c.source == source && c.target == target)
+            return &c;
+    return nullptr;
+}
+
+const range_desc* catalog_view::range_type(oid schema_id, std::string_view name) const
+{
+    for (const range_desc& r : m_ranges)
+        if (r.schema == schema_id && (r.name == name || r.multi_name == name))
+            return &r;
     return nullptr;
 }
 
@@ -1042,6 +1092,71 @@ void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
 void catalog::drop_enum(oid id, std::vector<catalog_change>& out)
 {
     out.push_back({key_of(row_kind::enum_type, id), std::nullopt});
+}
+
+void catalog::put_range(const range_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.array_id);
+    w.u(d.multi_id);
+    w.u(d.multi_array_id);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.multi_name);
+    w.u(d.subtype.oid);
+    w.i(d.subtype.typmod);
+    w.u(d.collation);
+    w.u(d.canonical);
+    w.u(d.subtype_diff);
+    w.s(d.owner);
+    out.push_back({key_of(row_kind::range_type, d.id), w.out});
+}
+
+void catalog::drop_range(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::range_type, id), std::nullopt});
+}
+
+void catalog::put_operator(const operator_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.schema);
+    w.s(d.name);
+    w.u(d.left);
+    w.u(d.right);
+    w.u(d.result);
+    w.u(d.function);
+    w.u(d.commutator);
+    w.u(d.negator);
+    w.s(d.restrict_);
+    w.s(d.join);
+    w.u((d.hashes ? 1u : 0u) | (d.merges ? 2u : 0u));
+    w.s(d.owner);
+    out.push_back({key_of(row_kind::operator_, d.id), w.out});
+}
+
+void catalog::drop_operator(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::operator_, id), std::nullopt});
+}
+
+void catalog::put_cast(const cast_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.source);
+    w.u(d.target);
+    w.u(d.function);
+    w.u(static_cast<uint8_t>(d.method));
+    w.u(static_cast<uint8_t>(d.context));
+    out.push_back({key_of(row_kind::cast, d.id), w.out});
+}
+
+void catalog::drop_cast(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::cast, id), std::nullopt});
 }
 
 void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
@@ -1340,6 +1455,22 @@ void register_row_type(const relation_desc& r)
     register_composite(std::move(sh), row_array_of(r));
 }
 
+void register_range_type(const range_desc& r)
+{
+    auto s = std::make_shared<range_shape>();
+    s->oid = r.id;
+    s->subtype = r.subtype.oid;
+    s->multirange = r.multi_id;
+    s->array = r.array_id;
+    s->multirange_array = r.multi_array_id;
+    s->name = r.name;
+    s->multirange_name = r.multi_name;
+    s->collation = r.collation;
+    s->canonical = r.canonical;
+    s->subtype_diff = r.subtype_diff;
+    register_range(std::move(s));
+}
+
 void register_enum(const enum_desc& e)
 {
     type_info t{};
@@ -1569,6 +1700,83 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             return false;
         register_enum(d);
         v.m_enums.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::range_type:
+    {
+        std::erase_if(v.m_ranges, [&](const range_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        range_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.array_id = static_cast<oid>(r.u());
+        d.multi_id = static_cast<oid>(r.u());
+        d.multi_array_id = static_cast<oid>(r.u());
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.multi_name = r.s();
+        d.subtype.oid = static_cast<type_oid>(r.u());
+        d.subtype.typmod = static_cast<int32_t>(r.i());
+        d.collation = static_cast<oid>(r.u());
+        d.canonical = static_cast<oid>(r.u());
+        d.subtype_diff = static_cast<oid>(r.u());
+        d.owner = r.s();
+        if (!r.ok)
+            return false;
+        register_range_type(d);
+        v.m_ranges.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::operator_:
+    {
+        std::erase_if(v.m_operators, [&](const operator_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        operator_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.left = static_cast<type_oid>(r.u());
+        d.right = static_cast<type_oid>(r.u());
+        d.result = static_cast<type_oid>(r.u());
+        d.function = static_cast<oid>(r.u());
+        d.commutator = static_cast<oid>(r.u());
+        d.negator = static_cast<oid>(r.u());
+        d.restrict_ = r.s();
+        d.join = r.s();
+        const uint64_t flags = r.u();
+        d.hashes = flags & 1;
+        d.merges = flags & 2;
+        d.owner = r.s();
+        if (!r.ok)
+            return false;
+        v.m_operators.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::cast:
+    {
+        std::erase_if(v.m_casts, [&](const cast_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        cast_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.source = static_cast<type_oid>(r.u());
+        d.target = static_cast<type_oid>(r.u());
+        d.function = static_cast<oid>(r.u());
+        d.method = static_cast<char>(r.u());
+        d.context = static_cast<char>(r.u());
+        if (!r.ok)
+            return false;
+        v.m_casts.push_back(std::move(d));
         return true;
     }
     case row_kind::domain:

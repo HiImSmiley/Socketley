@@ -4187,6 +4187,21 @@ project "fuzz_sqldb_regex_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sqldb_range_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_sqldb_range_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sqldb_wal_ops"
     kind "ConsoleApp"
     language "C++"

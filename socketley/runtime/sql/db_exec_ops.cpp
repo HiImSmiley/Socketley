@@ -20,6 +20,7 @@
 #include "db_datetime.h"
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
+#include "db_range.h"
 #include "db_json.h"
 #include "db_jsonpath.h"
 #include "db_keys.h"
@@ -7217,6 +7218,26 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 SQL_FAIL();
             }
             emit({{l, !last}, {c, !last}, {at, !last}});
+        }
+        else if (f == "unnest" && n.func->args.size() == 1 && n.func->args[0] == types::anymultirange)
+        {
+            // unnest(anymultirange): its ranges in order.
+            const range_shape* rs = n.out.empty() ? nullptr : range_of(n.out[0].oid);
+            arena a;
+            std::vector<range_value> v;
+            if (rs)
+                multirange_read(rs->subtype, args[0].s, a, v);
+            for (const range_value& r : v)
+            {
+                datum d{};
+                d.s = range_write(rs->subtype, r, a);
+                emit({{d, false}});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
         }
         else if (f == "unnest" || f == "generate_subscripts" || f == "_pg_expandarray")
         {

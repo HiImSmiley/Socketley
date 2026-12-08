@@ -284,6 +284,44 @@ struct enum_desc
     std::string owner{"socketley"};         // db_acl.h's bootstrap_role, who owned the types made before owners were kept
 };
 
+// A range type CREATE TYPE AS RANGE made, with the multirange and the two arrays made with it.
+struct range_desc
+{
+    oid id{0}, array_id{0}, multi_id{0}, multi_array_id{0};
+    oid schema{public_namespace};
+    std::string name, multi_name;
+    type_ref subtype;
+    oid collation{0};
+    oid canonical{0}, subtype_diff{0};      // pg_proc OIDs, 0 for none
+    std::string owner{"socketley"};
+};
+// Registers the range type, its multirange and their arrays with db_range, for this process.
+void register_range_type(const range_desc& r);
+
+// An operator CREATE OPERATOR made; a shell, named as a COMMUTATOR or NEGATOR before it was made, has no function.
+struct operator_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name;
+    type_oid left{0}, right{0}, result{0};   // left 0 for a prefix operator
+    oid function{0};                          // a CREATE FUNCTION routine, or a built-in's pg_proc OID
+    oid commutator{0}, negator{0};
+    std::string restrict_, join;              // the selectivity estimators by name, kept for pg_operator
+    bool hashes{false}, merges{false};
+    std::string owner{"socketley"};
+};
+
+// A cast CREATE CAST made.
+struct cast_desc
+{
+    oid id{0};
+    type_oid source{0}, target{0};
+    oid function{0};                          // for method 'f'
+    char method{'f'};                         // f a function, b binary-coercible, i through the text forms
+    char context{'e'};                        // e explicit, a assignment, i implicit
+};
+
 // The datum of an enum's k-th label as CREATE TYPE makes it: a gap of 65536 on either side for ADD VALUE.
 inline int32_t enum_position(size_t k) { return static_cast<int32_t>((k + 1) * 65536); }
 // Registers the enum and its array type with db_types, for this process; every view that holds it does so.
@@ -602,6 +640,17 @@ public:
     const relation_desc* by_row_type(oid t) const;
     const enum_desc* enum_type(oid id) const;
     const enum_desc* enum_type(oid schema, std::string_view name) const;
+    // A range type by any of its four OIDs, or by its name or its multirange's.
+    const range_desc* range_type(oid id) const;
+    const range_desc* range_type(oid schema, std::string_view name) const;
+    const std::vector<range_desc>& ranges() const { return m_ranges; }
+    const std::vector<operator_desc>& operators() const { return m_operators; }
+    const operator_desc* operator_(oid id) const;
+    const operator_desc* operator_(oid schema, std::string_view name, type_oid left, type_oid right) const;
+    // Whether some operator CREATE OPERATOR made is named `name`, which the binder asks before it looks further.
+    bool has_operator(std::string_view name) const;
+    const std::vector<cast_desc>& casts() const { return m_casts; }
+    const cast_desc* cast(type_oid source, type_oid target) const;
     const domain_desc* domain(oid id) const;
     const domain_desc* domain(oid schema, std::string_view name) const;
     const collation_desc* collation(oid id) const;
@@ -645,6 +694,9 @@ private:
     std::vector<schema_desc> m_schemas;
     std::vector<std::shared_ptr<const relation_desc>> m_relations;
     std::vector<enum_desc> m_enums;
+    std::vector<range_desc> m_ranges;
+    std::vector<operator_desc> m_operators;
+    std::vector<cast_desc> m_casts;
     std::vector<domain_desc> m_domains;
     std::vector<collation_desc> m_collations;
     std::vector<function_desc> m_functions;
@@ -702,6 +754,12 @@ public:
     static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
     static void drop_enum(oid id, std::vector<catalog_change>& out);
+    static void put_range(const range_desc& d, std::vector<catalog_change>& out);
+    static void drop_range(oid id, std::vector<catalog_change>& out);
+    static void put_operator(const operator_desc& d, std::vector<catalog_change>& out);
+    static void drop_operator(oid id, std::vector<catalog_change>& out);
+    static void put_cast(const cast_desc& d, std::vector<catalog_change>& out);
+    static void drop_cast(oid id, std::vector<catalog_change>& out);
     static void put_domain(const domain_desc& d, std::vector<catalog_change>& out);
     static void drop_domain(oid id, std::vector<catalog_change>& out);
     static void put_collation(const collation_desc& d, std::vector<catalog_change>& out);

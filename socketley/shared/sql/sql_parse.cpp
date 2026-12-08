@@ -1313,6 +1313,31 @@ private:
     }
 
     // OPERATOR(schema.op) from its keyword.
+    // An operator's name in DDL: op, schema.op, or OPERATOR(schema.op); the symbol is the last part.
+    qname operator_name()
+    {
+        qname n;
+        n.loc = here();
+        if (kw("operator") && at(tk::lparen, 1))
+        {
+            std::string op;
+            qualified_op(op, n);
+            n.parts.push_back(op);
+            return n;
+        }
+        while (name_at(0, nm::col_id) && at(tk::dot, 1))
+        {
+            n.parts.push_back(m_v[m_p]);
+            m_p += 2;
+        }
+        const ptok* t = peek();
+        if (!t || t->k != tk::op || t->sub != op_ok || v() == ":" || v() == ":=")
+            fail();
+        n.parts.push_back(v());
+        advance();
+        return n;
+    }
+
     void qualified_op(std::string& op, qname& schema)
     {
         advance();
@@ -5055,8 +5080,44 @@ private:
                 }
                 return s;
             }
+            if (as && accept("range"))
+            {
+                s->range = true;
+                expect(tk::lparen);
+                do
+                {
+                    const loc_t p = here();
+                    const std::string param = col_id();
+                    if (!accept_op("="))
+                        fail();
+                    qname* q = param == "subtype_opclass"        ? &s->subtype_opclass
+                               : param == "collation"            ? &s->collation
+                               : param == "canonical"            ? &s->canonical
+                               : param == "subtype_diff"         ? &s->subtype_diff
+                               : param == "multirange_type_name" ? &s->multirange_name
+                                                                 : nullptr;
+                    if (param == "subtype")
+                    {
+                        if (s->subtype)
+                            fail(p, "conflicting or redundant options", "42601");
+                        s->subtype = type_();
+                    }
+                    else if (!q)
+                        fail(p, "type attribute \"" + param + "\" not recognized", "42601");
+                    else
+                    {
+                        if (!q->parts.empty())
+                            fail(p, "conflicting or redundant options", "42601");
+                        *q = qualified_name();
+                    }
+                } while (accept(tk::comma));
+                expect(tk::rparen);
+                if (!s->subtype)
+                    fail(here(), "type attribute \"subtype\" is required", "42P17");
+                return s;
+            }
             if (!as || !accept("enum"))
-                fail(here(), "CREATE TYPE makes enums and composite types alone: range, base and shell types are not "
+                fail(here(), "CREATE TYPE makes enums, composite and range types alone: base and shell types are not "
                              "supported yet", "0A000");
             expect(tk::lparen);
             if (!accept(tk::rparen))
@@ -5079,6 +5140,90 @@ private:
             column_constraints(c);
             s->type = std::move(c.type);
             s->constraints = std::move(c.constraints);
+            return s;
+        }
+        if (accept("operator"))
+        {
+            auto s = mk<create_operator_statement>(at0);
+            s->name = operator_name();
+            expect(tk::lparen);
+            do
+            {
+                const std::string param = name(nm::label);
+                if (param == "hashes" || param == "merges")
+                {
+                    (param == "hashes" ? s->hashes : s->merges) = true;
+                    continue;
+                }
+                if (!accept_op("="))
+                    fail();
+                if (param == "function" || param == "procedure")
+                    s->function = qualified_name();
+                else if (param == "leftarg")
+                    s->left = type_();
+                else if (param == "rightarg")
+                    s->right = type_();
+                else if (param == "commutator" || param == "negator")
+                    (param == "commutator" ? s->commutator : s->negator) = operator_name();
+                else if (param == "restrict")
+                    s->restrict_ = qualified_name();
+                else if (param == "join")
+                    s->join = qualified_name();
+                else
+                {
+                    // DefineOperator warns of an attribute it does not know and goes on.
+                    s->unknown.push_back(param);
+                    for (int depth = 0; peek() && (depth > 0 || (!at(tk::comma) && !at(tk::rparen)));)
+                    {
+                        depth += at(tk::lparen) ? 1 : at(tk::rparen) ? -1 : 0;
+                        advance();
+                    }
+                }
+            } while (accept(tk::comma));
+            expect(tk::rparen);
+            if (s->function.parts.empty())
+                fail(here(), "operator function must be specified", "42P13");
+            return s;
+        }
+        if (accept("cast"))
+        {
+            auto s = mk<create_cast_statement>(at0);
+            expect(tk::lparen);
+            s->source = type_();
+            expect("as");
+            s->target = type_();
+            expect(tk::rparen);
+            if (accept2("without", "function"))
+                s->how = create_cast_statement::method::binary;
+            else
+            {
+                expect("with");
+                if (accept("inout"))
+                    s->how = create_cast_statement::method::inout;
+                else
+                {
+                    expect("function");
+                    s->function = qualified_name();
+                    if (at(tk::lparen))
+                    {
+                        std::vector<function_arg> args;
+                        function_args(args);
+                        s->signature.emplace();
+                        for (function_arg& a : args)
+                            s->signature->push_back(std::move(a.type));
+                    }
+                }
+            }
+            if (accept("as"))
+            {
+                if (accept("assignment"))
+                    s->context = 'a';
+                else
+                {
+                    expect("implicit");
+                    s->context = 'i';
+                }
+            }
             return s;
         }
         if (accept("collation"))
@@ -5940,6 +6085,46 @@ private:
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
                                                      "domain", "extension", "collation", "database", "function",
                                                      "procedure", "trigger", "policy", "publication"};
+        if (accept("operator"))
+        {
+            s->object = "operator";
+            s->if_exists = if_exists();
+            do
+            {
+                s->names.push_back(operator_name());
+                expect(tk::lparen);
+                std::vector<type_name> sig(2);
+                if (!accept("none"))
+                    sig[0] = type_();
+                expect(tk::comma);
+                sig[1] = type_();
+                expect(tk::rparen);
+                s->signatures.emplace_back(std::move(sig));
+            } while (accept(tk::comma));
+            if (accept("cascade"))
+                s->cascade = true;
+            else if (accept("restrict"))
+                s->restrict = true;
+            return s;
+        }
+        if (accept("cast"))
+        {
+            s->object = "cast";
+            s->if_exists = if_exists();
+            expect(tk::lparen);
+            std::vector<type_name> sig;
+            sig.push_back(type_());
+            expect("as");
+            sig.push_back(type_());
+            expect(tk::rparen);
+            s->names.emplace_back();
+            s->signatures.emplace_back(std::move(sig));
+            if (accept("cascade"))
+                s->cascade = true;
+            else if (accept("restrict"))
+                s->restrict = true;
+            return s;
+        }
         if (accept2("materialized", "view"))
             s->object = "materialized view";
         else if (accept2("foreign", "table"))

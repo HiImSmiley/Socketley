@@ -104,6 +104,7 @@ void register_numfmt(registry& r);
 void register_math(registry& r);
 void register_types(registry& r);
 void register_mysql(registry& r);
+void register_ranges(registry& r);
 
 inline std::string_view sv(const datum& d) { return d.s.view(); }
 

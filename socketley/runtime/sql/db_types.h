@@ -51,6 +51,11 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
 inline constexpr type_oid citext = 9810, text_ai_ci = 9812;
 // pgvector's types (CREATE EXTENSION vector) beside them, each with its array after it.
 inline constexpr type_oid vector = 9814, halfvec = 9816, sparsevec = 9818;
+// The range and multirange types and their pseudo-types, as pg_type numbers them.
+inline constexpr type_oid int4range = 3904, numrange = 3906, tsrange = 3908, tstzrange = 3910, daterange = 3912,
+                          int8range = 3926, int4multirange = 4451, nummultirange = 4532, tsmultirange = 4533,
+                          tstzmultirange = 4534, datemultirange = 4535, int8multirange = 4536, anyrange = 3831,
+                          anymultirange = 4537, anycompatiblerange = 5080, anycompatiblemultirange = 4538;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -61,7 +66,11 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           cidr_array = 651, money_array = 791, macaddr_array = 1040, macaddr8_array = 775,
                           bit_array = 1561, varbit_array = 1563, timetz_array = 1270, pg_lsn_array = 3221,
                           jsonpath_array = 4073, oid8_array = 6442, citext_array = 9811, text_ai_ci_array = 9813,
-                          vector_array = 9815, halfvec_array = 9817, sparsevec_array = 9819, aclitem_array = 1034;
+                          vector_array = 9815, halfvec_array = 9817, sparsevec_array = 9819, aclitem_array = 1034,
+                          int4range_array = 3905, numrange_array = 3907, tsrange_array = 3909,
+                          tstzrange_array = 3911, daterange_array = 3913, int8range_array = 3927,
+                          int4multirange_array = 6150, nummultirange_array = 6151, tsmultirange_array = 6152,
+                          tstzmultirange_array = 6153, datemultirange_array = 6155, int8multirange_array = 6157;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.
@@ -94,7 +103,7 @@ enum class phys : uint8_t
 enum class category : char
 {
     array = 'A', boolean = 'B', composite = 'C', datetime = 'D', enumeration = 'E', geometric = 'G', network = 'I',
-    numeric = 'N', pseudo = 'P', string = 'S', timespan = 'T', user = 'U', bitstring = 'V', unknown = 'X',
+    numeric = 'N', pseudo = 'P', range = 'R', string = 'S', timespan = 'T', user = 'U', bitstring = 'V', unknown = 'X',
 };
 
 struct type_info
@@ -438,6 +447,10 @@ private:
     uint32_t m_fixed_width{0};
     uint8_t m_bits_bytes{0};   // the bitmap's bytes that cover m_null_mask
 };
+// One value of `t` as a stored row, an array or a record holds it, appended to `out`; read back from `at`, its bytes
+// copied into `a`.
+void value_write(type_oid t, const datum& d, std::string& out);
+bool value_read(type_oid t, std::string_view s, size_t& at, arena& a, datum& out);
 // A key's columns as db_keys writes them, for a primary key or an index entry.
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::span<const bool> desc, std::string& out);

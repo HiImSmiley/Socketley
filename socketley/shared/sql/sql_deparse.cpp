@@ -68,6 +68,14 @@ std::string dotted(const std::vector<std::string>& parts)
 
 std::string name(const qname& q) { return dotted(q.parts); }
 
+// An operator's name as DDL writes it: the symbol, or OPERATOR(schema.symbol).
+std::string op_name(const qname& q)
+{
+    if (q.parts.size() < 2)
+        return q.parts.empty() ? std::string() : q.parts.back();
+    return "OPERATOR(" + dotted({q.parts.begin(), q.parts.end() - 1}) + "." + q.parts.back() + ")";
+}
+
 std::string role(const role_spec& r)
 {
     switch (r.t)
@@ -1505,6 +1513,19 @@ public:
             for (char& c : o)
                 c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
             std::string q = "DROP " + o + (s.concurrently ? " CONCURRENTLY" : "") + (s.if_exists ? " IF EXISTS " : " ");
+            const std::string tail = s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "";
+            if (s.object == "cast" && !s.signatures.empty() && s.signatures[0] && s.signatures[0]->size() == 2)
+                return q + "(" + to_sql((*s.signatures[0])[0]) + " AS " + to_sql((*s.signatures[0])[1]) + ")" + tail;
+            if (s.object == "operator")
+            {
+                for (size_t i = 0; i < s.names.size() && i < s.signatures.size(); ++i)
+                {
+                    const auto& sig = *s.signatures[i];
+                    q += (i ? ", " : "") + op_name(s.names[i]) + " (" +
+                         (sig[0].name.parts.empty() ? std::string("NONE") : to_sql(sig[0])) + ", " + to_sql(sig[1]) + ")";
+                }
+                return q + tail;
+            }
             for (size_t i = 0; i < s.names.size(); ++i)
             {
                 q += (i ? ", " : "") + name(s.names[i]);
@@ -1822,6 +1843,46 @@ public:
                 q += " WITH CHECK (" + to_sql(*s.check) + ")";
             return q;
         }
+        case stmt_kind::create_operator:
+        {
+            const auto& s = static_cast<const create_operator_statement&>(st);
+            std::string q = "CREATE OPERATOR " + op_name(s.name) + " (FUNCTION = " + name(s.function);
+            if (s.left)
+                q += ", LEFTARG = " + to_sql(*s.left);
+            if (s.right)
+                q += ", RIGHTARG = " + to_sql(*s.right);
+            if (!s.commutator.parts.empty())
+                q += ", COMMUTATOR = " + op_name(s.commutator);
+            if (!s.negator.parts.empty())
+                q += ", NEGATOR = " + op_name(s.negator);
+            if (!s.restrict_.parts.empty())
+                q += ", RESTRICT = " + name(s.restrict_);
+            if (!s.join.parts.empty())
+                q += ", JOIN = " + name(s.join);
+            return q + (s.hashes ? ", HASHES" : "") + (s.merges ? ", MERGES" : "") + ")";
+        }
+        case stmt_kind::create_cast:
+        {
+            const auto& s = static_cast<const create_cast_statement&>(st);
+            std::string q = "CREATE CAST (" + to_sql(s.source) + " AS " + to_sql(s.target) + ") ";
+            using M = create_cast_statement::method;
+            if (s.how == M::binary)
+                q += "WITHOUT FUNCTION";
+            else if (s.how == M::inout)
+                q += "WITH INOUT";
+            else
+            {
+                q += "WITH FUNCTION " + name(s.function);
+                if (s.signature)
+                {
+                    q += "(";
+                    for (size_t i = 0; i < s.signature->size(); ++i)
+                        q += (i ? ", " : "") + to_sql((*s.signature)[i]);
+                    q += ")";
+                }
+            }
+            return q + (s.context == 'a' ? " AS ASSIGNMENT" : s.context == 'i' ? " AS IMPLICIT" : "");
+        }
         case stmt_kind::create_collation:
         {
             const auto& s = static_cast<const create_collation_statement&>(st);
@@ -1872,6 +1933,17 @@ public:
                 std::string q = "CREATE TYPE " + name(s.name) + " AS (";
                 for (size_t i = 0; i < s.attributes.size(); ++i)
                     q += (i ? ", " : "") + column(s.attributes[i]);
+                return q + ")";
+            }
+            if (s.range)
+            {
+                std::string q = "CREATE TYPE " + name(s.name) + " AS RANGE (SUBTYPE = " + to_sql(*s.subtype);
+                const std::pair<const char*, const qname*> opts[] = {
+                    {"SUBTYPE_OPCLASS", &s.subtype_opclass}, {"COLLATION", &s.collation}, {"CANONICAL", &s.canonical},
+                    {"SUBTYPE_DIFF", &s.subtype_diff}, {"MULTIRANGE_TYPE_NAME", &s.multirange_name}};
+                for (const auto& [k, v] : opts)
+                    if (!v->parts.empty())
+                        q += std::string(", ") + k + " = " + name(*v);
                 return q + ")";
             }
             std::string q = "CREATE TYPE " + name(s.name) + " AS ENUM (";

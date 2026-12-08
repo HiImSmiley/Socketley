@@ -19,6 +19,7 @@
 #include "db_collation.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
+#include "db_range.h"
 #include "db_vector.h"
 #include <tuple>
 #include "db_txn.h"
@@ -3371,6 +3372,7 @@ registry& reg()
         register_numfmt(g);
         register_math(g);
         register_types(g);
+        register_ranges(g);
         vec::register_functions(g);
         register_mysql(g);
         register_estimators(g);
@@ -3390,7 +3392,7 @@ bool polymorphic(type_oid t)
 {
     return t == types::anyelement || t == types::anyarray || t == types::anynonarray || t == types::anyenum ||
            t == types::any || t == types::anycompatible || t == types::anycompatiblearray ||
-           t == types::anycompatiblenonarray;
+           t == types::anycompatiblenonarray || t == types::anyrange || t == types::anymultirange;
 }
 
 bool compatible_family(type_oid t)
@@ -3531,6 +3533,7 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
               std::vector<type_oid>& want, type_oid& result)
 {
     type_oid elem = 0;
+    type_oid rng = 0;   // the range type anyrange and anymultirange stand for
     want.clear();
     decl.clear();
     for (size_t i = 0; i < args.size(); ++i)
@@ -3541,6 +3544,14 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
         if (!polymorphic(p) || p == types::any || compatible_family(p) || args[i] == types::unknown)
             continue;
         type_oid e = args[i];
+        if (p == types::anyrange || p == types::anymultirange)
+        {
+            const range_shape* rs = range_of(args[i]);
+            if (!rs || (p == types::anyrange ? rs->oid : rs->multirange) != args[i] || (rng && rng != rs->oid))
+                return false;
+            rng = rs->oid;
+            e = rs->subtype;
+        }
         if (p == types::anyarray)
         {
             const type_info* ti = type_of(args[i]);
@@ -3612,8 +3623,17 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
     // the type.
     if (!elem)
         elem = types::text;
+    const range_shape* rs = rng ? range_of(rng) : nullptr;
     for (size_t i = 0; i < want.size(); ++i)
     {
+        if (want[i] == types::anyrange || want[i] == types::anymultirange)
+        {
+            // Nothing else fixes a range type: an unknown literal alone has none.
+            if (!rs)
+                return false;
+            want[i] = want[i] == types::anyrange ? rs->oid : rs->multirange;
+            continue;
+        }
         if (want[i] == types::anyelement || want[i] == types::anynonarray || want[i] == types::anyenum)
             want[i] = elem;
         else if (want[i] == types::anyarray)
@@ -3626,7 +3646,11 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
         else if (want[i] == types::any)
             want[i] = args[i] == types::unknown ? types::text : args[i];
     }
-    result = f.result == types::anyelement || f.result == types::anynonarray || f.result == types::anyenum ? elem
+    if ((f.result == types::anyrange || f.result == types::anymultirange) && !rs)
+        return false;
+    result = f.result == types::anyrange        ? rs->oid
+           : f.result == types::anymultirange ? rs->multirange
+           : f.result == types::anyelement || f.result == types::anynonarray || f.result == types::anyenum ? elem
            : f.result == types::anyarray ? (type_of(elem) ? type_of(elem)->array : 0)
            : f.result == types::anycompatible || f.result == types::anycompatiblenonarray ? compat
            : f.result == types::anycompatiblearray ? (type_of(compat) ? type_of(compat)->array : 0) : f.result;
@@ -3904,6 +3928,11 @@ static bool resolve_operator_uncached(std::string_view name, type_oid left, type
         const type_oid known = left == types::unknown ? right : left;
         for (const candidate& c : cs)
             if (c.decl[0] == known && c.decl[1] == known)
+                return finish(c, args, out);
+        // A polymorphic pair that the known operand makes (known, known): range @> '[2,3)' is range @> range.
+        for (const candidate& c : cs)
+            if (polymorphic(c.decl[0]) && polymorphic(c.decl[1]) && c.want.size() == 2 && c.want[0] == known &&
+                c.want[1] == known)
                 return finish(c, args, out);
     }
     for (const candidate& c : cs)

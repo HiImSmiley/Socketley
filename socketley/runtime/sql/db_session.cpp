@@ -160,7 +160,7 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
-    if (cat && (cat->enum_type(id) || cat->by_row_type(id)))
+    if (cat && (cat->enum_type(id) || cat->by_row_type(id) || cat->range_type(id)))
         return format_type(*cat, id, -1, path);
     return type_of(id) ? format_type(id, -1) : s;
 }
@@ -2371,8 +2371,12 @@ void db_session::enums_back(size_t keep)
         return;
     const std::vector<catalog_change> kept(m_cat_changes.begin(), m_cat_changes.begin() + static_cast<ptrdiff_t>(keep));
     if (const auto v = kept.empty() ? base : catalog::with(*base, kept))
+    {
         for (const enum_desc& e : v->enums())
             register_enum(e);
+        for (const range_desc& r : v->ranges())
+            register_range_type(r);
+    }
 }
 
 void db_session::drop_txn()

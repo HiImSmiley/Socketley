@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 
+#include "db_range.h"
 #include "db_bind_internal.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
@@ -188,15 +189,16 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
         const enum_desc* e = nullptr;
         const domain_desc* d = nullptr;
         const relation_desc* rel = nullptr;
+        const range_desc* rg = nullptr;
         // A table's, a view's or a composite type's row type has the relation's name (pg_type's row of it); a
         // built-in type's name finds the built-in first, as pg_catalog comes first on the path.
         const bool builtin = t.name.parts.size() == 1 && type_by_name(name);
         const auto look = [&](const schema_desc* sd) {
             if (sd && !(e = m_cx.catalog->enum_type(sd->id, name)) && !(d = m_cx.catalog->domain(sd->id, name)) &&
-                !builtin)
+                !(rg = m_cx.catalog->range_type(sd->id, name)) && !builtin)
                 if ((rel = m_cx.catalog->relation(sd->id, name)) && !has_row_type(*rel))
                     rel = nullptr;
-            return e || d || rel;
+            return e || d || rel || rg;
         };
         if (t.name.parts.size() == 2)
             look(find_schema(m_cx, t.name.parts[0]));
@@ -206,6 +208,12 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
                     break;
         if (e)
             oid = e->id;
+        else if (rg)
+        {
+            // Registered again here, as a row type is, so a type made in this transaction reads its values.
+            register_range_type(*rg);
+            oid = name == rg->name ? rg->id : rg->multi_id;
+        }
         else if (rel)
         {
             // Registered again here, so the input of this statement reads the shape this catalog gives it.
@@ -384,6 +392,12 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
     if (e->k == bound::kind::row)
         if (const type_info* ti = type_of(to.oid); ti && ti->cat == category::composite)
             return row_to_composite(e, to, ctx, loc);
+    // A cast CREATE CAST made, where its context reaches; it may stand in for an I/O conversion.
+    if (m_cx.catalog && !m_cx.catalog->casts().empty())
+        if (const cast_desc* uc = m_cx.catalog->cast(e->type.oid, to.oid);
+            uc && (uc->context == 'i' || ctx == cast_context::explicit_ ||
+                   (uc->context == 'a' && ctx == cast_context::assignment)))
+            return user_cast(e, *uc, to, loc);
     if (!can_coerce(e->type.oid, to.oid, ctx))
     {
         const std::string fn = format_type(e->type.oid, -1), tn = format_type(to.oid, -1);
@@ -2228,6 +2242,152 @@ bool binder::my_divide(std::string_view name, bound::expr_ptr left, bound::expr_
     return true;
 }
 
+std::string binder::function_sql(oid function) const
+{
+    if (const function_desc* f = m_cx.catalog ? m_cx.catalog->function(function) : nullptr)
+    {
+        const schema_desc* sd = m_cx.catalog->schema(f->schema);
+        return (sd ? quote_identifier(sd->name) + "." : std::string()) + quote_identifier(f->name);
+    }
+    for (const func_info& f : functions())
+        if (f.oid == function)
+            return "pg_catalog." + quote_identifier(f.name);
+    return std::string();
+}
+
+bool binder::bind_rewritten(const std::string& text, scope& sc, place p, ast::loc_t loc, bound::expr_ptr& out)
+{
+    std::vector<ast::statement_ptr> st;
+    ast::parse_error pe;
+    if (!ast::parse(text, st, pe) || st.size() != 1 || st[0]->kind != ast::stmt_kind::select)
+        return fail("XX000", "the rewritten expression \"" + text.substr(7) + "\" does not parse: " + pe.message, loc);
+    const auto& sel = static_cast<const ast::select_statement&>(*st[0]);
+    if (!sel.select || sel.select->targets.size() != 1)
+        return fail("XX000", "the rewritten expression \"" + text.substr(7) + "\" is not one expression", loc);
+    const ast::expr& x = *sel.select->targets[0].value;
+    m_rewritten.push_back(std::move(st[0]));
+    return expr(x, sc, p, out);
+}
+
+bool binder::user_operator(const ast::op_expr& o, const bound::expr* l, const bound::expr& r, scope& sc, place p,
+                           bool& used, bound::expr_ptr& out)
+{
+    const catalog_view& cat = *m_cx.catalog;
+    // OPERATOR(schema.op)'s schema, else the search path's, in its order.
+    std::vector<oid> schemas;
+    if (!o.op_schema.parts.empty())
+    {
+        if (const schema_desc* sd = find_schema(m_cx, o.op_schema.last()))
+            schemas.push_back(sd->id);
+    }
+    else
+        for (const std::string& name : m_cx.search_path)
+            if (const schema_desc* sd = find_schema(m_cx, name))
+                schemas.push_back(sd->id);
+    std::vector<const operator_desc*> cands;
+    for (const oid s : schemas)
+        for (const operator_desc& x : cat.operators())
+            if (x.schema == s && x.function && x.name == o.op && (x.left != 0) == (l != nullptr))
+                cands.push_back(&x);
+    if (cands.empty())
+        return true;
+    // binary_oper_exact: an unknown operand taken as the other side's type.
+    const bool lu = l && is_unknown(*l), ru = is_unknown(r);
+    const type_oid lt = l ? (lu && !ru ? r.type.oid : l->type.oid) : 0;
+    const type_oid rt = ru && l && !lu ? l->type.oid : r.type.oid;
+    resolved br;
+    db_error be;
+    const bool builtin = resolve_operator(o.op, l ? l->type.oid : 0, r.type.oid, br, be);
+    // pg_catalog comes first on the path: a built-in operator of exactly the operands' types is taken.
+    if (builtin && !lu && !ru && br.func && br.func->args.size() == (l ? 2u : 1u) &&
+        (!l || br.func->args[0] == l->type.oid) && br.func->args.back() == r.type.oid)
+        return true;
+    const operator_desc* pick = nullptr;
+    if (!(lu && ru))
+        for (const operator_desc* c : cands)
+            if ((!l || c->left == lt) && c->right == rt)
+            {
+                pick = c;
+                break;
+            }
+    if (!pick && builtin)
+        return true;
+    if (!pick)
+    {
+        // oper_select_candidate: the operands cast implicitly, the most exact matches taken, two of them refused.
+        int best = -1, ties = 0;
+        for (const operator_desc* c : cands)
+        {
+            int exact = 0;
+            const auto fits = [&](const bound::expr& e, type_oid want) {
+                if (is_unknown(e))
+                    return true;
+                exact += e.type.oid == want;
+                return e.type.oid == want || can_coerce(e.type.oid, want, cast_context::implicit);
+            };
+            if ((l && !fits(*l, c->left)) || !fits(r, c->right))
+                continue;
+            if (exact > best)
+                pick = c, best = exact, ties = 0;
+            else if (exact == best)
+                ++ties;
+        }
+        if (!pick)
+            return true;
+        if (ties)
+        {
+            const auto tn = [&](const bound::expr& e) { return format_type(cat, e.type.oid, -1, m_cx.search_path); };
+            return fail("42725", "operator is not unique: " + (l ? tn(*l) + " " : std::string()) + o.op + " " + tn(r),
+                        o.loc, "Could not choose a best candidate operator. You might need to add explicit type casts.");
+        }
+    }
+    const std::string fn = function_sql(pick->function);
+    if (fn.empty())
+        return fail("42883", "the function of operator " + o.op + " does not exist", o.loc);
+    const auto arg = [&](const ast::expr& e, type_oid t) {
+        return "CAST((" + ast::to_sql(e) + ") AS " + format_type(cat, t, -1, m_cx.search_path) + ")";
+    };
+    used = true;
+    return bind_rewritten("SELECT " + fn + "(" + (o.left ? arg(*o.left, pick->left) + ", " : std::string()) +
+                              arg(*o.right, pick->right) + ")",
+                          sc, p, o.loc, out);
+}
+
+bool binder::user_cast(bound::expr_ptr& e, const cast_desc& c, type_ref to, ast::loc_t loc)
+{
+    const std::string what = "cast from " + format_type(*m_cx.catalog, e->type.oid, -1, m_cx.search_path) + " to " +
+                             format_type(*m_cx.catalog, to.oid, -1, m_cx.search_path);
+    if (c.method == 'b')
+    {
+        // Binary-coercible: the same bytes read as the target type.
+        e->type = to;
+        return true;
+    }
+    if (c.method == 'i')
+        return coerce(e, {types::text, -1}, cast_context::explicit_, loc) &&
+               coerce(e, to, cast_context::explicit_, loc);
+    const function_desc* f = m_cx.catalog->function(c.function);
+    if (!f)
+        return fail("42883", "the function of the " + what + " does not exist", loc);
+    if (f->language != "lua")
+        return fail("0A000", what + " calls function " + f->name + " in language " + f->language +
+                                 ", which is applied where CAST names it, not implicitly here", loc,
+                    "Write the cast as CAST(value AS type), or make the function LANGUAGE lua.");
+    const std::vector<type_oid> sig = f->signature();
+    auto call = make<bound::call>();
+    call->func = routine_info(*f);
+    call->loc = loc;
+    e->type = {sig[0], -1};
+    call->args.push_back(std::move(e));
+    if (sig.size() > 1)
+        call->args.push_back(typed_constant(std::to_string(to.typmod), {types::int4, -1}, loc));
+    if (sig.size() > 2)
+        call->args.push_back(typed_constant("true", {types::bool_, -1}, loc));
+    call->type = to;
+    e = std::move(call);
+    return true;
+}
+
 bool binder::routine_call(const function_desc& fn, type_ref result, const std::vector<std::string>& args_sql,
                           const std::vector<type_ref>& types, scope& sc, place p, ast::loc_t loc, bound::expr_ptr& out)
 {
@@ -2989,6 +3149,49 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             out = std::move(args[0]);
             return coerce(out, {ct->oid, -1}, cast_context::explicit_, f.loc);
         }
+    // A range type CREATE TYPE AS RANGE made has constructors under its name and its multirange's, as Postgres makes
+    // them with the type: a typed NULL of the range fixes which range the polymorphic helpers build.
+    if (m_cx.catalog && !m_cx.mysql && f.name.parts.size() <= 2 && !f.agg_star && !calling && !named && !user_fn &&
+        !variadic_array)
+    {
+        const range_desc* rg = nullptr;
+        for (const std::string& sp : f.name.parts.size() == 2 ? std::vector<std::string>{f.name.parts[0]} : m_cx.search_path)
+            if (const schema_desc* sd = find_schema(m_cx, sp); sd && (rg = m_cx.catalog->range_type(sd->id, name)))
+                break;
+        if (rg && name == rg->name && (args.size() == 2 || args.size() == 3))
+        {
+            register_range_type(*rg);
+            std::vector<bound::expr_ptr> ca;
+            ca.push_back(typed_constant("", {rg->id, -1}, f.loc, true));
+            for (size_t i = 0; i < 2; ++i)
+            {
+                if (!coerce(args[i], rg->subtype, cast_context::implicit, f.loc))
+                    return false;
+                ca.push_back(std::move(args[i]));
+            }
+            if (args.size() == 3 && !coerce(args[2], {types::text, -1}, cast_context::implicit, f.loc))
+                return false;
+            ca.push_back(args.size() == 3 ? std::move(args[2]) : typed_constant("[)", {types::text, -1}, f.loc));
+            return call_of("socketley_range_construct", std::move(ca), f.loc, out);
+        }
+        if (rg && name == rg->multi_name)
+        {
+            register_range_type(*rg);
+            bound::expr_ptr acc = typed_constant("{}", {rg->multi_id, -1}, f.loc);
+            for (bound::expr_ptr& a : args)
+            {
+                if (!coerce(a, {rg->id, -1}, cast_context::implicit, f.loc))
+                    return false;
+                std::vector<bound::expr_ptr> two;
+                two.push_back(std::move(acc));
+                two.push_back(std::move(a));
+                if (!call_of("socketley_multirange_add", std::move(two), f.loc, acc))
+                    return false;
+            }
+            out = std::move(acc);
+            return true;
+        }
+    }
     resolved r;
     db_error e;
     const std::string lookup = f.agg_star ? name : name;
@@ -3541,6 +3744,14 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             return false;
         if (!expr(*o.right, sc, p, r))
             return false;
+        if (m_cx.catalog && m_cx.catalog->has_operator(o.op))
+        {
+            bool used = false;
+            if (!user_operator(o, l.get(), *r, sc, p, used, out))
+                return false;
+            if (used)
+                return true;
+        }
         // Two whole rows (t.* = excluded.*) compare as Postgres' record_eq: field by field, NULL equal to NULL.
         const bool ne = o.op == "<>" || o.op == "!=";
         const auto same_fields = [&] {
@@ -3634,6 +3845,23 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         if (!expr(*c.arg, sc, p, out))
             return false;
         const bool literal = out->k == bound::kind::constant && out->type.oid == types::unknown;
+        // A cast whose function is in sql or plpgsql is a call of it, bound again over the argument as written.
+        if (m_cx.catalog && !m_cx.catalog->casts().empty() && !literal)
+            if (const cast_desc* uc = m_cx.catalog->cast(out->type.oid, t.oid); uc && uc->method == 'f')
+                if (const function_desc* f = m_cx.catalog->function(uc->function); f && f->language != "lua")
+                {
+                    const std::vector<type_oid> sig = f->signature();
+                    std::string text = "SELECT " + function_sql(f->id) + "(CAST((" + ast::to_sql(*c.arg) + ") AS " +
+                                       format_type(*m_cx.catalog, sig[0], -1, m_cx.search_path) + ")";
+                    if (sig.size() > 1)
+                        text += ", " + std::to_string(t.typmod);
+                    if (sig.size() > 2)
+                        text += ", true";
+                    if (!bind_rewritten(text + ")", sc, p, e.loc, out))
+                        return false;
+                    if (out->type.oid != t.oid)
+                        out->type = {t.oid, -1};
+                }
         if (!coerce(out, t, cast_context::explicit_, e.loc))
             return false;
         const domain_desc* dd = dom && m_cx.catalog ? m_cx.catalog->domain(dom) : nullptr;

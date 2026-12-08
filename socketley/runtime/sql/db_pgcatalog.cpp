@@ -1,6 +1,7 @@
 #include "db_pgcatalog.h"
 #include "db_collation.h"
 #include "db_partition.h"
+#include "db_range.h"
 #include "db_gin.h"
 #include "db_hnsw.h"
 
@@ -53,9 +54,11 @@ int16_t type_len(type_oid o)
 
 char type_align(type_oid o)
 {
-    // An array is aligned as its elements, at least to an int (_int8 'd', _int2 'i').
+    // An array is aligned as its elements, at least to an int (_int8 'd', _int2 'i'); a range as its subtype.
     if (const type_info* i = info(o); i && i->cat == category::array && i->element)
         return type_align(i->element) == 'd' ? 'd' : 'i';
+    if (const range_shape* r = range_of(o))
+        return type_align(r->subtype) == 'd' ? 'd' : 'i';
     const int16_t l = type_len(o);
     return l == 1 ? 'c' : l == 2 ? 's' : l == 8 ? 'd' : 'i';
 }
@@ -2326,7 +2329,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const bool pseudo = i->cat == category::pseudo || o == 2287;
             const auto io = type_io_procs(o, false);
             out.push_back({n(o), t(std::string(i->name)), n(ns), n(10), n(i->length),
-                           b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"),
+                           b(i->length > 0 && i->length <= 8),
+                           t(pseudo ? "p" : i->cat != category::range ? "b" : is_multirange(o) ? "m" : "r"),
                            ch(pseudo ? 'P' : o == types::char_ ? 'Z' : static_cast<char>(i->cat)),
                            b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
                            n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(type_storage(o)), b(false), n(0),
@@ -2343,6 +2347,24 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(owner), n(-1), b(false), t("b"), t("A"),
                            b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
                            n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+        }
+        // A range type CREATE TYPE AS RANGE made: the range, its multirange, and the array of each.
+        for (const range_desc& rg : cat.ranges())
+        {
+            const oid owner = role_oid(role_catalog(cat, cx.global.get()), rg.owner);
+            const auto aio = type_io_procs(types::int4_array, false);
+            const char al = type_align(rg.subtype.oid) == 'd' ? 'd' : 'i';
+            const auto row = [&](oid id, const std::string& name, const char* kind, oid elem, oid array, bool multi) {
+                const auto io = elem ? aio : type_io_procs(multi ? types::int4multirange : types::int4range, false);
+                out.push_back({n(id), t(name), n(rg.schema), n(owner), n(-1), b(false), t(kind), t(elem ? "A" : "R"),
+                               b(false), b(true), t(","), n(0), n(0), n(elem), n(array), n(io[0]), n(io[1]), n(io[2]),
+                               n(io[3]), n(0), n(0), n(0), ch(al), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null,
+                               null});
+            };
+            row(rg.id, rg.name, "r", 0, rg.array_id, false);
+            row(rg.multi_id, rg.multi_name, "m", 0, rg.multi_array_id, true);
+            row(rg.array_id, "_" + rg.name, "b", rg.id, 0, false);
+            row(rg.multi_array_id, "_" + rg.multi_name, "b", rg.multi_id, 0, true);
         }
         // A table's or view's row type, typtype c, and its array, which Prisma's introspection joins pg_class by.
         for (const auto& r : cat.relations())
@@ -3068,6 +3090,20 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                ch(op.left ? 'b' : 'l'), b(false), b(false), n(op.left), n(op.right), n(op.result), n(0),
                                n(0), n(op.func), n(0), n(0)});
         }
+        // CREATE OPERATOR's, their estimators by the built-in's OID where it has one.
+        const auto proc = [](const std::string& name) -> uint32_t {
+            for (const func_info& f : functions())
+                if (f.oid && f.name == name)
+                    return f.oid;
+            return 0;
+        };
+        for (const operator_desc& op : cat.operators())
+        {
+            const role_desc* owner = cat.role(op.owner);
+            out.push_back({n(op.id), t(op.name), n(op.schema), n(owner ? owner->id : 10), ch(op.left ? 'b' : 'l'),
+                           b(op.merges), b(op.hashes), n(op.left), n(op.right), n(op.result), n(op.commutator),
+                           n(op.negator), n(op.function), n(proc(op.restrict_)), n(proc(op.join))});
+        }
     }
     else if (name == "pg_cast")
     {
@@ -3085,6 +3121,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(pg ? pg->oid : 0), n(c.from), n(c.to), n(pg ? pg->func : 0), ch(context),
                            ch(pg ? pg->method : method)});
         }
+        for (const cast_desc& c : cat.casts())
+            out.push_back({n(c.id), n(c.source), n(c.target), n(c.function), ch(c.context), ch(c.method)});
     }
     else if (name == "pg_proc")
     {
@@ -3236,7 +3274,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                array(attrs), array(cls), array(coll), null});
             }
     }
-    // pg_range is empty: there is no range type.
+    else if (name == "pg_range")
+    {
+        for (const range_shape* r : range_shapes())
+            out.push_back({n(r->oid), n(r->subtype), n(r->multirange), n(r->collation),
+                           n(opclass_of(cat, std::string(), r->subtype)), n(0), n(0), n(0), n(0), n(0),
+                           n(r->canonical), n(r->subtype_diff)});
+    }
     return true;
 }
 

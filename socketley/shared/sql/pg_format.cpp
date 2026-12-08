@@ -806,8 +806,150 @@ constexpr array_pair arrays[] = {
     {1014, 1042}, {1015, 1043}, {1016, 20},   {1021, 700},  {1022, 701},  {1231, 1700}, {1182, 1082},
     {1183, 1083}, {1270, 1266}, {1115, 1114}, {1185, 1184}, {1187, 1186}, {2951, 2950}, {199, 114},
     {3807, 3802}, {1041, 869},  {651, 650},   {791, 790},   {1040, 829},  {775, 774},   {1561, 1560},
-    {1563, 1562}, {3221, 3220}, {4073, 4072},
+    {1563, 1562}, {3221, 3220}, {4073, 4072}, {3905, 3904}, {3907, 3906}, {3909, 3908}, {3911, 3910},
+    {3913, 3912}, {3927, 3926}, {6150, 4451}, {6151, 4532}, {6152, 4533}, {6153, 4534}, {6155, 4535},
+    {6157, 4536},
 };
+
+// The subtype of a built-in range or multirange type; 0 for another type.
+uint32_t range_subtype_of(uint32_t t)
+{
+    switch (t)
+    {
+    case 3904: case 4451: return 23;
+    case 3906: case 4532: return 1700;
+    case 3908: case 4533: return 1114;
+    case 3910: case 4534: return 1184;
+    case 3912: case 4535: return 1082;
+    case 3926: case 4536: return 20;
+    default: return 0;
+    }
+}
+
+bool is_multirange_oid(uint32_t t) { return t == 4451 || (t >= 4532 && t <= 4536); }
+
+// range_send from a range's text: the flags byte, then each finite bound's length and binary form.
+bool range_text_to_binary(uint32_t sub, std::string_view text, std::string& out)
+{
+    size_t at = 0;
+    const auto blanks = [&] {
+        while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at])))
+            ++at;
+    };
+    blanks();
+    if (text.size() - at >= 5 && lower_eq(text.substr(at, 5), "empty"))
+    {
+        out += '\x01';
+        return true;
+    }
+    if (at >= text.size() || (text[at] != '[' && text[at] != '('))
+        return false;
+    uint8_t flags = text[at++] == '[' ? 0x02 : 0;
+    std::string bounds[2];
+    bool inf[2] = {false, false};
+    for (int k = 0; k < 2; ++k)
+    {
+        if (at < text.size() && (text[at] == ',' || text[at] == ')' || text[at] == ']'))
+            inf[k] = true;
+        bool quoted = false;
+        while (!inf[k] && (quoted || !(text[at] == ',' || text[at] == ')' || text[at] == ']')))
+        {
+            const char c = text[at++];
+            if (c == '\\' && at < text.size())
+                bounds[k] += text[at++];
+            else if (c == '"')
+            {
+                if (quoted && at < text.size() && text[at] == '"')
+                    bounds[k] += text[at++];
+                else
+                    quoted = !quoted;
+            }
+            else
+                bounds[k] += c;
+            if (at >= text.size())
+                return false;
+        }
+        if (k == 0 && (at >= text.size() || text[at++] != ','))
+            return false;
+    }
+    if (at >= text.size())
+        return false;
+    if (text[at] == ']')
+        flags |= 0x04;
+    else if (text[at] != ')')
+        return false;
+    flags |= (inf[0] ? 0x08 : 0) | (inf[1] ? 0x10 : 0);
+    if (inf[0])
+        flags &= static_cast<uint8_t>(~0x02);
+    if (inf[1])
+        flags &= static_cast<uint8_t>(~0x04);
+    out += static_cast<char>(flags);
+    for (int k = 0; k < 2; ++k)
+    {
+        if (inf[k])
+            continue;
+        const size_t len_at = out.size();
+        out.append(4, '\0');
+        if (!text_to_binary(sub, bounds[k], out))
+            return false;
+        bc::store_be32(out.data() + len_at, static_cast<uint32_t>(out.size() - len_at - 4));
+    }
+    return true;
+}
+
+void escape_range_bound(std::string_view v, std::string& out)
+{
+    bool quote = v.empty();
+    for (const char c : v)
+        if (c == '"' || c == '\\' || c == '(' || c == ')' || c == '[' || c == ']' || c == ',' ||
+            std::isspace(static_cast<unsigned char>(c)))
+            quote = true;
+    if (quote)
+        out += '"';
+    for (const char c : v)
+    {
+        if (c == '"' || c == '\\')
+            out += c;
+        out += c;
+    }
+    if (quote)
+        out += '"';
+}
+
+// range_recv into the text range_out writes.
+bool range_binary_to_text(uint32_t sub, std::string_view b, std::string& out)
+{
+    if (b.empty())
+        return false;
+    const auto flags = static_cast<uint8_t>(b[0]);
+    if (flags & 0x01)
+    {
+        out += "empty";
+        return b.size() == 1;
+    }
+    size_t at = 1;
+    out += flags & 0x02 ? '[' : '(';
+    for (int k = 0; k < 2; ++k)
+    {
+        if (k)
+            out += ',';
+        if (flags & (k ? 0x10 : 0x08))
+            continue;
+        if (b.size() - at < 4)
+            return false;
+        const uint32_t n = bc::load_be32(b.data() + at);
+        at += 4;
+        if (b.size() - at < n)
+            return false;
+        std::string v;
+        if (!binary_to_text(sub, b.substr(at, n), v))
+            return false;
+        at += n;
+        escape_range_bound(v, out);
+    }
+    out += flags & 0x04 ? ']' : ')';
+    return at == b.size();
+}
 
 // pgvector's vector (9814), halfvec (9816) and sparsevec (9818) at the OIDs the sql runtime gives them: their send
 // form from their text, and a text their input reads back from their recv form.
@@ -982,6 +1124,50 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
         out.resize(mark);
         return false;
     };
+    if (const uint32_t sub = range_subtype_of(type))
+    {
+        if (!is_multirange_oid(type))
+            return range_text_to_binary(sub, text, out) || fail();
+        // multirange_send: the count, then each range's length and range_send form.
+        const size_t count_at = out.size();
+        out.append(4, '\0');
+        uint32_t count = 0;
+        size_t at = text.find('{');
+        if (at == std::string_view::npos)
+            return fail();
+        ++at;
+        while (at < text.size())
+        {
+            while (at < text.size() && (text[at] == ',' || std::isspace(static_cast<unsigned char>(text[at]))))
+                ++at;
+            if (at >= text.size() || text[at] == '}')
+                break;
+            // One range literal: to its closing bracket outside quotes.
+            const size_t from = at;
+            bool quoted = false;
+            for (; at < text.size(); ++at)
+            {
+                const char c = text[at];
+                if (c == '\\')
+                    ++at;
+                else if (c == '"')
+                    quoted = !quoted;
+                else if (!quoted && (c == ']' || c == ')'))
+                    break;
+            }
+            if (at >= text.size())
+                return fail();
+            ++at;
+            const size_t len_at = out.size();
+            out.append(4, '\0');
+            if (!range_text_to_binary(sub, text.substr(from, at - from), out))
+                return fail();
+            bc::store_be32(out.data() + len_at, static_cast<uint32_t>(out.size() - len_at - 4));
+            ++count;
+        }
+        bc::store_be32(out.data() + count_at, count);
+        return true;
+    }
     switch (type)
     {
     case 9814:
@@ -1323,6 +1509,34 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
 bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
 {
     out.clear();
+    if (const uint32_t sub = range_subtype_of(type))
+    {
+        if (!is_multirange_oid(type))
+            return range_binary_to_text(sub, b, out);
+        if (b.size() < 4)
+            return false;
+        const uint32_t count = bc::load_be32(b.data());
+        size_t at = 4;
+        out += '{';
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (b.size() - at < 4)
+                return false;
+            const uint32_t n = bc::load_be32(b.data() + at);
+            at += 4;
+            if (b.size() - at < n)
+                return false;
+            if (i)
+                out += ',';
+            std::string r;
+            if (!range_binary_to_text(sub, b.substr(at, n), r))
+                return false;
+            out += r;
+            at += n;
+        }
+        out += '}';
+        return at == b.size();
+    }
     switch (type)
     {
     case 9814:

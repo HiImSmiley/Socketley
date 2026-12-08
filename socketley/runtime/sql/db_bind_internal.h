@@ -187,6 +187,16 @@ private:
     // `args` put in the order pg_proc's names give them, defaults for the parameters skipped; 42883 for none that fits.
     bool named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& args);
     bool op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc, bound::expr_ptr& out);
+    // An operator CREATE OPERATOR made, bound as a call of its function where it fits the operands better than a
+    // built-in one; `used` false leaves the operator to op().
+    bool user_operator(const ast::op_expr& o, const bound::expr* l, const bound::expr& r, scope& sc, place p,
+                       bool& used, bound::expr_ptr& out);
+    // A cast CREATE CAST made, applied to `e`.
+    bool user_cast(bound::expr_ptr& e, const cast_desc& c, type_ref to, ast::loc_t loc);
+    // A catalog routine or a built-in function by its OID, as SQL that calls it; empty for none.
+    std::string function_sql(oid function) const;
+    // `text`, a SELECT of one expression, parsed and bound in `sc`; the statement kept while the query lives.
+    bool bind_rewritten(const std::string& text, scope& sc, place p, ast::loc_t loc, bound::expr_ptr& out);
     // MySQL's /, DIV and %: exact operands as DECIMAL with div_precision_increment, a float as DOUBLE, NULL for a zero
     // divisor (1365 in a statement that writes).
     bool my_divide(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
