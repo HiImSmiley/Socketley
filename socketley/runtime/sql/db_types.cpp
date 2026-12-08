@@ -204,6 +204,8 @@ struct user_types
     std::atomic<size_t> shape_count{0};   // read without the lock: no composite type, no record to stamp
     std::map<type_oid, std::vector<std::pair<std::string, const void*>>> pending;
     std::atomic<size_t> pending_count{0};
+    std::map<type_oid, std::shared_ptr<const base_type_hooks>> bases;
+    std::atomic<size_t> base_count{0};   // read without the lock: no base type, no lookup of one
 };
 
 user_types& users()
@@ -957,6 +959,83 @@ std::shared_ptr<const composite_shape> composite_of(type_oid t)
     return it == u.shapes.end() ? nullptr : it->second;
 }
 
+void register_base_type(std::shared_ptr<const base_type_hooks> h)
+{
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    u.bases[h->oid] = std::move(h);
+    u.base_count.store(u.bases.size(), std::memory_order_relaxed);
+}
+
+std::shared_ptr<const base_type_hooks> base_type_of(type_oid t)
+{
+    user_types& u = users();
+    if (t < 8192 || u.base_count.load(std::memory_order_relaxed) == 0)
+        return nullptr;
+    std::lock_guard<std::mutex> g(u.m);
+    const auto it = u.bases.find(t);
+    return it == u.bases.end() ? nullptr : it->second;
+}
+
+namespace
+{
+
+thread_local db_error base_type_error;
+
+void note_base_type_error(db_error e)
+{
+    if (base_type_error.sqlstate.empty())
+        base_type_error = std::move(e);
+}
+
+int base_compare(const base_type_hooks& h, const datum& a, const datum& b)
+{
+    db_error e;
+    if (h.cmp)
+    {
+        int c = 0;
+        if (!h.cmp(a, b, c, e))
+            note_base_type_error(std::move(e));
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
+    if (h.sortkey)
+    {
+        std::string x, y;
+        if (!h.sortkey(a, x, e) || !h.sortkey(b, y, e))
+            note_base_type_error(std::move(e));
+        const int c = x.compare(y);
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
+    // Without a btree class only equality has a meaning: that of the stored bytes.
+    const int c = a.s.view().compare(b.s.view());
+    return c < 0 ? -1 : c > 0 ? 1 : 0;
+}
+
+// The bytes a base type's value keys and hashes by: its sort key where its class has one, else its stored bytes.
+std::string_view base_key(const base_type_hooks& h, const datum& d, std::string& k)
+{
+    if (!h.sortkey)
+        return d.s.view();
+    db_error e;
+    if (!h.sortkey(d, k, e))
+        note_base_type_error(std::move(e));
+    return k;
+}
+
+}   // namespace
+
+bool take_base_type_error(db_error& out)
+{
+    if (base_type_error.sqlstate.empty())
+        return false;
+    if (out.sqlstate.empty())
+        out = std::move(base_type_error);
+    base_type_error = db_error{};
+    return true;
+}
+
+void clear_base_type_error() { base_type_error = db_error{}; }
+
 bool is_row_type(type_oid t)
 {
     if (t == types::record)
@@ -1399,6 +1478,15 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         return array_to_text(info->element, d.s.view(), out, tz);
     if (info && info->cat == category::range)
         return range_to_text(t.oid, d, out, tz);
+    if (const auto h = base_type_of(t.oid))
+    {
+        db_error e;
+        if (!h->out)
+            note_base_type_error(db_error{"42809", "type \"" + std::string(info ? info->name : "?") + "\" is only a shell"});
+        else if (!h->out(d, out, e))
+            note_base_type_error(std::move(e));
+        return;
+    }
     if (is_row_type(t.oid))
     {
         // record_out: (a,b,) with a NULL left empty, a value quoted where it is empty or holds a blank or one of "\(),.
@@ -1813,6 +1901,15 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     if (info->cat == category::range)
         return range_from_text(t.oid, text, a, out, e, tz);
+    if (const auto h = base_type_of(t.oid))
+    {
+        if (!h->in)
+        {
+            e = err("42809", "type \"" + std::string(info->name) + "\" is only a shell");
+            return false;
+        }
+        return h->in(text, a, out, e);
+    }
     if (info->cat == category::enumeration)
     {
         const enum_values* l = enum_labels(t.oid);
@@ -3252,6 +3349,11 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
                 range_key(types[i].oid, v, k);
                 keys::put_bytes(out, k, d);
             }
+            else if (const auto h = base_type_of(types[i].oid))
+            {
+                std::string k;
+                keys::put_bytes(out, base_key(*h, v, k), d);
+            }
             else if (types[i].oid == types::jsonb)
             {
                 // jsonb's order and equality, not its text's: 25 and 25.0 are one key.
@@ -3421,6 +3523,8 @@ int compare(type_oid t, const datum& a, const datum& b)
         return vec::compare(t, a.s.view(), b.s.view());
     if (range_of(t))
         return range_compare(t, a, b);
+    if (const auto h = base_type_of(t))
+        return base_compare(*h, a, b);
     if (t == types::bpchar)
     {
         const int c = unpad(a.s).compare(unpad(b.s));
@@ -3584,6 +3688,11 @@ uint64_t hash(type_oid t, const datum& d)
         return vec::hash(t, d.s.view());
     if (range_of(t))
         return range_hash(t, d);
+    if (const auto h = base_type_of(t))
+    {
+        std::string k;
+        return hash_bytes(base_key(*h, d, k));
+    }
     if (t == types::bpchar)
         return hash_bytes(unpad(d.s));
     if (ci_text(t))

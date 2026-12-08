@@ -1516,6 +1516,8 @@ public:
             const std::string tail = s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "";
             if (s.object == "cast" && !s.signatures.empty() && s.signatures[0] && s.signatures[0]->size() == 2)
                 return q + "(" + to_sql((*s.signatures[0])[0]) + " AS " + to_sql((*s.signatures[0])[1]) + ")" + tail;
+            if (s.object == "operator class" && !s.names.empty())
+                return q + name(s.names[0]) + " USING " + ident(s.on.parts.empty() ? std::string() : s.on.parts[0]) + tail;
             if (s.object == "operator")
             {
                 for (size_t i = 0; i < s.names.size() && i < s.signatures.size(); ++i)
@@ -1861,6 +1863,36 @@ public:
                 q += ", JOIN = " + name(s.join);
             return q + (s.hashes ? ", HASHES" : "") + (s.merges ? ", MERGES" : "") + ")";
         }
+        case stmt_kind::create_opclass:
+        {
+            const auto& s = static_cast<const create_opclass_statement&>(st);
+            std::string q = "CREATE OPERATOR CLASS " + name(s.name) + (s.is_default ? " DEFAULT" : "") + " FOR TYPE " +
+                            to_sql(s.type) + " USING " + ident(s.method);
+            if (!s.family.parts.empty())
+                q += " FAMILY " + name(s.family);
+            q += " AS ";
+            using W = create_opclass_statement::item::what;
+            for (size_t i = 0; i < s.items.size(); ++i)
+            {
+                const auto& it = s.items[i];
+                q += i ? ", " : "";
+                if (it.k == W::storage)
+                {
+                    q += "STORAGE " + to_sql(it.storage);
+                    continue;
+                }
+                q += (it.k == W::op ? "OPERATOR " : "FUNCTION ") + std::to_string(it.number) + " " +
+                     (it.k == W::op ? op_name(it.name) : name(it.name));
+                if (it.types)
+                {
+                    q += "(";
+                    for (size_t k = 0; k < it.types->size(); ++k)
+                        q += (k ? ", " : "") + to_sql((*it.types)[k]);
+                    q += ")";
+                }
+            }
+            return q;
+        }
         case stmt_kind::create_cast:
         {
             const auto& s = static_cast<const create_cast_statement&>(st);
@@ -1944,6 +1976,25 @@ public:
                 for (const auto& [k, v] : opts)
                     if (!v->parts.empty())
                         q += std::string(", ") + k + " = " + name(*v);
+                return q + ")";
+            }
+            if (s.shell)
+                return "CREATE TYPE " + name(s.name);
+            if (s.base)
+            {
+                std::string q = "CREATE TYPE " + name(s.name) + " (";
+                for (size_t i = 0; i < s.params.size(); ++i)
+                {
+                    const auto& p = s.params[i];
+                    q += (i ? ", " : "") + label(p.name);
+                    if (!p.has_value)
+                        continue;
+                    const bool bare = !p.text.empty() &&
+                                      (p.text == "true" || p.text == "false" ||
+                                       std::all_of(p.text.begin() + (p.text[0] == '-'), p.text.end(),
+                                                   [](char c) { return c >= '0' && c <= '9'; }));
+                    q += " = " + (!p.q.parts.empty() ? name(p.q) : bare ? p.text : literal(p.text));
+                }
                 return q + ")";
             }
             std::string q = "CREATE TYPE " + name(s.name) + " AS ENUM (";

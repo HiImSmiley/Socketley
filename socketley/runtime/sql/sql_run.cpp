@@ -907,6 +907,7 @@ bool sql_run::start(std::string& why)
     m_eo.max_prepared = m_owner.get_max_prepared();
 #ifndef SOCKETLEY_NO_LUA
     m_eo.routines = &m_lua_fns;
+    db::set_type_routines(&m_lua_fns);
 #endif
     m_eo.searches = &m_search;
     m_eo.temp_dir = m_eo.dir + "/tmp";

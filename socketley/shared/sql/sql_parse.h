@@ -457,7 +457,7 @@ enum class stmt_kind : uint8_t
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock, wait,
     create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
-    publication, create_collation, create_operator, create_cast,
+    publication, create_collation, create_operator, create_cast, create_opclass,
 };
 
 struct statement
@@ -1023,6 +1023,17 @@ struct create_type_statement final : statement
     std::optional<type_name> subtype;
     qname subtype_opclass, collation, canonical, subtype_diff, multirange_name;
     std::vector<std::string> unknown;     // AS RANGE's attributes Postgres does not know
+    // CREATE TYPE name: a shell; CREATE TYPE name (INPUT = f, OUTPUT = f, ...): a base type, its parameters as written.
+    bool shell{false}, base{false};
+    struct base_param
+    {
+        std::string name;
+        std::string text;                 // a string's contents, a number's digits, a name's last part
+        qname q;                          // the name, for a function or a type
+        bool has_value{false};
+        loc_t loc{0};
+    };
+    std::vector<base_param> params;
     create_type_statement() : statement(stmt_kind::create_type) {}
 };
 
@@ -1037,6 +1048,27 @@ struct create_operator_statement final : statement
     bool hashes{false}, merges{false};
     std::vector<std::string> unknown;    // attributes Postgres does not know, warned of
     create_operator_statement() : statement(stmt_kind::create_operator) {}
+};
+
+// CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE t USING method [FAMILY f] AS OPERATOR n op [(l, r)], FUNCTION n
+// [(types)] f(args), STORAGE t, ...
+struct create_opclass_statement final : statement
+{
+    qname name, family;
+    bool is_default{false};
+    type_name type;
+    std::string method;
+    struct item
+    {
+        enum class what : uint8_t { op, function, storage } k{what::op};
+        int number{0};
+        qname name;                                     // the operator or the function
+        std::optional<std::vector<type_name>> types;   // OPERATOR's (l, r), FUNCTION's argument types
+        type_name storage;
+        loc_t loc{0};
+    };
+    std::vector<item> items;
+    create_opclass_statement() : statement(stmt_kind::create_opclass) {}
 };
 
 // CREATE CAST (source AS target) WITH FUNCTION f[(types)] | WITHOUT FUNCTION | WITH INOUT [AS ASSIGNMENT | AS IMPLICIT].

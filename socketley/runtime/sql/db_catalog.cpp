@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include "../../shared/util/unicode.h"
 #include "db_collation.h"
@@ -130,7 +131,7 @@ enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
     extension = 9, domain = 10, function = 11, publication = 12, collation = 13, refs = 14, range_type = 15,
-    operator_ = 16, cast = 17
+    operator_ = 16, cast = 17, base_type = 18, opclass = 19
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -686,7 +687,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
     keys::reader r(key);
     int64_t kind = 0, o = 0;
     // The newest kind bounds what a key may name.
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::cast) || o < 0 ||
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::opclass) || o < 0 ||
         o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
@@ -852,6 +853,46 @@ const range_desc* catalog_view::range_type(oid id) const
     for (const range_desc& r : m_ranges)
         if (r.id == id || r.array_id == id || r.multi_id == id || r.multi_array_id == id)
             return &r;
+    return nullptr;
+}
+
+const base_type_desc* catalog_view::base_type(oid id) const
+{
+    for (const base_type_desc& b : m_base_types)
+        if (b.id == id || (b.array_id && b.array_id == id))
+            return &b;
+    return nullptr;
+}
+
+const base_type_desc* catalog_view::base_type(oid schema_id, std::string_view name) const
+{
+    for (const base_type_desc& b : m_base_types)
+        if (b.schema == schema_id && b.name == name)
+            return &b;
+    return nullptr;
+}
+
+const opclass_desc* catalog_view::opclass(oid id) const
+{
+    for (const opclass_desc& c : m_opclasses)
+        if (c.id == id)
+            return &c;
+    return nullptr;
+}
+
+const opclass_desc* catalog_view::opclass(oid schema_id, std::string_view name, std::string_view method) const
+{
+    for (const opclass_desc& c : m_opclasses)
+        if (c.schema == schema_id && c.name == name && c.method == method)
+            return &c;
+    return nullptr;
+}
+
+const opclass_desc* catalog_view::default_opclass(type_oid type, std::string_view method) const
+{
+    for (const opclass_desc& c : m_opclasses)
+        if (c.is_default && c.type == type && c.method == method)
+            return &c;
     return nullptr;
 }
 
@@ -1157,6 +1198,54 @@ void catalog::put_cast(const cast_desc& d, std::vector<catalog_change>& out)
 void catalog::drop_cast(oid id, std::vector<catalog_change>& out)
 {
     out.push_back({key_of(row_kind::cast, id), std::nullopt});
+}
+
+void catalog::put_base_type(const base_type_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.array_id);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.owner);
+    for (const oid f : {d.input, d.output, d.receive, d.send, d.typmod_in, d.typmod_out, d.analyze})
+        w.u(f);
+    w.i(d.length);
+    for (const char c : {d.category, d.align, d.storage, d.delimiter})
+        w.u(static_cast<uint8_t>(c));
+    w.u((d.preferred ? 1u : 0u) | (d.by_value ? 2u : 0u) | (d.collatable ? 4u : 0u));
+    w.u(d.element);
+    w.os(d.default_);
+    out.push_back({key_of(row_kind::base_type, d.id), w.out});
+}
+
+void catalog::drop_base_type(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::base_type, id), std::nullopt});
+}
+
+void catalog::put_opclass(const opclass_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.family);
+    w.s(d.method);
+    w.s(d.owner);
+    w.u(d.type);
+    w.b(d.is_default);
+    for (const auto* v : {&d.operators, &d.functions})
+        w.list(*v, [&](const std::pair<int16_t, oid>& x) {
+            w.i(x.first);
+            w.u(x.second);
+        });
+    out.push_back({key_of(row_kind::opclass, d.id), w.out});
+}
+
+void catalog::drop_opclass(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::opclass, id), std::nullopt});
 }
 
 void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
@@ -1471,6 +1560,133 @@ void register_range_type(const range_desc& r)
     register_range(std::move(s));
 }
 
+namespace
+{
+
+routine_runner* type_routines = nullptr;
+std::thread::id type_thread;
+
+// A base type's function as the runner keeps it, its result read as `result`: one per version, for the process.
+const function_desc* type_fn(const function_desc& f, type_ref result)
+{
+    function_desc g = f;
+    g.result = result;
+    return routine_info(g)->routine;
+}
+
+// One call of a base type's function (type_fn's) over `args` of `types`, its result into `a`.
+bool type_call(const function_desc& f, std::span<const type_oid> types, std::span<const datum> args, arena& a,
+               datum& out, db_error& err)
+{
+    if (!type_routines || std::this_thread::get_id() != type_thread)
+    {
+        err = db_error{"0A000", "function " + f.name + " runs only on the runtime's loop"};
+        return false;
+    }
+    eval_context cx{};
+    cx.out = &a;
+    cx.types = types;
+    const bool nulls[2] = {false, false};
+    bool out_null = false;
+    if (!type_routines->call(f, cx, args, std::span<const bool>(nulls, args.size()), out, out_null, err))
+        return false;
+    if (out_null)
+    {
+        err = db_error{"XX000", "function " + f.name + " returned NULL"};
+        return false;
+    }
+    return true;
+}
+
+}   // namespace
+
+void set_type_routines(routine_runner* r)
+{
+    type_routines = r;
+    type_thread = std::this_thread::get_id();
+}
+
+void register_base_types(const catalog_view& v)
+{
+    for (const base_type_desc& b : v.base_types())
+    {
+        type_info t{};
+        t.oid = b.id;
+        t.name = b.name;
+        t.cat = b.shell() ? category::pseudo : static_cast<category>(b.category);
+        t.preferred = b.preferred;
+        t.rep = phys::bytes;
+        t.element = 0;
+        t.array = b.array_id;
+        t.length = b.length;
+        register_type(t);
+        if (b.array_id)
+        {
+            type_info a{};
+            a.oid = b.array_id;
+            const std::string array_name = "_" + b.name;
+            a.name = array_name;
+            a.cat = category::array;
+            a.preferred = false;
+            a.rep = phys::bytes;
+            a.element = b.id;
+            a.array = 0;
+            a.length = -1;
+            register_type(a);
+        }
+        auto h = std::make_shared<base_type_hooks>();
+        h->oid = b.id;
+        h->shell = b.shell();
+        const function_desc* in = v.function(b.input);
+        const function_desc* out = v.function(b.output);
+        const type_oid self = b.id;
+        if (in && out)
+        {
+            h->in = [f = type_fn(*in, {self, -1})](std::string_view text, arena& a, datum& d, db_error& err) {
+                const type_oid ts[1] = {types::cstring};
+                datum arg{};
+                arg.s = bytes_view{text.data(), static_cast<uint32_t>(text.size())};
+                return type_call(*f, ts, std::span<const datum>(&arg, 1), a, d, err);
+            };
+            h->out = [f = type_fn(*out, {types::cstring, -1}), self](const datum& d, std::string& text, db_error& err) {
+                const type_oid ts[1] = {self};
+                arena a;
+                datum r{};
+                if (!type_call(*f, ts, std::span<const datum>(&d, 1), a, r, err))
+                    return false;
+                text.append(r.s.view());
+                return true;
+            };
+        }
+        if (const opclass_desc* c = v.default_opclass(b.id, "btree"))
+        {
+            if (const function_desc* f1 = v.function(c->function_of(1)))
+                h->cmp = [f = type_fn(*f1, {types::int4, -1}), self](const datum& x, const datum& y, int& order, db_error& err) {
+                    const type_oid ts[2] = {self, self};
+                    const datum args[2] = {x, y};
+                    arena a;
+                    datum r{};
+                    if (!type_call(*f, ts, args, a, r, err))
+                        return false;
+                    order = r.i32;
+                    return true;
+                };
+            // The key is read as the type's own bytes are, so a Lua string is taken as it is, not as bytea's text.
+            if (const function_desc* f99 = v.function(c->function_of(99)))
+                h->sortkey = [f = type_fn(*f99, {self, -1}), self](const datum& d, std::string& k, db_error& err) {
+                    const type_oid ts[1] = {self};
+                    arena a;
+                    datum r{};
+                    if (!type_call(*f, ts, std::span<const datum>(&d, 1), a, r, err))
+                        return false;
+                    k.assign(r.s.view());
+                    return true;
+                };
+        }
+        register_base_type(std::move(h));
+    }
+}
+
 void register_enum(const enum_desc& e)
 {
     type_info t{};
@@ -1504,7 +1720,8 @@ bool changes_enums(std::span<const catalog_change> changes)
         oid id = 0;
         int64_t sub = 0;
         std::string name;
-        if (key_parts(c.key, k, id, sub, name) && k == row_kind::enum_type)
+        if (key_parts(c.key, k, id, sub, name) &&
+            (k == row_kind::enum_type || k == row_kind::base_type || k == row_kind::opclass || k == row_kind::function))
             return true;
     }
     return false;
@@ -1757,6 +1974,67 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!r.ok)
             return false;
         v.m_operators.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::base_type:
+    {
+        std::erase_if(v.m_base_types, [&](const base_type_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        base_type_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.array_id = static_cast<oid>(r.u());
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.owner = r.s();
+        for (oid* f : {&d.input, &d.output, &d.receive, &d.send, &d.typmod_in, &d.typmod_out, &d.analyze})
+            *f = static_cast<oid>(r.u());
+        d.length = static_cast<int16_t>(r.i());
+        for (char* c : {&d.category, &d.align, &d.storage, &d.delimiter})
+            *c = static_cast<char>(r.u());
+        const uint64_t flags = r.u();
+        d.preferred = flags & 1;
+        d.by_value = flags & 2;
+        d.collatable = flags & 4;
+        d.element = static_cast<oid>(r.u());
+        d.default_ = r.os();
+        if (!r.ok)
+            return false;
+        v.m_base_types.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::opclass:
+    {
+        std::erase_if(v.m_opclasses, [&](const opclass_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        opclass_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.family = r.s();
+        d.method = r.s();
+        d.owner = r.s();
+        d.type = static_cast<type_oid>(r.u());
+        d.is_default = r.b();
+        for (auto* l : {&d.operators, &d.functions})
+        {
+            l->resize(r.count());
+            for (auto& [k, f] : *l)
+            {
+                k = static_cast<int16_t>(r.i());
+                f = static_cast<oid>(r.u());
+            }
+        }
+        if (!r.ok)
+            return false;
+        v.m_opclasses.push_back(std::move(d));
         return true;
     }
     case row_kind::cast:
@@ -2125,6 +2403,8 @@ void catalog::reindex(catalog_view& v)
         v.m_next_oid = std::max<oid>(v.m_next_oid, r.id + 1);
     std::sort(v.m_relations.begin(), v.m_relations.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
+    if (!v.m_base_types.empty())
+        register_base_types(v);
     v.m_by_oid.clear();
     v.m_by_tree.clear();
     v.m_by_row_type.clear();

@@ -95,8 +95,15 @@ void push_value(lua_State* L, type_oid t, const datum& d, const zone* tz, int de
     case types::varchar:
     case types::bpchar:
     case types::name:
+    case types::cstring:
     case types::json: lua_pushlstring(L, d.s.p, d.s.n); return;
     default: break;
+    }
+    // A base type CREATE TYPE made is its stored bytes: its output function is what reads them.
+    if (base_type_of(t))
+    {
+        lua_pushlstring(L, d.s.p, d.s.n);
+        return;
     }
     // A record, named or not, is a table of its fields by name.
     if ((t == types::record || composite_of(t)) && depth < 32)
@@ -305,6 +312,16 @@ bool to_datum(lua_State* L, int at, type_ref r, eval_context& cx, datum& out, bo
         return out.b = lua_toboolean(L, at) != 0, true;
     if (r.oid == types::float8 && kind == LUA_TNUMBER)
         return out.f64 = lua_tonumber(L, at), true;
+    // A base type's value is the bytes its input function returns, a cstring its text.
+    if ((r.oid == types::cstring || base_type_of(r.oid)) && (kind == LUA_TSTRING || kind == LUA_TNUMBER))
+    {
+        size_t len = 0;
+        const char* p = lua_tolstring(L, at, &len);
+        if (r.oid == types::cstring && std::memchr(p, 0, len))
+            return err = db_error{"22021", "invalid byte sequence for encoding \"UTF8\": 0x00"}, false;
+        out.s = cx.out->copy(std::string_view(p, len));
+        return true;
+    }
     if (kind == LUA_TTABLE)
     {
         const type_info* ti = type_of(r.oid);

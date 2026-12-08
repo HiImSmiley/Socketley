@@ -190,15 +190,17 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
         const domain_desc* d = nullptr;
         const relation_desc* rel = nullptr;
         const range_desc* rg = nullptr;
+        const base_type_desc* bt = nullptr;
         // A table's, a view's or a composite type's row type has the relation's name (pg_type's row of it); a
         // built-in type's name finds the built-in first, as pg_catalog comes first on the path.
         const bool builtin = t.name.parts.size() == 1 && type_by_name(name);
         const auto look = [&](const schema_desc* sd) {
             if (sd && !(e = m_cx.catalog->enum_type(sd->id, name)) && !(d = m_cx.catalog->domain(sd->id, name)) &&
-                !(rg = m_cx.catalog->range_type(sd->id, name)) && !builtin)
+                !(rg = m_cx.catalog->range_type(sd->id, name)) && !builtin &&
+                !(bt = m_cx.catalog->base_type(sd->id, name)))
                 if ((rel = m_cx.catalog->relation(sd->id, name)) && !has_row_type(*rel))
                     rel = nullptr;
-            return e || d || rel || rg;
+            return e || d || rel || rg || bt;
         };
         if (t.name.parts.size() == 2)
             look(find_schema(m_cx, t.name.parts[0]));
@@ -208,6 +210,12 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
                     break;
         if (e)
             oid = e->id;
+        else if (bt)
+        {
+            if (bt->shell() && !m_shell_types)
+                return fail("42809", "type \"" + name + "\" is only a shell", t.loc);
+            oid = bt->id;
+        }
         else if (rg)
         {
             // Registered again here, as a row type is, so a type made in this transaction reads its values.
@@ -1355,6 +1363,10 @@ const func_info* binder::ordering(type_oid t, std::string_view op_name, ast::loc
 {
     resolved r;
     db_error e;
+    // A base type sorts by compare(), which its btree class's FUNCTION 1 or 99 serves: bytea's order only says it has one.
+    if (op_name.empty())
+        if (const auto h = base_type_of(t); h && (h->cmp || h->sortkey) && resolve_operator("<", types::bytea, types::bytea, r, e))
+            return r.func;
     if (!resolve_operator(op_name.empty() ? "<" : op_name, t, t, r, e))
     {
         const type_info* ti = type_of(t);

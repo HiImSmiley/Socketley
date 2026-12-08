@@ -2376,6 +2376,7 @@ void db_session::enums_back(size_t keep)
             register_enum(e);
         for (const range_desc& r : v->ranges())
             register_range_type(r);
+        register_base_types(*v);
     }
 }
 

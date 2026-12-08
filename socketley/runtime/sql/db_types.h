@@ -501,6 +501,25 @@ struct composite_shape
 };
 // Registers a composite type and its array for this process; db_catalog calls it as it loads one, as for enums.
 void register_composite(std::shared_ptr<const composite_shape> s, type_oid array);
+// A base type CREATE TYPE (INPUT = f, OUTPUT = f) made: its values are the bytes its input returns, its text its
+// output's, its order its default btree class's.  Each hook is false with `err` to refuse.
+struct base_type_hooks
+{
+    type_oid oid{0};
+    bool shell{false};
+    std::function<bool(std::string_view text, arena& a, datum& out, db_error& err)> in;
+    std::function<bool(const datum& d, std::string& out, db_error& err)> out;
+    std::function<bool(const datum& a, const datum& b, int& out, db_error& err)> cmp;   // FUNCTION 1, empty for none
+    std::function<bool(const datum& d, std::string& out, db_error& err)> sortkey;      // FUNCTION 99, empty for none
+};
+void register_base_type(std::shared_ptr<const base_type_hooks> h);
+// The hooks of a base type or a shell; null for any other type.
+std::shared_ptr<const base_type_hooks> base_type_of(type_oid t);
+// The first error a base type's output or order met where its caller returns none (to_text, compare, hash, a key),
+// taken: true with `out` set (where it holds none yet) when there was one.
+bool take_base_type_error(db_error& out);
+void clear_base_type_error();
+
 // The fields of a composite type; null for any other type.
 std::shared_ptr<const composite_shape> composite_of(type_oid t);
 // Whether values of `t` are records: record itself or a named composite type.

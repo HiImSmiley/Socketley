@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -1312,7 +1313,18 @@ private:
         return out;
     }
 
-    // OPERATOR(schema.op) from its keyword.
+    // A support or strategy number: a small unsigned integer literal.
+    int small_number()
+    {
+        int n = 0;
+        const std::string& t = v();
+        if (!at(tk::number) || std::from_chars(t.data(), t.data() + t.size(), n).ec != std::errc{} || n < 0 ||
+            n > 32767)
+            fail();
+        advance();
+        return n;
+    }
+
     // An operator's name in DDL: op, schema.op, or OPERATOR(schema.op); the symbol is the last part.
     qname operator_name()
     {
@@ -1338,6 +1350,7 @@ private:
         return n;
     }
 
+    // OPERATOR(schema.op) from its keyword.
     void qualified_op(std::string& op, qname& schema)
     {
         advance();
@@ -5122,9 +5135,57 @@ private:
                 expect(tk::rparen);
                 return s;
             }
+            // CREATE TYPE name: a shell, which a base type's input and output functions are declared over first.
+            if (!as && (!peek() || at(tk::semicolon)))
+            {
+                s->shell = true;
+                return s;
+            }
+            if (!as && accept(tk::lparen))
+            {
+                s->base = true;
+                do
+                {
+                    create_type_statement::base_param bp;
+                    bp.loc = here();
+                    bp.name = name(nm::label);
+                    if (accept_op("="))
+                    {
+                        bp.has_value = true;
+                        if (at(tk::string))
+                            bp.text = sconst();
+                        else if (at(tk::number))
+                        {
+                            bp.text = v();
+                            advance();
+                        }
+                        else if (kw("true") || kw("false"))
+                        {
+                            bp.text = v();
+                            advance();
+                        }
+                        else if (at_op("-") && at(tk::number, 1))
+                        {
+                            advance();
+                            bp.text = "-" + v();
+                            advance();
+                        }
+                        else
+                        {
+                            // A name (a function, a type such as ELEMENT's or LIKE's), or a word as VARIABLE.
+                            const size_t first = m_p;
+                            type_name t = type_();
+                            bp.q = t.name;
+                            bp.text = t.name.parts.empty() ? text_since(first) : t.name.last();
+                        }
+                    }
+                    s->params.push_back(std::move(bp));
+                } while (accept(tk::comma));
+                expect(tk::rparen);
+                return s;
+            }
             if (!as || !accept("enum"))
-                fail(here(), "CREATE TYPE makes enums, composite and range types alone: base and shell types are not "
-                             "supported yet", "0A000");
+                fail();
             expect(tk::lparen);
             if (!accept(tk::rparen))
             {
@@ -5146,6 +5207,75 @@ private:
             column_constraints(c);
             s->type = std::move(c.type);
             s->constraints = std::move(c.constraints);
+            return s;
+        }
+        if (accept2("operator", "class"))
+        {
+            auto s = mk<create_opclass_statement>(at0);
+            s->name = qualified_name();
+            s->is_default = accept("default");
+            expect("for");
+            expect("type");
+            s->type = type_();
+            expect("using");
+            s->method = col_id();
+            if (accept("family"))
+                s->family = qualified_name();
+            expect("as");
+            do
+            {
+                create_opclass_statement::item it;
+                it.loc = here();
+                if (accept("operator"))
+                {
+                    it.number = small_number();
+                    it.name = operator_name();
+                    if (accept(tk::lparen))
+                    {
+                        it.types.emplace();
+                        it.types->push_back(type_());
+                        expect(tk::comma);
+                        it.types->push_back(type_());
+                        expect(tk::rparen);
+                    }
+                    if (accept("for") && !accept("search"))
+                    {
+                        expect("order");
+                        expect("by");
+                        qualified_name();
+                    }
+                }
+                else if (accept("function"))
+                {
+                    it.k = create_opclass_statement::item::what::function;
+                    it.number = small_number();
+                    // FUNCTION n (op types) f(args): the parenthesized types before the name are the operator's.
+                    if (at(tk::lparen))
+                    {
+                        advance();
+                        do
+                            type_();
+                        while (accept(tk::comma));
+                        expect(tk::rparen);
+                    }
+                    it.name = qualified_name();
+                    std::vector<function_arg> args;
+                    if (at(tk::lparen))
+                    {
+                        function_args(args);
+                        it.types.emplace();
+                        for (function_arg& a : args)
+                            it.types->push_back(std::move(a.type));
+                    }
+                }
+                else
+                {
+                    expect("storage");
+                    it.k = create_opclass_statement::item::what::storage;
+                    it.storage = type_();
+                }
+                s->items.push_back(std::move(it));
+            } while (accept(tk::comma));
             return s;
         }
         if (accept("operator"))
@@ -6089,6 +6219,20 @@ private:
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
                                                      "domain", "extension", "collation", "database", "function",
                                                      "procedure", "trigger", "policy", "publication"};
+        if (accept2("operator", "class"))
+        {
+            // DROP OPERATOR CLASS name USING method: the method kept as `on`'s one part.
+            s->object = "operator class";
+            s->if_exists = if_exists();
+            s->names.push_back(qualified_name());
+            expect("using");
+            s->on.parts.push_back(col_id());
+            if (accept("cascade"))
+                s->cascade = true;
+            else if (accept("restrict"))
+                s->restrict = true;
+            return s;
+        }
         if (accept("operator"))
         {
             s->object = "operator";

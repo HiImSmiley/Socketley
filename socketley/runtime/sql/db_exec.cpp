@@ -200,7 +200,8 @@ struct statement_run::state
             }
             const batch* b = nullptr;
             root.pull(b);
-            if (e.failed())
+            // A base type's order or key that failed (its function refused) fails the statement here.
+            if (take_base_type_error(e.err) || e.failed())
                 break;
             if (!b)
             {
@@ -213,7 +214,10 @@ struct statement_run::state
                 out.columns(e.p->names, e.p->types);
             }
             rows_sent += b->rows;
-            if (!out.rows(*b))
+            const bool written = out.rows(*b);
+            if (take_base_type_error(e.err))
+                break;
+            if (!written)
             {
                 running = false;
                 std::weak_ptr<bool> alive = e.alive;
@@ -247,6 +251,7 @@ statement_run::statement_run(const plan& p, txn& t, std::vector<std::pair<datum,
                              exec_options o, sink& out)
     : m(std::make_unique<state>(out))
 {
+    clear_base_type_error();
     m->e.p = &p;
     m->e.t = t.shared_from_this();
     m->e.cx = cx;

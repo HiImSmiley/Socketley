@@ -187,6 +187,16 @@ private:
     // Relation or schema `id` gone: no publication names it any longer, as Postgres' dependencies drop its rows.
     void unpublish(oid id);
     bool create_type(const ast::create_type_statement& s);
+    bool create_base_type(const ast::create_type_statement& s);
+    // DROP TYPE of a base type or a shell: what is over it refuses (2BP01) or goes with it.
+    bool drop_base(const base_type_desc& b, bool cascade);
+    const base_type_desc* base_named(const ast::qname& n) const;
+    // A key over a base type: its default btree class with a sort key (FUNCTION 99); `named` the class an index names.
+    bool keyable(type_oid t, const std::string& named, ast::loc_t loc);
+    bool create_opclass(const ast::create_opclass_statement& s);
+    bool drop_opclasses(const ast::drop_statement& s);
+    // A function's argument or result of a shell type: refused for LANGUAGE sql, else a NOTICE as Postgres gives.
+    bool shell_use(type_oid t, const std::string& lang, bool result, ast::loc_t loc);
     bool alter_type(const ast::alter_type_statement& s);
     bool drop_type(const ast::qname& n, bool if_exists, bool cascade);
     bool create_domain(const ast::create_domain_statement& s);
@@ -1127,6 +1137,10 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         x.columns = attnums(r, c.columns, c.loc, ok);
         if (!ok)
             return false;
+        for (const int16_t a : x.columns)
+            for (const column_desc& col : r.columns)
+                if (col.attnum == a && !keyable(col.type.oid, {}, c.loc))
+                    return false;
         x.include = attnums(r, c.include, c.loc, ok);
         if (!ok)
             return false;
@@ -2473,6 +2487,8 @@ bool ddl::create_index(const ast::create_index_statement& s)
             part_type = b->type.oid;
             part_typmod = b->type.typmod;
         }
+        if (!gin && !vector && !keyable(part_type, e.opclass.parts.empty() ? std::string() : e.opclass.last(), s.loc))
+            return false;
         if (gin)
         {
             // The part's class, then its order options, as ComputeIndexAttrs takes them.
@@ -3262,7 +3278,7 @@ bool ddl::create_range(const ast::create_type_statement& s)
         return false;
     const auto taken = [&](const std::string& name) {
         return m_cur->enum_type(d.schema, name) || m_cur->domain(d.schema, name) || m_cur->range_type(d.schema, name) ||
-               name_taken(d.schema, name);
+               m_cur->base_type(d.schema, name) || name_taken(d.schema, name);
     };
     if (taken(d.name))
         return fail("42710", "type \"" + d.name + "\" already exists");
@@ -3379,7 +3395,8 @@ std::pair<oid, oid> ddl::enum_oids(oid taken)
     const oid base = 0x40000000u | ((db % 16383 + 1) << 16);
     oid n = static_cast<oid>(m_env.new_oid() % 32767 + 1);
     for (int tries = 0; tries < 32767; ++tries, n = n % 32767 + 1)
-        if (!m_cur->enum_type(base | (n << 1)) && !m_cur->range_type(base | (n << 1)) && (base | (n << 1)) != taken)
+        if (!m_cur->enum_type(base | (n << 1)) && !m_cur->range_type(base | (n << 1)) &&
+            !m_cur->base_type(base | (n << 1)) && (base | (n << 1)) != taken)
             return {base | (n << 1), base | (n << 1) | 1};
     return {0, 0};
 }
@@ -3438,6 +3455,10 @@ std::vector<std::pair<const relation_desc*, std::string>> ddl::type_users(oid id
     for (const cast_desc& c : m_cur->casts())
         if (of(c.source) || of(c.target))
             out.emplace_back(nullptr, cast_text(c.source, c.target) + " depends on type " + name);
+    for (const opclass_desc& c : m_cur->opclasses())
+        if (of(c.type))
+            out.emplace_back(nullptr, "operator class " + c.name + " for access method " + c.method + " depends on type " +
+                                          name);
     for (const function_desc& f : m_cur->functions())
         if (of(f.result.oid) || std::any_of(f.args.begin(), f.args.end(), [&](const auto& a) { return of(a.type.oid); }))
             out.emplace_back(nullptr, "function " + function_signature(*m_cur, f, m_cx.search_path) + " depends on type " +
@@ -3469,7 +3490,7 @@ bool ddl::create_composite(const ast::create_type_statement& s)
     if (!creation_schema(s.name, r.schema, r.name, temp))
         return false;
     if (m_cur->enum_type(r.schema, r.name) || m_cur->domain(r.schema, r.name) || m_cur->range_type(r.schema, r.name) ||
-        name_taken(r.schema, r.name))
+        m_cur->base_type(r.schema, r.name) || name_taken(r.schema, r.name))
         return fail("42710", "type \"" + r.name + "\" already exists", s.loc);
     r.k = relation_desc::kind::composite;
     r.owner = m_cx.user;
@@ -3515,13 +3536,16 @@ bool ddl::create_type(const ast::create_type_statement& s)
         return create_composite(s);
     if (s.range)
         return create_range(s);
+    if (s.shell || s.base)
+        return create_base_type(s);
     enum_desc d;
     d.owner = m_cx.user;
     std::string name;
     bool temp = false;
     if (!creation_schema(s.name, d.schema, name, temp))
         return false;
-    if (m_cur->enum_type(d.schema, name) || m_cur->relation(d.schema, name) || m_cur->range_type(d.schema, name))
+    if (m_cur->enum_type(d.schema, name) || m_cur->relation(d.schema, name) || m_cur->range_type(d.schema, name) ||
+        m_cur->base_type(d.schema, name))
         return fail("42710", "type \"" + name + "\" already exists", s.loc);
     std::tie(d.id, d.array_id) = enum_oids();
     if (!d.id)
@@ -3541,6 +3565,431 @@ bool ddl::create_type(const ast::create_type_statement& s)
     d.name = name;
     std::vector<catalog_change> ch;
     catalog::put_enum(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+const base_type_desc* ddl::base_named(const ast::qname& n) const
+{
+    if (n.parts.size() == 2)
+    {
+        const schema_desc* sd = find_schema(m_cx, n.parts[0]);
+        return sd ? m_cur->base_type(sd->id, n.last()) : nullptr;
+    }
+    if (n.parts.size() != 1)
+        return nullptr;
+    for (const std::string& p : m_cx.search_path)
+        if (const schema_desc* sd = find_schema(m_cx, p))
+            if (const base_type_desc* b = m_cur->base_type(sd->id, n.last()))
+                return b;
+    return nullptr;
+}
+
+bool ddl::keyable(type_oid t, const std::string& named, ast::loc_t loc)
+{
+    const base_type_desc* b = m_cur->base_type(t);
+    if (!b || b->id != t)
+        return true;
+    const std::string tn = format_type(*m_cur, t, -1, m_cx.search_path);
+    const opclass_desc* c = m_cur->default_opclass(t, "btree");
+    if (!c)
+        return fail("42704", "data type " + tn + " has no default operator class for access method \"btree\"\nHINT:  "
+                             "You must specify an operator class for the index or define a default operator class for "
+                             "the data type.", loc);
+    if (!named.empty() && named != c->name)
+        return fail("0A000", "an index orders type " + tn + " by its default operator class " + c->name + " alone", loc);
+    if (!c->function_of(99))
+        return fail("0A000", "operator class " + c->name + " orders type " + tn + " by a comparison alone\nHINT:  An "
+                             "index here keeps a key whose bytes order as the type does: give the class FUNCTION 99, a "
+                             "function from " + tn + " to bytea.", loc);
+    return true;
+}
+
+bool ddl::create_base_type(const ast::create_type_statement& s)
+{
+    base_type_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, name, temp))
+        return false;
+    const base_type_desc* shell = m_cur->base_type(d.schema, name);
+    const bool other = m_cur->enum_type(d.schema, name) || m_cur->domain(d.schema, name) ||
+                       m_cur->range_type(d.schema, name) || name_taken(d.schema, name);
+    if (s.shell)
+    {
+        if (shell || other)
+            return fail("42710", "type \"" + name + "\" already exists", s.loc);
+        d.name = name;
+        d.owner = m_cx.user;
+        std::tie(d.id, std::ignore) = enum_oids();
+        if (!d.id)
+            return fail("54000", "this database holds as many user types as it can", s.loc);
+        std::vector<catalog_change> ch;
+        catalog::put_base_type(d, ch);
+        apply(std::move(ch));
+        m_out.view = m_cur;
+        return true;
+    }
+    // DefineType: a superuser's alone, over a shell or a new name; its parameters read before any is checked.
+    if (!who().superuser)
+        return fail("42501", "must be superuser to create a base type", s.loc);
+    if ((shell && !shell->shell()) || other)
+        return fail("42710", "type \"" + name + "\" already exists", s.loc);
+    if (shell)
+        d = *shell;
+    else
+    {
+        d.name = name;
+        d.owner = m_cx.user;
+        std::tie(d.id, std::ignore) = enum_oids();
+        if (!d.id)
+            return fail("54000", "this database holds as many user types as it can", s.loc);
+    }
+    std::map<std::string, const ast::create_type_statement::base_param*> given;
+    static constexpr std::string_view known[] = {"like", "internallength", "input", "output", "receive", "send",
+                                                 "typmod_in", "typmod_out", "analyze", "subscript", "category",
+                                                 "preferred", "default", "element", "delimiter", "passedbyvalue",
+                                                 "alignment", "storage", "collatable"};
+    for (const auto& p : s.params)
+    {
+        std::string k = p.name;
+        for (char& c : k)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (std::find(std::begin(known), std::end(known), k) == std::end(known))
+        {
+            notice("WARNING:  type attribute \"" + p.name + "\" not recognized");
+            continue;
+        }
+        if (!given.emplace(k, &p).second)
+            return fail("42601", "conflicting or redundant options", p.loc);
+    }
+    const auto param = [&](std::string_view k) -> const ast::create_type_statement::base_param* {
+        const auto it = given.find(std::string(k));
+        return it == given.end() ? nullptr : it->second;
+    };
+    const auto truth = [](const ast::create_type_statement::base_param& p) {
+        std::string v = p.text;
+        for (char& c : v)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return !p.has_value || v == "true" || v == "on" || v == "1";
+    };
+    if (const auto* p = param("like"))
+    {
+        type_ref t;
+        ast::type_name tn;
+        tn.name = p->q;
+        tn.loc = p->loc;
+        if (!function_type(tn, t))
+            return false;
+        const type_info* ti = type_of(t.oid);
+        d.length = ti ? ti->length : -1;
+        d.by_value = ti && ti->rep != phys::bytes && ti->length > 0 && ti->length <= 8;
+    }
+    if (const auto* p = param("internallength"))
+    {
+        std::string v = p->text;
+        for (char& c : v)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        int n = 0;
+        if (v == "variable")
+            d.length = -1;
+        else if (std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{} && n > 0 && n <= 32767)
+            d.length = static_cast<int16_t>(n);
+        else
+            return fail("42601", "invalid value for \"internallength\": \"" + p->text + "\"", p->loc);
+    }
+    if (const auto* p = param("category"))
+    {
+        if (p->text.empty() || static_cast<unsigned char>(p->text[0]) < 32 || static_cast<unsigned char>(p->text[0]) > 126)
+            return fail("22023", "invalid type category \"" + p->text + "\": must be simple ASCII", p->loc);
+        d.category = p->text[0];
+    }
+    if (const auto* p = param("preferred"))
+        d.preferred = truth(*p);
+    if (const auto* p = param("default"))
+        d.default_ = p->text;
+    if (const auto* p = param("element"))
+    {
+        type_ref t;
+        ast::type_name tn;
+        tn.name = p->q;
+        tn.loc = p->loc;
+        if (!function_type(tn, t))
+            return false;
+        if (const type_info* ti = type_of(t.oid); !ti || ti->cat == category::pseudo)
+            return fail("42804", "array element type cannot be " + format_type(*m_cur, t.oid, -1, m_cx.search_path));
+        d.element = t.oid;
+    }
+    if (const auto* p = param("delimiter"))
+        d.delimiter = p->text.empty() ? ',' : p->text[0];
+    if (const auto* p = param("passedbyvalue"))
+        d.by_value = truth(*p);
+    if (const auto* p = param("alignment"))
+    {
+        const std::string& a = p->text;
+        if (a == "double" || a == "float8" || a == "pg_catalog.float8")
+            d.align = 'd';
+        else if (a == "int4" || a == "pg_catalog.int4")
+            d.align = 'i';
+        else if (a == "int2" || a == "pg_catalog.int2")
+            d.align = 's';
+        else if (a == "char" || a == "pg_catalog.bpchar")
+            d.align = 'c';
+        else
+            return fail("22023", "alignment \"" + a + "\" not recognized", p->loc);
+    }
+    if (const auto* p = param("storage"))
+    {
+        const std::string& a = p->text;
+        if (a == "plain")
+            d.storage = 'p';
+        else if (a == "external")
+            d.storage = 'e';
+        else if (a == "extended")
+            d.storage = 'x';
+        else if (a == "main")
+            d.storage = 'm';
+        else
+            return fail("22023", "storage \"" + a + "\" not recognized", p->loc);
+    }
+    if (const auto* p = param("collatable"))
+        d.collatable = truth(*p);
+    const auto* input = param("input");
+    const auto* output = param("output");
+    if (!input)
+        return fail("42P17", "type input function must be specified");
+    if (!output)
+        return fail("42P17", "type output function must be specified");
+    // findTypeInputFunction and findTypeOutputFunction: name(cstring) returning the type, name(type) returning cstring.
+    const auto io = [&](const ast::create_type_statement::base_param& p, type_oid arg, type_oid result,
+                        const char* what, oid& out) {
+        const std::vector<type_oid> sig{arg};
+        int matches = 0;
+        const function_desc* f = find_function(*m_cur, m_cx.search_path, p.q.parts, &sig, matches);
+        std::string written;
+        for (const std::string& part : p.q.parts)
+            written += (written.empty() ? "" : ".") + part;
+        if (!f)
+            return fail("42883", "function " + written + "(" + format_type(*m_cur, arg, -1, m_cx.search_path) +
+                                     ") does not exist");
+        if (f->result.oid != result)
+            return fail("42P17", std::string("type ") + what + " function " + written + " must return type " +
+                                     format_type(*m_cur, result, -1, m_cx.search_path));
+        if (f->volatility == 'v')
+            notice(std::string("WARNING:  type ") + what + " function " + written + " should not be volatile");
+        if (f->language != "lua")
+            return fail("0A000", std::string("type ") + what + " function " + written + " is LANGUAGE " + f->language +
+                                     "\nHINT:  The sql runtime runs a base type's functions in LANGUAGE lua.");
+        out = f->id;
+        return true;
+    };
+    if (!io(*input, types::cstring, d.id, "input", d.input) || !io(*output, d.id, types::cstring, "output", d.output))
+        return false;
+    for (const char* k : {"receive", "send", "typmod_in", "typmod_out", "analyze", "subscript"})
+        if (const auto* p = param(k))
+            return fail("0A000", std::string("type attribute \"") + k + "\" is not supported\nHINT:  A base type is "
+                                 "sent and received in its text form here.", p->loc);
+    d.array_id = d.id | 1;
+    std::vector<catalog_change> ch;
+    catalog::put_base_type(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_opclass(const ast::create_opclass_statement& s)
+{
+    m_out.tag = "CREATE OPERATOR CLASS";
+    opclass_desc d;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, d.name, temp))
+        return false;
+    // DefineOpClass: the access method, then the superuser, then the type, then each item in its order.
+    static constexpr std::string_view methods[] = {"btree", "hash", "gist", "gin", "spgist", "brin"};
+    if (std::find(std::begin(methods), std::end(methods), s.method) == std::end(methods))
+        return fail("42704", "access method \"" + s.method + "\" does not exist");
+    if (!who().superuser)
+        return fail("42501", "must be superuser to create an operator class");
+    if (s.method != "btree")
+        return fail("0A000", "operator classes for access method \"" + s.method + "\" are not supported yet");
+    d.method = s.method;
+    d.owner = m_cx.user;
+    d.is_default = s.is_default;
+    d.family = s.family.parts.empty() ? d.name : s.family.last();
+    type_ref t;
+    if (!function_type(s.type, t))
+        return false;
+    d.type = t.oid;
+    const std::string tname = format_type(*m_cur, t.oid, -1, m_cx.search_path);
+    for (const auto& it : s.items)
+    {
+        using W = ast::create_opclass_statement::item::what;
+        if (it.k == W::storage)
+        {
+            type_ref st;
+            if (!function_type(it.storage, st))
+                return false;
+            if (st.oid != t.oid)
+                return fail("42P17", "storage type cannot be different from data type for access method \"btree\"");
+            continue;
+        }
+        if (it.k == W::op)
+        {
+            if (it.number < 1 || it.number > 5)
+                return fail("42P17", "invalid operator number " + std::to_string(it.number) +
+                                         ", must be between 1 and 5");
+            type_oid l = t.oid, r = t.oid;
+            if (it.types && (!operator_type((*it.types)[0], l) || !operator_type((*it.types)[1], r)))
+                return false;
+            const operator_desc* o = operator_named(it.name, l, r);
+            if (!o || !o->function)
+                return fail("42883", "operator does not exist: " + format_type(*m_cur, l, -1, m_cx.search_path) + " " +
+                                         it.name.last() + " " + format_type(*m_cur, r, -1, m_cx.search_path));
+            if (o->result != types::bool_)
+                return fail("42P17", "index operators must return boolean");
+            for (const auto& [k, x] : d.operators)
+                if (k == it.number)
+                    return fail("42710", "operator " + std::to_string(it.number) + "(" + tname + "," + tname +
+                                             ") appears more than once");
+            d.operators.emplace_back(static_cast<int16_t>(it.number), o->id);
+            continue;
+        }
+        // FUNCTION 1 is btree's comparison; 99 is the sql runtime's own, the key whose bytes order as the type.
+        if (it.number != 99 && (it.number < 1 || it.number > 6))
+            return fail("42P17", "invalid function number " + std::to_string(it.number) + ", must be between 1 and 6");
+        std::vector<type_oid> sig;
+        if (it.types)
+            for (const ast::type_name& tn : *it.types)
+            {
+                type_ref a;
+                if (!function_type(tn, a))
+                    return false;
+                sig.push_back(a.oid);
+            }
+        int matches = 0;
+        const function_desc* f = find_function(*m_cur, m_cx.search_path, it.name.parts, it.types ? &sig : nullptr, matches);
+        if (!f)
+        {
+            if (matches > 1)
+                return fail("42725", "function name \"" + it.name.last() + "\" is not unique");
+            std::string args;
+            for (const type_oid a : sig)
+                args += (args.empty() ? "" : ", ") + format_type(*m_cur, a, -1, m_cx.search_path);
+            return fail("42883", "function " + it.name.last() + "(" + args + ") does not exist");
+        }
+        if (it.number == 1)
+        {
+            if (f->signature().size() != 2)
+                return fail("42P17", "btree comparison functions must have two arguments");
+            if (f->result.oid != types::int4)
+                return fail("42P17", "btree comparison functions must return integer");
+        }
+        else if (it.number == 99)
+        {
+            if (f->signature() != std::vector<type_oid>{t.oid})
+                return fail("42P17", "a sort key function (99) takes one argument of type " + tname);
+            if (f->result.oid != types::bytea)
+                return fail("42P17", "a sort key function (99) must return bytea");
+        }
+        else
+            return fail("0A000", "btree support function " + std::to_string(it.number) + " is not supported\nHINT:  The "
+                                 "sql runtime takes FUNCTION 1 (the comparison) and its own 99 (a sort key).");
+        if (it.number <= 99 && (f->language != "lua"))
+            return fail("0A000", "function " + f->name + " of operator class " + d.name + " is LANGUAGE " + f->language +
+                                     "\nHINT:  The sql runtime orders a type by functions in LANGUAGE lua.");
+        for (const auto& [k, x] : d.functions)
+            if (k == it.number)
+                return fail("42710", "function " + std::to_string(it.number) + "(" + tname + "," + tname +
+                                         ") appears more than once");
+        d.functions.emplace_back(static_cast<int16_t>(it.number), f->id);
+    }
+    if (m_cur->opclass(d.schema, d.name, d.method))
+        return fail("42710", "operator class \"" + d.name + "\" for access method \"" + d.method + "\" already exists");
+    if (d.is_default)
+        if (const opclass_desc* c = m_cur->default_opclass(d.type, d.method))
+            return fail("42710", "could not make operator class \"" + d.name + "\" be default for type " + tname +
+                                     "\nDETAIL:  Operator class \"" + c->name + "\" already is the default.");
+    // A built-in type keeps its own order: the class names it alone.
+    d.id = m_env.new_oid();
+    std::vector<catalog_change> ch;
+    catalog::put_opclass(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::drop_opclasses(const ast::drop_statement& s)
+{
+    const ast::qname& n = s.names[0];
+    const std::string method = s.on.parts.empty() ? std::string() : s.on.parts[0];
+    const opclass_desc* c = nullptr;
+    if (n.parts.size() == 2)
+    {
+        if (const schema_desc* sd = find_schema(m_cx, n.parts[0]))
+            c = m_cur->opclass(sd->id, n.last(), method);
+    }
+    else
+        for (const std::string& p : m_cx.search_path)
+            if (const schema_desc* sd = find_schema(m_cx, p); sd && (c = m_cur->opclass(sd->id, n.last(), method)))
+                break;
+    if (!c)
+    {
+        static constexpr std::string_view methods[] = {"btree", "hash", "gist", "gin", "spgist", "brin"};
+        if (std::find(std::begin(methods), std::end(methods), method) == std::end(methods))
+            return fail("42704", "access method \"" + method + "\" does not exist");
+        if (s.if_exists)
+        {
+            notice("operator class \"" + n.last() + "\" does not exist for access method \"" + method + "\", skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42704", "operator class \"" + n.last() + "\" does not exist for access method \"" + method + "\"");
+    }
+    if (!must_own(c->owner, "operator class", c->name))
+        return false;
+    // An index whose parts the class orders depends on it, and goes with it under CASCADE.
+    const opclass_desc cls = *c;
+    std::vector<std::pair<oid, std::string>> users;
+    for (const auto& r : m_cur->relations())
+        for (const index_desc& x : r->indexes)
+            for (size_t i = 0; i < x.columns.size(); ++i)
+            {
+                const auto col = std::find_if(r->columns.begin(), r->columns.end(),
+                                              [&](const column_desc& k) { return k.attnum == x.columns[i]; });
+                const std::string named = i < x.opclass.size() ? x.opclass[i] : std::string();
+                if (x.columns[i] && col != r->columns.end() && col->type.oid == cls.type && x.method.empty() &&
+                    (named.empty() ? cls.is_default : named == cls.name))
+                {
+                    users.emplace_back(r->id, x.name);
+                    break;
+                }
+            }
+    if (!users.empty() && !s.cascade)
+    {
+        std::string detail;
+        for (const auto& u : users)
+            detail += (detail.empty() ? "" : "\n") + "index " + u.second + " depends on operator class " + cls.name +
+                      " for access method " + cls.method;
+        return fail("2BP01", "cannot drop operator class " + cls.name + " for access method " + cls.method +
+                                 " because other objects depend on it\nDETAIL:  " + detail +
+                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    for (const auto& [rel, ix] : users)
+    {
+        const relation_desc* r = m_cur->relation(rel);
+        if (!r)
+            continue;
+        relation_desc copy = *r;
+        notice("drop cascades to index " + ix);
+        for (const index_desc& x : copy.indexes)
+            if (x.name == ix)
+                m_out.dropped.push_back(x.tree);
+        std::erase_if(copy.indexes, [&](const index_desc& x) { return x.name == ix; });
+        put(copy);
+    }
+    std::vector<catalog_change> ch;
+    catalog::drop_opclass(cls.id, ch);
     apply(std::move(ch));
     m_out.view = m_cur;
     return true;
@@ -3769,8 +4218,21 @@ bool ddl::drop_type_users(oid id, oid array, const std::string& what, const std:
     return true;
 }
 
+bool ddl::drop_base(const base_type_desc& b, bool cascade)
+{
+    const base_type_desc d = b;
+    if (!drop_type_users(d.id, d.array_id, "type " + d.name, d.name, cascade, 0))
+        return false;
+    std::vector<catalog_change> ch;
+    catalog::drop_base_type(d.id, ch);
+    apply(std::move(ch));
+    return true;
+}
+
 bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
 {
+    if (const base_type_desc* b = base_named(n))
+        return drop_base(*b, cascade);
     if (const range_desc* rg = range_named(n))
     {
         if (n.last() != rg->name)
@@ -4456,6 +4918,8 @@ bool ddl::drop(const ast::drop_statement& s)
         return drop_operators(s);
     if (what == "cast")
         return drop_cast(s);
+    if (what == "operator class")
+        return drop_opclasses(s);
     if (what == "trigger")
         return drop_trigger(s);
     if (what == "policy")
@@ -4705,7 +5169,23 @@ bool ddl::function_type(const ast::type_name& t, type_ref& out)
             return true;
         }
     }
-    return m_binder.type_of_name(t, out);
+    // A shell type names a type here alone: its I/O functions are made over it before CREATE TYPE fills it.
+    m_binder.m_shell_types = true;
+    const bool ok = m_binder.type_of_name(t, out);
+    m_binder.m_shell_types = false;
+    return ok;
+}
+
+bool ddl::shell_use(type_oid t, const std::string& lang, bool result, ast::loc_t loc)
+{
+    const base_type_desc* b = m_cur->base_type(t);
+    if (!b || !b->shell() || b->id != t)
+        return true;
+    if (lang == "sql")
+        return fail("42P13", std::string("SQL function cannot ") + (result ? "return" : "accept") + " shell type " + b->name,
+                    loc);
+    notice(std::string(result ? "return" : "argument") + " type " + b->name + " is only a shell");
+    return true;
 }
 
 bool ddl::create_function(const ast::create_function_statement& s)
@@ -4741,7 +5221,7 @@ bool ddl::create_function(const ast::create_function_statement& s)
     {
         function_desc::arg x;
         x.name = a.name;
-        if (!function_type(a.type, x.type))
+        if (!function_type(a.type, x.type) || !shell_use(x.type.oid, lang, false, a.type.loc))
             return false;
         using M = ast::function_arg::mode;
         x.mode = s.returns_table && a.m == M::out ? 't'
@@ -4759,7 +5239,7 @@ bool ddl::create_function(const ast::create_function_statement& s)
     }
     if (s.returns)
     {
-        if (!function_type(*s.returns, d.result))
+        if (!function_type(*s.returns, d.result) || !shell_use(d.result.oid, lang, true, s.returns->loc))
             return false;
         d.returns_set = s.returns->setof;
     }
@@ -4810,7 +5290,10 @@ bool ddl::create_function(const ast::create_function_statement& s)
         if (!s.body)
             return fail("42P13", "no function body specified", s.loc);
         // The any and anycompatible families, each bound per call; the other pseudo-types refused.
-        const auto poly = [](type_oid t) { return polymorphic_any(t) || polymorphic_compatible(t); };
+        // cstring and the types CREATE TYPE makes (shells among them) are what a base type's I/O functions take.
+        const auto poly = [&](type_oid t) {
+            return polymorphic_any(t) || polymorphic_compatible(t) || t == types::cstring || m_cur->base_type(t);
+        };
         bool takes_any = false, takes_compatible = false;
         for (const function_desc::arg& a : d.args)
         {
@@ -5282,11 +5765,33 @@ bool ddl::drop_functions(const ast::drop_statement& s)
         for (const cast_desc& c : m_cur->casts())
             if (c.function == id)
                 detail += (detail.empty() ? "" : "\n") + cast_text(c.source, c.target) + " depends on function " + text;
+        for (const opclass_desc& c : m_cur->opclasses())
+            for (const auto& [k, fn] : c.functions)
+                if (fn == id)
+                    detail += (detail.empty() ? "" : "\n") + "operator class " + c.name + " for access method " +
+                              c.method + " depends on function " + text;
+        std::vector<oid> types_of;
+        for (const base_type_desc& b : m_cur->base_types())
+            if (b.input == id || b.output == id || b.receive == id || b.send == id)
+            {
+                types_of.push_back(b.id);
+                detail += (detail.empty() ? "" : "\n") + "type " + b.name + " depends on function " + text;
+            }
         if (!detail.empty() && !s.cascade)
             return fail("2BP01", "cannot drop function " + text + " because other objects depend on it\nDETAIL:  " +
                                      detail + "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
         if (!drop_operator_users(id, 0, 0))
             return false;
+        // A base type made over the function goes, and with it what is over the type (the function among them).
+        for (const oid t : types_of)
+            if (const base_type_desc* b = m_cur->base_type(t); b && b->id == t)
+            {
+                notice("drop cascades to type " + b->name);
+                if (!drop_base(*b, true))
+                    return false;
+            }
+        if (!m_cur->function(id))
+            continue;
         for (const auto& [rel, trig] : users)
         {
             const relation_desc* r = m_cur->relation(rel);
@@ -5370,6 +5875,20 @@ bool ddl::drop_operator_users(oid function, oid type, oid array, bool tell)
         if ((function && c.function == function) || of(c.source) || of(c.target))
             casts.push_back(c.id);
     std::vector<catalog_change> ch;
+    // An operator class over the type, or holding the function or one of the operators that go, goes with them.
+    for (const opclass_desc& c : m_cur->opclasses())
+    {
+        bool uses = of(c.type);
+        for (const auto& [k, f] : c.functions)
+            uses |= function && f == function;
+        for (const auto& [k, o] : c.operators)
+            uses |= std::find(ops.begin(), ops.end(), o) != ops.end();
+        if (!uses)
+            continue;
+        if (function && tell)
+            notice("drop cascades to operator class " + c.name + " for access method " + c.method);
+        catalog::drop_opclass(c.id, ch);
+    }
     for (const oid id : ops)
     {
         // The operators naming it as their commutator or negator lose the link, as RemoveOperatorById does.
@@ -9333,6 +9852,7 @@ bool ddl::run(const ast::statement& s)
         return create_collation(static_cast<const ast::create_collation_statement&>(s));
     case ast::stmt_kind::create_operator: return create_operator(static_cast<const ast::create_operator_statement&>(s));
     case ast::stmt_kind::create_cast: return create_cast(static_cast<const ast::create_cast_statement&>(s));
+    case ast::stmt_kind::create_opclass: return create_opclass(static_cast<const ast::create_opclass_statement&>(s));
     case ast::stmt_kind::create_function: return create_function(static_cast<const ast::create_function_statement&>(s));
     case ast::stmt_kind::create_trigger: return create_trigger(static_cast<const ast::create_trigger_statement&>(s));
     case ast::stmt_kind::policy: return policy(static_cast<const ast::policy_statement&>(s));
@@ -9376,6 +9896,7 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::create_collation:
     case ast::stmt_kind::create_operator:
     case ast::stmt_kind::create_cast:
+    case ast::stmt_kind::create_opclass:
     case ast::stmt_kind::alter_domain:
     case ast::stmt_kind::alter_table:
     case ast::stmt_kind::alter_sequence:
@@ -9426,6 +9947,7 @@ std::string ddl_command(const ast::statement& s)
     case ast::stmt_kind::create_collation: return "CREATE COLLATION";
     case ast::stmt_kind::create_operator: return "CREATE OPERATOR";
     case ast::stmt_kind::create_cast: return "CREATE CAST";
+    case ast::stmt_kind::create_opclass: return "CREATE OPERATOR CLASS";
     case ast::stmt_kind::create_function:
         return static_cast<const ast::create_function_statement&>(s).procedure ? "CREATE PROCEDURE" : "CREATE FUNCTION";
     case ast::stmt_kind::create_trigger: return "CREATE TRIGGER";

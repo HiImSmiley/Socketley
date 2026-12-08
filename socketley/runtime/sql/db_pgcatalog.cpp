@@ -2373,6 +2373,25 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             row(rg.array_id, "_" + rg.name, "b", rg.id, 0, false);
             row(rg.multi_array_id, "_" + rg.multi_name, "b", rg.multi_id, 0, true);
         }
+        // A base type CREATE TYPE made, and its array; a shell is a pseudo-type that is not defined yet, as TypeShellMake.
+        for (const base_type_desc& bt : cat.base_types())
+        {
+            const oid owner = role_oid(role_catalog(cat, cx.global.get()), bt.owner);
+            const auto aio = type_io_procs(types::int4_array, false);
+            const bool sh = bt.shell();
+            const oid coll = bt.collatable ? 100 : 0;
+            out.push_back({n(bt.id), t(bt.name), n(bt.schema), n(owner), n(sh ? 4 : bt.length), b(sh || bt.by_value),
+                           t(sh ? "p" : "b"), ch(sh ? 'P' : bt.category), b(bt.preferred), b(!sh),
+                           t(std::string(1, bt.delimiter)), n(0), n(0), n(bt.element), n(bt.array_id),
+                           n(sh ? 2398 : bt.input), n(sh ? 2399 : bt.output), n(0), n(0), n(0), n(0), n(0),
+                           ch(bt.align), ch(bt.storage), b(false), n(0), n(-1), n(0), n(coll), null,
+                           bt.default_ ? t(*bt.default_) : null, null});
+            if (bt.array_id)
+                out.push_back({n(bt.array_id), t("_" + bt.name), n(bt.schema), n(owner), n(-1), b(false), t("b"), t("A"),
+                               b(false), b(true), t(std::string(1, bt.delimiter)), n(0), n(0), n(bt.id), n(0), n(aio[0]),
+                               n(aio[1]), n(aio[2]), n(aio[3]), n(0), n(0), n(0), ch(bt.align == 'd' ? 'd' : 'i'), t("x"),
+                               b(false), n(0), n(-1), n(0), n(coll), null, null, null});
+        }
         // A table's or view's row type, typtype c, and its array, which Prisma's introspection joins pg_class by.
         for (const auto& r : cat.relations())
         {
@@ -2663,6 +2682,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (const vec::class_entry& c : vec::catalog_classes())
                 out.push_back({n(c.id), n(c.am), t(c.name), n(pg_catalog_namespace), n(10), n(c.id), n(c.type), b(c.def),
                                n(0)});
+        // CREATE OPERATOR CLASS's, each in a family that has its OID.
+        for (const opclass_desc& c : cat.opclasses())
+            out.push_back({n(c.id), n(403), t(c.name), n(c.schema),
+                           n(role_oid(role_catalog(cat, cx.global.get()), c.owner)), n(c.id), n(c.type), b(c.is_default),
+                           n(0)});
     }
     else if (name == "pg_language")
     {
@@ -2685,6 +2709,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         if (cat.extension("vector"))
             for (const vec::class_entry& c : vec::catalog_classes())
                 out.push_back({n(c.id), n(c.am), t(c.name), n(pg_catalog_namespace), n(10)});
+        for (const opclass_desc& c : cat.opclasses())
+            out.push_back({n(c.id), n(403), t(c.family), n(c.schema),
+                           n(role_oid(role_catalog(cat, cx.global.get()), c.owner))});
     }
     else if (name == "pg_am")
     {

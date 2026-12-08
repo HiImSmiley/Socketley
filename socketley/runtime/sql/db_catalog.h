@@ -322,6 +322,40 @@ struct cast_desc
     char context{'e'};                        // e explicit, a assignment, i implicit
 };
 
+// A base type CREATE TYPE (INPUT = f, OUTPUT = f ...) made, its values the bytes INPUT returns; a shell (CREATE TYPE
+// name;) has no input yet.
+struct base_type_desc
+{
+    oid id{0}, array_id{0};
+    oid schema{public_namespace};
+    std::string name, owner{"socketley"};
+    oid input{0}, output{0}, receive{0}, send{0}, typmod_in{0}, typmod_out{0}, analyze{0};   // functions, 0 for none
+    int16_t length{-1};
+    char category{'U'}, align{'i'}, storage{'p'}, delimiter{','};
+    bool preferred{false}, by_value{false}, collatable{false};
+    oid element{0};
+    std::optional<std::string> default_;
+    bool shell() const { return input == 0; }
+};
+
+// An operator class CREATE OPERATOR CLASS made: its operators by strategy, its support functions by number.
+struct opclass_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name, family, method, owner{"socketley"};
+    type_oid type{0};
+    bool is_default{false};
+    std::vector<std::pair<int16_t, oid>> operators, functions;
+    oid function_of(int16_t n) const
+    {
+        for (const auto& [k, f] : functions)
+            if (k == n)
+                return f;
+        return 0;
+    }
+};
+
 // The datum of an enum's k-th label as CREATE TYPE makes it: a gap of 65536 on either side for ADD VALUE.
 inline int32_t enum_position(size_t k) { return static_cast<int32_t>((k + 1) * 65536); }
 // Registers the enum and its array type with db_types, for this process; every view that holds it does so.
@@ -650,6 +684,15 @@ public:
     // Whether some operator CREATE OPERATOR made is named `name`, which the binder asks before it looks further.
     bool has_operator(std::string_view name) const;
     const std::vector<cast_desc>& casts() const { return m_casts; }
+    // A base type or a shell by its OID or its array's, or by its name.
+    const base_type_desc* base_type(oid id) const;
+    const base_type_desc* base_type(oid schema, std::string_view name) const;
+    const std::vector<base_type_desc>& base_types() const { return m_base_types; }
+    const std::vector<opclass_desc>& opclasses() const { return m_opclasses; }
+    const opclass_desc* opclass(oid id) const;
+    const opclass_desc* opclass(oid schema, std::string_view name, std::string_view method) const;
+    // The DEFAULT class of `type` for `method`; null for none.
+    const opclass_desc* default_opclass(type_oid type, std::string_view method) const;
     const cast_desc* cast(type_oid source, type_oid target) const;
     const domain_desc* domain(oid id) const;
     const domain_desc* domain(oid schema, std::string_view name) const;
@@ -697,6 +740,8 @@ private:
     std::vector<range_desc> m_ranges;
     std::vector<operator_desc> m_operators;
     std::vector<cast_desc> m_casts;
+    std::vector<base_type_desc> m_base_types;
+    std::vector<opclass_desc> m_opclasses;
     std::vector<domain_desc> m_domains;
     std::vector<collation_desc> m_collations;
     std::vector<function_desc> m_functions;
@@ -714,6 +759,12 @@ private:
     std::unordered_map<oid, std::vector<size_t>> m_partitions;
     oid m_next_oid{first_user_oid};
 };
+
+// What runs the functions of base types for this process (the runtime's LANGUAGE lua), set on the thread they run on.
+void set_type_routines(routine_runner* r);
+// Registers `v`'s base types and shells with db_types: their I/O over their functions, and the order of their default
+// btree class (FUNCTION 1, or FUNCTION 99 for a key), all as `v` holds them.
+void register_base_types(const catalog_view& v);
 
 // Postgres' system catalogs and information_schema's views a client reads (pg_class, pg_attribute, columns ...),
 // with Postgres' OIDs and columns; null for a name that is none.
@@ -760,6 +811,10 @@ public:
     static void drop_operator(oid id, std::vector<catalog_change>& out);
     static void put_cast(const cast_desc& d, std::vector<catalog_change>& out);
     static void drop_cast(oid id, std::vector<catalog_change>& out);
+    static void put_base_type(const base_type_desc& d, std::vector<catalog_change>& out);
+    static void drop_base_type(oid id, std::vector<catalog_change>& out);
+    static void put_opclass(const opclass_desc& d, std::vector<catalog_change>& out);
+    static void drop_opclass(oid id, std::vector<catalog_change>& out);
     static void put_domain(const domain_desc& d, std::vector<catalog_change>& out);
     static void drop_domain(oid id, std::vector<catalog_change>& out);
     static void put_collation(const collation_desc& d, std::vector<catalog_change>& out);

@@ -133,6 +133,7 @@ public:
     // A domain's name is its base type here; `domain`, when given, is set to the domain's OID (0 for none).
     // `array_domain`, when given, is set to the domain of an array of one (d[]), which `domain` leaves at 0.
     bool type_of_name(const ast::type_name& t, type_ref& out, oid* domain = nullptr, oid* array_domain = nullptr);
+    bool m_shell_types{false};   // a shell type names a type (CREATE FUNCTION's arguments and result)
     // Whether a value of type `t` declared as domain `d` is the domain's array, each element of it the domain's.
     bool of_elements(oid d, type_ref t) const;
     // `e` held to domain `d`'s constraints (each element's with `elements`), as Postgres' CoerceToDomain; a domain
