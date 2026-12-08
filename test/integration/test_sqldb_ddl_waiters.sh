@@ -100,13 +100,15 @@ done
 
 # A DDL in a block held 1 s, a second one on the same table waiting for it; then what the table is.
 pair() {
-    local port=$1 out
+    local port=$1 out held
     timeout 60 "$PSQL" -XAtq "$(dsn "$port")" -c "DROP TABLE IF EXISTS t; CREATE TABLE t (id int PRIMARY KEY, a int, b text);
         INSERT INTO t SELECT g, g, 'b' || g FROM generate_series(1, 1000) g;" >/dev/null 2>&1
     ( printf 'BEGIN;\n%s;\n' "$2"; sleep 1; printf 'COMMIT;\n' ) | timeout 60 "$PSQL" -XAtq "$(dsn "$port")" >/dev/null 2>&1 &
+    held=$!
     sleep 0.3
     out=$(timeout 60 "$PSQL" -XAtq "$(dsn "$port")" -c "$3" 2>&1 | grep -v '^LINE\|^ *\^')
-    wait
+    # Its own block only: pair runs in $(...), whose bare wait also takes the caller's daemon for a job and spins on it.
+    wait "$held"
     echo "$out / $(timeout 60 "$PSQL" -XAtq "$(dsn "$port")" -c "$4" 2>&1 | tr '\n' ' ')"
 }
 COLS="SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped"
