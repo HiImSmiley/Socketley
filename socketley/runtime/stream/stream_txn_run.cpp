@@ -1250,7 +1250,8 @@ bool stream_run::write_txn_markers(const std::shared_ptr<kconn>& c, int16_t v, i
     const bool allowed = administers(*c, acl_op::cluster_action, acl_resource::cluster, "kafka-cluster");
     auto left = std::make_shared<size_t>(1);
     std::weak_ptr<kconn> weak = c;
-    const auto settle = [this, alive = m_alive, weak, v, corr, resp, left] {
+    // `keep` holds the names the answer's views point at until it is sent, after the markers below.
+    const auto settle = [this, alive = m_alive, weak, v, corr, resp, keep, left] {
         if (!*alive || --*left > 0)
             return;
         auto cc = weak.lock();

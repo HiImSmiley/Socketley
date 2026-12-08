@@ -4061,6 +4061,10 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
         respond(c, 21, v, corr, *resp);
         return true;
     }
+    // Answered after the groups are asked, when the request's bytes the names point into are gone: copied here.
+    auto keep = std::make_shared<std::deque<std::string>>();
+    for (auto& tr : resp->topics)
+        tr.name = keep->emplace_back(tr.name);
     // Each group the topic could be of: <application.id>-<name>-repartition, the application id up to any '-'. At most
     // 1024 questions a request, however many partitions (the same one named again) and dashes it brings: a partition
     // past them is refused as it was before, an admin's to purge.
@@ -4080,7 +4084,7 @@ bool stream_run::delete_records(const std::shared_ptr<kconn>& c, int16_t v, int3
     const std::string principal = c->principal;
     const std::string host = peer_text(c->peer);   // as host_of() gives a member's client_host
     // The answer once every group asked has said: the allowed partitions purged, the others refused as before.
-    const auto settle = [this, alive = m_alive, weak, v, corr, resp, asks, purge]() {
+    const auto settle = [this, alive = m_alive, weak, v, corr, resp, keep, asks, purge]() {
         if (!*alive)
             return;
         for (auto& a : *asks)
