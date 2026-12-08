@@ -101,15 +101,19 @@ pg_tool() {
 
 psql_bin() { pg_tool psql; }
 
+# A sanitized build runs a statement tens of times slower: each psql's bound is ten times its Release one there.
+SQL_PSQL_SLOW=$(build_sanitized 2>/dev/null && echo 10 || echo 1)
+
 sql_psql() {
     local port=$1 user=$2 pw=$3 db=$4; shift 4
+    local secs=$(( ${SQL_PSQL_TIMEOUT:-30} * SQL_PSQL_SLOW ))
     local a=()
     for s in "$@"; do a+=(-c "$s"); done
     # A client stopped by the timeout says so: its statement rolls back, and an empty answer would read as success.
     local rc=0
-    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout "${SQL_PSQL_TIMEOUT:-30}" "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
+    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout "$secs" "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
         "host=127.0.0.1 port=$port user=$user dbname=$db sslmode=disable" "${a[@]}" 2>&1 || rc=$?
-    [ "$rc" = 124 ] && echo "psql: timed out after ${SQL_PSQL_TIMEOUT:-30} s"
+    [ "$rc" = 124 ] && echo "psql: timed out after $secs s"
     return "$rc"
 }
 

@@ -52,7 +52,7 @@ sql_ready "$P" >/dev/null 2>&1
 stat_sum() { "$BIN" stats vs 2>/dev/null | awk -F: -v k="$1" '$1==k {s+=$2} END {print s+0}'; }
 
 cat > "$T/drive.py" <<'PY'
-import math, sys, threading, time, psycopg
+import math, os, sys, threading, time, psycopg
 port, phase = int(sys.argv[1]), sys.argv[2]
 def say(name, value):
     print(f"{name}|{value}", flush=True)
@@ -190,16 +190,17 @@ elif phase == "grow":
     say("grow_reads", "many" if bad[1] > 100 else bad[1])
     say("grow_seen", seen)
 elif phase == "churn":
-    # The grown rows deleted and every other row's value replaced eight times: the graph's dead nodes go back by a
+    # The grown rows deleted and every other row's value replaced ROUNDS times: the graph's dead nodes go back by a
     # rebuild, the reads stay exact.
+    rounds = int(os.environ.get("CHURN_ROUNDS", "8"))
     by = spread()
     w = connect()
     w.execute("DELETE FROM vt WHERE id > 10000")
     ids = [r[0] for r in w.execute("SELECT id FROM vt")]
     with w.cursor() as cur:
-        for r in range(8):
+        for r in range(rounds):
             cur.executemany("UPDATE vt SET v = %s WHERE id = %s", [(lit(vec(i * 13 + r * 50000 + 100000)), i) for i in ids])
-    rows = {i: vec(i * 13 + 7 * 50000 + 100000) for i in ids}
+    rows = {i: vec(i * 13 + (rounds - 1) * 50000 + 100000) for i in ids}
     say("rows", len(rows))
     # The successor replaces the graph on a commit once it is ready.
     for k in range(8):
@@ -212,7 +213,9 @@ elif phase == "churn":
     say("churn_wrong", wrong)
 PY
 
-run() { "$PY" "$T/drive.py" "$P" "$1" 2>&1; }
+# A sanitized build spends about 6 ms of Release time a hundredfold on each of churn's 24000 hnsw inserts: one round there.
+CHURN_ROUNDS=${CHURN_ROUNDS:-$(build_sanitized 2>/dev/null && echo 1 || echo 8)}
+run() { CHURN_ROUNDS=$CHURN_ROUNDS "$PY" "$T/drive.py" "$P" "$1" 2>&1; }
 get() { awk -F'|' -v k="$1" '$1==k {print $2}' <<< "$2"; }
 
 out=$(run load)
@@ -258,7 +261,7 @@ nodes=$(stat_sum graph_nodes)
 rows=$(get rows "$out")
 ok "$([ "$rb" -ge 1 ] && echo yes || echo "no ($rb)")" "yes" "a graph of mostly dead nodes is built again beside the old one"
 ok "$([ -n "$rows" ] && [ "$nodes" -le $((rows * 3)) ] && echo yes || echo "no ($nodes nodes for $rows rows)")" "yes" \
-    "20000 rows deleted and eight updates of every other row leave the graph at most three nodes per row"
+    "20000 rows deleted and every other row updated $CHURN_ROUNDS times leave the graph at most three nodes per row"
 ok "$(get churn_wrong "$out")" "0" "after the rebuild every shard's nearest rows are the exact ones"
 ok "$("$BIN" stats vs 2>/dev/null | awk -F: '$1=="move_refused" {s+=$2} END {print s+0}')" "0" "no move refused"
 
