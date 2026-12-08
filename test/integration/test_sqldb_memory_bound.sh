@@ -84,7 +84,7 @@ rows 150 1000 1 > "$T/long.sql"
 out=$(psql_f "$T/long.sql"); [ -n "$out" ] && echo "    $out" | head -3
 r1=$(rss_mb)
 echo "    RSS ${r0} MB at the start, ${r1} MB after 150 INSERTs of 69 KB"
-ok "$([ $((r1 - r0)) -lt 400 ] && echo within || echo "grew $((r1 - r0)) MB")" within "150 load INSERTs of 69 KB grow the worker by less than 400 MB"
+ok_rss "$([ $((r1 - r0)) -lt 400 ] && echo within || echo "grew $((r1 - r0)) MB")" within "150 load INSERTs of 69 KB grow the worker by less than 400 MB"
 
 # 600 INSERTs of 110 rows, 7.6 KB each: short enough to be cached, so the texts' bound is what holds them.
 rows 600 110 200001 > "$T/mid.sql"
@@ -94,7 +94,7 @@ text=$(stat_of db_plan_cache_text_bytes); entries=$(stat_of db_plan_cache_entrie
 echo "    RSS ${r2} MB after 600 INSERTs of 7.6 KB; plan cache ${entries} entries, ${text} bytes of text"
 ok "$([ "${text:-0}" -gt 0 ] && [ "${text:-0}" -le 1048576 ] && echo within || echo "${text:-none}")" within \
    "the plan cache's texts stay within 1 MiB"
-ok "$([ $((r2 - r0)) -lt 400 ] && echo within || echo "grew $((r2 - r0)) MB")" within "600 cached INSERTs of 7.6 KB grow the worker by less than 400 MB"
+ok_rss "$([ $((r2 - r0)) -lt 400 ] && echo within || echo "grew $((r2 - r0)) MB")" within "600 cached INSERTs of 7.6 KB grow the worker by less than 400 MB"
 
 ok "$(sql_psql "$P" app app-pw postgres "SELECT count(*), count(DISTINCT a) FROM t")" "216000|216000" "every row loaded once"
 
@@ -127,15 +127,17 @@ ok "$(sql_psql "$((P + 1))" app app-pw postgres "SELECT count(*), sum(length(c))
    "every row of the large load is there"
 
 # Sixteen sessions loading two tables five times the cache in batches of 1,000 rows, their key ranges interleaved as
-# go-tpc's loaders' are: the pool evicts and reads among the sessions' write sets all along.
-"$BIN" create sql churn -p "$((P + 2))" --users "$T/users" --dir "$T/churn" --fsync never --cache 256M -s >/dev/null 2>&1 ||
+# go-tpc's loaders' are: the pool evicts and reads among the sessions' write sets all along. A sanitized build loads
+# a third of it into a third of the cache, which still evicts, in the time it has.
+CB=$(build_sanitized && echo 100 || echo 300); CC=$(build_sanitized && echo 96 || echo 256)
+"$BIN" create sql churn -p "$((P + 2))" --users "$T/users" --dir "$T/churn" --fsync never --cache "${CC}M" -s >/dev/null 2>&1 ||
     { echo "  FAIL: the third runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$((P + 2))" || { echo "  FAIL: the third runtime does not answer"; exit 1; }
 CPID=$("$BIN" stats churn 2>/dev/null | sed -n 's/^pid://p')
 sql_psql "$((P + 2))" app app-pw postgres "CREATE TABLE s (w int, i int, q int, d text, PRIMARY KEY (w, i))" >/dev/null
 sql_psql "$((P + 2))" app app-pw postgres "CREATE TABLE o (w int, i int, n int, x text, PRIMARY KEY (w, i, n))" >/dev/null
 for c in $(seq 16); do
-    awk -v c="$c" 'BEGIN { for (b = 0; b < 300; b++) {
+    awk -v c="$c" -v n="$CB" 'BEGIN { for (b = 0; b < n; b++) {
         printf "INSERT INTO s SELECT %d, g, g %% 91, repeat(chr(97 + g %% 26), 90) FROM generate_series(%d, %d) g;\n", c, b * 1000, b * 1000 + 999
         printf "INSERT INTO o SELECT %d, %d, g, repeat(chr(97 + g %% 26), 60) FROM generate_series(1, 1000) g;\n", c, b } }' > "$T/churn$c.sql"
 done
@@ -154,13 +156,13 @@ for c in $(seq 16); do
 done
 rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$CPID/status") / 1024 ))
 ok "${ended:-none}" none "each of the sixteen sessions ends without an error"
-echo "    RSS ${rss} MB after 16 sessions loaded 4.8M rows of each table at --cache 256M"
-ok "$([ "$rss" -lt $((256 + 192)) ] && echo within || echo "${rss} MB")" within \
+echo "    RSS ${rss} MB after 16 sessions loaded $((16 * CB))k rows of each table at --cache ${CC}M"
+ok_rss "$([ "$rss" -lt $((CC + 192)) ] && echo within || echo "${rss} MB")" within \
    "sessions loading five times the cache leave the worker within the cache and 192 MB"
 t0=$SECONDS
 ok "$(sql_psql "$((P + 2))" app app-pw postgres "SELECT (SELECT count(*) FROM s) || ' ' || (SELECT count(*) FROM o)")" \
-   "4800000 4800000" "every row of the sixteen sessions is there"
-echo "    the two counts over 9.6M rows: $((SECONDS - t0)) s"
+   "$((16 * CB * 1000)) $((16 * CB * 1000))" "every row of the sixteen sessions is there"
+echo "    the two counts over $((32 * CB))k rows: $((SECONDS - t0)) s"
 
 # One UPDATE of 200k rows over a table four times the cache: applied a span of keys at a time, each span's pages read
 # then changed, it ends in seconds and the pool stays near its bound.
@@ -181,7 +183,7 @@ rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$WIPID/status") / 1024 ))
 cached=$("$BIN" stats wide 2>/dev/null | sed -n 's/^db_pages_cached://p')
 echo "    UPDATE of 200k rows over 800k at --cache 64M: ${secs} s, RSS ${rss} MB, ${cached} pages cached${out:+, $out}"
 ok "$([ "$secs" -lt 60 ] && echo soon || echo "${secs} s")" soon "an UPDATE of 200k rows over a table four times the cache ends within a minute"
-ok "$([ "$rss" -lt $((64 + 256)) ] && echo within || echo "${rss} MB")" within \
+ok_rss "$([ "$rss" -lt $((64 + 256)) ] && echo within || echo "${rss} MB")" within \
    "the worker stays within the cache and 256 MB, the update's own rows among them"
 # The apply waits for its dirty pages to be written where the disk is slower than it: 25k of 8k pages on the laptop.
 ok "$([ "${cached:-99999}" -le $((8192 * 3 / 2)) ] && echo near || echo "${cached} pages")" near \
