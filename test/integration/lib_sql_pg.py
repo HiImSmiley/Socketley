@@ -4,6 +4,7 @@ CopyFail sent by hand, a connection cut in the middle of a COPY.  Only ever impo
     c = Raw(port, user, password, db)       # signs in with SCRAM-SHA-256; c.refused holds the SQLSTATE if it was not
     rows, err = c.query("SELECT 1")         # rows as lists of text (None for NULL), err the SQLSTATE or None
     c.copy_in("COPY t FROM STDIN", [b"1\\tx\\n"], fail="why")   # CopyFail instead of CopyDone; answers the SQLSTATE
+    rows, err = c.extended("SELECT $1::int", [b"\\0\\0\\0\\1"], binary_params=True, binary_results=True)
 """
 import base64, hashlib, hmac, os, socket, struct
 
@@ -80,6 +81,31 @@ class Raw:
                     ln = struct.unpack("!i", b[at:at + 4])[0]
                     at += 4
                     row.append(None if ln < 0 else b[at:at + ln].decode())
+                    at += max(ln, 0)
+                rows.append(row)
+            elif t == b"E":
+                err = self.sqlstate(b)
+            elif t == b"Z":
+                return rows, err
+
+    def extended(self, sql, params=(), binary_params=False, binary_results=False):
+        """Parse, Bind, Execute and Sync of `sql`: params as bytes, each in binary when `binary_params`; rows as lists
+        of bytes (None for NULL), in binary when `binary_results`; and the SQLSTATE or None."""
+        self.s.sendall(_msg(b"P", b"\0" + sql.encode() + b"\0" + struct.pack("!H", 0)))
+        bind = b"\0\0" + struct.pack("!HH", 1, 1 if binary_params else 0) + struct.pack("!H", len(params))
+        for v in params:
+            bind += struct.pack("!i", -1) if v is None else struct.pack("!i", len(v)) + v
+        bind += struct.pack("!HH", 1, 1 if binary_results else 0)
+        self.s.sendall(_msg(b"B", bind) + _msg(b"E", b"\0" + struct.pack("!I", 0)) + _msg(b"S", b""))
+        rows, err = [], None
+        while True:
+            t, b = self.read()
+            if t == b"D":
+                n, at, row = struct.unpack("!H", b[:2])[0], 2, []
+                for _ in range(n):
+                    ln = struct.unpack("!i", b[at:at + 4])[0]
+                    at += 4
+                    row.append(None if ln < 0 else b[at:at + ln])
                     at += max(ln, 0)
                 rows.append(row)
             elif t == b"E":

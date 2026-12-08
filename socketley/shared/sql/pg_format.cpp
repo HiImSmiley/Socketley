@@ -1,5 +1,7 @@
 #include "pg_format.h"
 
+#include <atomic>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -812,7 +814,9 @@ constexpr array_pair arrays[] = {
     {6157, 4536}, {1017, 600},  {1020, 603},
 };
 
-// The subtype of a built-in range or multirange type; 0 for another type.
+std::atomic<range_lookup> user_ranges{nullptr};
+
+// The subtype of a built-in range or multirange type, or of one the engine's lookup knows; 0 for another type.
 uint32_t range_subtype_of(uint32_t t)
 {
     switch (t)
@@ -823,11 +827,23 @@ uint32_t range_subtype_of(uint32_t t)
     case 3910: case 4534: return 1184;
     case 3912: case 4535: return 1082;
     case 3926: case 4536: return 20;
-    default: return 0;
+    default:
+    {
+        bool multi = false;
+        const range_lookup f = user_ranges.load(std::memory_order_acquire);
+        return t >= 16384 && f ? f(t, multi) : 0;
+    }
     }
 }
 
-bool is_multirange_oid(uint32_t t) { return t == 4451 || (t >= 4532 && t <= 4536); }
+bool is_multirange_oid(uint32_t t)
+{
+    if (t == 4451 || (t >= 4532 && t <= 4536))
+        return true;
+    bool multi = false;
+    const range_lookup f = user_ranges.load(std::memory_order_acquire);
+    return t >= 16384 && f && f(t, multi) && multi;
+}
 
 // range_send from a range's text: the flags byte, then each finite bound's length and binary form.
 bool range_text_to_binary(uint32_t sub, std::string_view text, std::string& out)
@@ -1855,5 +1871,7 @@ bool text_type_to_text(uint32_t element, std::string_view bytes, std::string& ou
     out.clear();
     return array_to_text(bytes, out, element);
 }
+
+void set_range_lookup(range_lookup f) { user_ranges.store(f, std::memory_order_release); }
 
 }   // namespace socketley::sql::pg

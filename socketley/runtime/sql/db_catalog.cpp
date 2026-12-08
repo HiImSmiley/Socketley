@@ -1577,6 +1577,12 @@ void register_range_type(const range_desc& r)
     s->collation = r.collation;
     s->canonical = r.canonical;
     s->subtype_diff = r.subtype_diff;
+    // The hook register_base_types put on it stays while CANONICAL names the same function.
+    if (const range_shape* old = range_of(r.id); old && old->oid == r.id && old->canonical == r.canonical)
+    {
+        s->canon = old->canon;
+        s->canon_fn = old->canon_fn;
+    }
     register_range(std::move(s));
 }
 
@@ -1634,6 +1640,37 @@ void set_type_routines(routine_runner* r)
 
 void register_base_types(const catalog_view& v)
 {
+    // CANONICAL's function in Lua over each range that names one: the made range in, the range it returns kept.
+    for (const range_desc& r : v.ranges())
+    {
+        if (!r.canonical)
+            continue;
+        // Made in this catalog change, its shape not registered yet.
+        if (!range_of(r.id))
+            register_range_type(r);
+        const range_shape* now = range_of(r.id);
+        const function_desc* f = v.function(r.canonical);
+        const function_desc* fn = f ? type_fn(*f, {r.id, -1}) : nullptr;
+        if (!now || now->oid != r.id || !fn || now->canon_fn == fn)
+            continue;
+        auto s = std::make_shared<range_shape>(*now);
+        s->canon_fn = fn;
+        s->canon = [fn, id = r.id, sub = r.subtype.oid](range_value& x, arena& a, db_error& err) {
+            datum arg{};
+            arg.s = range_write(sub, x, a);
+            const type_oid ts[1] = {id};
+            datum out{};
+            if (!type_call(*fn, ts, std::span<const datum>(&arg, 1), a, out, err))
+                return false;
+            if (!range_read(sub, out.s, a, x))
+            {
+                err = db_error{"XX000", "range canonical function " + fn->name + " returned no range"};
+                return false;
+            }
+            return true;
+        };
+        register_range(std::move(s));
+    }
     for (const base_type_desc& b : v.base_types())
     {
         type_info t{};
@@ -2528,7 +2565,8 @@ void catalog::reindex(catalog_view& v)
         v.m_next_oid = std::max<oid>(v.m_next_oid, r.id + 1);
     std::sort(v.m_relations.begin(), v.m_relations.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
-    if (!v.m_base_types.empty())
+    if (!v.m_base_types.empty() ||
+        std::any_of(v.m_ranges.begin(), v.m_ranges.end(), [](const range_desc& r) { return r.canonical != 0; }))
         register_base_types(v);
     v.m_by_oid.clear();
     v.m_by_tree.clear();

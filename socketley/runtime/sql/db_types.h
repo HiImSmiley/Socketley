@@ -538,6 +538,8 @@ struct base_type_hooks
     std::shared_ptr<const gist_class> gist;   // null for none
 };
 void register_base_type(std::shared_ptr<const base_type_hooks> h);
+// The hooks of an OID that is no base type any more: a shell a range filled, a dropped type's OID taken again.
+void unregister_base_type(type_oid t);
 // The hooks of a base type or a shell; null for any other type.
 std::shared_ptr<const base_type_hooks> base_type_of(type_oid t);
 // The first error a base type's output or order met where its caller returns none (to_text, compare, hash, a key),

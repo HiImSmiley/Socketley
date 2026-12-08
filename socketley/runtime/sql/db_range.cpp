@@ -1,5 +1,7 @@
 #include "db_range.h"
 
+#include "../../shared/sql/pg_format.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -45,25 +47,35 @@ bool get_varint(std::string_view s, size_t& at, uint64_t& v)
 // The built-in range types as pg_range rows them.
 const range_shape builtin_ranges[] = {
     {types::int4range, types::int4, types::int4multirange, types::int4range_array, types::int4multirange_array,
-     "int4range", "int4multirange", 0, 3914, 3922, true},
+     "int4range", "int4multirange", 0, 3914, 3922, true, {}, nullptr},
     {types::numrange, types::numeric, types::nummultirange, types::numrange_array, types::nummultirange_array,
-     "numrange", "nummultirange", 0, 0, 3924, false},
+     "numrange", "nummultirange", 0, 0, 3924, false, {}, nullptr},
     {types::tsrange, types::timestamp, types::tsmultirange, types::tsrange_array, types::tsmultirange_array,
-     "tsrange", "tsmultirange", 0, 0, 3929, false},
+     "tsrange", "tsmultirange", 0, 0, 3929, false, {}, nullptr},
     {types::tstzrange, types::timestamptz, types::tstzmultirange, types::tstzrange_array,
-     types::tstzmultirange_array, "tstzrange", "tstzmultirange", 0, 0, 3930, false},
+     types::tstzmultirange_array, "tstzrange", "tstzmultirange", 0, 0, 3930, false, {}, nullptr},
     {types::daterange, types::date, types::datemultirange, types::daterange_array, types::datemultirange_array,
-     "daterange", "datemultirange", 0, 3915, 3925, true},
+     "daterange", "datemultirange", 0, 3915, 3925, true, {}, nullptr},
     {types::int8range, types::int8, types::int8multirange, types::int8range_array, types::int8multirange_array,
-     "int8range", "int8multirange", 0, 3928, 3923, true},
+     "int8range", "int8multirange", 0, 3928, 3923, true, {}, nullptr},
 };
 
 struct user_ranges
 {
     std::mutex m;
     std::map<type_oid, std::shared_ptr<const range_shape>> by_oid;   // a range's and its multirange's OID alike
+    // Shapes another registration replaced, kept: a pointer range_of gave may still be read.
+    std::vector<std::shared_ptr<const range_shape>> retired;
     std::atomic<size_t> count{0};
 };
+
+bool same_shape(const range_shape& a, const range_shape& b)
+{
+    return a.oid == b.oid && a.subtype == b.subtype && a.multirange == b.multirange && a.array == b.array &&
+           a.multirange_array == b.multirange_array && a.name == b.name && a.multirange_name == b.multirange_name &&
+           a.collation == b.collation && a.canonical == b.canonical && a.subtype_diff == b.subtype_diff &&
+           a.discrete == b.discrete && a.canon_fn == b.canon_fn;
+}
 
 user_ranges& users()
 {
@@ -229,6 +241,21 @@ bool finite_date(type_oid sub, const datum& v)
 
 void register_range(std::shared_ptr<const range_shape> s)
 {
+    // A shell this range filled is no base type now.
+    unregister_base_type(s->oid);
+    // The wire's binary forms read a user range's subtype from here.
+    pg::set_range_lookup([](uint32_t t, bool& multi) -> uint32_t {
+        const range_shape* r = range_of(t);
+        multi = r && r->multirange == t;
+        return r ? r->subtype : 0;
+    });
+    {
+        // Registered again as it is (a session binding the type's name does so): the shape in place is kept.
+        user_ranges& u = users();
+        std::lock_guard<std::mutex> g(u.m);
+        if (const auto it = u.by_oid.find(s->oid); it != u.by_oid.end() && same_shape(*it->second, *s))
+            return;
+    }
     type_info r{};
     r.oid = s->oid;
     r.name = s->name;
@@ -263,6 +290,8 @@ void register_range(std::shared_ptr<const range_shape> s)
     }
     user_ranges& u = users();
     std::lock_guard<std::mutex> g(u.m);
+    if (const auto it = u.by_oid.find(s->oid); it != u.by_oid.end())
+        u.retired.push_back(it->second);
     u.by_oid[s->oid] = s;
     u.by_oid[s->multirange] = s;
     u.count.store(u.by_oid.size(), std::memory_order_relaxed);
@@ -276,6 +305,7 @@ void unregister_range(type_oid range)
     if (it == u.by_oid.end())
         return;
     const type_oid multi = it->second->multirange;
+    u.retired.push_back(it->second);
     u.by_oid.erase(range);
     u.by_oid.erase(multi);
     u.count.store(u.by_oid.size(), std::memory_order_relaxed);
@@ -401,7 +431,16 @@ bool range_make(const range_shape& s, range_value& v, arena& a, db_error& e)
         }
     }
     if (!s.discrete)
-        return true;
+    {
+        // CANONICAL's function, and not again on the range it returns, as range_serialize does not call it.
+        static thread_local bool canonicalizing = false;
+        if (!s.canon || canonicalizing)
+            return true;
+        canonicalizing = true;
+        const bool ok = s.canon(v, a, e);
+        canonicalizing = false;
+        return ok;
+    }
     // int4range_canonical and its kin: [) with the bounds moved one step, then empty where they now meet.
     if (!v.lo.inf && !v.lo.inc && finite_date(s.subtype, v.lo.v))
     {

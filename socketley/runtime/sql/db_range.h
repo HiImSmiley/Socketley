@@ -3,6 +3,7 @@
 // timestamptz and date, and those CREATE TYPE AS RANGE makes.  A range datum is a flags byte and its finite bounds in
 // the subtype's stored form; a multirange datum is its ranges, sorted and merged, each behind its length.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,6 +15,8 @@
 namespace socketley::sql::db
 {
 
+struct range_value;
+
 // What a range type is: its subtype, its multirange, and the functions CREATE TYPE AS RANGE named (0 for none).
 struct range_shape
 {
@@ -22,6 +25,9 @@ struct range_shape
     uint32_t collation{0};
     uint32_t canonical{0}, subtype_diff{0};   // pg_proc OIDs; the built-in discrete types canonicalize themselves
     bool discrete{false};                     // int4, int8, date: [) is the canonical form
+    // CANONICAL's function over a made range that is not empty, and the version of it the hook calls.
+    std::function<bool(range_value& v, arena& a, db_error& e)> canon;
+    const void* canon_fn{nullptr};
 };
 
 // Registers a range type, its multirange and their arrays for this process (db_catalog calls it for a user one).

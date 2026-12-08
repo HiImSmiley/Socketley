@@ -221,6 +221,63 @@ SQL
    't t t t ERROR:  malformed range literal: "5" LINE 1: SELECT int4range(1,10) @> '\''5'\'';                                   ^ DETAIL:  Missing left parenthesis or bracket. ERROR:  operator does not exist: numrange @> integer LINE 1: SELECT numrange(1,5) @> 3;                              ^ DETAIL:  No operator of that name accepts the given argument types. HINT:  You might need to add explicit type casts.' \
    'an operand of no type yet is read as the type of the other side'
 
+
+# ── CANONICAL in Lua: Postgres takes a C function alone, so these answers are the function's own rule ─────────────
+CANON=$(cat <<'SQL'
+CREATE FUNCTION intr_canon(r intr) RETURNS intr LANGUAGE lua IMMUTABLE AS $$
+  local lc, lo, hi = string.match(r, '^([%[%(])([^,]*),([^%]%)]*)[%]%)]$')
+  if not lc then return r end
+  lo = lo == '' and '' or tostring(math.floor(tonumber(lo)))
+  hi = hi == '' and '' or tostring(math.ceil(tonumber(hi)))
+  return (lo == '' and '(' or '[') .. lo .. ',' .. hi .. ')'
+$$;
+SQL
+)
+ok "$(s <<SQL
+CREATE TYPE intr AS RANGE (subtype = float8, canonical = nope);
+CREATE TYPE intr;
+CREATE FUNCTION intr_vol(intr) RETURNS intr LANGUAGE lua AS 'return ...';
+$CANON
+CREATE TYPE intr AS RANGE (subtype = float8, canonical = intr_vol);
+CREATE TYPE intr AS RANGE (subtype = float8, canonical = missing);
+CREATE TYPE intr AS RANGE (subtype = float8, canonical = intr_canon);
+SELECT '[1.5,3.2]'::intr, intr(1.2, 2.8, '()'), '[1.1,2]'::intr = '[1,2]'::intr, '(,2.5]'::intr, 'empty'::intr, intr(2, 2);
+CREATE TABLE ti (id int, r intr);
+INSERT INTO ti VALUES (1, '[0.5,0.7]'), (2, '[3,3.5)');
+SELECT string_agg(r::text, ' ' ORDER BY r) FROM ti;
+SELECT '{[1,2.5), [5.5,6]}'::intr_multirange;
+SQL
+)" 'ERROR:  cannot specify a canonical function without a pre-created shell type HINT:  Create the type as a shell type, then create its canonicalization function, then do a full CREATE TYPE. NOTICE:  argument type intr is only a shell NOTICE:  return type intr is only a shell NOTICE:  argument type intr is only a shell NOTICE:  return type intr is only a shell ERROR:  range canonical function intr_vol must be immutable ERROR:  function missing(intr) does not exist [1,4)|[1,3)|t|(,3)|empty|empty [0,1) [3,4) {[1,3),[5,6)}' \
+   'CANONICAL in Lua over a shell made first: every range of the type made through it, its refusals as DefineRange words them'
+
+# range_send and range_recv of a range CREATE TYPE AS RANGE made: the subtype's binary form behind the flags byte.
+ok "$(PYTHONPATH="$HERE" python3 - "$P" <<'PY'
+import struct, sys
+from lib_sql_pg import Raw
+c = Raw(int(sys.argv[1]), "postgres", "postgres", "postgres")
+f8 = lambda x: struct.pack("!id", 8, x)
+rows, err = c.extended("SELECT '[1.5,3.2]'::intr, '{[1,2.5), [5.5,6]}'::intr_multirange, '(,2]'::intr", binary_results=True)
+r1 = bytes([0x02]) + f8(1) + f8(4)
+m = struct.pack("!i", 2) + b"".join(struct.pack("!i", len(x)) + x for x in (bytes([0x02]) + f8(1) + f8(3), bytes([0x02]) + f8(5) + f8(6)))
+r3 = bytes([0x08]) + f8(2)
+out = ["send" if not err and rows == [[r1, m, r3]] else f"send {err} {rows}"]
+rows, err = c.extended("SELECT $1::intr::text", [bytes([0x06]) + f8(2.5) + f8(7.5)], binary_params=True)
+out.append(rows[0][0].decode() if not err else err)
+print(" ".join(out))
+PY
+)" 'send [2,8)' 'a user range and its multirange sent in range_send form; one received in binary goes through CANONICAL'
+
+"$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
+sql_ready "$P" >/dev/null || { echo "  FAIL: the runtime does not answer after a restart"; exit 1; }
+ok "$(s <<'SQL'
+SELECT '[1.5,3.2]'::intr, (SELECT string_agg(r::text, ' ' ORDER BY r) FROM ti);
+DROP FUNCTION intr_canon(intr);
+DROP FUNCTION intr_canon(intr) CASCADE;
+DROP TYPE intr CASCADE;
+SELECT count(*) FROM pg_proc WHERE proname LIKE 'intr_%';
+SQL
+)" '[1,4)|[0,1) [3,4) ERROR:  cannot drop function intr_canon(intr) because other objects depend on it DETAIL:  type intr depends on function intr_canon(intr) HINT:  Use DROP ... CASCADE to drop the dependent objects too. ERROR:  cannot drop function intr_canon(intr) because type intr depends on it HINT:  Drop the type first: DROP TYPE intr CASCADE. NOTICE:  drop cascades to 3 other objects DETAIL:  drop cascades to function intr_canon(intr) drop cascades to function intr_vol(intr) drop cascades to column r of table ti 0' \
+   'after a restart CANONICAL still runs; the function is kept while the type stands, DROP TYPE CASCADE takes both'
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

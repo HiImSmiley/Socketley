@@ -3452,7 +3452,11 @@ bool ddl::create_range(const ast::create_type_statement& s)
         return m_cur->enum_type(d.schema, name) || m_cur->domain(d.schema, name) || m_cur->range_type(d.schema, name) ||
                m_cur->base_type(d.schema, name) || name_taken(d.schema, name);
     };
-    if (taken(d.name))
+    // A shell of the name becomes the range, its OID kept, as DefineRange fills one.
+    const base_type_desc* shell = m_cur->base_type(d.schema, d.name);
+    if (shell && !shell->shell())
+        shell = nullptr;
+    if (!shell && taken(d.name))
         return fail("42710", "type \"" + d.name + "\" already exists");
     bool serial = false;
     type_oid serial_type = 0;
@@ -3464,7 +3468,28 @@ bool ddl::create_range(const ast::create_type_statement& s)
     if (!sub || sub->cat == category::pseudo)
         return fail("42P17", "range subtype cannot be " + format_type(d.subtype.oid, -1));
     if (!s.canonical.parts.empty())
-        return fail("0A000", "range canonical functions are not supported yet");
+    {
+        // findRangeCanonicalFunction: f(range) returning the range, over the shell made first; here in Lua, which
+        // runs where the range is made, as Postgres' C does.
+        if (!shell)
+            return fail("42P17", "cannot specify a canonical function without a pre-created shell type\nHINT:  Create "
+                                 "the type as a shell type, then create its canonicalization function, then do a full "
+                                 "CREATE TYPE.");
+        const function_desc* fn = nullptr;
+        for (const function_desc& f : m_cur->functions())
+            if (f.name == s.canonical.last() && f.signature() == std::vector<type_oid>{shell->id})
+                fn = &f;
+        if (!fn)
+            return fail("42883", "function " + s.canonical.last() + "(" + d.name + ") does not exist");
+        if (fn->result.oid != shell->id)
+            return fail("42P17", "range canonical function " + fn->name + " must return range type");
+        if (fn->volatility != 'i')
+            return fail("42P17", "range canonical function " + fn->name + " must be immutable");
+        if (fn->language != "lua")
+            return fail("0A000", "range canonical function " + fn->name + " is in language " + fn->language +
+                                     ", and a canonical function here is LANGUAGE lua");
+        d.canonical = fn->id;
+    }
     if (!s.collation.parts.empty())
     {
         if (!collatable(d.subtype.oid))
@@ -3517,11 +3542,16 @@ bool ddl::create_range(const ast::create_type_statement& s)
         d.multi_name.resize(name_max);
     if (taken(d.multi_name) || d.multi_name == d.name)
         return fail("42710", "type \"" + d.multi_name + "\" already exists");
-    std::tie(d.id, d.array_id) = enum_oids();
+    if (shell)
+        d.id = shell->id, d.array_id = shell->id | 1;
+    else
+        std::tie(d.id, d.array_id) = enum_oids();
     std::tie(d.multi_id, d.multi_array_id) = enum_oids(d.id);
     if (!d.id || !d.multi_id)
         return fail("54000", "this database holds as many types as it can");
     std::vector<catalog_change> ch;
+    if (shell)
+        catalog::drop_base_type(shell->id, ch);
     catalog::put_range(d, ch);
     apply(std::move(ch));
     m_out.view = m_cur;
@@ -6006,6 +6036,15 @@ bool ddl::drop_functions(const ast::drop_statement& s)
                 if (fn == id)
                     detail += (detail.empty() ? "" : "\n") + std::string("operator class ") + c.name + " for access method " +
                               c.method + " depends on function " + text;
+        // A range's CANONICAL or SUBTYPE_DIFF: the type goes first (DROP TYPE ... CASCADE takes the function along).
+        for (const range_desc& r : m_cur->ranges())
+            if (r.canonical == id || r.subtype_diff == id)
+            {
+                if (s.cascade)
+                    return fail("2BP01", "cannot drop function " + text + " because type " + r.name +
+                                             " depends on it\nHINT:  Drop the type first: DROP TYPE " + r.name + " CASCADE.");
+                detail += (detail.empty() ? "" : "\n") + std::string("type ") + r.name + " depends on function " + text;
+            }
         std::vector<oid> types_of;
         for (const base_type_desc& b : m_cur->base_types())
             if (b.input == id || b.output == id || b.receive == id || b.send == id)

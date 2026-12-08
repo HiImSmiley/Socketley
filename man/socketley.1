@@ -37344,17 +37344,39 @@ from such a loop, wants
 in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures
 use, is there.
 .IP \(bu 2
-The range and multirange types (int4range, tstzrange, datemultirange ...) are
-not there (42704), nor are GiST, SP-GiST and BRIN indexes (USING gist is
-0A000).
+The range and multirange types (int4range, int8range, numrange, tsrange,
+tstzrange, daterange and their multiranges, CREATE TYPE ... AS RANGE with a
+SUBTYPE_DIFF in sql or Lua) with their constructors, functions, operators,
+range_agg and range_intersect_agg, as Postgres writes and orders them; point and
+box with their constructors and operators. A CANONICAL function of a range made
+here is refused with 0A000, and a user range's binary wire form is its text.
+.IP \(bu 2
+CREATE INDEX ... USING gist over ranges, multiranges, points, boxes and, after
+CREATE EXTENSION btree_gist, the scalar types; it serves &&, @>, <@, <<, >>, &<,
+&>, -|-, ~= and the box operators as Bitmap and Index Scans, and ORDER BY col <->
+value LIMIT n over points and boxes nearest first. EXCLUDE USING gist (col WITH
+op, ...) [WHERE ...] [DEFERRABLE [INITIALLY DEFERRED]] refuses a conflicting row
+with 23P01 as Postgres words it; a writer whose value may conflict with another's
+uncommitted row waits for it, one whose value cannot does not. EXCLUDE over btree
+or hash and an exclusion constraint as ON CONFLICT's arbiter are 0A000. SP-GiST
+and BRIN indexes are not there (USING spgist and brin are 0A000). Under
+SERIALIZABLE a read through a GiST index takes its predicate on the cells it
+read, so two writers into each other's regions end one with 40001.
 .IP \(bu 2
 A regular expression (~, regexp_replace ...) is matched in linear time, without
 back-references (\\1): one is refused with 2201B.
 .IP \(bu 2
-Range and multirange types (int4range, tstzrange ...) and tsvector are not
-types here: their names are 42704.
-CREATE TYPE makes enums alone; a composite, range, base or shell type is refused
-with 0A000.
+tsvector is not a type here: its name is 42704.
+CREATE TYPE makes enums, composites, ranges, shells and base types whose INPUT
+and OUTPUT (and a btree class's comparison) are LANGUAGE lua functions; a base
+type's value is the bytes its input function returns. CREATE OPERATOR and CREATE
+CAST (WITH FUNCTION, WITHOUT FUNCTION, WITH INOUT, AS ASSIGNMENT and AS
+IMPLICIT) take functions in sql, plpgsql and lua. CREATE OPERATOR CLASS ...
+USING btree orders a base type for ORDER BY, DISTINCT and its indexes; ...
+USING gist with FUNCTION 1 consistent, 2 union, 5 penalty, 6 picksplit, 7 same
+and 8 distance in Lua makes a GiST index over a base type of one column, its
+operators and a FOR ORDER BY one served from it. Its writers take the index in
+turn, and EXCLUDE, an expression and a WHERE over such a class are refused.
 A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with
 0A000 once about sixteen labels have gone between the same two, where Postgres
 renumbers the type.

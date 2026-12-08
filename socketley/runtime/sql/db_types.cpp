@@ -975,6 +975,14 @@ void register_base_type(std::shared_ptr<const base_type_hooks> h)
     u.base_count.store(u.bases.size(), std::memory_order_relaxed);
 }
 
+void unregister_base_type(type_oid t)
+{
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    u.bases.erase(t);
+    u.base_count.store(u.bases.size(), std::memory_order_relaxed);
+}
+
 std::shared_ptr<const base_type_hooks> base_type_of(type_oid t)
 {
     user_types& u = users();

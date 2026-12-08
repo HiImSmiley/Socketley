@@ -56,6 +56,11 @@ inline std::string pg_lsn_text(uint64_t v)
     return std::string(b, n > 0 ? static_cast<size_t>(n) : 0);
 }
 
+// The subtype of a range type CREATE TYPE AS RANGE made, and in `multi` whether `t` is its multirange; 0 for another
+// type.  The engine sets it once, so those ranges are sent and read in range_send's form.
+using range_lookup = uint32_t (*)(uint32_t t, bool& multi);
+void set_range_lookup(range_lookup f);
+
 // The element type of an array type, 0 for a type that is no array this file knows.
 uint32_t array_element(uint32_t array_oid);
 // The array type of an element type, 0 for none.
