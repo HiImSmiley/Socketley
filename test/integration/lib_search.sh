@@ -80,7 +80,9 @@ leader_port() {
 
 # Waits until no task on port $1 is enqueued or processing.
 wait_idle() {
-    for _ in $(seq 1 200); do
+    # 30 s, ten times that where the same work costs tens of times more (build_cost): 100 MB indexed under ASan.
+    local until=$((SECONDS + 30 * ($(build_cost) > 10 ? 10 : $(build_cost))))
+    while [ "$SECONDS" -lt "$until" ]; do
         [ "$(api "$1" GET '/tasks?statuses=enqueued,processing' | jq_py 'print(d.get("total",1))')" = 0 ] && return 0
         sleep 0.05
     done

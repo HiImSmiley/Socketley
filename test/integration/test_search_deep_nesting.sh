@@ -54,9 +54,11 @@ same "20,000 nested are refused, and the runtime answers on" \
     "$(body /render-template | jq_py 'print(d.get("code"), "nests deeper" in d.get("message",""))') $(up "$P")" "template_rendering_error True 200"
 for _ in $(seq 1 50); do [ "$(up "$P")" = 200 ] && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
 # Loops multiply: 40 nested over a list of two would run 2^40 times, a body writing nothing -- a render has steps.
+# Its steps take 10 s at most, up to six times that in a build whose work costs more (build_cost) beside a full suite.
+slow=$(build_cost); [ "$slow" -gt 6 ] && slow=6
 python3 -c 'import json; print(json.dumps({"template":{"kind":"inlineDocumentTemplate","inline":"{% for a in doc.l %}"*40+"{% endfor %}"*40},"input":{"kind":"inlineDocument","inline":{"l":[1,2]}}}))' > "$T/body"
 same "40 nested loops over two items end within their steps, and the runtime answers on" \
-    "$(body /render-template --max-time 10 | jq_py 'print(repr(d.get("rendered")))') $(up "$P")" "'' 200"
+    "$(body /render-template --max-time $((10 * slow)) | jq_py 'print(repr(d.get("rendered")))') $(up "$P")" "'' 200"
 for _ in $(seq 1 50); do [ "$(up "$P")" = 200 ] && break; "$BIN" start s >/dev/null 2>&1; sleep 0.2; done
 
 # ── documents: 128 deep taken in every form, 129 in none ───────────────────

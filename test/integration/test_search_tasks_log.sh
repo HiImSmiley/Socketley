@@ -59,9 +59,10 @@ for i in range(100):
     c.request("POST", "/indexes/big/documents", json.dumps([{"id": i, "t": ("w%03d " % i) * 200000}]), h)
     c.getresponse().read()
 PY
-wait_idle "$P"
+wait_idle "$P" || bad "the 100 writes are done" "$(api "$P" GET '/tasks?statuses=enqueued,processing' | jq_py 'print(d.get("total"))') left"
 # The rewrite is written behind the last task's line, on the log's own thread: waited for, not raced.
-size=0; for _ in $(seq 1 100); do size=$(stat -c %s "$LOG"); [ "$size" -lt $((48 << 20)) ] && break; sleep 0.1; done
+f=$(build_cost); [ "$f" -gt 10 ] && f=10
+size=0; for _ in $(seq 1 $((100 * f))); do size=$(stat -c %s "$LOG"); [ "$size" -lt $((48 << 20)) ] && break; sleep 0.1; done
 [ "$size" -lt $((48 << 20)) ] && ok "100 MB of writes leave the log under 48 MB ($((size >> 20)) MB)" \
     || bad "100 MB of writes leave the log under 48 MB" "$((size >> 20)) MB"
 

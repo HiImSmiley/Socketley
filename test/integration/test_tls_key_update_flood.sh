@@ -95,8 +95,13 @@ flood() { # name port path
         "took 1500000") ok ;;
         *) bad "$name: the client sent its key updates" "$out: too few in the time to say what the worker keeps" ;;
     esac
-    [ $((after - before)) -lt 14000 ] && ok \
-        || bad "$name: the answers kept for a peer that reads none are bounded" "the worker grew $((after - before)) kB over ${n:-?} key updates"
+    # RSS under a sanitizer is its shadow, redzones and quarantine, which no bound written for Release holds.
+    if build_sanitized; then
+        echo "  not asserted under $(build_kind): the worker grew $((after - before)) kB over ${n:-?} key updates"
+    else
+        [ $((after - before)) -lt 14000 ] && ok \
+            || bad "$name: the answers kept for a peer that reads none are bounded" "the worker grew $((after - before)) kB over ${n:-?} key updates"
+    fi
     kill -0 "$pid" 2>/dev/null && ok || bad "$name: its worker is still there" "pid $pid gone"
     # And the port still serves whoever asks properly.
     out=$(timeout 60 python3 "$T/flood.py" "$port" 200 1 "$path" 2>&1 | tail -1)

@@ -22,7 +22,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_search.sh"
 
-DOCS=${MERGE_DOCS:-240000}
+# A quarter under a sanitizer, which indexes tens of times slower: 240,000 took past the six minutes a task is waited.
+DOCS=${MERGE_DOCS:-$(build_sanitized && echo 60000 || echo 240000)}
 LIMIT=${MERGE_LIMIT:-3G}
 # MERGE_UNIT names the scope, so its MemoryPeak can be read beside the run.
 systemd-run --user --scope --quiet -p MemoryMax=64M true >/dev/null 2>&1 || { echo "  SKIP: no user systemd that makes scopes"; exit 0; }
