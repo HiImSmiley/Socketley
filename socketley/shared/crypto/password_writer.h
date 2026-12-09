@@ -18,7 +18,8 @@ std::string user_line(std::string_view user, std::string_view password, std::str
 
 // `path` with `user`'s line set to `line` where it stood (or added at the end), an admin's kept an admin's and
 // `make_admin` making it one; with `line` empty the user's line taken out, false when there was none. The file
-// written whole and renamed in, 0600.
+// written whole and renamed in with the old file's owner, group and mode; a new one 0600, and socketley's where root
+// makes it and that user exists.
 bool set_user_line(const std::string& path, std::string_view user, std::string_view line, bool make_admin,
                    std::string& why);
 

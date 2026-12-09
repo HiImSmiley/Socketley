@@ -1,6 +1,9 @@
 #include "password_writer.h"
 
+#include <pwd.h>
 #include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "password_hash.h"
 #include "sasl.h"
@@ -68,7 +71,26 @@ bool set_user_line(const std::string& path, std::string_view user, std::string_v
     }
     if (!found)
         out += std::string(line) + (make_admin ? " admin" : "") + "\n";
-    return socketley::replace_file(path, out, socketley::durability::data_and_dir, &why, 0600);
+    // The file is replaced, not written in place, so the new one takes the old one's owner, group and mode: a file
+    // its admin gave the daemon's user would otherwise be root's 0600 again after every change, and the daemon,
+    // which the packaged unit runs as socketley, could no longer read it ("Permission denied" at start). A file
+    // root makes new goes to socketley where that user exists, as the system state directory does (paths.cpp).
+    mode_t mode = 0600;
+    uid_t owner = static_cast<uid_t>(-1);
+    gid_t group = static_cast<gid_t>(-1);
+    if (struct stat st{}; ::stat(path.c_str(), &st) == 0)
+    {
+        mode = st.st_mode & 07777;
+        owner = st.st_uid;
+        group = st.st_gid;
+    }
+    else if (::geteuid() == 0)
+        if (const struct passwd* pw = ::getpwnam("socketley"))
+        {
+            owner = pw->pw_uid;
+            group = pw->pw_gid;
+        }
+    return socketley::replace_file(path, out, socketley::durability::data_and_dir, &why, mode, owner, group);
 }
 
 }   // namespace socketley
