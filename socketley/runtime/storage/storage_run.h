@@ -1897,6 +1897,9 @@ private:
     hash_pool         m_hash;
     object_store      m_store;
     multipart_store   m_mpu;
+    // The staging the opens of each key on this shard write, while any open has it; before the drive servers, whose
+    // opens' stagings erase themselves from it as the servers go.
+    std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
     notifier          m_notify;
     // The links' webhooks, each made by the first message for its URL.
     notifier          m_share_hooks;
@@ -2269,8 +2272,6 @@ private:
     // generic/001 with the writer and the renamer on two shards). `done` once that is so.
     void moved_elsewhere(const std::string& bucket, const std::string& from, const std::string& to, bool after,
                          std::function<void()> done);
-    // The staging the opens of each key on this shard write, while any open has it.
-    std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
     // `versions`: per bucket and key, who made its latest version through the file layer on this shard, which one,
     // and when the stretch of that writer's commits began.
     struct drive_version
