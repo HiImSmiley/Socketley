@@ -44,6 +44,8 @@ helper() {
     ran=$(grep -cE '^ *(PASS|FAIL)([: []|$)|^(ok|bad)( |$)' <<<"$out")
     fails=$(grep -cE '^ *FAIL([: []|$)|^bad( |$)' <<<"$out")
     skips=$(grep -cE '^ *SKIP' <<<"$out")
+    # A bound a sanitized build is not held to (lib_asan.py) was reached, so it counts as a check that ran.
+    ran=$((ran + $(grep -cE '^ *NOT ASSERTED \[' <<<"$out")))
     # Helpers exit with their count of failures, so an exit past 123 is a signal only when it is not that count.
     if grep -q '^Traceback' <<<"$out" || { [ "$rc" -ge 124 ] && [ "$rc" -ne "$fails" ]; }; then
         echo "  FAIL [$name ran to its end]: it died (exit $rc) after $ran checks"

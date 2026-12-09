@@ -32,6 +32,7 @@ exec 2>&1
 echo "=== Integration: storage drives, a metadata change writes the header's slot alone ==="
 command -v rclone >/dev/null 2>&1 || { echo "  SKIP: rclone is not installed"; exit 0; }
 command -v sftp >/dev/null 2>&1 || { echo "  SKIP: OpenSSH's sftp is not installed"; exit 0; }
+command -v ssh-keyscan >/dev/null 2>&1 || { echo "  SKIP: OpenSSH's ssh-keyscan is not installed"; exit 0; }
 daemon_isolate drmeta
 MNT=""; SHM=""
 cleanup() {
@@ -53,9 +54,16 @@ printf '[fotos]\nbucket = fotos\nfrom   = 127.0.0.0/8\nsquash = %s\n' "$KA" > "$
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 export RCLONE_CONFIG_SKL_TYPE=sftp RCLONE_CONFIG_SKL_HOST=127.0.0.1 RCLONE_CONFIG_SKL_PORT="$PF" \
-       RCLONE_CONFIG_SKL_USER=ann RCLONE_CONFIG_SKL_KEY_FILE="$T/key" RCLONE_CONFIG_SKL_SHELL_TYPE=none \
+       RCLONE_CONFIG_SKL_USER=ann RCLONE_CONFIG_SKL_KEY_FILE="$T/key" RCLONE_CONFIG_SKL_SHELL_TYPE=none RCLONE_CONFIG_SKL_KNOWN_HOSTS_FILE="$T/known_hosts" \
        RCLONE_CONFIG_SKL_DISABLE_HASHCHECK=true RCLONE_CONFIG=/dev/null TZ=UTC
-rc() { rclone --contimeout 10s --timeout 120s "$@" 2>&1; }
+# The server's key is checked, scanned once per port, since rclone says it checks none otherwise and an older one
+# reads "none" as a file name.
+rc() {
+    local p=$RCLONE_CONFIG_SKL_PORT
+    grep -q "^\[127.0.0.1\]:$p " "$T/known_hosts" 2>/dev/null ||
+        ssh-keyscan -p "$p" 127.0.0.1 2>/dev/null | grep -v '^#' >> "$T/known_hosts"
+    rclone --contimeout 10s --timeout 120s "$@" 2>&1
+}
 SSHO=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR
       -o IdentitiesOnly=yes -i "$T/key")
 ours() { printf '%s\n' "$@" | sftp -q -P "$PF" "${SSHO[@]}" -b - ann@127.0.0.1 >/dev/null 2>&1; }

@@ -43,10 +43,11 @@ EOF2
     || bad "a server with an upstream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 ready_tcp 127.0.0.1 "$PS" || bad "the server listens" ""
 
-# Seven seconds with nothing on the upstream's port: dialled at 0, 1, 3 and 7 seconds, and no script is told a thing.
-sleep 7.5
+# Seven seconds with nothing on the upstream's port: dialled at 0, 1, 3 and 7 seconds, and no script is told a thing;
+# looked at 8.5 s in, since a sanitized build's fourth dial lands up to half a second late.
+sleep 8.5
 n=$(grep -c disconnect "$T/events")
-[ "$n" -eq 0 ] && ok || bad "a dial that reached nothing is no connection that ended" "on_upstream_disconnect ran $n times in 7.5 s, on_upstream_connect $(grep -c '^connect' "$T/events")"
+[ "$n" -eq 0 ] && ok || bad "a dial that reached nothing is no connection that ended" "on_upstream_disconnect ran $n times in 8.5 s, on_upstream_connect $(grep -c '^connect' "$T/events")"
 
 # The backoff, read off the dials themselves: a listener that counts what reaches it comes up now and is found by
 # the next dial, which is the one 8 seconds after the last (at 15 s), not one of a dial a second.

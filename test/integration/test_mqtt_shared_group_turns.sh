@@ -71,8 +71,13 @@ before=$(rss_all)
 out=$(round 300 | tail -1)
 after=$(rss_all)
 [ "$out" = "served 4" ] && ok || bad "the three hundredth group is served as the first was" "$out"
-[ $((after - before)) -lt 8000 ] && ok \
-    || bad "three hundred groups made and left are forgotten" "the two shards grew $((after - before)) kB"
+# A sanitized build's quarantine and shadow grow with what was freed, so its resident set says nothing of the groups.
+if build_sanitized; then
+    echo "  NOT ASSERTED [three hundred groups made and left are forgotten]: grew $((after - before)) kB, sanitized build"
+else
+    [ $((after - before)) -lt 8000 ] && ok \
+        || bad "three hundred groups made and left are forgotten" "the two shards grew $((after - before)) kB"
+fi
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

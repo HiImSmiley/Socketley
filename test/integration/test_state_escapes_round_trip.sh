@@ -8,7 +8,7 @@
 # arm at all, so the escape came back as the six literal characters spelling
 # it.
 #
-# Nothing validates a path, and a Linux path may hold any byte but '/' and NUL,
+# A flag refuses a control character since e437d0289, but a state file an older build wrote may hold one,
 # so the reachable case is a control character in --log, --lua, --write-file or
 # any of the `extra` fields.  Measured before this, on a path spelt a<0x01>b:
 #
@@ -50,34 +50,48 @@ P=$((SL_PORT_BASE + 1580))
 CTRL=$(printf '%s/a\001b.log' "$SOCKETLEY_TMPD")
 PLAIN="$SOCKETLEY_TMPD/plain.log"
 
-"$BIN" create server esc_ctrl  -p "$P"       --log "$CTRL"  >/dev/null 2>&1 || true
+# Since e437d0289 a flag refuses a control character, so the escape reaches the reader only from a state file an older
+# build wrote: esc_ctrl is made with a stand-in path and its file given the escape while the daemon is down.
+OUT=$("$BIN" create server esc_refused -p "$P" --log "$CTRL" 2>&1); RC=$?
+if [ "$RC" -ne 0 ] && grep -q "control character" <<<"$OUT"; then pass
+else fail "a control character in --log is refused at create" "rc $RC: ${OUT:-<nothing>}"; fi
+"$BIN" create server esc_ctrl  -p "$P"       --log "$SOCKETLEY_TMPD/aXCTRLXb.log" >/dev/null 2>&1 || true
 "$BIN" create server esc_plain -p $((P + 1)) --log "$PLAIN" >/dev/null 2>&1 || true
 sleep 0.6
 
 field() { "$BIN" show "$1" 2>/dev/null | sed -n 's/.*"log_file": "\([^"]*\)".*/\1/p' | head -1; }
 
-BEFORE=$(field esc_ctrl)
 BEFORE_PLAIN=$(field esc_plain)
+
+stop_daemon() {
+    kill "$SOCKETLEY_DPID" 2>/dev/null || true
+    local i; for i in $(seq 1 60); do kill -0 "$SOCKETLEY_DPID" 2>/dev/null || break; sleep 0.1; done
+    wait "$SOCKETLEY_DPID" 2>/dev/null || true
+}
+start_daemon() {
+    : > "$SOCKETLEY_DLOG"
+    "$BIN" daemon >>"$SOCKETLEY_DLOG" 2>&1 & SOCKETLEY_DPID=$!
+    local i; for i in $(seq 1 100); do
+        grep -q "daemon started" "$SOCKETLEY_DLOG" 2>/dev/null && break; sleep 0.1
+    done
+    sleep 1.2
+}
+
+stop_daemon
+STATE=$(grep -rl 'aXCTRLXb' "$HOME/.local/share/socketley" 2>/dev/null | head -1)
+[ -n "$STATE" ] && sed -i 's/aXCTRLXb/a\\u0001b/' "$STATE"
+start_daemon
+BEFORE=$(field esc_ctrl)
 
 # The premise: the escape is in the document at all, or there is nothing here
 # for a reader to get wrong.
 case "$BEFORE" in
     *'\u0001'*) pass ;;
     *) fail "the premise: the control byte is written as an escape" \
-            "show reads [${BEFORE:-<nothing>}] before any restart" ;;
+            "show reads [${BEFORE:-<nothing>}] from the state file ${STATE:-<none found>}" ;;
 esac
 
-restart_daemon() {
-    kill "$SOCKETLEY_DPID" 2>/dev/null || true
-    local i; for i in $(seq 1 60); do kill -0 "$SOCKETLEY_DPID" 2>/dev/null || break; sleep 0.1; done
-    wait "$SOCKETLEY_DPID" 2>/dev/null || true
-    : > "$SOCKETLEY_DLOG"
-    "$BIN" daemon >>"$SOCKETLEY_DLOG" 2>&1 & SOCKETLEY_DPID=$!
-    for i in $(seq 1 100); do
-        grep -q "daemon started" "$SOCKETLEY_DLOG" 2>/dev/null && break; sleep 0.1
-    done
-    sleep 1.2
-}
+restart_daemon() { stop_daemon; start_daemon; }
 restart_daemon
 
 AFTER=$(field esc_ctrl)
