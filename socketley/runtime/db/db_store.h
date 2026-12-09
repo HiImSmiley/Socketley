@@ -270,6 +270,8 @@ public:
     int dup_fd_of(const location& at) { return m_log.dup_fd_of(at); }
     uint64_t merges() const { return m_merges; }
     std::vector<std::string> collection_names() const;
+    // Every collection the store holds, an empty one too, with its documents, in name order.
+    std::vector<std::pair<std::string, size_t>> collection_counts() const;
 
     // A query's JSON, read; false with `err` when it is not one.
     static bool parse_query(const jvalue& in, query& q, error& err);

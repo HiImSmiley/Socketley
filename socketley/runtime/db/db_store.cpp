@@ -1369,6 +1369,16 @@ std::vector<std::string> store::collection_names() const
     return out;
 }
 
+std::vector<std::pair<std::string, size_t>> store::collection_counts() const
+{
+    std::vector<std::pair<std::string, size_t>> out;
+    out.reserve(m_colls.size());
+    for (const auto& [name, c] : m_colls)
+        out.emplace_back(name, c.docs.size());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // ─── Reading ────────────────────────────────────────────────────────────────
 
 bool store::expired(const doc& d) const

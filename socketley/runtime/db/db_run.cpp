@@ -1306,6 +1306,10 @@ int db_run::take_request(const std::shared_ptr<conn>& sc, request& rq, int& refu
             rq.host.assign(value);
         else if (header_name_equals(f, "x-forwarded-for", 15))
             rq.forwarded_for.assign(value);
+        else if (header_name_equals(f, "accept", 6))
+            rq.accept.assign(value);
+        else if (header_name_equals(f, "accept-encoding", 15))
+            rq.gzip = rq.gzip || value.find("gzip") != std::string_view::npos;
     }, admit);
     if (r <= 0)
         return r;
@@ -1482,11 +1486,29 @@ void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
                              : std::string()));
         return;
     }
+    // The browser page needs no one signed in to be shown; a browser asking for the database itself is sent to it.
+    if ((rq.method == "GET" || rq.method == "HEAD") &&
+        (rq.path == "/_ui" || (rq.path == "/" && rq.authorization.empty() && rq.accept.starts_with("text/html"))))
+    {
+        if (rq.path == "/")
+        {
+            answered(*c);
+            put_head(c->out, *c, 302, "text/plain", 0, allow + "Location: /_ui\r\n", 0);
+        }
+        else
+            ui_page(c, rq);
+        return;
+    }
     principal who;
     bool by_cookie = false;
     grounds held;
     if (!signed_in(c, rq, allow, who, by_cookie, held))
         return;
+    if (rq.path == "/_meta" && (rq.method == "GET" || rq.method == "HEAD"))
+    {
+        meta(c, rq, who, allow);
+        return;
+    }
     const bool reads = rq.method == "GET" || rq.method == "HEAD";
     // A browser's cookie goes along with a form another page posts, which can say neither JSON nor this host.
     if (by_cookie && !reads)

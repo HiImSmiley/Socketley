@@ -122,6 +122,12 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- db: `/_ui`, a page that browses the database in a browser: its collections with their access, indexes and expiry,
+  each collection's documents in a grid with a filter (`level >= 3 and name ^= A`, or JSON), a sort and pages, a
+  document read, changed, made or deleted in a JSON editor that writes at the version it read, and a collection's
+  changes as they happen. It is a client of the API as whoever opens it, the account signed in at `--idp` or a key
+  typed in and kept in that tab, so it can do nothing the API would not let them do. A browser opening `/` is sent
+  there. `/_meta` tells it what the caller reaches; only a key is told how many documents a collection holds.
 - idp: `/admin`, a page where a member of `admins` manages the accounts in a browser: people with their groups,
   state and fields, set a password (and ask for a new one), turn a second step off, remove an app or drive password,
   sign out everywhere, disable, enable, delete; the groups; the clients of `--clients`, read-only. Each change is the

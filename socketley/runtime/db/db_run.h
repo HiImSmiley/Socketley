@@ -143,6 +143,9 @@ private:
         std::string origin;
         std::string host;
         std::string forwarded_for;
+        // What the browser asks for first and takes compressed, for the browser page (db_ui.cpp).
+        std::string accept;
+        bool gzip{false};
     };
 
     // What waits for the disk: a connection's answer, or a channel call's.
@@ -167,6 +170,11 @@ private:
 
     int take_request(const std::shared_ptr<conn>& c, request& rq, int& refusal);
     void handle(const std::shared_ptr<conn>& c, request& rq);
+    // ─── the browser page (db_ui.cpp) ───
+    // GET /_ui: the page, which reads and writes through this API as the browser's account or a key typed into it.
+    void ui_page(const std::shared_ptr<conn>& c, const request& rq);
+    // GET /_meta: the collections the asker reaches, with their access and indexes, and for a key their documents.
+    void meta(const std::shared_ptr<conn>& c, const request& rq, const principal& who, const std::string& allow);
     // The documents a read could not take from memory brought through the ring, and the read made again with them.
     void fetch_and_retry(const std::shared_ptr<conn>& c, const request& rq, std::vector<location> wanted);
     // A response's head appended to `o`, with an ETag for `version` when it is one.
