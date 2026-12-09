@@ -809,8 +809,7 @@ const LUA_RT = {
     ['socketley.sql.batch(runtime, { {sql, params}, ... })', 'Several statements in one transaction.'],
     ['socketley.sql.notify(runtime, channel, payload)', 'NOTIFY a channel, which LISTENing clients receive.'],
   ] },
-  // socketley/runtime/mesh/mesh_lua.h and shared/lua/lua_mesh_api.cpp: the manual does not list them yet.
-  mesh: { cb: [
+  mesh: { sec: 'mesh-flags', fsec: 'lua-configuration.global-functions', cb: [
     ['on_mesh_register(node) -> true | false | "pending" | nil', 'A coordination\'s: a machine asks to join (node has hostname, user, tags, address). true lets it in, false refuses it, "pending" holds it for an admin, nil leaves it to --device-approval and its key. A hook that raises refuses; one that waits holds the node pending.'],
     ['on_mesh_node(name, event)', 'A coordination\'s: a node came online or went offline, or was approved, expired or removed.'],
     ['on_mesh_policy(ok, error)', 'A coordination\'s: the access rules were taken, or refused and why.'],

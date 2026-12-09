@@ -1743,6 +1743,15 @@ socketley mesh join https://mesh.example.com
 .fi
 .RE
 .TP
+.BI "mesh login " \fR[\fInode\fR] " \fR[\fB\-\-idp \fIidp\fR]"
+Signs a node whose key ended in again, keeping its address and name: the person
+signs in at the coordination's idp as for
+.BR "mesh join" ,
+and the node runtime
+.RB ( mesh
+unless named) takes the new credential and starts again. A node that is not on
+this machine is said to be missing.
+.TP
 .IB db " backup " file
 Writes every document of a db runtime into
 .IR file .
@@ -25569,6 +25578,92 @@ shows it; with
 .B \-\-execute
 committed, which a group with members refuses.
 .TP
+.BI "socketley " stream " records delete " topic / partition " \-\-before " offset
+Deletes the partition's records before
+.IR offset ,
+so its log starts there, as DeleteRecords and
+.B kafka\-delete\-records.sh
+do; a consumer that asks for an earlier offset is told the new start.
+.TP
+.BI "socketley " stream " user add " name " | del " name " | list"
+The SCRAM accounts kept in the stream's metadata, as
+AlterUserScramCredentials keeps them:
+.B add
+asks for the password on the terminal (or reads it from stdin), never from the
+command line, and keeps its SCRAM\-SHA\-256 and \-512 credentials.
+.TP
+.BI "socketley " stream " export " topic " \-\-to " storage / bucket "\fR[\fB/\fIprefix\fR] [\fB\-\-from\fR \fIposition\fR] [\fB\-\-to\-offset\fR \fIn\fR]"
+Writes the topic's records, from
+.B \-\-from
+.RB ( earliest
+unless given) up to
+.BR \-\-to\-offset ,
+as NDJSON into a bucket of a storage runtime of this daemon: an object of up to
+about 900 KiB named
+.IB prefix topic \- partition \- "first offset" .ndjson ,
+each shard its own partitions', a line a record with its topic, partition,
+offset, time, key, headers and value; it says how many records went into how
+many objects.
+.TP
+.BI "socketley " stream " import " file.ndjson " \-\-into " topic
+Produces the records of an NDJSON file, as
+.B export
+or
+.B kcat \-J
+write it, into
+.IR topic ,
+each with its key, value and headers.
+.TP
+.BI "socketley " stream " replay " topic " \-\-from " position " \fR[\fB\-\-to\fR \fIposition\fR] " "\-\-into " topic
+Copies the records of
+.I topic
+from
+.I position
+(an offset,
+.BR earliest ,
+.BR latest ,
+a time or a duration ago, as
+.B consume
+takes them) up to
+.B \-\-to
+into another topic, each with its key and headers, to process them again;
+.B \-\-into
+the same topic is refused. It copies in rounds, as
+.B consume
+reads.
+.TP
+.BI "socketley " stream " routes"
+Each
+.B \-\-routes
+rule by its number: the records it delivered, retried and gave up on (to
+.IB topic .dlq\fR),
+how many it has still to send, its last error and its line, every shard's
+counts added.
+.TP
+.BI "socketley " stream " route retry " n
+Sends rule
+.IR n 's
+waiting records now, its tries counted from none again, where it was waiting
+out the doubling pause after failures; for a target that is back.
+.TP
+.BI "socketley " stream " dlq " topic " list | replay \fR[\fB\-\-to\fR \fItopic\fR]"
+The dead letters of
+.I topic
+(its
+.IB topic .dlq\fR,
+the suffix optional):
+.B list
+prints each as its partition and offset, where it came from, why it was given
+up and its value;
+.B replay
+publishes each again to the topic it came from, or to
+.BR \-\-to ,
+with its own headers and without the
+.B socketley\-
+ones, and says how many it sent. A dead letter that names no topic it came
+from needs
+.BR \-\-to .
+.TP
 .BI "socketley " stream " acl list"
 The rules of
 .B \-\-acl
@@ -25599,6 +25694,18 @@ it makes the handshake with the name it dials and says whether the certificate
 names it and whether this machine trusts its issuer; and it lists the SASL
 mechanisms each port offers.
 .TP
+.BI "socketley " stream " checkpoint \fR[\fB\-\-hold\fR \fIseconds\fR]"
+Writes every shard's indexes and checkpoints now, and with
+.B \-\-hold
+keeps its segments and leaves compactions unswapped for that many seconds (up
+to 86400), so the files can be copied as one consistent set;
+.B \-\-hold 0
+or no
+.B \-\-hold
+lets go early.
+.B export \-\-full
+asks this itself before it copies a stream's files.
+.TP
 .BI "socketley stream dump " "segment file" " [\-\-records]"
 A segment file read without a daemon, a batch a line as
 .B kafka\-dump\-log.sh
@@ -25617,6 +25724,11 @@ group its assignor and epoch, and each member's epoch and partitions.
 .BI "socketley " stream " lag " \fR[\fIgroup\fR]
 Every group's committed offset of each partition, the partition's end and how
 far behind it is, the end asked of the shard that leads it.
+.TP
+.BI "socketley " stream " share\-groups " \fR[\fIgroup\fR]
+The share groups (KIP\-932), or the one named, with their members and epoch,
+and each share\-partition with where it starts and how many records are in
+flight, held under a lock and archived; a group not there exits 1.
 .TP
 .BI "socketley " stream " partitions [\-\-offline | \-\-under\-replicated]"
 Every partition this node keeps: its shard, start and end, bytes, whether a
@@ -27597,6 +27709,65 @@ end, a router gone and rules refused, as
 .BR \-\-notify\-targets
 of storage reads it.
 .TP
+.BI "\-\-lua " file
+The mesh runtime's own script, with these hooks besides every script's.
+On the coordination,
+.BI on_mesh_register( node )
+is asked when a machine asks to join, its
+.I node
+a table of
+.BR hostname ,
+.BR user ,
+.B tags
+and
+.BR address :
+.B true
+lets it in at once,
+.B false
+refuses it (the machine is told the script refused it),
+.B """pending"""
+holds it for an admin, and nil leaves it to
+.B \-\-device\-approval
+and its key. A hook that raises refuses; one that waits (on
+.BR socketley.http ,
+a timer) holds the node pending, and the script lets it in later with
+.BR socketley.mesh.approve .
+.BI on_mesh_node( name ", " event )
+is told
+.BR online ,
+.BR offline ,
+.BR approved ,
+.B expired
+and
+.BR removed ,
+and
+.BI on_mesh_policy( ok ", " error )
+whether the rules of
+.B policy set
+were taken or why not. On a node,
+.BI on_mesh_peer( name ", " event )
+is told a peer became
+.B direct
+or
+.BR relayed ,
+or went
+.B up
+or
+.BR down .
+What the last three return is not read.
+.RS
+.PP
+.nf
+function on_mesh_register(n)
+    if n.user == "ci@example.com" then return true end
+    if n.tags:find("tag:guest") then return "pending" end
+end
+function on_mesh_node(name, event)
+    socketley.log("node " .. name .. " " .. event)
+end
+.fi
+.RE
+.TP
 .BI \-\-stun " port"
 The coordination or a relay: the UDP port, on every address, where nodes learn
 the address and port their NAT gives them; 3478 unless given, 0 for none.
@@ -27859,7 +28030,28 @@ daemon's log for metrics.
 .BI "socketley " mesh " routes [" node " \-\-approve|\-\-reject " prefixes|all ]
 The ranges nodes offer, approved or pending, and which router carries each.
 .TP
-.BI "socketley " mesh " policy show|set " file "|check " file "|test " "src dst" " [" proto "]|explain " "src dst"
+.BI "socketley " mesh " policy show|set " file "|check " file "|test " "src dst" : port " [" proto "]|clear"
+The network's access policy:
+.B show
+prints the one in force,
+.B set
+puts a file in force once it reads and its tests pass (its absolute path; the
+coordination keeps a copy),
+.B check
+only reads it and runs its tests,
+.B test
+says whether
+.I src
+may reach
+.IR dst 's
+port (tcp unless
+.I proto
+says) and by which rule, and
+.B clear
+takes the policy away, so every device reaches every other. A coordination
+with
+.B \-\-acl
+takes its rules from that file alone and refuses set and clear.
 .TP
 .BI "socketley " mesh " relays [remove " relay ]
 .TP
@@ -28576,6 +28768,16 @@ session as
 .B sessions
 numbers it, row, table or advisory, the table, the mode and whether it is
 granted or waiting.
+.TP
+.BI "socketley " name " nodes"
+On a node of
+.BR \-\-nodes ,
+each database's Raft group as this node sees it: the term, whether this node
+leads or follows it, the node that leads it
+.RB ( \- " while none does),"
+the log index committed and the index this node has applied; a follower whose
+applied index stays behind the commit is catching up. A runtime that is no node
+says so.
 .TP
 .BI "socketley " name " checkpoint \fR[\fIdatabase\fR]"
 Starts a checkpoint of every database, or of the one named;
@@ -31466,6 +31668,51 @@ or a runtime its
 .B \-\-acl
 allows. See
 .B "STREAM FLAGS" .
+.TP
+.B socketley.mesh.nodes(runtime [, fn])
+.PD 0
+.TP
+.B socketley.mesh.peers(runtime [, fn])
+.TP
+.B socketley.mesh.whois(runtime, address [, fn])
+.TP
+.B socketley.mesh.show(runtime, node [, fn])
+.TP
+.B socketley.mesh.approve(runtime, node [, fn])
+.TP
+.B socketley.mesh.expire(runtime, node [, fn])
+.TP
+.B socketley.mesh.forget(runtime, node [, fn])
+.TP
+.B socketley.mesh.rename(runtime, node, name [, fn])
+.TP
+.B socketley.mesh.tag(runtime, node, tags [, fn])
+.TP
+.B socketley.mesh.member_add(runtime, name [, {hub=, public_key=, keepalive=, tags=, user=}] [, fn])
+.PD
+What
+.BI "socketley " mesh " " verb
+asks a mesh runtime of this daemon, a call waiting for its answer or answering
+the function passed last: a list
+.RB ( nodes ,
+.BR peers )
+as a table of rows keyed by its column names in lower case, one node
+.RB ( show ,
+.BR whois )
+as a table, a change as
+.BR true ;
+or nil and the runtime's sentence. A coordination answers
+.B nodes
+and
+.BR show ,
+a node
+.B peers
+and
+.BR whois .
+The changes (approve, expire, forget, rename, tag, member_add) are taken only
+from the coordination's own script, naming itself; any other runtime's script
+is refused them. See
+.B "MESH FLAGS" .
 .TP
 .B socketley.http(opts) \(-> table
 Makes an HTTP or HTTPS request and returns the response. In a callback that can
