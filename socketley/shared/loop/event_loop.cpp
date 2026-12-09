@@ -979,7 +979,18 @@ bool event_loop::init_fd_tables()
     struct rlimit rl{};
     uint64_t want = 4096;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+    {
+        // liburing raises a soft limit below the fixed table by the table's size to register it, which left every
+        // number above this table's end untracked, so the raise happens here first and the table spans it.
+        if (rl.rlim_cur < MAX_FIXED_FILES)
+        {
+            struct rlimit raised = rl;
+            raised.rlim_cur = std::min<rlim_t>(rl.rlim_cur + MAX_FIXED_FILES, rl.rlim_max);
+            if (setrlimit(RLIMIT_NOFILE, &raised) == 0)
+                rl = raised;
+        }
         want = static_cast<uint64_t>(rl.rlim_cur);
+    }
 
     if (want < 4096)    want = 4096;
     if (want > 1048576) want = 1048576;

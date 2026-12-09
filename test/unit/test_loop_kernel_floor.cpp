@@ -12,6 +12,8 @@
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
+#include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -406,4 +408,56 @@ TEST_CASE("the ring probes are asked once, and a process handed the answers asks
 
     event_loop::assume_kernel_facts(asked);
     CHECK(event_loop::supports_multishot_accept() == (asked[0] == '1'));
+}
+
+// ─── DESCRIPTOR TABLE AND THE LIMIT LIBURING RAISES ─────────────────────────
+//
+// liburing raises a soft RLIMIT_NOFILE below the fixed table by the table's size to register it, after init() had sized
+// the descriptor tables from the lower limit, so a number above their end was armed uncounted, closed uncancelled, and
+// a proxy's connect poll outlived its socket (fuzz_proxy_ops, owner-never-drains, at descriptor 4159).
+
+namespace {
+
+struct poller : io_handler
+{
+    io_request req{};
+    int        res{1};
+    bool       done{false};
+    poller() { req.owner = this; req.type = op_poll; }
+    void on_cqe(struct io_uring_cqe* cqe) override { res = cqe->res; done = true; }
+};
+
+} // namespace
+
+TEST_CASE("a loop started under a low descriptor limit counts every number the process can then be handed")
+{
+    struct rlimit before{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &before) == 0);
+    if (before.rlim_max != RLIM_INFINITY && before.rlim_max < 2 * event_loop::MAX_FIXED_FILES)
+        return;
+    struct rlimit low = before;
+    low.rlim_cur = 1024;
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
+
+    {
+        fixture f;
+        struct rlimit now{};
+        REQUIRE(::getrlimit(RLIMIT_NOFILE, &now) == 0);
+        REQUIRE(now.rlim_cur > 4096);
+
+        // The highest number the raised limit allows, which the loop must count like any other.
+        const int high = static_cast<int>(now.rlim_cur) - 1;
+        REQUIRE(::dup2(f.sv[0], high) == high);
+        poller p;
+        REQUIRE(f.loop.submit_poll_add(high, POLLIN, &p.req));
+        CHECK(f.loop.fd_inflight(high) == 1);
+
+        // Closed through the loop, the poll is cancelled rather than left holding the socket.
+        f.loop.close_fd(high);
+        CHECK(pump_until(f.loop, [&] { return p.done; }));
+        CHECK(p.res == -ECANCELED);
+        CHECK(pump_until(f.loop, [&] { return f.loop.fd_inflight(high) == 0 && f.loop.m_fd_close_pending == 0; }));
+    }
+
+    REQUIRE(::setrlimit(RLIMIT_NOFILE, &before) == 0);
 }
