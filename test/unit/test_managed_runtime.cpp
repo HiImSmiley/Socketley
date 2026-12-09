@@ -432,3 +432,32 @@ TEST_CASE("managed runtime env vars in child")
 
     inst->stop(loop);
 }
+
+// ─── Descriptors a runtime holds for itself ───
+
+namespace {
+
+size_t open_descriptors()
+{
+    size_t n = 0;
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator("/proc/self/fd", ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+        ++n;
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("a runtime gives back the cgroup pressure file its accept gate opened")
+{
+    // Each instance opened its cgroup's memory.pressure at its first accept and never closed it, one descriptor per
+    // runtime a process ever built, which ran fuzz_proxy_ops out of descriptors.
+    const size_t before = open_descriptors();
+    for (int i = 0; i < 4; i++)
+    {
+        auto inst = create_runtime(runtime_server, "test-pressure-fd");
+        REQUIRE(inst);
+        (void)inst->admit_connection(-1);
+    }
+    CHECK(open_descriptors() == before);
+}

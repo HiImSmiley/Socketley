@@ -46,6 +46,8 @@ runtime_instance::~runtime_instance()
 {
     if (m_pidfd >= 0)
         ::close(m_pidfd);
+    if (m_pressure_fd >= 0)
+        ::close(m_pressure_fd);
 }
 
 void runtime_instance::tick_handler::on_cqe(struct io_uring_cqe* cqe)
