@@ -1990,7 +1990,7 @@ Prints the retained messages whose topics match the filter, as a JSON array. Def
 
 #### `mqtt passwd file user [--admin|--delete]`
 
-Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
+Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line and the file's owner, group and mode. A file root creates belongs to the user **socketley** where it exists, the one the packaged daemon runs as, so the daemon can read it. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
 
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
@@ -5672,11 +5672,13 @@ A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql,
 A **sql** runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.
 
 ```
-socketley sql passwd /etc/socketley/pg.users alice
+socketley sql passwd /etc/socketley/pg.users alice --admin
 socketley create sql pg --users /etc/socketley/pg.users \
     --listen unix:/run/socketley -s
 psql -h /run/socketley -U alice postgres
 ```
+
+The first account wants `--admin`, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in `postgres` or any database it does not own, and is answered "permission denied".
 
 ## What it does
 
@@ -7887,7 +7889,7 @@ Prints the retained messages whose topics match the filter, as a JSON array. Def
 
 ### `mqtt passwd file user [--admin|--delete]`
 
-Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
+Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line and the file's owner, group and mode. A file root creates belongs to the user **socketley** where it exists, the one the packaged daemon runs as, so the daemon can read it. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
 
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
@@ -15407,11 +15409,13 @@ From the manual page socketley(1).
 A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 
 ```
-socketley sql passwd /etc/socketley/pg.users alice
+socketley sql passwd /etc/socketley/pg.users alice --admin
 socketley create sql pg --users /etc/socketley/pg.users \
     --listen unix:/run/socketley -s
 psql -h /run/socketley -U alice postgres
 ```
+
+The first account wants **--admin**, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in **postgres** or any database it does not own, and is answered "permission denied".
 
 Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
 

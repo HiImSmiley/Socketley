@@ -5,11 +5,13 @@ From the manual page socketley(1).
 A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 
 ```
-socketley sql passwd /etc/socketley/pg.users alice
+socketley sql passwd /etc/socketley/pg.users alice --admin
 socketley create sql pg --users /etc/socketley/pg.users \
     --listen unix:/run/socketley -s
 psql -h /run/socketley -U alice postgres
 ```
+
+The first account wants **--admin**, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in **postgres** or any database it does not own, and is answered "permission denied".
 
 Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
 

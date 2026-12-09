@@ -558,7 +558,7 @@ Prints the retained messages whose topics match the filter, as a JSON array. Def
 
 ### `mqtt passwd file user [--admin|--delete]`
 
-Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
+Sets the password of *user* in a users file for **--users**. The command reads the password from stdin, or on a terminal asks for it twice without echo. It stores the password as a scrypt hash. It creates the file with mode 0600 and replaces it whole, keeping every other line and the file's owner, group and mode. A file root creates belongs to the user **socketley** where it exists, the one the packaged daemon runs as, so the daemon can read it. With **--delete**, it removes the user instead. With **--admin**, the line ends in **admin**, an account a stream's Kafka clients administer it as; a new password keeps the word on a line that has it. It needs no daemon. A broker, and a mail runtime's **--users**, read the file again within two seconds.
 
 ```
 socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
