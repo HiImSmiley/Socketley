@@ -729,8 +729,10 @@ void connection::end()
 {
     if (m_ended)
         return;
-    deliver({});
+    // The empty frame may free this connection, so it is ended first and sends through a copy of its sender.
+    auto send = (m_in_take && m_take_channel == 0) || !m_push ? m_send : m_push;
     m_ended = true;
+    send({});
 }
 
 bool connection::consume(uint32_t channel, uint64_t mid, uint16_t charge)

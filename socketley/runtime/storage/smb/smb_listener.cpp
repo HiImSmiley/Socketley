@@ -731,7 +731,9 @@ size_t listener::disconnect(std::string_view who)
         if (auto* s = static_cast<conn*>(c.get());
             s->smb && !c->dead && (!s->channel || !s->smb->primary_alive()) && s->smb->matches(who))
         {
-            s->smb->disconnect();
+            // The connection's end closes the socket, whose closing() lets s->smb go while disconnect() runs.
+            const auto keep = s->smb;
+            keep->disconnect();
             ++n;
         }
     return n;
