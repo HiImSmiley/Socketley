@@ -23,9 +23,9 @@ struct row
 constexpr row rows[] = {
     // ── basics ──────────────────────────────────────────────────────────────
     {"-p", "SCPKTDIBMEURXWLHNQ", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
-    {"-s", "SCPKTDIBMEURXWLHNQ", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
+    {"-s", "SCPKTDYIBMEURXWLHNQ", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
     {"-g", "SCPKTDME", "text", "Group", "Puts it in a group; a proxy with --backend @group reaches every member.", "Basics", {}, "web", "--group"},
-    {"--lua", "SCPKTMEXDHLNQ", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
+    {"--lua", "SCPKTDYIBMEURXLHNQ", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
     {"--lua-ffi", "SCPKTMEXWHL", "switch", "Lua FFI", "Let the script require(\"ffi\"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process.", "Basics"},
     {"--test", "SCPKTDIBMEURXWLHNQ", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
 
