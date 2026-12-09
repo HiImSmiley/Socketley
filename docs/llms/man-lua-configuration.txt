@@ -1336,6 +1336,28 @@ Has a mail runtime of this daemon write a message and queue it. Returns the mess
 
 A stream runtime of this daemon written to and read from, a call waiting for its answer or answering the function passed last; made as **Runtime:***name* of the calling runtime, which a stream's **--acl** judges. Topics are made and deleted only by the stream's own script, the daemon or a runtime its **--acl** allows. See **STREAM FLAGS .**
 
+#### `socketley.mesh.nodes(runtime [, fn])`
+
+#### `socketley.mesh.peers(runtime [, fn])`
+
+#### `socketley.mesh.whois(runtime, address [, fn])`
+
+#### `socketley.mesh.show(runtime, node [, fn])`
+
+#### `socketley.mesh.approve(runtime, node [, fn])`
+
+#### `socketley.mesh.expire(runtime, node [, fn])`
+
+#### `socketley.mesh.forget(runtime, node [, fn])`
+
+#### `socketley.mesh.rename(runtime, node, name [, fn])`
+
+#### `socketley.mesh.tag(runtime, node, tags [, fn])`
+
+#### `socketley.mesh.member_add(runtime, name [, {hub=, public_key=, keepalive=, tags=, user=}] [, fn])`
+
+What **socketley** *mesh* *verb* asks a mesh runtime of this daemon, a call waiting for its answer or answering the function passed last: a list (**nodes**, **peers**) as a table of rows keyed by its column names in lower case, one node (**show**, **whois**) as a table, a change as **true**; or nil and the runtime's sentence. A coordination answers **nodes** and **show**, a node **peers** and **whois**. The changes (approve, expire, forget, rename, tag, member_add) are taken only from the coordination's own script, naming itself; any other runtime's script is refused them. See **MESH FLAGS .**
+
 #### `socketley.http(opts) -> table`
 
 Makes an HTTP or HTTPS request and returns the response. In a callback that can wait, the callback suspends at the call, and the runtime serves everything else until the answer arrives. The callbacks that can wait are the ones **socketley.db** may be called from without a function, and an **mcp** tool's handler. Anywhere else (**on_start**, **on_stop**, a timer, **on_http_request**, a filter, an **mcp** resource or prompt), the call blocks the event loop thread until the exchange ends. In those places, use it only in **on_start**/**on_stop** or in low-frequency **on_tick** callbacks.

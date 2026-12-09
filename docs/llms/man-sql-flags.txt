@@ -153,6 +153,10 @@ Each database: the shard that owns it, its sessions, its page file's bytes, the 
 
 Every lock held or waited for, as pg_locks has them: the database, the session as **sessions** numbers it, row, table or advisory, the table, the mode and whether it is granted or waiting.
 
+### `socketley name nodes`
+
+On a node of **--nodes**, each database's Raft group as this node sees it: the term, whether this node leads or follows it, the node that leads it (**-** while none does), the log index committed and the index this node has applied; a follower whose applied index stays behind the commit is catching up. A runtime that is no node says so.
+
 ### `socketley name checkpoint [database]`
 
 Starts a checkpoint of every database, or of the one named; **CHECKPOINT** through **query** waits for it.

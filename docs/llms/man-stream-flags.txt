@@ -298,6 +298,38 @@ A group without members and its committed offsets.
 
 What each partition's committed offset would become, as **kafka-consumer-groups.sh --reset-offsets** shows it; with **--execute** committed, which a group with members refuses.
 
+### `socketley stream records delete topic/partition --before offset`
+
+Deletes the partition's records before *offset*, so its log starts there, as DeleteRecords and **kafka-delete-records.sh** do; a consumer that asks for an earlier offset is told the new start.
+
+### `socketley stream user add name | del name | list`
+
+The SCRAM accounts kept in the stream's metadata, as AlterUserScramCredentials keeps them: **add** asks for the password on the terminal (or reads it from stdin), never from the command line, and keeps its SCRAM-SHA-256 and -512 credentials.
+
+### `socketley stream export topic --to storage/bucket[/prefix] [--from position] [--to-offset n]`
+
+Writes the topic's records, from **--from** (**earliest** unless given) up to **--to-offset**, as NDJSON into a bucket of a storage runtime of this daemon: an object of up to about 900 KiB named *prefix***topic***-***partition***-***first offset***.ndjson***,** each shard its own partitions', a line a record with its topic, partition, offset, time, key, headers and value; it says how many records went into how many objects.
+
+### `socketley stream import file.ndjson --into topic`
+
+Produces the records of an NDJSON file, as **export** or **kcat -J** write it, into *topic*, each with its key, value and headers.
+
+### `socketley stream replay topic --from position [--to position] --into topic`
+
+Copies the records of *topic* from *position* (an offset, **earliest**, **latest**, a time or a duration ago, as **consume** takes them) up to **--to** into another topic, each with its key and headers, to process them again; **--into** the same topic is refused. It copies in rounds, as **consume** reads.
+
+### `socketley stream routes`
+
+Each **--routes** rule by its number: the records it delivered, retried and gave up on (to *topic***.dlq**), how many it has still to send, its last error and its line, every shard's counts added.
+
+### `socketley stream route retry n`
+
+Sends rule *n*'s waiting records now, its tries counted from none again, where it was waiting out the doubling pause after failures; for a target that is back.
+
+### `socketley stream dlq topic list | replay [--to topic]`
+
+The dead letters of *topic* (its *topic***.dlq**, the suffix optional): **list** prints each as its partition and offset, where it came from, why it was given up and its value; **replay** publishes each again to the topic it came from, or to **--to**, with its own headers and without the **socketley-** ones, and says how many it sent. A dead letter that names no topic it came from needs **--to**.
+
 ### `socketley stream acl list`
 
 The rules of **--acl** and those CreateAcls gave, a line each as the file has them.
@@ -314,6 +346,10 @@ A **--users** line written without a daemon, the password from stdin or a termin
 
 Every address the metadata gives clients (the bootstrap port and each shard's, at the first name of **--domain** or the bound address) dialled from here as a client would, and asked for its API versions; exit 1 when one is not reached or does not answer Kafka, the setup mistake behind most clients that connect once and then hang. Under **--tls** it makes the handshake with the name it dials and says whether the certificate names it and whether this machine trusts its issuer; and it lists the SASL mechanisms each port offers.
 
+### `socketley stream checkpoint [--hold seconds]`
+
+Writes every shard's indexes and checkpoints now, and with **--hold** keeps its segments and leaves compactions unswapped for that many seconds (up to 86400), so the files can be copied as one consistent set; **--hold 0** or no **--hold** lets go early. **export --full** asks this itself before it copies a stream's files.
+
 ### `socketley stream dump segment file [--records]`
 
 A segment file read without a daemon, a batch a line as **kafka-dump-log.sh** prints it (offsets, sequences, producer, timestamp, size, codec, CRC and whether it holds), and with **--records** each record, a compressed batch's opened first; exit 2 when a batch does not read, its CRC does not hold, or its records do not open.
@@ -327,6 +363,10 @@ A group's members and its committed offsets with their lag; for a KIP-848 group 
 ### `socketley stream lag [group]`
 
 Every group's committed offset of each partition, the partition's end and how far behind it is, the end asked of the shard that leads it.
+
+### `socketley stream share-groups [group]`
+
+The share groups (KIP-932), or the one named, with their members and epoch, and each share-partition with where it starts and how many records are in flight, held under a lock and archived; a group not there exits 1.
 
 ### `socketley stream partitions [--offline | --under-replicated]`
 

@@ -91,7 +91,7 @@ Its entrance is a [proxy](rt-proxy.txt). A [mail](rt-mail.txt) runtime publishes
 - `socketley <name> profile <device> [--dot]`: Prints a link to an Apple configuration profile that sets a device's DNS to this resolver (DoH, or DoT with --dot).
 - `socketley <name> anchors`: Shows the DNSSEC trust anchors in force: the root's keys with their state, your own, and the negative ones.
 - `socketley <name> cache <name>`: Shows what the cache holds for a name: each type, the answer, the seconds left and whether it was validated.
-- `socketley <name> check`: Checks the zones from outside, now: whether every name server of each zone answers it with the current serial.
+- `socketley <name> check`: Checks each zone from outside, now: its delegation, NS set, glue, DS, chain of trust, every name server on its serial, and its signatures' time left.
 - `socketley <name> nta add <zone> [--for <duration>] | nta del <zone> | nta list`: Adds, removes or lists a negative trust anchor: a zone answered unvalidated for a while, while its broken keys are fixed.
 
 ## Flags

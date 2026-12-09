@@ -84,7 +84,7 @@ socketley events check           # can clients reach every address they are give
 - `socketley <name> route retry <n>`: Retries a --routes rule now that was waiting after failures (its number as routes lists it).
 - `socketley <name> dlq <topic> list | replay [--to <topic>]`: Lists a topic's dead letters with why each was given up, or sends them again to their topic or another.
 - `socketley <name> verify [topic]`: Reads every sealed segment and checks each batch's CRC; exits 1 naming each batch that fails.
-- `socketley <name> checkpoint [--hold <seconds>]`: Writes indexes and checkpoints on every shard and holds compaction for a while, so the files can be copied consistently.
+- `socketley <name> checkpoint [--hold <seconds>]`: Writes indexes and checkpoints on every shard; --hold keeps segments and compactions still that many seconds, so the files copy consistently.
 - `socketley <name> groups`: Lists the consumer groups with their state and members.
 - `socketley <name> share-groups [group]`: Lists the share groups and the records each has in flight, locked and archived.
 - `socketley <name> check`: Dials every address clients are given, as a client would, and says which one does not answer Kafka.

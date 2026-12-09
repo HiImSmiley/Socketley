@@ -135,6 +135,20 @@ The coordination: the rules, a policy file in Tailscale's format (HuJSON): group
 
 The coordination: who is told of a device waiting for approval, a key about to end, a router gone and rules refused, as **--notify-targets** of storage reads it.
 
+### `--lua file`
+
+The mesh runtime's own script, with these hooks besides every script's. On the coordination, **on_mesh_register(***node***)** is asked when a machine asks to join, its *node* a table of **hostname**, **user**, **tags** and **address**: **true** lets it in at once, **false** refuses it (the machine is told the script refused it), **"pending"** holds it for an admin, and nil leaves it to **--device-approval** and its key. A hook that raises refuses; one that waits (on **socketley.http**, a timer) holds the node pending, and the script lets it in later with **socketley.mesh.approve**. **on_mesh_node(***name***,** *event***)** is told **online**, **offline**, **approved**, **expired** and **removed**, and **on_mesh_policy(***ok***,** *error***)** whether the rules of **policy set** were taken or why not. On a node, **on_mesh_peer(***name***,** *event***)** is told a peer became **direct** or **relayed**, or went **up** or **down**. What the last three return is not read.
+
+```
+function on_mesh_register(n)
+    if n.user == "ci@example.com" then return true end
+    if n.tags:find("tag:guest") then return "pending" end
+end
+function on_mesh_node(name, event)
+    socketley.log("node " .. name .. " " .. event)
+end
+```
+
 ### `--stun port`
 
 The coordination or a relay: the UDP port, on every address, where nodes learn the address and port their NAT gives them; 3478 unless given, 0 for none.
@@ -209,7 +223,9 @@ The audit log: who did what to the network, a JSON line each, also in the daemon
 
 The ranges nodes offer, approved or pending, and which router carries each.
 
-### `socketley mesh policy show|set file|check file|test src dst [proto]|explain src dst`
+### `socketley mesh policy show|set file|check file|test src dst:port [proto]|clear`
+
+The network's access policy: **show** prints the one in force, **set** puts a file in force once it reads and its tests pass (its absolute path; the coordination keeps a copy), **check** only reads it and runs its tests, **test** says whether *src* may reach *dst*'s port (tcp unless *proto* says) and by which rule, and **clear** takes the policy away, so every device reaches every other. A coordination with **--acl** takes its rules from that file alone and refuses set and clear.
 
 ### `socketley mesh relays [remove relay]`
 

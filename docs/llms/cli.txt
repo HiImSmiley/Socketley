@@ -440,6 +440,10 @@ Make this machine a node of a mesh network. The person signs in at the coordinat
 socketley mesh join https://mesh.example.com
 ```
 
+#### `mesh login [node] [--idp idp]`
+
+Signs a node whose key ended in again, keeping its address and name: the person signs in at the coordination's idp as for **mesh join**, and the node runtime (**mesh** unless named) takes the new credential and starts again. A node that is not on this machine is said to be missing.
+
 #### `db backup file`
 
 Writes every document of a db runtime into *file*. The runtime writes it off its event loop while it goes on serving. The command waits until the file is written and prints nothing. See **DB FLAGS**.

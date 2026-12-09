@@ -71,7 +71,7 @@ An [idp](rt-idp.txt) can sign people in (`--idp`), `--audit` writes every statem
 - `socketley <name> restore <archive url> [--at <time>]`: Fills an empty runtime from an --archive: each database from its newest base backup and the log after it, or as it was --at a time.
 - `socketley <name> backup [database]`: Starts a base backup of every database, or of one, into --archive.
 - `socketley <name> backups [database]`: Shows each database's archive: its newest base backup, the one being taken, and how far the log is archived.
-- `socketley <name> nodes`: Shows the nodes of a --nodes cluster: which are linked, which leads each database and how far behind each follower is.
+- `socketley <name> nodes`: On a node of --nodes: each database's term, whether this node leads or follows it, its leader, and the log committed and applied here.
 - `socketley <name> psql [database] [user]`: Opens psql (or the mysql client under --protocol mysql) on the runtime's own address.
 - `socketley <name> sessions`: Lists every connection: id, user, database, application, state, address, TLS and age.
 - `socketley <name> kill-session <id>`: Ends one session by the id sessions shows; its client gets SQLSTATE 57P01.
