@@ -4,11 +4,19 @@ Time series for years, answered with PromQL over the Prometheus API, with alert 
 
 A **metrics** runtime keeps years of what socketley and nearby machines measure. It answers PromQL over the Prometheus HTTP API, so Grafana reads it as a Prometheus.
 
-```
-socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s
-socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
-socketley metrics query_range 'up' --start -6h --step 5m
-```
+## Set one up
+
+1. Create it on Prometheus' port with a file of targets to scrape.
+
+   ```
+   socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s
+   ```
+2. Ask it, from the shell or from Grafana (add it as a Prometheus data source).
+
+   ```
+   socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
+   socketley metrics query_range 'up' --start -6h --step 5m
+   ```
 
 ## What it does
 
@@ -23,6 +31,19 @@ socketley metrics query_range 'up' --start -6h --step 5m
 
 The dashboard draws its history from it. A [storage](rt-storage.txt) runtime can hold its archive.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> query '<promql>' [--at <time>]`: Evaluates a PromQL expression at one moment, as Grafana asks the Prometheus API.
+- `socketley <name> query_range '<promql>' [--start] [--end] [--step]`: Evaluates a PromQL expression over a time range, a point per step.
+- `socketley <name> series '<selector>'`: Lists the series a selector matches, with their labels.
+- `socketley <name> targets`: Lists the scrape targets with their health, last scrape and its error.
+- `socketley <name> rules`: Lists the recording and alerting rules with their state and last evaluation.
+- `socketley <name> alerts [--recent]`: Lists the alerts firing or pending now; --recent also those that ended lately.
+- `socketley <name> logs ['<logql>'] [--since <duration>] [--limit <n>]`: Prints log lines (with --logs) that a LogQL query selects, newest last.
+- `socketley <name> stats`: Shows what the store holds: series, samples, blocks, bytes, and how much was refused.
+
 ## Flags
 
 Every flag a metrics runtime takes, by group.
@@ -33,6 +54,7 @@ Every flag a metrics runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 

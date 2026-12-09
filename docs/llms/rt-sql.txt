@@ -1,35 +1,85 @@
 # sql runtime
 
-A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
+A SQL database that Postgres and MySQL clients, drivers and ORMs connect to as to their own server
 
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.
+A **sql** runtime is a SQL database inside socketley. Anything that talks to PostgreSQL talks to it: `psql`, pgAdmin, DBeaver, your app's driver (psycopg, pgx, node-postgres, JDBC, ...) and the ORMs on top of them. With `--protocol mysql` it speaks MySQL instead. There is no Postgres installed or running: the database is socketley's own.
+
+## In three steps
+
+1. Make an account. You are asked for its password; `--admin` makes it the superuser, like Postgres' first role.
+
+   ```
+   sudo socketley sql passwd /etc/socketley/pg.users alice --admin
+   ```
+2. Create the runtime and start it (`-s`). It listens on a Unix socket in `/run/socketley`, the way Postgres does.
+
+   ```
+   socketley create sql pg --users /etc/socketley/pg.users --listen unix:/run/socketley -s
+   ```
+3. Connect, and use it like any Postgres.
+
+   ```
+   psql -h /run/socketley -U alice postgres
+   postgres=# CREATE TABLE notes (id serial PRIMARY KEY, body text, at timestamptz DEFAULT now());
+   postgres=# INSERT INTO notes (body) VALUES ('hello');
+   ```
+
+> An account without `--admin` may not create databases, nor tables in a database it does not own: it gets "permission denied", exactly as in Postgres. Give the first account `--admin`, and other accounts only what they need with `GRANT`.
+
+## Work with it in the browser
+
+Add `--web <port>` (and `--domain db` behind the entrance) and the runtime serves the **studio**: sign in with an account of `--users`, browse and edit rows, design tables, keys and indexes, run SQL, and see how your tables connect. Every change is shown as the SQL it runs, before it runs.
 
 ```
-socketley sql passwd /etc/socketley/pg.users alice --admin
-socketley create sql pg --users /etc/socketley/pg.users \
-    --listen unix:/run/socketley -s
-psql -h /run/socketley -U alice postgres
+socketley edit pg --web 9520 --domain db --restart
 ```
 
-The first account wants `--admin`, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in `postgres` or any database it does not own, and is answered "permission denied".
+## Day to day
 
-## What it does
+The CLI tab lists every command. The ones you need most:
 
-- **Transactions as Postgres runs them**: READ COMMITTED, REPEATABLE READ and SERIALIZABLE (serializable snapshot isolation, 40001 on a cycle), over a write-ahead log.
-- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP's mysqlnd and the connectors, with AUTO_INCREMENT, ON DUPLICATE KEY UPDATE and _ci collations.
-- **Indexes**: B-tree and hash, GIN over jsonb and arrays, GiST over ranges, points and boxes with EXCLUDE constraints, and pgvector's hnsw.
-- **Types**: jsonb and jsonpath, ranges and multiranges, pgvector's vector types, citext, ICU collations, enums, composites and domains.
-- **Your own types in Lua**: CREATE TYPE with INPUT and OUTPUT in Lua, a btree or GiST operator class for it, CREATE OPERATOR and CREATE CAST.
-- **Code in the database**: PL/pgSQL and sql functions, procedures and triggers; `LANGUAGE lua` functions run in a sandbox of the runtime's own.
-- **Scales out**: `--shards` spreads a partitioned table's partitions over cores with a two-phase commit; `--nodes` makes each database a Raft group.
-- **Backups and changes**: `--archive` copies each database's log and base backups to an S3 bucket; `--web` sends every committed row change as a server-sent event.
-- **Studio**: `--web` also serves the studio at `/`: browse and edit rows, design tables, keys and indexes, run SQL and see the tables' diagram in the browser, signed in with an account of `--users`. Every change is shown as its SQL first.
+```
+socketley pg query 'SELECT count(*) FROM notes'   # one statement, from the shell
+socketley pg sessions                            # who is connected
+socketley pg top                                 # which statements cost the most
+socketley pg backup                              # a base backup into --archive
+```
 
-> Without `--tls` the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; `--bind` opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the [manual](rt-sql.txt) lists each case.
+> Without `--tls` a TCP port answers on 127.0.0.1 only, because passwords would cross the network in the clear; `--bind` opens it to other machines. Where it does something differently from Postgres, it refuses with an error rather than answering differently: the [In depth](rt-sql.txt) tab and the manual list each case.
+
+## What it can do
+
+- **Real transactions**: Read committed, repeatable read and serializable, with a write-ahead log: a committed row survives a crash or a power cut.
+- **Postgres' SQL**: Joins, CTEs, window functions, JSON and `jsonb`, arrays, ranges, enums, full-text search, PL/pgSQL functions and triggers.
+- **Indexes**: B-tree and hash, GIN for JSON and arrays, GiST for ranges and geometry, and HNSW for vectors (pgvector's types).
+- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP and the MySQL connectors.
+- **Backups**: `--archive` copies every database to an S3 bucket as it changes; `restore` brings it back, also as it was at a point in time.
+- **More cores, more machines**: `--shards` spreads partitioned tables over cores; `--nodes` keeps every database on several machines with Raft.
+- **Live changes**: `--web` also streams every committed row change as server-sent events, at `/_changes`.
+- **Lua**: A script can check or refuse statements and sign-ins, and any runtime's script can run SQL here: see the Lua tab.
 
 ## Works with
 
-An [idp](rt-idp.txt) signs users in (`--idp`), `--audit` keeps every statement as a record in a [stream](rt-stream.txt) topic, and the `--archive` bucket may be a [storage](rt-storage.txt) runtime of the same daemon.
+An [idp](rt-idp.txt) can sign people in (`--idp`), `--audit` writes every statement to a [stream](rt-stream.txt) topic, and the `--archive` bucket can be a [storage](rt-storage.txt) runtime of the same daemon.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley sql passwd <file> <user> [--admin] [--ed25519] | --delete`: Writes an account into a --users file (made if missing), asking for the password; --admin makes it a superuser, --ed25519 adds the key MariaDB clients sign in with, --delete removes it. The runtime reads the file again by itself.
+- `socketley <name> query '<statement>' [--db <database>] [--user <user>] [--json]`: Runs one SQL statement as an account and prints the rows as a table, or as JSON with --json.
+- `socketley <name> restore <archive url> [--at <time>]`: Fills an empty runtime from an --archive: each database from its newest base backup and the log after it, or as it was --at a time.
+- `socketley <name> backup [database]`: Starts a base backup of every database, or of one, into --archive.
+- `socketley <name> backups [database]`: Shows each database's archive: its newest base backup, the one being taken, and how far the log is archived.
+- `socketley <name> nodes`: Shows the nodes of a --nodes cluster: which are linked, which leads each database and how far behind each follower is.
+- `socketley <name> psql [database] [user]`: Opens psql (or the mysql client under --protocol mysql) on the runtime's own address.
+- `socketley <name> sessions`: Lists every connection: id, user, database, application, state, address, TLS and age.
+- `socketley <name> kill-session <id>`: Ends one session by the id sessions shows; its client gets SQLSTATE 57P01.
+- `socketley <name> top [--by time|calls|p99|errors] [n]`: Lists the statements that cost the most, by normalized text: calls, total and mean time, p99, rows and errors.
+- `socketley <name> slow`: Shows the last hundred statements that took longer than --slow.
+- `socketley <name> databases`: Lists each database: its shard, sessions, size on disk and in cache, its log, commits, and whether it is ok or read-only.
+- `socketley <name> checkpoint [database]`: Starts a checkpoint of every database, or of one: dirty pages written out and the log trimmed.
+- `socketley <name> locks`: Lists every lock held or waited for, as pg_locks does: database, session, what is locked, the mode and whether it waits.
 
 ## Flags
 

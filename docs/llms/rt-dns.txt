@@ -1,16 +1,35 @@
 # dns runtime
 
-Authoritative name server for its zones, over UDP and TCP, with DNSSEC and transfers
+Name server for your zones and a resolver for your network: DNSSEC, blocklists, DNS over TLS and HTTPS
 
 A **dns** runtime is an authoritative name server for the zones you give it, and with `--recursion` a validating resolver for the clients you name: your home network's, a VPS's own, or a phone's over DoT and DoH. It is never an open resolver.
 
+## Your own name server
+
+1. Create it for your zone. It writes a zone file to start from, answering with your public address.
+
+   ```
+   socketley create dns ns --zone example.com --publish 203.0.113.7 -s
+   ```
+2. Ask it.
+
+   ```
+   dig @127.0.0.1 example.com SOA
+   ```
+3. For a real domain: a zone file of your own, a secondary server that gets copies, and DNSSEC. `socketley ns dnssec` then prints the DS records for your registrar.
+
+   ```
+   socketley create dns ns2 --zone /etc/socketley/example.com.zone \
+       --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
+   ```
+
+## A resolver for your network
+
+With `--recursion` it resolves names for the clients you name, validates DNSSEC and blocks what your lists block. It is never open to the whole internet.
+
 ```
-socketley create dns ns --zone example.com --publish 203.0.113.7 -s   # writes a zone file to start from
-dig @127.0.0.1 example.com SOA
-socketley create dns ns2 --zone /etc/socketley/example.com.zone \
-    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
-socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s   # the LAN's resolver
-socketley home lookup ads.example --trace
+socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s
+socketley home lookup ads.example --trace     # what a client is answered, and why
 ```
 
 ## Good to know first
@@ -50,6 +69,30 @@ A home network's devices ask whatever DNS server the router hands out, so the ro
 ## Works with
 
 Its entrance is a [proxy](rt-proxy.txt). A [mail](rt-mail.txt) runtime publishes its records through it. Named as `daemon.resolver`, it resolves for every runtime of the daemon, which read its cache in place; a [metrics](rt-metrics.txt) runtime reads its query log, and a mesh runtime's members are answered by name.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> dnssec`: Prints the DS records each signed zone needs at its parent (the registrar), making the keys first if there are none yet.
+- `socketley <name> lookup <name> [type] [--client <address>] [--trace]`: Shows what a client is answered for a name and why: resolved, cached, blocked (by which list or line) or refused, and how long it took.
+- `socketley <name> flush [name]`: Empties the resolver's cache for one name, or the whole cache on every shard.
+- `socketley <name> top [--clients] [--blocked] [--count <n>] [--since <duration>]`: Lists the names asked most, the most blocked ones, or the busiest clients, with their counts.
+- `socketley <name> lists [--update]`: Shows each blocklist with its rules and when it was last compiled or fetched; --update fetches the URLs now.
+- `socketley <name> log [--follow] [--client <address>] [--blocked] [--name <glob>] [--since <duration>] [--limit <n>]`: Prints the query log of every shard in time order, filtered by client, name or blocked; --follow keeps printing.
+- `socketley <name> block [<name> [--for <duration>] [--group <group>]] | block --remove <name> [--group <group>]`: Blocks a name (and everything below it), for a while or a group if asked; alone, lists the block lines; --remove takes one away.
+- `socketley <name> allow [<name> [--for <duration>] [--group <group>]] | allow --remove <name> [--group <group>]`: Never blocks a name (and everything below it), for a while or a group if asked; alone, lists the allow lines; --remove takes one away.
+- `socketley <name> pause [--for <duration>] [--group <group>]`: Pauses all blocking, for every client or one group, for a while or until resume.
+- `socketley <name> resume [--group <group>]`: Ends a pause, so blocking applies again.
+- `socketley <name> group add <name> [log=full|hash|none] [block-answer=<answer>] [block-rebinding] [no-aaaa] | group set <name> <key=value or switch>... | group unset <name> <key or switch>... | group del <name> | group list`: Makes, changes or removes a group of clients with its own logging, block answer and forwarding.
+- `socketley <name> client set <address or block> <group> | client del <address or block> | client list`: Puts an address, a network or a device's MAC into a group, takes it out, or lists who is in which group.
+- `socketley <name> record add <name> <type> <value> [--ttl <seconds>] [--clients <who>,...] | record del <name> [type [value]] | record list`: Adds, removes or lists a local record (A, AAAA, CNAME, PTR or TXT) the resolver answers itself, for everyone or chosen clients.
+- `socketley <name> device add <name> [--group <group>] | device del <name> | device show <name> | device list`: Adds, removes, shows or lists a device that gets its own encrypted DNS address (DoT name and DoH URL, with a QR code).
+- `socketley <name> profile <device> [--dot]`: Prints a link to an Apple configuration profile that sets a device's DNS to this resolver (DoH, or DoT with --dot).
+- `socketley <name> anchors`: Shows the DNSSEC trust anchors in force: the root's keys with their state, your own, and the negative ones.
+- `socketley <name> cache <name>`: Shows what the cache holds for a name: each type, the answer, the seconds left and whether it was validated.
+- `socketley <name> check`: Checks the zones from outside, now: whether every name server of each zone answers it with the current serial.
+- `socketley <name> nta add <zone> [--for <duration>] | nta del <zone> | nta list`: Adds, removes or lists a negative trust anchor: a zone answered unvalidated for a while, while its broken keys are fixed.
 
 ## Flags
 

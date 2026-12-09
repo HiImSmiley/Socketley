@@ -4,11 +4,30 @@ HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTL
 
 A **proxy** forwards HTTP or plain TCP to backends, balances them and steers around failing ones. Without `--backend` it is the **entrance**, routing each request by name to the runtime that has it.
 
+## Common setups
+
+Forward everything under `/gw/` to one backend:
+
 ```
-socketley create proxy gw -p 8080 --backend 127.0.0.1:9000 -s          # /gw/... goes to the backend
+socketley create proxy gw -p 8080 --backend 127.0.0.1:9000 -s
+```
+
+Balance over every runtime of a group (`@web`), skipping ones whose `/health` fails:
+
+```
 socketley create proxy web -p 8081 --backend @web --strategy round-robin \
     --health-check http --health-path /health -s
+```
+
+Forward plain TCP, such as a database port:
+
+```
 socketley create proxy db-tcp -p 5433 --protocol tcp --backend 10.0.0.7:5432 -s
+```
+
+Run a PHP site through php-fpm:
+
+```
 socketley create proxy php -p 8082 --backend fastcgi://127.0.0.1:9000 --root /var/www/site -s
 ```
 

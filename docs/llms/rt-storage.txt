@@ -4,12 +4,20 @@ S3 object storage over a directory, with versioning, replication, a web drive an
 
 A **storage** runtime serves the S3 API over one directory, so boto3, the AWS CLI, rclone and other S3 clients keep objects on this machine's disk. It adds a web drive with share links and media.
 
-```
-socketley create storage files -p 9000 --dir /srv/objects \
-    --credentials /etc/socketley/storage.creds -s
-aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://photos
-aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
-```
+## Set one up
+
+1. Create it over a directory, with a credentials file of access keys.
+
+   ```
+   socketley create storage files -p 9100 --dir /srv/objects \
+       --credentials /etc/socketley/storage.creds -s
+   ```
+2. Use it with any S3 client, here the AWS CLI.
+
+   ```
+   aws --endpoint-url http://127.0.0.1:9100 s3 mb s3://photos
+   aws --endpoint-url http://127.0.0.1:9100 s3 cp beach.jpg s3://photos/
+   ```
 
 ## What it does
 
@@ -26,6 +34,20 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
 ## Works with
 
 [sync](rt-sync.txt) carries directories into it, [mail](rt-mail.txt) keeps mailboxes in it, [metrics](rt-metrics.txt) archives to it.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> shares`: Lists the network drives' shares: each name, its bucket and folder, and the settings that differ from the defaults.
+- `socketley <name> sessions`: Lists the signed-in SMB sessions of every shard: user, address, dialect, encryption, open files and since when.
+- `socketley <name> opens`: Lists the files and folders open over SMB right now, with who has them open and their leases.
+- `socketley <name> disconnect <session id|user|address>`: Ends every SMB connection of a session, of a user or from an address at once.
+- `socketley <name> audit [count] [--user <name>] [--action <action>] [--json]`: Prints the latest lines of the drives' audit (sign-ins, writes, renames, deletes, refusals), filtered by user or action.
+- `socketley <name> share-file [--set <text>]`: Prints the --shares file, or with --set replaces it with new text after checking that it is valid.
+- `socketley <name> snapshot <share> <name> [remove]`: Names this moment as a snapshot of a share, so every file's version of now is kept; with remove, lets it go.
+- `socketley <name> snapshots [share]`: Lists the snapshots of one share or all, with their time, bucket and folder.
+- `socketley <name> reindex`: Builds the name index of every library again from what the buckets hold, in the background.
 
 ## Flags
 

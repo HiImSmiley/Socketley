@@ -4,11 +4,21 @@ JSON documents owned by accounts, over HTTP, with indexes, queries, replicas and
 
 A **db** keeps JSON documents for applications, such as a game's characters or a shop's orders. Each document belongs to an [idp](rt-idp.txt) account. Nobody writes another account's documents; who may read them is set per collection.
 
-```
-socketley create db data -p 9500 --domain data --idp auth \
-    --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s
-socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
-```
+## Set one up
+
+A db needs an [idp](rt-idp.txt) for its users (here `auth`), a schema that says which collections exist and who may read them, and keys for your own backends.
+
+1. Create the runtime behind the entrance at `data.<your domain>`.
+
+   ```
+   socketley create db data -p 9500 --domain data --idp auth \
+       --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s
+   ```
+2. Applications read and write over HTTP with the user's token; from the shell you can query a collection directly.
+
+   ```
+   socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
+   ```
 
 ## What it does
 
@@ -23,6 +33,14 @@ socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
 
 Users sign in through an [idp](rt-idp.txt). Pictures and other large files belong in a [storage](rt-storage.txt).
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> query <collection> ['<query json>']`: Prints the documents of a collection that a query finds, as the db API answers them; without a query, every document.
+- `socketley <name> backup <file>`: Writes every document of the runtime into one file, off its event loop, while it keeps serving.
+- `socketley <name> restore <file>`: Replaces the runtime's documents with those of a backup file, which is read whole and checked first.
+
 ## Flags
 
 Every flag a db runtime takes, by group.
@@ -33,6 +51,7 @@ Every flag a db runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 

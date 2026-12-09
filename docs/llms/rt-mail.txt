@@ -4,13 +4,28 @@ Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a stor
 
 A **mail** runtime is a mail server: it receives mail for your domains, sends your users' mail, and keeps their mailboxes. Other runtimes, the CLI and the daemon's alerts can send through it.
 
-```
-socketley create mail m -p 25 --dns ns --no-reply -s            # only sends: alerts, notices
-socketley send m --to ops@example.com --subject "Backup done" --text ok
+## Only sending
 
-socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
-    --submission 587 --imap 143 --tls -s
+For alerts and notices. The domains are the zones of your [dns](rt-dns.txt) runtime `ns`, which gets their MX, SPF, DKIM and DMARC records; `--no-reply` sends as no-reply@ when no sender is given.
+
 ```
+socketley create mail m -p 25 --dns ns --no-reply -s
+socketley m send --to ops@example.com --subject "Backup done" --text ok
+```
+
+## A full mail server
+
+1. Users come from an [idp](rt-idp.txt), mailboxes live in a [storage](rt-storage.txt) bucket, and mail apps connect over submission (587) and IMAP (143).
+
+   ```
+   socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
+       --submission 587 --imap 143 --tls -s
+   ```
+2. Check the DNS records your domains need, and add any that are missing.
+
+   ```
+   socketley m dns --check
+   ```
 
 ## What it does
 
@@ -26,6 +41,28 @@ socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
 - [dns](rt-dns.txt) publishes its domains' records.
 - [idp](rt-idp.txt) provides its users.
 - [storage](rt-storage.txt) holds the mailboxes.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> reindex [user]`: Builds the search index of every user's mailbox, or of one user's, again in the background.
+- `socketley <name> send --to <address> [--subject ..] [--text ..] | --template <file> ..`: Writes a message and queues it for delivery: text from --text or stdin, with HTML, attachments, or a template per recipient.
+- `socketley <name> queue [filter]`: Lists the messages waiting to be delivered: id, size, sender, the recipients still waiting and the tries.
+- `socketley <name> show <id>`: Shows one queued message's envelope and the last answer each recipient's server gave.
+- `socketley <name> flush [id]`: Tries to deliver every waiting message now, or the one named.
+- `socketley <name> drop <id>`: Deletes a waiting message without telling anyone.
+- `socketley <name> dns [--check]`: Prints the MX, SPF, DKIM, DMARC and SRV records the domains need; --check asks DNS whether each is there.
+- `socketley <name> trace <address>`: Tells what became of the latest mail from or to an address: delivered, deferred (why), bounced or refused.
+- `socketley <name> usage [user]`: Shows what each user's mailboxes hold against their quota, or one user's.
+- `socketley <name> suppressed`: Lists the addresses bounces reported as dead, which are not mailed again until forgiven.
+- `socketley <name> forgive <address>`: Takes an address off the suppressed list, so it is mailed again.
+- `socketley <name> unsubscribed`: Lists the addresses that unsubscribed from advertisements.
+- `socketley <name> resubscribe <address>`: Takes an address off the unsubscribed list.
+- `socketley <name> learn <user>/<folder> --as spam|ham`: Teaches the spam filter one of a user's folders, as spam or as not spam.
+- `socketley <name> export <user> [dir]`: Writes a user's mailbox out as mbox files, one per folder.
+- `socketley <name> import <user> <file.mbox|dir>`: Reads an mbox file, or a folder of them (as export, Thunderbird or a Google Takeout write them), into a user's folders.
+- `socketley <name> sieve <user> list|get|put|check|activate|deactivate|delete ..`: Manages a user's Sieve filter scripts: list, print, store, check, activate or delete one.
 
 ## Flags
 

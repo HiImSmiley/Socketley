@@ -4,11 +4,23 @@ Dials a server and holds the connection: TCP, UDP or a unix socket, over TLS, re
 
 A **client** dials a TCP or UDP peer and keeps the connection. What arrives is printed, saved or handled in Lua.
 
-```
-socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s   # print what arrives, reconnect for ever
-socketley send feed "subscribe prices"
-socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
-```
+## Connect to something
+
+1. Dial a TCP server, print what arrives (`-b`) and reconnect for ever if the connection drops (`--reconnect 0`).
+
+   ```
+   socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s
+   ```
+2. Send it something from the shell.
+
+   ```
+   socketley send feed "subscribe prices"
+   ```
+3. Or let a script handle what arrives, here over a Unix socket. The socket must exist when the client starts: unlike a TCP target, a missing one is not waited for.
+
+   ```
+   socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
+   ```
 
 ## What it does
 
@@ -21,6 +33,12 @@ socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
 ## Works with
 
 Any [server](rt-server.txt) or TCP service. `socketley send` writes through it from the shell.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> send <message>`: Sends a message to the server the client is connected to.
 
 ## Flags
 

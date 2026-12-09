@@ -4,25 +4,36 @@ A Model Context Protocol server: the tools, resources and prompts its script dec
 
 An **mcp** runtime is a Model Context Protocol server: an AI client such as Claude Code gets the tools, resources and prompts its Lua script declares.
 
-```
-printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /etc/socketley/mcp.keys
-socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
-    --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s
-claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
-    --header "Authorization: Bearer <claude's secret>"
-```
+## Give an AI client your tools
 
-The script declares what is offered:
+1. Make keys: one for the AI client, one admin key for you.
 
-```
-mcp.tool{
-    name = "order_status",
-    description = "The state of one order: paid, sent or unknown.",
-    read_only = true,
-    input = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
-    -- the handler and the rest: examples/mcp/shop.lua in the repository
-}
-```
+   ```
+   printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /etc/socketley/mcp.keys
+   ```
+2. Write a script that declares a tool.
+
+   ```
+   mcp.tool{
+       name = "order_status",
+       description = "The state of one order: paid, sent or unknown.",
+       read_only = true,
+       input = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
+       -- the handler and the rest: examples/mcp/shop.lua in the repository
+   }
+   ```
+3. Create the server with the script; `--tools daemon` also offers this daemon's runtimes as tools.
+
+   ```
+   socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
+       --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s
+   ```
+4. Add it to the AI client, here Claude Code, with the client's secret from step 1.
+
+   ```
+   claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
+       --header "Authorization: Bearer <claude's secret>"
+   ```
 
 ## What it does
 

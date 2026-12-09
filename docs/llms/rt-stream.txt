@@ -2,30 +2,94 @@
 
 Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP
 
-A **stream** runtime is a durable event log that speaks the Kafka protocol. Records sit in topics and partitions on disk for days or years, and any number of consumers read them, each at its own pace, with the Kafka clients and tools you already use.
+A **stream** runtime is an event log you can use instead of Kafka. Producers append records to **topics**; the records stay on disk for as long as you say, and any number of consumers read them, each at its own pace. It speaks the Kafka protocol, so your Kafka clients and tools work unchanged.
+
+## In three steps
+
+1. Make an account for your applications. You are asked for its password.
+
+   ```
+   sudo socketley stream passwd /etc/socketley/stream.users shop
+   ```
+2. Create the runtime on Kafka's port and keep records for 30 days, then make a topic with six partitions.
+
+   ```
+   socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
+   socketley events topic create orders --partitions 6
+   ```
+3. Write and read records, from the CLI or any Kafka client.
+
+   ```
+   echo '{"order":4711}' | socketley events produce orders --key 4711
+   socketley events consume orders --from earliest
+   ```
+
+A Kafka client signs in with SCRAM-SHA-256 and the account above, for example with kcat:
 
 ```
-socketley mqtt-passwd /etc/socketley/stream.users shop
-socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
-socketley events topic create orders --partitions 6 --keep 1y
-echo '{"order":4711}' | kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT \
-    -X sasl.mechanism=SCRAM-SHA-256 -X sasl.username=shop -X sasl.password=... -t orders -k 4711 -P
+kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=SCRAM-SHA-256 \
+     -X sasl.username=shop -X sasl.password=... -t orders -C
 ```
 
-## What it does
+## Day to day
 
-- **Kafka clients unchanged**: librdkafka, kcat, the Java client, franz-go, kafka-python and the tools built on them.
-- **Kafka's own files**: A partition is segment files in Kafka's format, which `kafka-dump-log.sh` reads.
-- **Consumer and share groups**: Classic and KIP-848 groups, and share groups (KIP-932) for queue-style consumers.
-- **Transactions**: Exactly once with transactional producers and `read_committed` consumers.
-- **Cluster**: `--nodes` replicates partitions across nodes, with a Raft controller and nodes added or drained while it runs.
-- **Tiered storage**: `--storage` moves sealed segments to a bucket (KIP-405) and reads them back.
-- **NATS and AMQP**: `--nats` and `--amqp` serve the same log to NATS, JetStream and AMQP clients.
-- **HTTP**: `--web` serves Confluent's REST Proxy, server-sent events and a webhook inbox.
+The CLI tab lists every command. The ones you need most:
+
+```
+socketley events topics          # topics, partitions, size, retention
+socketley events tail orders     # new records as they arrive
+socketley events lag             # how far behind each consumer group is
+socketley events check           # can clients reach every address they are given?
+```
+
+## What it can do
+
+- **Kafka clients, unchanged**: librdkafka, kcat, the Java client, franz-go, kafka-python and everything built on them.
+- **Consumer groups**: Groups share a topic's partitions and remember where they are; share groups hand out records one by one, like a queue.
+- **Exactly once**: Transactional producers and `read_committed` consumers, as in Kafka.
+- **Kafka's own file format**: A partition is segment files Kafka's tools can read; `socketley stream dump` reads them too.
+- **A cluster**: `--nodes` keeps every partition on several machines, with nodes added or drained while it runs.
+- **Old records in a bucket**: `--storage` moves older segments to an S3 bucket and reads them back when asked (tiered storage).
+- **NATS, AMQP and HTTP**: The same topics for NATS and AMQP clients (`--nats`, `--amqp`), and over HTTP with `--web`.
+- **Routes**: `--routes` delivers a topic's records to a cache, db, mqtt broker, another stream or a webhook, retrying until they arrive.
 
 ## Works with
 
-`--routes` hands a topic's records to a [cache](rt-cache.txt), [db](rt-db.txt), [mqtt](rt-mqtt.txt) broker, another stream or a webhook, and a topic can follow a db's changes. Tiered storage keeps its segments in a [storage](rt-storage.txt) bucket; Kafka clients' own metrics go to a [metrics](rt-metrics.txt) runtime.
+`--routes` hands records to a [cache](rt-cache.txt), [db](rt-db.txt), [mqtt](rt-mqtt.txt) broker or another stream, and a topic can follow a db's changes. Tiered storage keeps its segments in a [storage](rt-storage.txt) bucket; the clients' own metrics go to a [metrics](rt-metrics.txt) runtime.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley stream passwd <file> <user> [--admin|--delete]`: Writes an account into a --users file (the same format mqtt and mail read), asking for the password.
+- `socketley stream dump <segment file> [--records]`: Reads a segment file without a daemon and prints each batch, or each record with --records; exits 2 on a damaged batch.
+- `socketley <name> topics`: Lists the topics with their partitions, size and retention.
+- `socketley <name> topic create <topic> [--partitions <n>] [--replicas 1] [--keep <duration>|forever] [--compact] [--config <key>=<value>]... | alter <topic> [--partitions <n>] [--config <key>=<value>|<key>=]... | show <topic> | delete <topic>`: Creates, changes (more partitions, settings), shows or deletes a topic.
+- `socketley <name> produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... [--format raw|json] [value] (no value: each line of stdin)`: Writes a record to a topic, or each line of stdin as one, with a key, partition and headers if given.
+- `socketley <name> consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<time>] [--to <offset>|<time>] [--group <g>] [--count <n>] [--follow] [--format raw|json] [--print key,headers,offset,time]`: Reads records of a topic from a position to another, as a group if asked; --follow keeps reading as they come.
+- `socketley <name> tail <topic> [--partition <n>] [--format raw|json]`: Prints a topic's new records as they arrive (consume --from latest --follow).
+- `socketley <name> acl list | add <rule> | remove <rule>`: Lists the access rules, or adds or removes one, in Kafka's terms.
+- `socketley <name> routes`: Lists the --routes rules with what each delivered, retried, gave up on and has left to send.
+- `socketley <name> records delete <topic>/<partition> --before <offset>`: Deletes a partition's records before an offset, so its log starts there.
+- `socketley <name> user add <name> | del <name> | list`: Adds, removes or lists the SCRAM accounts clients sign in with; the password is asked for, never given on the line.
+- `socketley <name> partitions [--offline | --under-replicated]`: Lists the partitions this node keeps, their leader, replicas and in-sync set; or only offline or under-replicated ones.
+- `socketley <name> nodes [promote|reload|drain <node> [--throttle <bytes/s>]|undrain <node>|remove <node>|balance [--dry-run] [--throttle <bytes/s>]]`: Shows the cluster's nodes and controller, or promotes, reloads, drains, removes a node, or balances the partitions.
+- `socketley <name> move <topic>/<partition> --to <broker>[,<broker>...]`: Moves a partition's replicas to other brokers (or another shard), copying until they are in sync.
+- `socketley <name> elect [<topic>[/<partition>]] [--unclean]`: Gives leadership back to each partition's preferred replica; --unclean lets any live replica lead, at the risk of losing data.
+- `socketley <name> tier status | restore [<topic>] | replica <cluster id> [<topic>]`: Shows what is tiered into the bucket, restores topics from it, or serves another cluster's tiered topics read-only.
+- `socketley <name> mirror list | add <topic> --from <source>[:<topic>] | promote <topic>`: Lists the mirrored topics and their lag, mirrors a topic of another cluster, or promotes a mirror into a topic of its own.
+- `socketley <name> replay <topic> --from <position> [--to <position>] --into <topic>`: Copies a range of a topic into another topic, to process those records again.
+- `socketley <name> export <topic> --to <storage>/<bucket>[/<prefix>] [--from <position>] [--to-offset <n>]`: Writes a topic's records as NDJSON into a storage runtime's bucket.
+- `socketley <name> import <file.ndjson> --into <topic>`: Produces the records of an NDJSON file (as export or kcat -J write it) into a topic.
+- `socketley <name> route retry <n>`: Retries a --routes rule now that was waiting after failures (its number as routes lists it).
+- `socketley <name> dlq <topic> list | replay [--to <topic>]`: Lists a topic's dead letters with why each was given up, or sends them again to their topic or another.
+- `socketley <name> verify [topic]`: Reads every sealed segment and checks each batch's CRC; exits 1 naming each batch that fails.
+- `socketley <name> checkpoint [--hold <seconds>]`: Writes indexes and checkpoints on every shard and holds compaction for a while, so the files can be copied consistently.
+- `socketley <name> groups`: Lists the consumer groups with their state and members.
+- `socketley <name> share-groups [group]`: Lists the share groups and the records each has in flight, locked and archived.
+- `socketley <name> check`: Dials every address clients are given, as a client would, and says which one does not answer Kafka.
+- `socketley <name> lag [group]`: Shows how far behind each group is on each partition.
+- `socketley <name> group show <group> | delete <group> | reset <group> --topic <t> --to earliest|latest|<offset>|<time> | --shift <n> | --by <duration> [--execute]`: Shows a group, deletes one without members, or resets its offsets to a position (a dry run unless --execute).
 
 ## Flags
 

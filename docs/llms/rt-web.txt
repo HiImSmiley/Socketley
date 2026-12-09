@@ -4,8 +4,12 @@ Website of files for browsers, with .lua pages and PHP through php-fpm; caching 
 
 A **web** runtime serves a site of files to browsers: a documentation site, a blog from a static site generator or a single-page app's build. With `--lua-pages` its `.lua` files answer their own addresses, and with `--backend` php-fpm runs its `.php` files.
 
+## Set one up
+
+Serve a folder at `docs.<your domain>`, and another at your main domain:
+
 ```
-socketley create web docs -p 9500 --root /srv/docs/current --domain docs -s
+socketley create web docs -p 9510 --root /srv/docs/current --domain docs -s
 socketley create web www  -p 9501 --root /var/www/html --domain example.com -s
 ```
 
@@ -27,7 +31,7 @@ socketley create web www  -p 9501 --root /var/www/html --domain example.com -s
 A page has the `socketley` functions a script has, and `req`, `echo`, `header`, `status`, `redirect`, `json`, `render` for `.tpl` templates, and sessions kept in a [cache](rt-cache.txt). It is compiled once and again only when its file changes, so an edit is answered by the next request.
 
 ```
-socketley create web site -p 8080 --root /srv/site --lua-pages -s
+socketley create web site -p 8002 --root /srv/site --lua-pages -s
 ```
 
 A program of your own can also take a path of the site, before any file: see [the SDK](sdk.txt).

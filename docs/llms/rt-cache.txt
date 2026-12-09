@@ -4,13 +4,32 @@ In-memory store on the Redis protocol: strings, lists, sets, hashes, sorted sets
 
 A **cache** is an in-memory data store that speaks the Redis protocol, so `redis-cli` and Redis libraries work unchanged. `nc` works too, in plain text.
 
-```
-socketley create cache store -p 6379 -s
-redis-cli -p 6379 SET greeting hello
-redis-cli -p 6379 GET greeting
+## A cache in one command
 
+1. Create a cache on Redis' port and start it.
+
+   ```
+   socketley create cache store -p 6379 -s
+   ```
+2. Use it with `redis-cli` or any Redis library.
+
+   ```
+   redis-cli -p 6379 SET greeting hello
+   redis-cli -p 6379 GET greeting
+   ```
+
+## Common setups
+
+A cache for sessions that never takes more than 512 MB (dropping the least recently used keys when full) and keeps its data across restarts:
+
+```
 socketley create cache sessions -p 6380 --maxmemory 512M --eviction allkeys-lru \
     --persistent /var/lib/socketley/sessions.bin -s
+```
+
+A read-only copy of another cache, kept in step:
+
+```
 socketley create cache copy -p 6381 --replicate 10.0.0.5:6380 -s
 ```
 

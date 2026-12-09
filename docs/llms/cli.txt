@@ -2,7 +2,13 @@
 
 Every command socketley takes, with its options.
 
-`socketley --help` is the same reference, interactive, in the terminal. A runtime's own verbs are `socketley <name> <verb>`, as in `socketley store get key`.
+Commands for the daemon and for runtimes of every kind. `socketley --help` is the same reference in the terminal.
+
+## Commands of each runtime
+
+What a runtime of one kind does besides these, as `socketley <name> <command>` (`socketley store get key`, `socketley pg sessions`), is on the **CLI** tab of its page; `socketley <name> help` lists it in the terminal.
+
+## Every command
 
 #### `daemon`
 
@@ -70,7 +76,7 @@ socketley daemon --name new-name   # rename while cluster is active
 
 #### `create type name [flags]`
 
-Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
+Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
 
 No flag and no value holds a control character: a line break, a carriage return, an escape. **create**, **edit** and **import** refuse one and name the flag or the field, since a value is written into a line of something else: a zone's record, a request, a cookie. An mcp runtime's **--instructions** alone keeps its line breaks.
 
@@ -813,3 +819,7 @@ An error, such as an invalid command, a runtime that was not found, or a rejecte
 #### `2`
 
 A fatal error, or no answer in time: the daemon could not be reached, or a runtime's workers stopped answering before it was serving (see **create** and **start**). The runtime may still come up; check with **socketley ls**.
+
+## Every flag
+
+Each runtime's page lists its flags on its **Flags** tab. [All flags of every runtime in one table →](flags.txt)

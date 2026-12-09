@@ -4,11 +4,20 @@ OpenID Connect provider with its own accounts, second factors, app passwords and
 
 An **idp** is an OpenID Connect provider with its own accounts. A user signs in once, and your applications, [proxy](rt-proxy.txt) routes, [storage](rt-storage.txt), [db](rt-db.txt), [mail](rt-mail.txt) and the dashboard know who they are.
 
-```
-socketley create idp auth -p 9400 --domain auth.example.com \
-    --clients /etc/socketley/idp.clients --cookie-domain example.com -s
-socketley auth user add smiley --password - --groups admins
-```
+## Set one up
+
+1. Create the provider at its own domain. The clients file lists the applications that may sign people in; the cookie domain lets one sign-in cover every subdomain.
+
+   ```
+   socketley create idp auth -p 9400 --domain auth.example.com \
+       --clients /etc/socketley/idp.clients --cookie-domain example.com -s
+   ```
+2. Make your first account, an admin. `--password -` asks for the password instead of taking it on the command line.
+
+   ```
+   socketley auth user add smiley --password - --groups admins
+   ```
+3. Point other runtimes at it with `--idp auth`: they then know who is signed in.
 
 ## What it does
 
@@ -23,6 +32,17 @@ socketley auth user add smiley --password - --groups admins
 
 Put routes behind it with a [proxy](rt-proxy.txt)'s `--auth idp:`. A [db](rt-db.txt), [mail](rt-mail.txt) or [mqtt](rt-mqtt.txt) runtime takes its users with `--idp`.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> user add|set|del|list|show|reset ...`: Manages the provider's accounts: add, change, disable, delete, list, show, or make a one-time reset link.
+- `socketley <name> ssh-ca`: Prints the public key of the provider's SSH certificate authority, for sshd's TrustedUserCAKeys.
+- `socketley <name> login [--client <id>]`: Signs you in at this provider with a code you approve in a browser (the device grant), for the commands that need you.
+- `socketley <name> logout`: Signs you out of this provider on this machine and forgets the kept login.
+- `socketley <name> ssh-cert [--key <file.pub>]`: Gets an SSH certificate for your key from the provider you signed in to, written where ssh finds it.
+- `socketley <name> kerberos`: Shows the Kerberos KDC of --kerberos: realm, port, keytab, requests answered and refused, and each service principal.
+
 ## Flags
 
 Every flag a idp runtime takes, by group.
@@ -33,6 +53,7 @@ Every flag a idp runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 

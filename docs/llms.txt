@@ -19,7 +19,7 @@ Every page below is plain Markdown. llms-full.txt is all of them in one file (la
 - [cache runtime](llms/rt-cache.txt): In-memory store on the Redis protocol: strings, lists, sets, hashes, sorted sets, streams, pub/sub
 - [client runtime](llms/rt-client.txt): Dials a server and holds the connection: TCP, UDP or a unix socket, over TLS, reconnecting
 - [db runtime](llms/rt-db.txt): JSON documents owned by accounts, over HTTP, with indexes, queries, replicas and backups
-- [dns runtime](llms/rt-dns.txt): Authoritative name server for its zones, over UDP and TCP, with DNSSEC and transfers
+- [dns runtime](llms/rt-dns.txt): Name server for your zones and a resolver for your network: DNSSEC, blocklists, DNS over TLS and HTTPS
 - [idp runtime](llms/rt-idp.txt): OpenID Connect provider with its own accounts, second factors, app passwords and SSH certificates
 - [mail runtime](llms/rt-mail.txt): Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a storage
 - [mcp runtime](llms/rt-mcp.txt): A Model Context Protocol server: the tools, resources and prompts its script declares, for AI clients
@@ -29,12 +29,12 @@ Every page below is plain Markdown. llms-full.txt is all of them in one file (la
 - [proxy runtime](llms/rt-proxy.txt): HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI
 - [search runtime](llms/rt-search.txt): Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
 - [server runtime](llms/rt-server.txt): TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path
+- [sql runtime](llms/rt-sql.txt): A SQL database that Postgres and MySQL clients, drivers and ORMs connect to as to their own server
 - [storage runtime](llms/rt-storage.txt): S3 object storage over a directory, with versioning, replication, a web drive and git
 - [stream runtime](llms/rt-stream.txt): Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP
 - [sync runtime](llms/rt-sync.txt): One job that carries a directory to a storage, from it, or both ways
 - [tunnel runtime](llms/rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials
 - [web runtime](llms/rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in
-- [sql runtime](llms/rt-sql.txt): A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
 
 ## Guides
 

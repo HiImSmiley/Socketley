@@ -4,12 +4,24 @@ MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rule
 
 An **mqtt** runtime is an MQTT broker (3.1, 3.1.1 and 5.0) for devices, apps and browsers. A client that disconnects keeps its session and the messages it missed until it returns or the session expires.
 
-```
-socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
-socketley create mqtt broker --users /etc/socketley/mqtt.users \
-    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
-mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
-```
+## Set one up
+
+1. Make an account for a device. You are asked for its password.
+
+   ```
+   sudo socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
+   ```
+2. Create the broker with its accounts, a file of who may use which topics, WebSocket for browsers on 8083, and sessions kept across restarts.
+
+   ```
+   socketley create mqtt broker --users /etc/socketley/mqtt.users \
+       --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
+   ```
+3. Connect with any MQTT client.
+
+   ```
+   mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
+   ```
 
 ## What it does
 
@@ -23,6 +35,17 @@ mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
 ## Works with
 
 Routes deliver to a [cache](rt-cache.txt), [db](rt-db.txt), [storage](rt-storage.txt), [server](rt-server.txt) or another broker. A storage's events and `socketley.mqtt.publish` from any [script](lua.txt) reach its subscribers.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley mqtt passwd <file> <user> [--admin|--delete]`: Writes an account into a --users file for the broker, asking for the password; --delete removes it.
+- `socketley <name> pub [--qos 0|1|2] [--retain] <topic> [payload]`: Publishes a message as the broker's own, with a QoS and retained if asked.
+- `socketley <name> sub <filter> [--count <n>]`: Prints every message whose topic matches the filter, one JSON line each, until ^C or --count messages.
+- `socketley <name> sessions`: Lists the broker's sessions on every shard as JSON: client id, whether connected, subscriptions and what is queued.
+- `socketley <name> kick <client> [--end]`: Disconnects a client without sending its will; the session stays for it to come back to, unless --end.
+- `socketley <name> retained [filter] | --clear <topic>`: Lists the retained messages under a topic filter (# for all), or with --clear removes the one on a topic.
 
 ## Flags
 

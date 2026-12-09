@@ -68,7 +68,7 @@ socketley daemon --name new-name   # rename while cluster is active
 
 ### `create type name [flags]`
 
-Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
+Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
 
 No flag and no value holds a control character: a line break, a carriage return, an escape. **create**, **edit** and **import** refuse one and name the flag or the field, since a value is written into a line of something else: a zone's record, a request, a cookie. An mcp runtime's **--instructions** alone keeps its line breaks.
 
@@ -804,7 +804,7 @@ The interactive editor opens a JSON file with the following fields. Fields marke
 |---|---|
 | name | Runtime name **(requires restart)** |
 | id | 6-char hex identifier (read-only, ignored on import) |
-| type | Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web (read-only; a document that names another type is refused) |
+| type | Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql (read-only; a document that names another type is refused) |
 | was_running | Internal daemon state (ignored on import) |
 
 **Common fields (all types):**

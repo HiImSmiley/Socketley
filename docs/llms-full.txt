@@ -32,7 +32,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [cache](rt-cache.txt): In-memory store on the Redis protocol: strings, lists, sets, hashes, sorted sets, streams, pub/sub (compared with Redis, Valkey)
 - [client](rt-client.txt): Dials a server and holds the connection: TCP, UDP or a unix socket, over TLS, reconnecting (compared with Go, Node.js, Python asyncio, tcpkali, socat)
 - [db](rt-db.txt): JSON documents owned by accounts, over HTTP, with indexes, queries, replicas and backups (compared with MongoDB, PocketBase)
-- [dns](rt-dns.txt): Authoritative name server for its zones, over UDP and TCP, with DNSSEC and transfers (compared with NSD, Knot)
+- [dns](rt-dns.txt): Name server for your zones and a resolver for your network: DNSSEC, blocklists, DNS over TLS and HTTPS (compared with NSD, Knot)
 - [idp](rt-idp.txt): OpenID Connect provider with its own accounts, second factors, app passwords and SSH certificates (compared with Keycloak)
 - [mail](rt-mail.txt): Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a storage (compared with Postfix and Dovecot)
 - [mcp](rt-mcp.txt): A Model Context Protocol server: the tools, resources and prompts its script declares, for AI clients (compared with the MCP Python and TypeScript SDKs)
@@ -42,12 +42,12 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [proxy](rt-proxy.txt): HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTLS, FastCGI (compared with HAProxy, nginx)
 - [search](rt-search.txt): Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs (compared with Meilisearch, Elasticsearch, Typesense)
 - [server](rt-server.txt): TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path (compared with Node.js (ws, uWebSockets.js), Go, nginx)
+- [sql](rt-sql.txt): A SQL database that Postgres and MySQL clients, drivers and ORMs connect to as to their own server (compared with PostgreSQL)
 - [storage](rt-storage.txt): S3 object storage over a directory, with versioning, replication, a web drive and git (compared with MinIO)
 - [stream](rt-stream.txt): Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP (compared with Kafka, Redpanda)
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)
 - [tunnel](rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials (compared with frp)
 - [web](rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in (compared with nginx)
-- [sql](rt-sql.txt): A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
 
 ## Built in: the pages people use
 
@@ -1175,8 +1175,8 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 | case | socketley |  |
 |---|---|
-| F1 a node lost, until its replica answers elsewhere | 4.06 s |  |
-| F8 the leader lost, until another leads | 1.25 s |  |
+| A node lost, until its replica answers elsewhere | 4.06 s |  |
+| The leader lost, until another leads | 1.25 s |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. A node is cut off with 100 % loss both ways (tc on its tap), not killed. The node row is until the one replica of a service answers on another node, at the default timing (a node is down after 4 s without a lease request); the leader row is until another node leads.
 
@@ -1186,13 +1186,13 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F3 the daemon without Raft | 1.7 MB |  |
-| F3 a node of an empty fleet | 1.8 MB |  |
-| F3 a node of a fleet with 50 replicas | 4.6 MB |  |
-| F4 CPU of a node, idle | 2.3 ms/s |  |
-| F4 CPU of the node planning a move | 2.0 ms/s |  |
+| The daemon without Raft | 1.7 MB |  |
+| A node of an empty fleet | 1.8 MB |  |
+| A node of a fleet with 50 replicas | 4.6 MB |  |
+| CPU of a node, idle | 2.3 ms/s |  |
+| CPU of the node planning a move | 2.0 ms/s |  |
 
-How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (F1).
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (after a node was lost).
 
 ### A rolling update of all three nodes
 
@@ -1200,8 +1200,8 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F2 time to update all three | 22.4 s |  |
-| F2 requests lost | 0.00 s |  |
+| Time to update all three | 22.4 s |  |
+| Requests lost | 0.00 s |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Three nodes with 15 replicas, a service of two among them. `cluster update --binary` to a copy that says the next version, gate 5 s; a client asks every 50 ms, trying the three nodes' addresses in turn, 0.3 s each, and a request is lost when none answers.
 
@@ -1211,9 +1211,9 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F5 neighbour's throughput kept beside a flood | 83.5 % |  |
-| F5 neighbour's p99 beside the flood | 1.94 ms |  |
-| F6 neighbour's failed connections in a SYN flood | 0.0 % |  |
+| Neighbour's throughput kept beside a flood | 83.5 % |  |
+| Neighbour's p99 beside the flood | 1.94 ms |  |
+| Neighbour's failed connections in a SYN flood | 0.0 % |  |
 
 Caveat: the neighbour stays within 10 % only of a weaker flood: the flooded runtime, held to one core, answered 128,000 requests a second, and the neighbour shares the node's one link with them; beside a flood of 26,000 a second it kept all of its throughput (+6.6 %, p99 1.26 ms).
 
@@ -1225,8 +1225,8 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F7 replicas placed of 51 | 51.0 |  |
-| F7 the fullest node | 3.3 cores |  |
+| Replicas placed of 51 | 51.0 |  |
+| The fullest node | 3.3 cores |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. 30 runtimes, 51 replicas at most one a node, demands of 0.04-0.4 cores and 64-192 MB each, 9.4 cores and 5.9 GB in all, on three nodes that give 3.5 cores and 2.2 GB each; placed is what runs after 90 s, the fullest node in cores of what was placed.
 
@@ -1425,6 +1425,15 @@ The engine is built on io_uring, so the runtimes run on Linux, with or without t
 
 ## In the manual
 
+- More in the manual: **Tier 1: Daemon Control (header-only)** (man-sdk.txt): socketley/control.h gives a program full control over a running daemon.
+- More in the manual: **Tier 2: Embed Engine (build from source)** (man-sdk.txt): Tier 2 embeds the full io_uring event loop and a runtime of any type in your own binary.
+- More in the manual: **The C Interface (any language)** (man-sdk.txt): socketley/capi.h is plain C and carries nothing of the engine, so any language that can call C can use it.
+- More in the manual: **Rust** (man-sdk.txt): The crate in sdk/rust wraps the C interface; set SOCKETLEY_LIB_DIR to build against a checkout.
+- More in the manual: **Node** (man-sdk.txt): The package in sdk/node wraps the C interface.
+- More in the manual: **Cross-Platform SDK (Windows / macOS)** (man-sdk.txt): The runtimes are Linux only, with or without the daemon, because the engine is built on io_uring.
+- More in the manual: **Tier 3: Daemon Attach (header-only)** (man-sdk.txt): socketley/attach.h registers your own process as a runtime with a running daemon.
+- More in the manual: **Mixed: Engine + Daemon Attach (Tier 2 + 3)** (man-sdk.txt): Embed the full engine for maximum performance, and register with the daemon for fleet monitoring.
+
 
 ---
 
@@ -1432,7 +1441,13 @@ The engine is built on io_uring, so the runtimes run on Linux, with or without t
 
 Every command socketley takes, with its options.
 
-`socketley --help` is the same reference, interactive, in the terminal. A runtime's own verbs are `socketley <name> <verb>`, as in `socketley store get key`.
+Commands for the daemon and for runtimes of every kind. `socketley --help` is the same reference in the terminal.
+
+## Commands of each runtime
+
+What a runtime of one kind does besides these, as `socketley <name> <command>` (`socketley store get key`, `socketley pg sessions`), is on the **CLI** tab of its page; `socketley <name> help` lists it in the terminal.
+
+## Every command
 
 #### `daemon`
 
@@ -1500,7 +1515,7 @@ socketley daemon --name new-name   # rename while cluster is active
 
 #### `create type name [flags]`
 
-Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
+Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
 
 No flag and no value holds a control character: a line break, a carriage return, an escape. **create**, **edit** and **import** refuse one and name the flag or the field, since a value is written into a line of something else: a zone's record, a request, a cookie. An mcp runtime's **--instructions** alone keeps its line breaks.
 
@@ -2243,6 +2258,10 @@ An error, such as an invalid command, a runtime that was not found, or a rejecte
 #### `2`
 
 A fatal error, or no answer in time: the daemon could not be reached, or a runtime's workers stopped answering before it was serving (see **create** and **start**). The runtime may still come up; check with **socketley ls**.
+
+## Every flag
+
+Each runtime's page lists its flags on its **Flags** tab. [All flags of every runtime in one table →](flags.txt)
 
 
 ---
@@ -3106,13 +3125,32 @@ In-memory store on the Redis protocol: strings, lists, sets, hashes, sorted sets
 
 A **cache** is an in-memory data store that speaks the Redis protocol, so `redis-cli` and Redis libraries work unchanged. `nc` works too, in plain text.
 
-```
-socketley create cache store -p 6379 -s
-redis-cli -p 6379 SET greeting hello
-redis-cli -p 6379 GET greeting
+## A cache in one command
 
+1. Create a cache on Redis' port and start it.
+
+   ```
+   socketley create cache store -p 6379 -s
+   ```
+2. Use it with `redis-cli` or any Redis library.
+
+   ```
+   redis-cli -p 6379 SET greeting hello
+   redis-cli -p 6379 GET greeting
+   ```
+
+## Common setups
+
+A cache for sessions that never takes more than 512 MB (dropping the least recently used keys when full) and keeps its data across restarts:
+
+```
 socketley create cache sessions -p 6380 --maxmemory 512M --eviction allkeys-lru \
     --persistent /var/lib/socketley/sessions.bin -s
+```
+
+A read-only copy of another cache, kept in step:
+
+```
 socketley create cache copy -p 6381 --replicate 10.0.0.5:6380 -s
 ```
 
@@ -3298,11 +3336,23 @@ Dials a server and holds the connection: TCP, UDP or a unix socket, over TLS, re
 
 A **client** dials a TCP or UDP peer and keeps the connection. What arrives is printed, saved or handled in Lua.
 
-```
-socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s   # print what arrives, reconnect for ever
-socketley send feed "subscribe prices"
-socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
-```
+## Connect to something
+
+1. Dial a TCP server, print what arrives (`-b`) and reconnect for ever if the connection drops (`--reconnect 0`).
+
+   ```
+   socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s
+   ```
+2. Send it something from the shell.
+
+   ```
+   socketley send feed "subscribe prices"
+   ```
+3. Or let a script handle what arrives, here over a Unix socket. The socket must exist when the client starts: unlike a TCP target, a missing one is not waited for.
+
+   ```
+   socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
+   ```
 
 ## What it does
 
@@ -3315,6 +3365,12 @@ socketley create client probe -t unix:/run/app.sock --lua probe.lua -s
 ## Works with
 
 Any [server](rt-server.txt) or TCP service. `socketley send` writes through it from the shell.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> send <message>`: Sends a message to the server the client is connected to.
 
 ## Flags
 
@@ -3476,11 +3532,21 @@ JSON documents owned by accounts, over HTTP, with indexes, queries, replicas and
 
 A **db** keeps JSON documents for applications, such as a game's characters or a shop's orders. Each document belongs to an [idp](rt-idp.txt) account. Nobody writes another account's documents; who may read them is set per collection.
 
-```
-socketley create db data -p 9500 --domain data --idp auth \
-    --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s
-socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
-```
+## Set one up
+
+A db needs an [idp](rt-idp.txt) for its users (here `auth`), a schema that says which collections exist and who may read them, and keys for your own backends.
+
+1. Create the runtime behind the entrance at `data.<your domain>`.
+
+   ```
+   socketley create db data -p 9500 --domain data --idp auth \
+       --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s
+   ```
+2. Applications read and write over HTTP with the user's token; from the shell you can query a collection directly.
+
+   ```
+   socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
+   ```
 
 ## What it does
 
@@ -3495,6 +3561,14 @@ socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'
 
 Users sign in through an [idp](rt-idp.txt). Pictures and other large files belong in a [storage](rt-storage.txt).
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> query <collection> ['<query json>']`: Prints the documents of a collection that a query finds, as the db API answers them; without a query, every document.
+- `socketley <name> backup <file>`: Writes every document of the runtime into one file, off its event loop, while it keeps serving.
+- `socketley <name> restore <file>`: Replaces the runtime's documents with those of a backup file, which is read whole and checked first.
+
 ## Flags
 
 Every flag a db runtime takes, by group.
@@ -3505,6 +3579,7 @@ Every flag a db runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
@@ -3579,17 +3654,36 @@ Every flag in full, and the rest: man-db-flags.txt
 
 # dns runtime
 
-Authoritative name server for its zones, over UDP and TCP, with DNSSEC and transfers
+Name server for your zones and a resolver for your network: DNSSEC, blocklists, DNS over TLS and HTTPS
 
 A **dns** runtime is an authoritative name server for the zones you give it, and with `--recursion` a validating resolver for the clients you name: your home network's, a VPS's own, or a phone's over DoT and DoH. It is never an open resolver.
 
+## Your own name server
+
+1. Create it for your zone. It writes a zone file to start from, answering with your public address.
+
+   ```
+   socketley create dns ns --zone example.com --publish 203.0.113.7 -s
+   ```
+2. Ask it.
+
+   ```
+   dig @127.0.0.1 example.com SOA
+   ```
+3. For a real domain: a zone file of your own, a secondary server that gets copies, and DNSSEC. `socketley ns dnssec` then prints the DS records for your registrar.
+
+   ```
+   socketley create dns ns2 --zone /etc/socketley/example.com.zone \
+       --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
+   ```
+
+## A resolver for your network
+
+With `--recursion` it resolves names for the clients you name, validates DNSSEC and blocks what your lists block. It is never open to the whole internet.
+
 ```
-socketley create dns ns --zone example.com --publish 203.0.113.7 -s   # writes a zone file to start from
-dig @127.0.0.1 example.com SOA
-socketley create dns ns2 --zone /etc/socketley/example.com.zone \
-    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
-socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s   # the LAN's resolver
-socketley home lookup ads.example --trace
+socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s
+socketley home lookup ads.example --trace     # what a client is answered, and why
 ```
 
 ## Good to know first
@@ -3629,6 +3723,30 @@ A home network's devices ask whatever DNS server the router hands out, so the ro
 ## Works with
 
 Its entrance is a [proxy](rt-proxy.txt). A [mail](rt-mail.txt) runtime publishes its records through it. Named as `daemon.resolver`, it resolves for every runtime of the daemon, which read its cache in place; a [metrics](rt-metrics.txt) runtime reads its query log, and a mesh runtime's members are answered by name.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> dnssec`: Prints the DS records each signed zone needs at its parent (the registrar), making the keys first if there are none yet.
+- `socketley <name> lookup <name> [type] [--client <address>] [--trace]`: Shows what a client is answered for a name and why: resolved, cached, blocked (by which list or line) or refused, and how long it took.
+- `socketley <name> flush [name]`: Empties the resolver's cache for one name, or the whole cache on every shard.
+- `socketley <name> top [--clients] [--blocked] [--count <n>] [--since <duration>]`: Lists the names asked most, the most blocked ones, or the busiest clients, with their counts.
+- `socketley <name> lists [--update]`: Shows each blocklist with its rules and when it was last compiled or fetched; --update fetches the URLs now.
+- `socketley <name> log [--follow] [--client <address>] [--blocked] [--name <glob>] [--since <duration>] [--limit <n>]`: Prints the query log of every shard in time order, filtered by client, name or blocked; --follow keeps printing.
+- `socketley <name> block [<name> [--for <duration>] [--group <group>]] | block --remove <name> [--group <group>]`: Blocks a name (and everything below it), for a while or a group if asked; alone, lists the block lines; --remove takes one away.
+- `socketley <name> allow [<name> [--for <duration>] [--group <group>]] | allow --remove <name> [--group <group>]`: Never blocks a name (and everything below it), for a while or a group if asked; alone, lists the allow lines; --remove takes one away.
+- `socketley <name> pause [--for <duration>] [--group <group>]`: Pauses all blocking, for every client or one group, for a while or until resume.
+- `socketley <name> resume [--group <group>]`: Ends a pause, so blocking applies again.
+- `socketley <name> group add <name> [log=full|hash|none] [block-answer=<answer>] [block-rebinding] [no-aaaa] | group set <name> <key=value or switch>... | group unset <name> <key or switch>... | group del <name> | group list`: Makes, changes or removes a group of clients with its own logging, block answer and forwarding.
+- `socketley <name> client set <address or block> <group> | client del <address or block> | client list`: Puts an address, a network or a device's MAC into a group, takes it out, or lists who is in which group.
+- `socketley <name> record add <name> <type> <value> [--ttl <seconds>] [--clients <who>,...] | record del <name> [type [value]] | record list`: Adds, removes or lists a local record (A, AAAA, CNAME, PTR or TXT) the resolver answers itself, for everyone or chosen clients.
+- `socketley <name> device add <name> [--group <group>] | device del <name> | device show <name> | device list`: Adds, removes, shows or lists a device that gets its own encrypted DNS address (DoT name and DoH URL, with a QR code).
+- `socketley <name> profile <device> [--dot]`: Prints a link to an Apple configuration profile that sets a device's DNS to this resolver (DoH, or DoT with --dot).
+- `socketley <name> anchors`: Shows the DNSSEC trust anchors in force: the root's keys with their state, your own, and the negative ones.
+- `socketley <name> cache <name>`: Shows what the cache holds for a name: each type, the answer, the seconds left and whether it was validated.
+- `socketley <name> check`: Checks the zones from outside, now: whether every name server of each zone answers it with the current serial.
+- `socketley <name> nta add <zone> [--for <duration>] | nta del <zone> | nta list`: Adds, removes or lists a negative trust anchor: a zone answered unvalidated for a while, while its broken keys are fixed.
 
 ## Flags
 
@@ -3756,11 +3874,20 @@ OpenID Connect provider with its own accounts, second factors, app passwords and
 
 An **idp** is an OpenID Connect provider with its own accounts. A user signs in once, and your applications, [proxy](rt-proxy.txt) routes, [storage](rt-storage.txt), [db](rt-db.txt), [mail](rt-mail.txt) and the dashboard know who they are.
 
-```
-socketley create idp auth -p 9400 --domain auth.example.com \
-    --clients /etc/socketley/idp.clients --cookie-domain example.com -s
-socketley auth user add smiley --password - --groups admins
-```
+## Set one up
+
+1. Create the provider at its own domain. The clients file lists the applications that may sign people in; the cookie domain lets one sign-in cover every subdomain.
+
+   ```
+   socketley create idp auth -p 9400 --domain auth.example.com \
+       --clients /etc/socketley/idp.clients --cookie-domain example.com -s
+   ```
+2. Make your first account, an admin. `--password -` asks for the password instead of taking it on the command line.
+
+   ```
+   socketley auth user add smiley --password - --groups admins
+   ```
+3. Point other runtimes at it with `--idp auth`: they then know who is signed in.
 
 ## What it does
 
@@ -3775,6 +3902,17 @@ socketley auth user add smiley --password - --groups admins
 
 Put routes behind it with a [proxy](rt-proxy.txt)'s `--auth idp:`. A [db](rt-db.txt), [mail](rt-mail.txt) or [mqtt](rt-mqtt.txt) runtime takes its users with `--idp`.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> user add|set|del|list|show|reset ...`: Manages the provider's accounts: add, change, disable, delete, list, show, or make a one-time reset link.
+- `socketley <name> ssh-ca`: Prints the public key of the provider's SSH certificate authority, for sshd's TrustedUserCAKeys.
+- `socketley <name> login [--client <id>]`: Signs you in at this provider with a code you approve in a browser (the device grant), for the commands that need you.
+- `socketley <name> logout`: Signs you out of this provider on this machine and forgets the kept login.
+- `socketley <name> ssh-cert [--key <file.pub>]`: Gets an SSH certificate for your key from the provider you signed in to, written where ssh finds it.
+- `socketley <name> kerberos`: Shows the Kerberos KDC of --kerberos: realm, port, keytab, requests answered and refused, and each service principal.
+
 ## Flags
 
 Every flag a idp runtime takes, by group.
@@ -3785,6 +3923,7 @@ Every flag a idp runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
@@ -3854,13 +3993,28 @@ Mail server: SMTP, submission, IMAP, POP3, JMAP and webmail, mailboxes in a stor
 
 A **mail** runtime is a mail server: it receives mail for your domains, sends your users' mail, and keeps their mailboxes. Other runtimes, the CLI and the daemon's alerts can send through it.
 
-```
-socketley create mail m -p 25 --dns ns --no-reply -s            # only sends: alerts, notices
-socketley send m --to ops@example.com --subject "Backup done" --text ok
+## Only sending
 
-socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
-    --submission 587 --imap 143 --tls -s
+For alerts and notices. The domains are the zones of your [dns](rt-dns.txt) runtime `ns`, which gets their MX, SPF, DKIM and DMARC records; `--no-reply` sends as no-reply@ when no sender is given.
+
 ```
+socketley create mail m -p 25 --dns ns --no-reply -s
+socketley m send --to ops@example.com --subject "Backup done" --text ok
+```
+
+## A full mail server
+
+1. Users come from an [idp](rt-idp.txt), mailboxes live in a [storage](rt-storage.txt) bucket, and mail apps connect over submission (587) and IMAP (143).
+
+   ```
+   socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
+       --submission 587 --imap 143 --tls -s
+   ```
+2. Check the DNS records your domains need, and add any that are missing.
+
+   ```
+   socketley m dns --check
+   ```
 
 ## What it does
 
@@ -3876,6 +4030,28 @@ socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
 - [dns](rt-dns.txt) publishes its domains' records.
 - [idp](rt-idp.txt) provides its users.
 - [storage](rt-storage.txt) holds the mailboxes.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> reindex [user]`: Builds the search index of every user's mailbox, or of one user's, again in the background.
+- `socketley <name> send --to <address> [--subject ..] [--text ..] | --template <file> ..`: Writes a message and queues it for delivery: text from --text or stdin, with HTML, attachments, or a template per recipient.
+- `socketley <name> queue [filter]`: Lists the messages waiting to be delivered: id, size, sender, the recipients still waiting and the tries.
+- `socketley <name> show <id>`: Shows one queued message's envelope and the last answer each recipient's server gave.
+- `socketley <name> flush [id]`: Tries to deliver every waiting message now, or the one named.
+- `socketley <name> drop <id>`: Deletes a waiting message without telling anyone.
+- `socketley <name> dns [--check]`: Prints the MX, SPF, DKIM, DMARC and SRV records the domains need; --check asks DNS whether each is there.
+- `socketley <name> trace <address>`: Tells what became of the latest mail from or to an address: delivered, deferred (why), bounced or refused.
+- `socketley <name> usage [user]`: Shows what each user's mailboxes hold against their quota, or one user's.
+- `socketley <name> suppressed`: Lists the addresses bounces reported as dead, which are not mailed again until forgiven.
+- `socketley <name> forgive <address>`: Takes an address off the suppressed list, so it is mailed again.
+- `socketley <name> unsubscribed`: Lists the addresses that unsubscribed from advertisements.
+- `socketley <name> resubscribe <address>`: Takes an address off the unsubscribed list.
+- `socketley <name> learn <user>/<folder> --as spam|ham`: Teaches the spam filter one of a user's folders, as spam or as not spam.
+- `socketley <name> export <user> [dir]`: Writes a user's mailbox out as mbox files, one per folder.
+- `socketley <name> import <user> <file.mbox|dir>`: Reads an mbox file, or a folder of them (as export, Thunderbird or a Google Takeout write them), into a user's folders.
+- `socketley <name> sieve <user> list|get|put|check|activate|deactivate|delete ..`: Manages a user's Sieve filter scripts: list, print, store, check, activate or delete one.
 
 ## Flags
 
@@ -4051,25 +4227,36 @@ A Model Context Protocol server: the tools, resources and prompts its script dec
 
 An **mcp** runtime is a Model Context Protocol server: an AI client such as Claude Code gets the tools, resources and prompts its Lua script declares.
 
-```
-printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /etc/socketley/mcp.keys
-socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
-    --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s
-claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
-    --header "Authorization: Bearer <claude's secret>"
-```
+## Give an AI client your tools
 
-The script declares what is offered:
+1. Make keys: one for the AI client, one admin key for you.
 
-```
-mcp.tool{
-    name = "order_status",
-    description = "The state of one order: paid, sent or unknown.",
-    read_only = true,
-    input = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
-    -- the handler and the rest: examples/mcp/shop.lua in the repository
-}
-```
+   ```
+   printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /etc/socketley/mcp.keys
+   ```
+2. Write a script that declares a tool.
+
+   ```
+   mcp.tool{
+       name = "order_status",
+       description = "The state of one order: paid, sent or unknown.",
+       read_only = true,
+       input = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
+       -- the handler and the rest: examples/mcp/shop.lua in the repository
+   }
+   ```
+3. Create the server with the script; `--tools daemon` also offers this daemon's runtimes as tools.
+
+   ```
+   socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
+       --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s
+   ```
+4. Add it to the AI client, here Claude Code, with the client's secret from step 1.
+
+   ```
+   claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
+       --header "Authorization: Bearer <claude's secret>"
+   ```
 
 ## What it does
 
@@ -4161,30 +4348,90 @@ Every flag in full, and the rest: man-mcp-flags.txt
 
 A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays
 
-A **mesh** runtime makes your machines and devices one private network over WireGuard. Each member has a fixed address and reaches every other by it, through NAT and wherever it is. A **coordination** keeps the network; each Linux machine is a **node** that programs the kernel's WireGuard itself; phones, PCs and routers join as static members with WireGuard's own app, and unchanged Tailscale clients join as well.
+A **mesh** runtime turns your machines and devices into one private network, like Tailscale. Every member gets a fixed address and reaches every other member by it, through NAT, from anywhere, encrypted with WireGuard. You run the whole thing yourself.
+
+## In three steps
+
+1. On the server, create the coordination behind the entrance at `https://mesh.example.com`; people sign in through your [idp](rt-idp.txt) `auth`.
+
+   ```
+   socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
+   ```
+2. On each machine, join. You approve a code in the browser, signed in as yourself.
+
+   ```
+   sudo socketley mesh join mesh.example.com
+   ```
+3. Add a phone: scan the QR code with the WireGuard app.
+
+   ```
+   socketley home member add phone --format qr
+   ```
+
+Now `socketley mesh status` on a machine shows its address and its peers, and every member can reach every other by its address.
+
+## Day to day
 
 ```
-# on the VPS, behind the entrance at https://mesh.example.com
-socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
-# on a machine at home, as a person of auth
-socketley mesh join mesh.example.com
-# a phone, from the VPS: a QR code its WireGuard app scans
-socketley home member add phone --format qr
+socketley home nodes                 # every machine of the network and its state
+socketley home approve laptop        # let a waiting machine in
+socketley mesh status                # on a machine: its address and peers
+socketley mesh netcheck              # on a machine: what its network allows
 ```
 
-## What it does
+## The parts
 
-- **Kernel WireGuard**: A node makes its interface, routes and peers over netlink, no `wg` or `ip`; a worker that dies takes the interface over again.
-- **Through NAT**: STUN, disco pings, port mapping over PCP, NAT-PMP and UPnP, the birthday method through a hard NAT, and relays of its own with DERP and UDP.
-- **Rules**: Tailscale's HuJSON policy (`--acl`), enforced by each node in nftables before Docker's DNAT, down to a port behind a router.
-- **Routes and exit nodes**: `--advertise-routes`, `--advertise-exit-node`, approved by an admin or the policy's autoApprovers; a standby router takes over.
-- **Names**: A stub DNS on each node with split DNS, extra records and services with an address of their own; HTTPS certificates for members over DNS-01.
-- **Highly available**: Several coordinations keep the network in a Raft log of their own; a node whose coordination is gone dials the next.
-- **Tailscale clients**: `tailscale up --login-server` with a key of the coordination; tested with 1.80 and 1.104.
+- **Coordination**: One mesh runtime with `--mode control`, usually on a server with a public address. It keeps the list of members and their keys and decides who may talk to whom.
+- **Nodes**: Each Linux machine you join becomes a node: it gets an address in the network and connects directly to the others where it can.
+- **Members**: Phones, laptops and routers join with the normal WireGuard app (a QR code), and unchanged Tailscale clients can join too.
+
+## What it can do
+
+- **Through any NAT**: Direct connections wherever possible (STUN, port mapping, hole punching), and relays of your own where not.
+- **Access rules**: Tailscale's policy format (`--acl`): who may reach which machine and port, enforced on each node.
+- **Subnets and exit nodes**: A node can carry a whole LAN for the others, or all their internet traffic, once an admin approves it.
+- **Names**: Members reach each other by name; extra DNS records and named services; HTTPS certificates for member names.
+- **Highly available**: Several coordinations keep the network together; a node whose coordination is gone uses the next.
+- **Kernel WireGuard**: Nodes use the kernel's WireGuard (or socketley's own), set up directly, with no wg or ip tools needed.
 
 ## Works with
 
-The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`, and one with `--recursion mesh` the members' server with the coordination's `--dns`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which does TLS, and signs people in through an [idp](rt-idp.txt). Other runtimes can listen only inside the network (`--bind mesh:<node>`) or let in only its members (`--auth mesh:<node>` on a proxy or mqtt broker); a [dns](rt-dns.txt) resolver can serve the members; a [metrics](rt-metrics.txt) runtime can scrape the machines over it.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley mesh join <coordination address> [--name <runtime>] [--hostname <name>] [--hub <host:port>] [--tags <tags>] [--key <pre-auth key>] [--idp <idp address>]`: Makes this machine a node of a mesh network: you sign in through the coordination's idp (or use a pre-auth --key), and the node runtime is created and links.
+- `socketley mesh login [<node runtime>] [--idp <idp address>]`: Signs a node whose key expired in again at the coordination's idp; it keeps its address and name.
+- `socketley mesh status [--node <runtime>]`: Asks this machine's node (mesh, unless --node names another) for its peers, rules, firewall, DNS stub and NAT.
+- `socketley mesh netcheck [--node <runtime>]`: Asks this machine's node what its network allows: UDP, the address the internet sees, the kind of NAT, each peer's path.
+- `socketley mesh whois <address or name> [--node <runtime>]`: Asks this machine's node which node and user an address or name of the network belongs to.
+- `socketley mesh ping <peer> [--node <runtime>]`: Pings a peer from this machine's node and says which way the answer came (direct or relayed).
+- `socketley <name> nodes`: Lists every node of the network with its address, user, state, days left on its key, and tags.
+- `socketley <name> show <node>`: Shows one node: its addresses, user, tags, key expiry and the endpoints it last reported.
+- `socketley <name> audit [--since <duration>]`: Prints the audit log: who did what to the network, a JSON line each.
+- `socketley <name> routes [<node> --approve|--reject <prefixes or all>]`: Lists the subnet routes nodes offer and who carries them, or approves or rejects a node's routes.
+- `socketley <name> relays [remove <relay>]`: Lists the relays nodes can fall back on, or removes one.
+- `socketley <name> coordinations [remove <number>]`: Lists the network's coordinations (voters, joining, linked) and which leads, or removes one.
+- `socketley <name> service list | add <name> --host <node> --port <port> [--tags <tags>] | del <name>`: Lists, adds or removes a named service of the network (a node and port), which nodes find by name.
+- `socketley <name> dns-record list | add <name> <address> | del <name> [<address>]`: Lists, adds or removes a name the network's DNS answers with an address.
+- `socketley <name> approve <node>`: Lets a pending node into the network.
+- `socketley <name> expire <node>`: Ends a node's key now; it must sign in again.
+- `socketley <name> forget <node>`: Removes a node from the network.
+- `socketley <name> rename <node> <name>`: Gives a node another name.
+- `socketley <name> tag <node> <tags>`: Sets a node's tags, which the policy's rules refer to.
+- `socketley <name> address <node> <address>`: Gives a node another address in the network.
+- `socketley <name> key create [--reusable] [--preapproved] [--ephemeral] [--control] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>`: Creates a pre-auth key for servers to join with (printed once), lists the keys, or revokes one.
+- `socketley <name> member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] [--tags <tags>] [--user <name>] | find <text> | list | remove <name>`: Adds a static WireGuard member (a phone, a router) and prints its configuration or QR code; finds, lists or removes members.
+- `socketley <name> peers`: On a node: its state and address, and each peer with its path (direct, relay), endpoint, last handshake and traffic.
+- `socketley <name> wireguard`: On a node: its WireGuard state as wg show prints it, without the private key.
+- `socketley <name> status`: On a node: as peers, plus whether its rules are in place, a firewall in the way, its DNS stub and its NAT.
+- `socketley <name> netcheck`: On a node: what its network allows: UDP, the address the internet sees, the kind of NAT, and each peer's path.
+- `socketley <name> cert`: On a node: gets an HTTPS certificate for the node's name in the network.
+- `socketley <name> whois <address or name>`: Says which node and user an address or name of the network belongs to.
+- `socketley <name> ping <peer>`: Pings a peer through the mesh and says which way the answer came (direct or relayed).
+- `socketley <name> policy set <file> | check <file> | test <source> <destination>:<port> [proto] | show | clear`: Shows, sets, checks or clears the network's access policy, or tests whether one node may reach another's port.
 
 ## Flags
 
@@ -4287,11 +4534,19 @@ Time series for years, answered with PromQL over the Prometheus API, with alert 
 
 A **metrics** runtime keeps years of what socketley and nearby machines measure. It answers PromQL over the Prometheus HTTP API, so Grafana reads it as a Prometheus.
 
-```
-socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s
-socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
-socketley metrics query_range 'up' --start -6h --step 5m
-```
+## Set one up
+
+1. Create it on Prometheus' port with a file of targets to scrape.
+
+   ```
+   socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s
+   ```
+2. Ask it, from the shell or from Grafana (add it as a Prometheus data source).
+
+   ```
+   socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
+   socketley metrics query_range 'up' --start -6h --step 5m
+   ```
 
 ## What it does
 
@@ -4306,6 +4561,19 @@ socketley metrics query_range 'up' --start -6h --step 5m
 
 The dashboard draws its history from it. A [storage](rt-storage.txt) runtime can hold its archive.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> query '<promql>' [--at <time>]`: Evaluates a PromQL expression at one moment, as Grafana asks the Prometheus API.
+- `socketley <name> query_range '<promql>' [--start] [--end] [--step]`: Evaluates a PromQL expression over a time range, a point per step.
+- `socketley <name> series '<selector>'`: Lists the series a selector matches, with their labels.
+- `socketley <name> targets`: Lists the scrape targets with their health, last scrape and its error.
+- `socketley <name> rules`: Lists the recording and alerting rules with their state and last evaluation.
+- `socketley <name> alerts [--recent]`: Lists the alerts firing or pending now; --recent also those that ended lately.
+- `socketley <name> logs ['<logql>'] [--since <duration>] [--limit <n>]`: Prints log lines (with --logs) that a LogQL query selects, newest last.
+- `socketley <name> stats`: Shows what the store holds: series, samples, blocks, bytes, and how much was refused.
+
 ## Flags
 
 Every flag a metrics runtime takes, by group.
@@ -4316,6 +4584,7 @@ Every flag a metrics runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
@@ -4413,12 +4682,24 @@ MQTT 3.1, 3.1.1 and 5.0 broker on TCP, TLS and WebSocket, with sessions and rule
 
 An **mqtt** runtime is an MQTT broker (3.1, 3.1.1 and 5.0) for devices, apps and browsers. A client that disconnects keeps its session and the messages it missed until it returns or the session expires.
 
-```
-socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
-socketley create mqtt broker --users /etc/socketley/mqtt.users \
-    --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
-mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
-```
+## Set one up
+
+1. Make an account for a device. You are asked for its password.
+
+   ```
+   sudo socketley mqtt passwd /etc/socketley/mqtt.users sensor-17
+   ```
+2. Create the broker with its accounts, a file of who may use which topics, WebSocket for browsers on 8083, and sessions kept across restarts.
+
+   ```
+   socketley create mqtt broker --users /etc/socketley/mqtt.users \
+       --acl /etc/socketley/mqtt.acl --ws 8083 --persistent -s
+   ```
+3. Connect with any MQTT client.
+
+   ```
+   mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
+   ```
 
 ## What it does
 
@@ -4432,6 +4713,17 @@ mosquitto_sub -h 127.0.0.1 -u sensor-17 -P secret -t 'home/#'
 ## Works with
 
 Routes deliver to a [cache](rt-cache.txt), [db](rt-db.txt), [storage](rt-storage.txt), [server](rt-server.txt) or another broker. A storage's events and `socketley.mqtt.publish` from any [script](lua.txt) reach its subscribers.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley mqtt passwd <file> <user> [--admin|--delete]`: Writes an account into a --users file for the broker, asking for the password; --delete removes it.
+- `socketley <name> pub [--qos 0|1|2] [--retain] <topic> [payload]`: Publishes a message as the broker's own, with a QoS and retained if asked.
+- `socketley <name> sub <filter> [--count <n>]`: Prints every message whose topic matches the filter, one JSON line each, until ^C or --count messages.
+- `socketley <name> sessions`: Lists the broker's sessions on every shard as JSON: client id, whether connected, subscriptions and what is queued.
+- `socketley <name> kick <client> [--end]`: Disconnects a client without sending its will; the session stays for it to come back to, unless --end.
+- `socketley <name> retained [filter] | --clear <topic>`: Lists the retained messages under a topic filter (# for all), or with --clear removes the one on a topic.
 
 ## Flags
 
@@ -4543,11 +4835,30 @@ HTTP and TCP reverse proxy: routes by name and path, health checks, retries, mTL
 
 A **proxy** forwards HTTP or plain TCP to backends, balances them and steers around failing ones. Without `--backend` it is the **entrance**, routing each request by name to the runtime that has it.
 
+## Common setups
+
+Forward everything under `/gw/` to one backend:
+
 ```
-socketley create proxy gw -p 8080 --backend 127.0.0.1:9000 -s          # /gw/... goes to the backend
+socketley create proxy gw -p 8080 --backend 127.0.0.1:9000 -s
+```
+
+Balance over every runtime of a group (`@web`), skipping ones whose `/health` fails:
+
+```
 socketley create proxy web -p 8081 --backend @web --strategy round-robin \
     --health-check http --health-path /health -s
+```
+
+Forward plain TCP, such as a database port:
+
+```
 socketley create proxy db-tcp -p 5433 --protocol tcp --backend 10.0.0.7:5432 -s
+```
+
+Run a PHP site through php-fpm:
+
+```
 socketley create proxy php -p 8082 --backend fastcgi://127.0.0.1:9000 --root /var/www/site -s
 ```
 
@@ -4713,37 +5024,61 @@ Every flag in full, and Sharding, Health Check Flags, Circuit Breaker Flags, Ret
 
 Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
 
-A **search** runtime answers full-text, faceted, geo and vector searches over JSON documents. It speaks the Meilisearch API, the Elasticsearch API and the Typesense API on one port, so their clients, SDKs and InstantSearch widgets talk to it unchanged.
+A **search** runtime is a search engine for your app: search-as-you-type with typo tolerance, filters and facets, geo and vector search over JSON documents. It speaks the Meilisearch, Elasticsearch and Typesense APIs on one port, so their SDKs and InstantSearch widgets work unchanged.
+
+## In three steps
+
+1. Write a key file: one line per key, a name, a secret of at least 16 characters, and `admin` for a master key that may do everything.
+
+   ```
+   echo "master $(openssl rand -hex 24) admin" | sudo tee /etc/socketley/search.keys
+   ```
+2. Create the runtime on Meilisearch's port.
+
+   ```
+   socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
+   ```
+3. Add documents and search them, with any Meilisearch client or plain HTTP (KEY is the secret from step 1).
+
+   ```
+   curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
+   curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+   ```
+
+"botman" finds Batman: typos and prefixes are forgiven from the first letter.
+
+## Day to day
 
 ```
-socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
-curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
-curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+socketley search search movies 'wonder'        # search from the shell
+socketley search repair movies                 # merge an index's segments into one
+socketley search repartition movies 4          # spread an index over 4 partitions
 ```
 
-## What it does
+Coming from Elasticsearch? The **From Elasticsearch** tab shows what carries over. Coming from Meilisearch: point the SDK at this port with a key from `--keys`, copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `/documents/fetch` and `/documents`; a Meilisearch dump file is not read.
 
-- **Finds as you type**: Prefixes from the first letter, typos by Meilisearch's rules, stemming, compound words, CJK dictionaries; ranking rules, synonyms and stop words.
-- **Facets and filters**: Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's `_acl` shows it only to who may see it.
-- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.
-- **Stays on disk**: Segments read in pages through a bounded cache, a journal that loses no acknowledged write, `--keep` for day indexes and `--archive` to S3.
-- **Feeds itself**: `source=db://`, `stream://`, `idp://`, `storage://` and `mail://` keep an index in step with a runtime, each source's rights carried along; `--notify-targets` takes a runtime's events.
-- **Live fields**: `live=online` keeps a value its source changes often (an idp's sessions) as a bitmap a change flips, with no task and no text indexed again.
-- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a Raft cluster of full copies.
+## What it can do
+
+- **Search as you type**: Prefixes, typo tolerance, stemming, compound words, CJK; ranking rules, synonyms and stop words.
+- **Filters and facets**: Counts per value, numeric ranges, geo radius and boxes, and per-document rights: `_acl` shows a document only to who may see it.
+- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), and hybrid search that mixes words and meaning.
+- **Three APIs**: Meilisearch, Elasticsearch and Typesense clients all work against the same indexes.
+- **Fills itself**: An index can follow a db, a stream, an idp's accounts, a storage's files or a mail runtime, keeping each source's rights.
+- **Safe on disk**: An acknowledged write is never lost; `--keep` drops old day-indexes and `--archive` copies them to S3.
+- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a cluster of full copies.
 
 ## Built into other runtimes
 
-The same library indexes a [mail](rt-mail.txt) runtime's messages for IMAP `SEARCH`, `SORT` and JMAP, a [storage](rt-storage.txt)'s file names for its web search, a [metrics](rt-metrics.txt) runtime's logs for LogQL line filters, an [idp](rt-idp.txt)'s accounts for its people search, and a [cache](rt-cache.txt)'s hashes for `FT.SEARCH`. Each answers only what its asker may read; each keeps it only with `--search-builtin`, or gives its changes to a search runtime with `--search <runtime>`.
+The same engine powers a [mail](rt-mail.txt) runtime's mailbox search, a [storage](rt-storage.txt)'s file search, a [metrics](rt-metrics.txt) runtime's log filters, an [idp](rt-idp.txt)'s people search and a [cache](rt-cache.txt)'s `FT.SEARCH`, each with `--search-builtin`; or they hand their data to a search runtime with `--search <runtime>`.
 
-## Moving from Meilisearch
+## Commands
 
-Point the SDK or InstantSearch at the runtime's port with a key from `--keys`; tenant tokens are signed with a key as Meilisearch signs them. Copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `POST /indexes/<uid>/documents/fetch` and `POST /indexes/<uid>/documents`; a Meilisearch dump is not read. The runtime's own settings and search parameters start with `x-socketley-`: stemming, compound words and CJK dictionaries per index, disjunctive and hierarchical facets per search.
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
 
-Request bodies may come compressed (`Content-Encoding` gzip, deflate or br) or chunked, as the SDKs send them; one that opens past `--max-packet` is refused. Of the experimental features, `editDocumentsByFunction` runs the part of Rhai the SDKs use (assignments, templates, `if`/`else`, `doc = ()`, the string, map and array methods), and `chatCompletions` keeps each workspace's settings and an index's `chat` setting, but no model is called: a chat completion answers with an error event. Chat workspaces and webhooks are held in memory and are gone after a restart.
-
-## Works with
-
-A [db](rt-db.txt) or a stream as a source, the [idp](rt-idp.txt) for tenant tokens and its people search, [mail](rt-mail.txt) for its message index, [metrics](rt-metrics.txt) for its log index, and a [storage](rt-storage.txt) for its archive. Coming from Elasticsearch: [Moving from Elasticsearch](elasticsearch.txt).
+- `socketley <name> search <index> [query] [--filter <f>] [--limit <n>] [--json]`: Searches an index and prints each hit's document on a line, then how many matched; --json prints the API's answer.
+- `socketley <name> drop <index>`: Deletes an index and its documents, and waits until it is gone.
+- `socketley <name> repair <index>`: Rewrites an index's segment files into one, and waits until that is done.
+- `socketley <name> repartition <index> <partitions>`: Builds the index again in another number of partitions (1 to 64) from its documents, then swaps it in.
 
 ## Flags
 
@@ -4856,16 +5191,28 @@ TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path
 
 A **server** is one port for long-lived connections: TCP lines, WebSocket, HTTP and RESP on the same port, or UDP datagrams. Without a script it relays messages between clients; with Lua it answers them, as a chat room, a game server, a line protocol or an API.
 
+## Try it
+
+1. A chat: every line one client sends reaches every other client.
+
+   ```
+   socketley create server chat -p 9000 -s
+   ```
+2. Connect in two terminals with `nc 127.0.0.1 9000` and type.
+
+## Common setups
+
 ```
-socketley create server chat -p 9000 -s                    # every line reaches every other client
 socketley create server echo -p 9001 --send-to sender -s   # answers whoever spoke
 socketley create server room -p 9003 --lua room.lua -s     # the script decides who hears what
-socketley create server site -p 8080 --http /srv/site --http-cache -s
+socketley create server site -p 8000 --http /srv/site --http-cache -s
 socketley create server api -p 9002 --lua api.lua --cache store -s
 ```
 
+A script for a room: whoever sends "join" hears everything said in it.
+
 ```
--- room.lua: whoever sends "join" hears everything said in the room
+-- room.lua
 function on_client_message(id, msg)
   if msg == "join" then self.join_group(id, "room") else self.group_send("room", msg) end
   return true   -- handled, so nothing is relayed on its own
@@ -4888,6 +5235,12 @@ end
 ## Works with
 
 A [proxy](rt-proxy.txt) in front for names and TLS, a [cache](rt-cache.txt) behind for state, a [client](rt-client.txt) to chain servers. Its counters reach [metrics](rt-metrics.txt) without setup.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> send <message>`: Sends a message to every client connected to the server.
 
 ## Flags
 
@@ -5038,18 +5391,224 @@ Every flag in full, and Sharding, Multi-Protocol Auto-Detection, Request Framing
 
 ---
 
+# sql runtime
+
+A SQL database that Postgres and MySQL clients, drivers and ORMs connect to as to their own server
+
+A **sql** runtime is a SQL database inside socketley. Anything that talks to PostgreSQL talks to it: `psql`, pgAdmin, DBeaver, your app's driver (psycopg, pgx, node-postgres, JDBC, ...) and the ORMs on top of them. With `--protocol mysql` it speaks MySQL instead. There is no Postgres installed or running: the database is socketley's own.
+
+## In three steps
+
+1. Make an account. You are asked for its password; `--admin` makes it the superuser, like Postgres' first role.
+
+   ```
+   sudo socketley sql passwd /etc/socketley/pg.users alice --admin
+   ```
+2. Create the runtime and start it (`-s`). It listens on a Unix socket in `/run/socketley`, the way Postgres does.
+
+   ```
+   socketley create sql pg --users /etc/socketley/pg.users --listen unix:/run/socketley -s
+   ```
+3. Connect, and use it like any Postgres.
+
+   ```
+   psql -h /run/socketley -U alice postgres
+   postgres=# CREATE TABLE notes (id serial PRIMARY KEY, body text, at timestamptz DEFAULT now());
+   postgres=# INSERT INTO notes (body) VALUES ('hello');
+   ```
+
+> An account without `--admin` may not create databases, nor tables in a database it does not own: it gets "permission denied", exactly as in Postgres. Give the first account `--admin`, and other accounts only what they need with `GRANT`.
+
+## Work with it in the browser
+
+Add `--web <port>` (and `--domain db` behind the entrance) and the runtime serves the **studio**: sign in with an account of `--users`, browse and edit rows, design tables, keys and indexes, run SQL, and see how your tables connect. Every change is shown as the SQL it runs, before it runs.
+
+```
+socketley edit pg --web 9520 --domain db --restart
+```
+
+## Day to day
+
+The CLI tab lists every command. The ones you need most:
+
+```
+socketley pg query 'SELECT count(*) FROM notes'   # one statement, from the shell
+socketley pg sessions                            # who is connected
+socketley pg top                                 # which statements cost the most
+socketley pg backup                              # a base backup into --archive
+```
+
+> Without `--tls` a TCP port answers on 127.0.0.1 only, because passwords would cross the network in the clear; `--bind` opens it to other machines. Where it does something differently from Postgres, it refuses with an error rather than answering differently: the [In depth](rt-sql.txt) tab and the manual list each case.
+
+## What it can do
+
+- **Real transactions**: Read committed, repeatable read and serializable, with a write-ahead log: a committed row survives a crash or a power cut.
+- **Postgres' SQL**: Joins, CTEs, window functions, JSON and `jsonb`, arrays, ranges, enums, full-text search, PL/pgSQL functions and triggers.
+- **Indexes**: B-tree and hash, GIN for JSON and arrays, GiST for ranges and geometry, and HNSW for vectors (pgvector's types).
+- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP and the MySQL connectors.
+- **Backups**: `--archive` copies every database to an S3 bucket as it changes; `restore` brings it back, also as it was at a point in time.
+- **More cores, more machines**: `--shards` spreads partitioned tables over cores; `--nodes` keeps every database on several machines with Raft.
+- **Live changes**: `--web` also streams every committed row change as server-sent events, at `/_changes`.
+- **Lua**: A script can check or refuse statements and sign-ins, and any runtime's script can run SQL here: see the Lua tab.
+
+## Works with
+
+An [idp](rt-idp.txt) can sign people in (`--idp`), `--audit` writes every statement to a [stream](rt-stream.txt) topic, and the `--archive` bucket can be a [storage](rt-storage.txt) runtime of the same daemon.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley sql passwd <file> <user> [--admin] [--ed25519] | --delete`: Writes an account into a --users file (made if missing), asking for the password; --admin makes it a superuser, --ed25519 adds the key MariaDB clients sign in with, --delete removes it. The runtime reads the file again by itself.
+- `socketley <name> query '<statement>' [--db <database>] [--user <user>] [--json]`: Runs one SQL statement as an account and prints the rows as a table, or as JSON with --json.
+- `socketley <name> restore <archive url> [--at <time>]`: Fills an empty runtime from an --archive: each database from its newest base backup and the log after it, or as it was --at a time.
+- `socketley <name> backup [database]`: Starts a base backup of every database, or of one, into --archive.
+- `socketley <name> backups [database]`: Shows each database's archive: its newest base backup, the one being taken, and how far the log is archived.
+- `socketley <name> nodes`: Shows the nodes of a --nodes cluster: which are linked, which leads each database and how far behind each follower is.
+- `socketley <name> psql [database] [user]`: Opens psql (or the mysql client under --protocol mysql) on the runtime's own address.
+- `socketley <name> sessions`: Lists every connection: id, user, database, application, state, address, TLS and age.
+- `socketley <name> kill-session <id>`: Ends one session by the id sessions shows; its client gets SQLSTATE 57P01.
+- `socketley <name> top [--by time|calls|p99|errors] [n]`: Lists the statements that cost the most, by normalized text: calls, total and mean time, p99, rows and errors.
+- `socketley <name> slow`: Shows the last hundred statements that took longer than --slow.
+- `socketley <name> databases`: Lists each database: its shard, sessions, size on disk and in cache, its log, commits, and whether it is ok or read-only.
+- `socketley <name> checkpoint [database]`: Starts a checkpoint of every database, or of one: dirty pages written out and the log trimmed.
+- `socketley <name> locks`: Lists every lock held or waited for, as pg_locks does: database, session, what is locked, the mode and whether it waits.
+
+## Flags
+
+Every flag a sql runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**TLS**
+
+| flag | value | what it does |
+|---|---|---|
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
+| `--key` | path | Key: The PEM key of the certificate. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
+| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
+| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
+| `--drain` |  | Drain on stop: Finish what is in flight before stopping. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**SQL**
+
+| flag | value | what it does |
+|---|---|---|
+| `--protocol` | one of postgres | Protocol: What the port speaks; postgres alone for now. |
+| `--users` | path | Users: The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. |
+| `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. |
+| `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. |
+| `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. |
+| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. |
+| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. |
+| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. |
+
+**Database**
+
+| flag | value | what it does |
+|---|---|---|
+| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. |
+| `--cache` | size | Cache: The pages kept in memory; 256M unless given. |
+| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. |
+| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. |
+| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
+
+**Changes**
+
+| flag | value | what it does |
+|---|---|---|
+| `--web` | int | Studio and changes port: HTTP on 127.0.0.1 behind the entrance: the studio at / (browse, edit and design the databases, signed in with an account of --users) and /_changes, each committed row change as a server-sent event. |
+| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-sql-flags.txt
+
+
+---
+
 # storage runtime
 
 S3 object storage over a directory, with versioning, replication, a web drive and git
 
 A **storage** runtime serves the S3 API over one directory, so boto3, the AWS CLI, rclone and other S3 clients keep objects on this machine's disk. It adds a web drive with share links and media.
 
-```
-socketley create storage files -p 9000 --dir /srv/objects \
-    --credentials /etc/socketley/storage.creds -s
-aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://photos
-aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
-```
+## Set one up
+
+1. Create it over a directory, with a credentials file of access keys.
+
+   ```
+   socketley create storage files -p 9100 --dir /srv/objects \
+       --credentials /etc/socketley/storage.creds -s
+   ```
+2. Use it with any S3 client, here the AWS CLI.
+
+   ```
+   aws --endpoint-url http://127.0.0.1:9100 s3 mb s3://photos
+   aws --endpoint-url http://127.0.0.1:9100 s3 cp beach.jpg s3://photos/
+   ```
 
 ## What it does
 
@@ -5066,6 +5625,20 @@ aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/
 ## Works with
 
 [sync](rt-sync.txt) carries directories into it, [mail](rt-mail.txt) keeps mailboxes in it, [metrics](rt-metrics.txt) archives to it.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> shares`: Lists the network drives' shares: each name, its bucket and folder, and the settings that differ from the defaults.
+- `socketley <name> sessions`: Lists the signed-in SMB sessions of every shard: user, address, dialect, encryption, open files and since when.
+- `socketley <name> opens`: Lists the files and folders open over SMB right now, with who has them open and their leases.
+- `socketley <name> disconnect <session id|user|address>`: Ends every SMB connection of a session, of a user or from an address at once.
+- `socketley <name> audit [count] [--user <name>] [--action <action>] [--json]`: Prints the latest lines of the drives' audit (sign-ins, writes, renames, deletes, refusals), filtered by user or action.
+- `socketley <name> share-file [--set <text>]`: Prints the --shares file, or with --set replaces it with new text after checking that it is valid.
+- `socketley <name> snapshot <share> <name> [remove]`: Names this moment as a snapshot of a share, so every file's version of now is kept; with remove, lets it go.
+- `socketley <name> snapshots [share]`: Lists the snapshots of one share or all, with their time, bucket and folder.
+- `socketley <name> reindex`: Builds the name index of every library again from what the buckets hold, in the background.
 
 ## Flags
 
@@ -5217,30 +5790,94 @@ Every flag in full, and What it shares with the other runtimes, Supported S3 ope
 
 Durable event log on the Kafka protocol: topics, groups, transactions, a cluster, tiered storage, NATS and AMQP
 
-A **stream** runtime is a durable event log that speaks the Kafka protocol. Records sit in topics and partitions on disk for days or years, and any number of consumers read them, each at its own pace, with the Kafka clients and tools you already use.
+A **stream** runtime is an event log you can use instead of Kafka. Producers append records to **topics**; the records stay on disk for as long as you say, and any number of consumers read them, each at its own pace. It speaks the Kafka protocol, so your Kafka clients and tools work unchanged.
+
+## In three steps
+
+1. Make an account for your applications. You are asked for its password.
+
+   ```
+   sudo socketley stream passwd /etc/socketley/stream.users shop
+   ```
+2. Create the runtime on Kafka's port and keep records for 30 days, then make a topic with six partitions.
+
+   ```
+   socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
+   socketley events topic create orders --partitions 6
+   ```
+3. Write and read records, from the CLI or any Kafka client.
+
+   ```
+   echo '{"order":4711}' | socketley events produce orders --key 4711
+   socketley events consume orders --from earliest
+   ```
+
+A Kafka client signs in with SCRAM-SHA-256 and the account above, for example with kcat:
 
 ```
-socketley mqtt-passwd /etc/socketley/stream.users shop
-socketley create stream events -p 9092 --users /etc/socketley/stream.users --keep 30d -s
-socketley events topic create orders --partitions 6 --keep 1y
-echo '{"order":4711}' | kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT \
-    -X sasl.mechanism=SCRAM-SHA-256 -X sasl.username=shop -X sasl.password=... -t orders -k 4711 -P
+kcat -b localhost:9092 -X security.protocol=SASL_PLAINTEXT -X sasl.mechanism=SCRAM-SHA-256 \
+     -X sasl.username=shop -X sasl.password=... -t orders -C
 ```
 
-## What it does
+## Day to day
 
-- **Kafka clients unchanged**: librdkafka, kcat, the Java client, franz-go, kafka-python and the tools built on them.
-- **Kafka's own files**: A partition is segment files in Kafka's format, which `kafka-dump-log.sh` reads.
-- **Consumer and share groups**: Classic and KIP-848 groups, and share groups (KIP-932) for queue-style consumers.
-- **Transactions**: Exactly once with transactional producers and `read_committed` consumers.
-- **Cluster**: `--nodes` replicates partitions across nodes, with a Raft controller and nodes added or drained while it runs.
-- **Tiered storage**: `--storage` moves sealed segments to a bucket (KIP-405) and reads them back.
-- **NATS and AMQP**: `--nats` and `--amqp` serve the same log to NATS, JetStream and AMQP clients.
-- **HTTP**: `--web` serves Confluent's REST Proxy, server-sent events and a webhook inbox.
+The CLI tab lists every command. The ones you need most:
+
+```
+socketley events topics          # topics, partitions, size, retention
+socketley events tail orders     # new records as they arrive
+socketley events lag             # how far behind each consumer group is
+socketley events check           # can clients reach every address they are given?
+```
+
+## What it can do
+
+- **Kafka clients, unchanged**: librdkafka, kcat, the Java client, franz-go, kafka-python and everything built on them.
+- **Consumer groups**: Groups share a topic's partitions and remember where they are; share groups hand out records one by one, like a queue.
+- **Exactly once**: Transactional producers and `read_committed` consumers, as in Kafka.
+- **Kafka's own file format**: A partition is segment files Kafka's tools can read; `socketley stream dump` reads them too.
+- **A cluster**: `--nodes` keeps every partition on several machines, with nodes added or drained while it runs.
+- **Old records in a bucket**: `--storage` moves older segments to an S3 bucket and reads them back when asked (tiered storage).
+- **NATS, AMQP and HTTP**: The same topics for NATS and AMQP clients (`--nats`, `--amqp`), and over HTTP with `--web`.
+- **Routes**: `--routes` delivers a topic's records to a cache, db, mqtt broker, another stream or a webhook, retrying until they arrive.
 
 ## Works with
 
-`--routes` hands a topic's records to a [cache](rt-cache.txt), [db](rt-db.txt), [mqtt](rt-mqtt.txt) broker, another stream or a webhook, and a topic can follow a db's changes. Tiered storage keeps its segments in a [storage](rt-storage.txt) bucket; Kafka clients' own metrics go to a [metrics](rt-metrics.txt) runtime.
+`--routes` hands records to a [cache](rt-cache.txt), [db](rt-db.txt), [mqtt](rt-mqtt.txt) broker or another stream, and a topic can follow a db's changes. Tiered storage keeps its segments in a [storage](rt-storage.txt) bucket; the clients' own metrics go to a [metrics](rt-metrics.txt) runtime.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley stream passwd <file> <user> [--admin|--delete]`: Writes an account into a --users file (the same format mqtt and mail read), asking for the password.
+- `socketley stream dump <segment file> [--records]`: Reads a segment file without a daemon and prints each batch, or each record with --records; exits 2 on a damaged batch.
+- `socketley <name> topics`: Lists the topics with their partitions, size and retention.
+- `socketley <name> topic create <topic> [--partitions <n>] [--replicas 1] [--keep <duration>|forever] [--compact] [--config <key>=<value>]... | alter <topic> [--partitions <n>] [--config <key>=<value>|<key>=]... | show <topic> | delete <topic>`: Creates, changes (more partitions, settings), shows or deletes a topic.
+- `socketley <name> produce <topic> [--key <key>] [--partition <n>] [--header <key>=<value>]... [--format raw|json] [value] (no value: each line of stdin)`: Writes a record to a topic, or each line of stdin as one, with a key, partition and headers if given.
+- `socketley <name> consume <topic> [--partition <n>] [--from earliest|latest|<offset>|<time>] [--to <offset>|<time>] [--group <g>] [--count <n>] [--follow] [--format raw|json] [--print key,headers,offset,time]`: Reads records of a topic from a position to another, as a group if asked; --follow keeps reading as they come.
+- `socketley <name> tail <topic> [--partition <n>] [--format raw|json]`: Prints a topic's new records as they arrive (consume --from latest --follow).
+- `socketley <name> acl list | add <rule> | remove <rule>`: Lists the access rules, or adds or removes one, in Kafka's terms.
+- `socketley <name> routes`: Lists the --routes rules with what each delivered, retried, gave up on and has left to send.
+- `socketley <name> records delete <topic>/<partition> --before <offset>`: Deletes a partition's records before an offset, so its log starts there.
+- `socketley <name> user add <name> | del <name> | list`: Adds, removes or lists the SCRAM accounts clients sign in with; the password is asked for, never given on the line.
+- `socketley <name> partitions [--offline | --under-replicated]`: Lists the partitions this node keeps, their leader, replicas and in-sync set; or only offline or under-replicated ones.
+- `socketley <name> nodes [promote|reload|drain <node> [--throttle <bytes/s>]|undrain <node>|remove <node>|balance [--dry-run] [--throttle <bytes/s>]]`: Shows the cluster's nodes and controller, or promotes, reloads, drains, removes a node, or balances the partitions.
+- `socketley <name> move <topic>/<partition> --to <broker>[,<broker>...]`: Moves a partition's replicas to other brokers (or another shard), copying until they are in sync.
+- `socketley <name> elect [<topic>[/<partition>]] [--unclean]`: Gives leadership back to each partition's preferred replica; --unclean lets any live replica lead, at the risk of losing data.
+- `socketley <name> tier status | restore [<topic>] | replica <cluster id> [<topic>]`: Shows what is tiered into the bucket, restores topics from it, or serves another cluster's tiered topics read-only.
+- `socketley <name> mirror list | add <topic> --from <source>[:<topic>] | promote <topic>`: Lists the mirrored topics and their lag, mirrors a topic of another cluster, or promotes a mirror into a topic of its own.
+- `socketley <name> replay <topic> --from <position> [--to <position>] --into <topic>`: Copies a range of a topic into another topic, to process those records again.
+- `socketley <name> export <topic> --to <storage>/<bucket>[/<prefix>] [--from <position>] [--to-offset <n>]`: Writes a topic's records as NDJSON into a storage runtime's bucket.
+- `socketley <name> import <file.ndjson> --into <topic>`: Produces the records of an NDJSON file (as export or kcat -J write it) into a topic.
+- `socketley <name> route retry <n>`: Retries a --routes rule now that was waiting after failures (its number as routes lists it).
+- `socketley <name> dlq <topic> list | replay [--to <topic>]`: Lists a topic's dead letters with why each was given up, or sends them again to their topic or another.
+- `socketley <name> verify [topic]`: Reads every sealed segment and checks each batch's CRC; exits 1 naming each batch that fails.
+- `socketley <name> checkpoint [--hold <seconds>]`: Writes indexes and checkpoints on every shard and holds compaction for a while, so the files can be copied consistently.
+- `socketley <name> groups`: Lists the consumer groups with their state and members.
+- `socketley <name> share-groups [group]`: Lists the share groups and the records each has in flight, locked and archived.
+- `socketley <name> check`: Dials every address clients are given, as a client would, and says which one does not answer Kafka.
+- `socketley <name> lag [group]`: Shows how far behind each group is on each partition.
+- `socketley <name> group show <group> | delete <group> | reset <group> --topic <t> --to earliest|latest|<offset>|<time> | --shift <n> | --by <duration> [--execute]`: Shows a group, deletes one without members, or resets its offsets to a position (a dry run unless --execute).
 
 ## Flags
 
@@ -5356,9 +5993,18 @@ One job that carries a directory to a storage, from it, or both ways
 
 A **sync** runtime is one job that carries files between a directory and a [storage](rt-storage.txt). Each job has its own line in `socketley ls`, its own log lines and alert.
 
+## Set one up
+
+Copy a folder into a bucket of a [storage](rt-storage.txt) runtime of this daemon, as files change:
+
 ```
-socketley create sync photos --dir /srv/photos --storage ui/photos \
+socketley create sync photos --dir /srv/photos --storage files/photos \
     --credentials /etc/socketley/sync.creds --mode out -s
+```
+
+Or to a storage elsewhere, once an hour, leaving out temporary files and git:
+
+```
 socketley create sync offsite --dir /srv/photos \
     --storage https://files.example.com/photos --credentials /etc/socketley/offsite.creds \
     --every 1h --exclude '*.tmp,.git/*' -s
@@ -5366,7 +6012,7 @@ socketley create sync offsite --dir /srv/photos \
 
 ## What it does
 
-- **Where**: `--storage`: a storage runtime (`ui/photos`), a host and port, or a URL, bucket last.
+- **Where**: `--storage`: a storage runtime (`files/photos`), a host and port, or a URL, bucket last.
 - **Which way**: `--mode` `out`, `in` or `inout`. Several targets only with `out`.
 - **When**: On every change the kernel reports, plus a full walk every `--every`.
 - **What**: All of `--dir` but the `--exclude` patterns, under `--prefix` in the bucket.
@@ -5378,6 +6024,13 @@ A [storage](rt-storage.txt) runtime or any S3. A sync opens no port.
 ## Flags
 
 Every flag a sync runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Sync**
 
@@ -5448,13 +6101,19 @@ Makes a machine without an address of its own reachable through an edge it dials
 
 A **tunnel** makes a machine with no address of its own reachable, such as one at home behind a router. An **agent** there dials out to an **edge** the internet reaches; nothing is opened on the router.
 
-```
-# on the machine with the address
-socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s
-# on the machine at home, signed in as an admin of auth
-socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
-    --tcp mc:25565=127.0.0.1:25565
-```
+## Set one up
+
+1. On a machine the internet reaches, create the edge behind the entrance; admins of your [idp](rt-idp.txt) approve agents.
+
+   ```
+   socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s
+   ```
+2. On the machine at home, join and name what it offers: a website (served under the edge's domain as `home`) and a TCP port, here a Minecraft server.
+
+   ```
+   socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
+       --tcp mc:25565=127.0.0.1:25565
+   ```
 
 ## What it does
 
@@ -5468,6 +6127,20 @@ socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
 
 The edge machine needs what the [public HTTPS recipe](deploy.txt) sets up: a [dns](rt-dns.txt) runtime, which answers the services' names, and its entrance [proxy](rt-proxy.txt), which terminates TLS. It also needs an [idp](rt-idp.txt) runtime, here `auth`: its admins may join agents, and its users sign in for `--forward`.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley tunnel join <edge address> [--name <agent>] [--http <service>=<host>:<port>,...] [--tcp <service>:<edge port>=<host>:<port>,...] [--udp <service>:<edge port>=<host>:<port>,...] [--replace] [--idp <idp address>]`: Makes this machine an agent of a tunnel edge, offering the services named, authorized by an admin of the edge's idp.
+- `socketley tunnel connect <edge address> <host>:<port>|<agent>/<service> [--idp <idp address>]`: Connects stdin and stdout to a service behind an edge, for ssh's ProxyCommand and the like.
+- `socketley tunnel ssh <edge address> [--agent <agent>] [--idp <idp address>]`: Connects stdin and stdout to ssh on the edge's own machine, or on an agent with --agent: ssh's ProxyCommand, through port 443.
+- `socketley tunnel share <edge address> <port>|<address>:<port> [--public] [--for <1m to 24h>] [--idp <idp address>]`: Shares a local port through an edge under a short random name, for people you choose or, with --public, for anyone, until it ends.
+- `socketley <name> invite <agent> [--http ..] [--tcp ..] [--udp ..]`: Prints a one-time invitation for an agent, naming the HTTP, TCP and UDP services it may offer through this edge.
+- `socketley <name> set <agent> [--http ..] [--tcp ..] [--udp ..]`: Changes the services an agent that already joined may offer.
+- `socketley <name> list`: Lists the agents of this edge, whether each is connected, and its services.
+- `socketley <name> shares`: Lists the shares open on this edge: their names, where they lead, who may use them and when they end.
+- `socketley <name> revoke <agent>`: Takes an agent's right away; its connection ends and its invitation no longer works.
+
 ## Flags
 
 Every flag a tunnel runtime takes, by group.
@@ -5478,6 +6151,7 @@ Every flag a tunnel runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
@@ -5540,8 +6214,12 @@ Website of files for browsers, with .lua pages and PHP through php-fpm; caching 
 
 A **web** runtime serves a site of files to browsers: a documentation site, a blog from a static site generator or a single-page app's build. With `--lua-pages` its `.lua` files answer their own addresses, and with `--backend` php-fpm runs its `.php` files.
 
+## Set one up
+
+Serve a folder at `docs.<your domain>`, and another at your main domain:
+
 ```
-socketley create web docs -p 9500 --root /srv/docs/current --domain docs -s
+socketley create web docs -p 9510 --root /srv/docs/current --domain docs -s
 socketley create web www  -p 9501 --root /var/www/html --domain example.com -s
 ```
 
@@ -5563,7 +6241,7 @@ socketley create web www  -p 9501 --root /var/www/html --domain example.com -s
 A page has the `socketley` functions a script has, and `req`, `echo`, `header`, `status`, `redirect`, `json`, `render` for `.tpl` templates, and sessions kept in a [cache](rt-cache.txt). It is compiled once and again only when its file changes, so an edit is answered by the next request.
 
 ```
-socketley create web site -p 8080 --root /srv/site --lua-pages -s
+socketley create web site -p 8002 --root /srv/site --lua-pages -s
 ```
 
 A program of your own can also take a path of the site, before any file: see [the SDK](sdk.txt).
@@ -5665,154 +6343,6 @@ Every flag in full, and the rest: man-web-flags.txt
 
 ---
 
-# sql runtime
-
-A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
-
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.
-
-```
-socketley sql passwd /etc/socketley/pg.users alice --admin
-socketley create sql pg --users /etc/socketley/pg.users \
-    --listen unix:/run/socketley -s
-psql -h /run/socketley -U alice postgres
-```
-
-The first account wants `--admin`, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in `postgres` or any database it does not own, and is answered "permission denied".
-
-## What it does
-
-- **Transactions as Postgres runs them**: READ COMMITTED, REPEATABLE READ and SERIALIZABLE (serializable snapshot isolation, 40001 on a cycle), over a write-ahead log.
-- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP's mysqlnd and the connectors, with AUTO_INCREMENT, ON DUPLICATE KEY UPDATE and _ci collations.
-- **Indexes**: B-tree and hash, GIN over jsonb and arrays, GiST over ranges, points and boxes with EXCLUDE constraints, and pgvector's hnsw.
-- **Types**: jsonb and jsonpath, ranges and multiranges, pgvector's vector types, citext, ICU collations, enums, composites and domains.
-- **Your own types in Lua**: CREATE TYPE with INPUT and OUTPUT in Lua, a btree or GiST operator class for it, CREATE OPERATOR and CREATE CAST.
-- **Code in the database**: PL/pgSQL and sql functions, procedures and triggers; `LANGUAGE lua` functions run in a sandbox of the runtime's own.
-- **Scales out**: `--shards` spreads a partitioned table's partitions over cores with a two-phase commit; `--nodes` makes each database a Raft group.
-- **Backups and changes**: `--archive` copies each database's log and base backups to an S3 bucket; `--web` sends every committed row change as a server-sent event.
-- **Studio**: `--web` also serves the studio at `/`: browse and edit rows, design tables, keys and indexes, run SQL and see the tables' diagram in the browser, signed in with an account of `--users`. Every change is shown as its SQL first.
-
-> Without `--tls` the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; `--bind` opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the [manual](rt-sql.txt) lists each case.
-
-## Works with
-
-An [idp](rt-idp.txt) signs users in (`--idp`), `--audit` keeps every statement as a record in a [stream](rt-stream.txt) topic, and the `--archive` bucket may be a [storage](rt-storage.txt) runtime of the same daemon.
-
-## Flags
-
-Every flag a sql runtime takes, by group.
-
-**Basics**
-
-| flag | value | what it does |
-|---|---|---|
-| `-p` | int | Port: The port it listens on (a client: the port of its target). |
-| `-s` |  | Start now: Start it as soon as it is made. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
-
-**Network**
-
-| flag | value | what it does |
-|---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
-| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
-| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
-| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
-| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
-
-**TLS**
-
-| flag | value | what it does |
-|---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
-| `--key` | path | Key: The PEM key of the certificate. |
-| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. |
-
-**Limits**
-
-| flag | value | what it does |
-|---|---|---|
-| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
-| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
-| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
-| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
-| `--drain` |  | Drain on stop: Finish what is in flight before stopping. |
-
-**Output**
-
-| flag | value | what it does |
-|---|---|---|
-| `--log` | path | State log: A file it appends each state change to. |
-
-**SQL**
-
-| flag | value | what it does |
-|---|---|---|
-| `--protocol` | one of postgres | Protocol: What the port speaks; postgres alone for now. |
-| `--users` | path | Users: The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields. |
-| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket. |
-| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. |
-| `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. |
-| `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. |
-| `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. |
-| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. |
-| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. |
-| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. |
-
-**Database**
-
-| flag | value | what it does |
-|---|---|---|
-| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. |
-| `--cache` | size | Cache: The pages kept in memory; 256M unless given. |
-| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. |
-| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. |
-| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. |
-
-**Archive**
-
-| flag | value | what it does |
-|---|---|---|
-| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. |
-
-**Cluster**
-
-| flag | value | what it does |
-|---|---|---|
-| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. |
-
-**Archive**
-
-| flag | value | what it does |
-|---|---|---|
-| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
-
-**Changes**
-
-| flag | value | what it does |
-|---|---|---|
-| `--web` | int | Studio and changes port: HTTP on 127.0.0.1 behind the entrance: the studio at / (browse, edit and design the databases, signed in with an account of --users) and /_changes, each committed row change as a server-sent event. |
-| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. |
-
-**Durability**
-
-| flag | value | what it does |
-|---|---|---|
-| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. |
-
-## Benchmarks
-
-No benchmark. 
-
-## In the manual
-
-Every flag in full, and the rest: man-sql-flags.txt
-
-
----
-
 # All flags
 
 Every flag of every runtime type, with the types that take it.
@@ -5822,9 +6352,9 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
-| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh, sql. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, stream, search, mesh, sql. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
@@ -6977,8 +7507,8 @@ How it was measured: wrk 8 threads, 6 s a run; every process of each arm on the 
 
 | case | socketley |  |
 |---|---|
-| F1 a node lost, until its replica answers elsewhere | 4.06 s |  |
-| F8 the leader lost, until another leads | 1.25 s |  |
+| A node lost, until its replica answers elsewhere | 4.06 s |  |
+| The leader lost, until another leads | 1.25 s |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. A node is cut off with 100 % loss both ways (tc on its tap), not killed. The node row is until the one replica of a service answers on another node, at the default timing (a node is down after 4 s without a lease request); the leader row is until another node leads.
 
@@ -6988,13 +7518,13 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F3 the daemon without Raft | 1.7 MB |  |
-| F3 a node of an empty fleet | 1.8 MB |  |
-| F3 a node of a fleet with 50 replicas | 4.6 MB |  |
-| F4 CPU of a node, idle | 2.3 ms/s |  |
-| F4 CPU of the node planning a move | 2.0 ms/s |  |
+| The daemon without Raft | 1.7 MB |  |
+| A node of an empty fleet | 1.8 MB |  |
+| A node of a fleet with 50 replicas | 4.6 MB |  |
+| CPU of a node, idle | 2.3 ms/s |  |
+| CPU of the node planning a move | 2.0 ms/s |  |
 
-How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (F1).
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (after a node was lost).
 
 ## A rolling update of all three nodes
 
@@ -7002,8 +7532,8 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F2 time to update all three | 22.4 s |  |
-| F2 requests lost | 0.00 s |  |
+| Time to update all three | 22.4 s |  |
+| Requests lost | 0.00 s |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Three nodes with 15 replicas, a service of two among them. `cluster update --binary` to a copy that says the next version, gate 5 s; a client asks every 50 ms, trying the three nodes' addresses in turn, 0.3 s each, and a request is lost when none answers.
 
@@ -7013,9 +7543,9 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F5 neighbour's throughput kept beside a flood | 83.5 % |  |
-| F5 neighbour's p99 beside the flood | 1.94 ms |  |
-| F6 neighbour's failed connections in a SYN flood | 0.0 % |  |
+| Neighbour's throughput kept beside a flood | 83.5 % |  |
+| Neighbour's p99 beside the flood | 1.94 ms |  |
+| Neighbour's failed connections in a SYN flood | 0.0 % |  |
 
 Caveat: the neighbour stays within 10 % only of a weaker flood: the flooded runtime, held to one core, answered 128,000 requests a second, and the neighbour shares the node's one link with them; beside a flood of 26,000 a second it kept all of its throughput (+6.6 %, p99 1.26 ms).
 
@@ -7027,8 +7557,8 @@ How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a n
 
 | case | socketley |  |
 |---|---|
-| F7 replicas placed of 51 | 51.0 |  |
-| F7 the fullest node | 3.3 cores |  |
+| Replicas placed of 51 | 51.0 |  |
+| The fullest node | 3.3 cores |  |
 
 How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. 30 runtimes, 51 replicas at most one a node, demands of 0.04-0.4 cores and 64-192 MB each, 9.4 cores and 5.9 GB in all, on three nodes that give 3.5 cores and 2.2 GB each; placed is what runs after 90 s, the fullest node in cores of what was placed.
 
@@ -7400,7 +7930,7 @@ socketley daemon --name new-name   # rename while cluster is active
 
 ### `create type name [flags]`
 
-Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
+Create a new runtime instance. *type* is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or any registered type (see **REGISTERED TYPES**). *name* is a unique identifier for the runtime.
 
 No flag and no value holds a control character: a line break, a carriage return, an escape. **create**, **edit** and **import** refuse one and name the flag or the field, since a value is written into a line of something else: a zone's record, a request, a cookie. An mcp runtime's **--instructions** alone keeps its line breaks.
 
@@ -8136,7 +8666,7 @@ The interactive editor opens a JSON file with the following fields. Fields marke
 |---|---|
 | name | Runtime name **(requires restart)** |
 | id | 6-char hex identifier (read-only, ignored on import) |
-| type | Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web (read-only; a document that names another type is refused) |
+| type | Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql (read-only; a document that names another type is refused) |
 | was_running | Internal daemon state (ignored on import) |
 
 **Common fields (all types):**

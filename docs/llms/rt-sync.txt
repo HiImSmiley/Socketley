@@ -4,9 +4,18 @@ One job that carries a directory to a storage, from it, or both ways
 
 A **sync** runtime is one job that carries files between a directory and a [storage](rt-storage.txt). Each job has its own line in `socketley ls`, its own log lines and alert.
 
+## Set one up
+
+Copy a folder into a bucket of a [storage](rt-storage.txt) runtime of this daemon, as files change:
+
 ```
-socketley create sync photos --dir /srv/photos --storage ui/photos \
+socketley create sync photos --dir /srv/photos --storage files/photos \
     --credentials /etc/socketley/sync.creds --mode out -s
+```
+
+Or to a storage elsewhere, once an hour, leaving out temporary files and git:
+
+```
 socketley create sync offsite --dir /srv/photos \
     --storage https://files.example.com/photos --credentials /etc/socketley/offsite.creds \
     --every 1h --exclude '*.tmp,.git/*' -s
@@ -14,7 +23,7 @@ socketley create sync offsite --dir /srv/photos \
 
 ## What it does
 
-- **Where**: `--storage`: a storage runtime (`ui/photos`), a host and port, or a URL, bucket last.
+- **Where**: `--storage`: a storage runtime (`files/photos`), a host and port, or a URL, bucket last.
 - **Which way**: `--mode` `out`, `in` or `inout`. Several targets only with `out`.
 - **When**: On every change the kernel reports, plus a full walk every `--every`.
 - **What**: All of `--dir` but the `--exclude` patterns, under `--prefix` in the bucket.
@@ -26,6 +35,13 @@ A [storage](rt-storage.txt) runtime or any S3. A sync opens no port.
 ## Flags
 
 Every flag a sync runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Sync**
 

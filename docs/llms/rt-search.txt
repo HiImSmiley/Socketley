@@ -2,37 +2,61 @@
 
 Full-text, faceted, geo and vector search over the Meilisearch, Elasticsearch and Typesense APIs
 
-A **search** runtime answers full-text, faceted, geo and vector searches over JSON documents. It speaks the Meilisearch API, the Elasticsearch API and the Typesense API on one port, so their clients, SDKs and InstantSearch widgets talk to it unchanged.
+A **search** runtime is a search engine for your app: search-as-you-type with typo tolerance, filters and facets, geo and vector search over JSON documents. It speaks the Meilisearch, Elasticsearch and Typesense APIs on one port, so their SDKs and InstantSearch widgets work unchanged.
+
+## In three steps
+
+1. Write a key file: one line per key, a name, a secret of at least 16 characters, and `admin` for a master key that may do everything.
+
+   ```
+   echo "master $(openssl rand -hex 24) admin" | sudo tee /etc/socketley/search.keys
+   ```
+2. Create the runtime on Meilisearch's port.
+
+   ```
+   socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
+   ```
+3. Add documents and search them, with any Meilisearch client or plain HTTP (KEY is the secret from step 1).
+
+   ```
+   curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
+   curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+   ```
+
+"botman" finds Batman: typos and prefixes are forgiven from the first letter.
+
+## Day to day
 
 ```
-socketley create search search -p 7700 --keys /etc/socketley/search.keys -s
-curl -H 'Authorization: Bearer KEY' -X POST localhost:7700/indexes/movies/documents --data-binary @movies.json
-curl -H 'Authorization: Bearer KEY' 'localhost:7700/indexes/movies/search?q=botman'
+socketley search search movies 'wonder'        # search from the shell
+socketley search repair movies                 # merge an index's segments into one
+socketley search repartition movies 4          # spread an index over 4 partitions
 ```
 
-## What it does
+Coming from Elasticsearch? The **From Elasticsearch** tab shows what carries over. Coming from Meilisearch: point the SDK at this port with a key from `--keys`, copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `/documents/fetch` and `/documents`; a Meilisearch dump file is not read.
 
-- **Finds as you type**: Prefixes from the first letter, typos by Meilisearch's rules, stemming, compound words, CJK dictionaries; ranking rules, synonyms and stop words.
-- **Facets and filters**: Counts per value, numeric ranges, geo radius and boxes, and a filter on rights: a document's `_acl` shows it only to who may see it.
-- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), an HNSW graph per segment over int8 codes, and hybrid search mixing words and vectors.
-- **Stays on disk**: Segments read in pages through a bounded cache, a journal that loses no acknowledged write, `--keep` for day indexes and `--archive` to S3.
-- **Feeds itself**: `source=db://`, `stream://`, `idp://`, `storage://` and `mail://` keep an index in step with a runtime, each source's rights carried along; `--notify-targets` takes a runtime's events.
-- **Live fields**: `live=online` keeps a value its source changes often (an idp's sessions) as a bitmap a change flips, with no task and no text indexed again.
-- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a Raft cluster of full copies.
+## What it can do
+
+- **Search as you type**: Prefixes, typo tolerance, stemming, compound words, CJK; ranking rules, synonyms and stop words.
+- **Filters and facets**: Counts per value, numeric ranges, geo radius and boxes, and per-document rights: `_acl` shows a document only to who may see it.
+- **Vectors**: Your own vectors or an embedder's (OpenAI-compatible, Ollama, TEI), and hybrid search that mixes words and meaning.
+- **Three APIs**: Meilisearch, Elasticsearch and Typesense clients all work against the same indexes.
+- **Fills itself**: An index can follow a db, a stream, an idp's accounts, a storage's files or a mail runtime, keeping each source's rights.
+- **Safe on disk**: An acknowledged write is never lost; `--keep` drops old day-indexes and `--archive` copies them to S3.
+- **Scales out**: `--shards` splits an index over cores, `--replicate` keeps a read copy, `--nodes` runs a cluster of full copies.
 
 ## Built into other runtimes
 
-The same library indexes a [mail](rt-mail.txt) runtime's messages for IMAP `SEARCH`, `SORT` and JMAP, a [storage](rt-storage.txt)'s file names for its web search, a [metrics](rt-metrics.txt) runtime's logs for LogQL line filters, an [idp](rt-idp.txt)'s accounts for its people search, and a [cache](rt-cache.txt)'s hashes for `FT.SEARCH`. Each answers only what its asker may read; each keeps it only with `--search-builtin`, or gives its changes to a search runtime with `--search <runtime>`.
+The same engine powers a [mail](rt-mail.txt) runtime's mailbox search, a [storage](rt-storage.txt)'s file search, a [metrics](rt-metrics.txt) runtime's log filters, an [idp](rt-idp.txt)'s people search and a [cache](rt-cache.txt)'s `FT.SEARCH`, each with `--search-builtin`; or they hand their data to a search runtime with `--search <runtime>`.
 
-## Moving from Meilisearch
+## Commands
 
-Point the SDK or InstantSearch at the runtime's port with a key from `--keys`; tenant tokens are signed with a key as Meilisearch signs them. Copy each index's settings with `GET` and `PATCH /indexes/<uid>/settings` and its documents with `POST /indexes/<uid>/documents/fetch` and `POST /indexes/<uid>/documents`; a Meilisearch dump is not read. The runtime's own settings and search parameters start with `x-socketley-`: stemming, compound words and CJK dictionaries per index, disjunctive and hierarchical facets per search.
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
 
-Request bodies may come compressed (`Content-Encoding` gzip, deflate or br) or chunked, as the SDKs send them; one that opens past `--max-packet` is refused. Of the experimental features, `editDocumentsByFunction` runs the part of Rhai the SDKs use (assignments, templates, `if`/`else`, `doc = ()`, the string, map and array methods), and `chatCompletions` keeps each workspace's settings and an index's `chat` setting, but no model is called: a chat completion answers with an error event. Chat workspaces and webhooks are held in memory and are gone after a restart.
-
-## Works with
-
-A [db](rt-db.txt) or a stream as a source, the [idp](rt-idp.txt) for tenant tokens and its people search, [mail](rt-mail.txt) for its message index, [metrics](rt-metrics.txt) for its log index, and a [storage](rt-storage.txt) for its archive. Coming from Elasticsearch: [Moving from Elasticsearch](elasticsearch.txt).
+- `socketley <name> search <index> [query] [--filter <f>] [--limit <n>] [--json]`: Searches an index and prints each hit's document on a line, then how many matched; --json prints the API's answer.
+- `socketley <name> drop <index>`: Deletes an index and its documents, and waits until it is gone.
+- `socketley <name> repair <index>`: Rewrites an index's segment files into one, and waits until that is done.
+- `socketley <name> repartition <index> <partitions>`: Builds the index again in another number of partitions (1 to 64) from its documents, then swaps it in.
 
 ## Flags
 

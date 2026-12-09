@@ -4,16 +4,28 @@ TCP, UDP, WebSocket and HTTP on one port, answered by Lua or by a built-in path
 
 A **server** is one port for long-lived connections: TCP lines, WebSocket, HTTP and RESP on the same port, or UDP datagrams. Without a script it relays messages between clients; with Lua it answers them, as a chat room, a game server, a line protocol or an API.
 
+## Try it
+
+1. A chat: every line one client sends reaches every other client.
+
+   ```
+   socketley create server chat -p 9000 -s
+   ```
+2. Connect in two terminals with `nc 127.0.0.1 9000` and type.
+
+## Common setups
+
 ```
-socketley create server chat -p 9000 -s                    # every line reaches every other client
 socketley create server echo -p 9001 --send-to sender -s   # answers whoever spoke
 socketley create server room -p 9003 --lua room.lua -s     # the script decides who hears what
-socketley create server site -p 8080 --http /srv/site --http-cache -s
+socketley create server site -p 8000 --http /srv/site --http-cache -s
 socketley create server api -p 9002 --lua api.lua --cache store -s
 ```
 
+A script for a room: whoever sends "join" hears everything said in it.
+
 ```
--- room.lua: whoever sends "join" hears everything said in the room
+-- room.lua
 function on_client_message(id, msg)
   if msg == "join" then self.join_group(id, "room") else self.group_send("room", msg) end
   return true   -- handled, so nothing is relayed on its own
@@ -36,6 +48,12 @@ end
 ## Works with
 
 A [proxy](rt-proxy.txt) in front for names and TLS, a [cache](rt-cache.txt) behind for state, a [client](rt-client.txt) to chain servers. Its counters reach [metrics](rt-metrics.txt) without setup.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley <name> send <message>`: Sends a message to every client connected to the server.
 
 ## Flags
 

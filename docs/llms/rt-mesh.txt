@@ -2,30 +2,90 @@
 
 A private WireGuard network of your machines and devices, through NAT, with rules, routes and relays
 
-A **mesh** runtime makes your machines and devices one private network over WireGuard. Each member has a fixed address and reaches every other by it, through NAT and wherever it is. A **coordination** keeps the network; each Linux machine is a **node** that programs the kernel's WireGuard itself; phones, PCs and routers join as static members with WireGuard's own app, and unchanged Tailscale clients join as well.
+A **mesh** runtime turns your machines and devices into one private network, like Tailscale. Every member gets a fixed address and reaches every other member by it, through NAT, from anywhere, encrypted with WireGuard. You run the whole thing yourself.
+
+## In three steps
+
+1. On the server, create the coordination behind the entrance at `https://mesh.example.com`; people sign in through your [idp](rt-idp.txt) `auth`.
+
+   ```
+   socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
+   ```
+2. On each machine, join. You approve a code in the browser, signed in as yourself.
+
+   ```
+   sudo socketley mesh join mesh.example.com
+   ```
+3. Add a phone: scan the QR code with the WireGuard app.
+
+   ```
+   socketley home member add phone --format qr
+   ```
+
+Now `socketley mesh status` on a machine shows its address and its peers, and every member can reach every other by its address.
+
+## Day to day
 
 ```
-# on the VPS, behind the entrance at https://mesh.example.com
-socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
-# on a machine at home, as a person of auth
-socketley mesh join mesh.example.com
-# a phone, from the VPS: a QR code its WireGuard app scans
-socketley home member add phone --format qr
+socketley home nodes                 # every machine of the network and its state
+socketley home approve laptop        # let a waiting machine in
+socketley mesh status                # on a machine: its address and peers
+socketley mesh netcheck              # on a machine: what its network allows
 ```
 
-## What it does
+## The parts
 
-- **Kernel WireGuard**: A node makes its interface, routes and peers over netlink, no `wg` or `ip`; a worker that dies takes the interface over again.
-- **Through NAT**: STUN, disco pings, port mapping over PCP, NAT-PMP and UPnP, the birthday method through a hard NAT, and relays of its own with DERP and UDP.
-- **Rules**: Tailscale's HuJSON policy (`--acl`), enforced by each node in nftables before Docker's DNAT, down to a port behind a router.
-- **Routes and exit nodes**: `--advertise-routes`, `--advertise-exit-node`, approved by an admin or the policy's autoApprovers; a standby router takes over.
-- **Names**: A stub DNS on each node with split DNS, extra records and services with an address of their own; HTTPS certificates for members over DNS-01.
-- **Highly available**: Several coordinations keep the network in a Raft log of their own; a node whose coordination is gone dials the next.
-- **Tailscale clients**: `tailscale up --login-server` with a key of the coordination; tested with 1.80 and 1.104.
+- **Coordination**: One mesh runtime with `--mode control`, usually on a server with a public address. It keeps the list of members and their keys and decides who may talk to whom.
+- **Nodes**: Each Linux machine you join becomes a node: it gets an address in the network and connects directly to the others where it can.
+- **Members**: Phones, laptops and routers join with the normal WireGuard app (a QR code), and unchanged Tailscale clients can join too.
+
+## What it can do
+
+- **Through any NAT**: Direct connections wherever possible (STUN, port mapping, hole punching), and relays of your own where not.
+- **Access rules**: Tailscale's policy format (`--acl`): who may reach which machine and port, enforced on each node.
+- **Subnets and exit nodes**: A node can carry a whole LAN for the others, or all their internet traffic, once an admin approves it.
+- **Names**: Members reach each other by name; extra DNS records and named services; HTTPS certificates for member names.
+- **Highly available**: Several coordinations keep the network together; a node whose coordination is gone uses the next.
+- **Kernel WireGuard**: Nodes use the kernel's WireGuard (or socketley's own), set up directly, with no wg or ip tools needed.
 
 ## Works with
 
-The coordination stands behind the entrance [proxy](rt-proxy.txt), which terminates TLS, and signs people in through an [idp](rt-idp.txt) runtime. Other runtimes bind to a node's addresses with `--bind mesh:<node>`; a [proxy](rt-proxy.txt) or an [mqtt](rt-mqtt.txt) broker lets in members with `--auth mesh:<node>`; a [cache](rt-cache.txt) replicates with TLS turned on over a mesh address; a [metrics](rt-metrics.txt) runtime scrapes `mesh:<node>/<selector>`; a [dns](rt-dns.txt) resolver with `--health` becomes an anycast address with `--anycast`, and one with `--recursion mesh` the members' server with the coordination's `--dns`; and the daemon's Raft runs inside the network with `--raft-listen mesh:<node>:<port>`.
+The coordination stands behind the entrance [proxy](rt-proxy.txt), which does TLS, and signs people in through an [idp](rt-idp.txt). Other runtimes can listen only inside the network (`--bind mesh:<node>`) or let in only its members (`--auth mesh:<node>` on a proxy or mqtt broker); a [dns](rt-dns.txt) resolver can serve the members; a [metrics](rt-metrics.txt) runtime can scrape the machines over it.
+
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley mesh join <coordination address> [--name <runtime>] [--hostname <name>] [--hub <host:port>] [--tags <tags>] [--key <pre-auth key>] [--idp <idp address>]`: Makes this machine a node of a mesh network: you sign in through the coordination's idp (or use a pre-auth --key), and the node runtime is created and links.
+- `socketley mesh login [<node runtime>] [--idp <idp address>]`: Signs a node whose key expired in again at the coordination's idp; it keeps its address and name.
+- `socketley mesh status [--node <runtime>]`: Asks this machine's node (mesh, unless --node names another) for its peers, rules, firewall, DNS stub and NAT.
+- `socketley mesh netcheck [--node <runtime>]`: Asks this machine's node what its network allows: UDP, the address the internet sees, the kind of NAT, each peer's path.
+- `socketley mesh whois <address or name> [--node <runtime>]`: Asks this machine's node which node and user an address or name of the network belongs to.
+- `socketley mesh ping <peer> [--node <runtime>]`: Pings a peer from this machine's node and says which way the answer came (direct or relayed).
+- `socketley <name> nodes`: Lists every node of the network with its address, user, state, days left on its key, and tags.
+- `socketley <name> show <node>`: Shows one node: its addresses, user, tags, key expiry and the endpoints it last reported.
+- `socketley <name> audit [--since <duration>]`: Prints the audit log: who did what to the network, a JSON line each.
+- `socketley <name> routes [<node> --approve|--reject <prefixes or all>]`: Lists the subnet routes nodes offer and who carries them, or approves or rejects a node's routes.
+- `socketley <name> relays [remove <relay>]`: Lists the relays nodes can fall back on, or removes one.
+- `socketley <name> coordinations [remove <number>]`: Lists the network's coordinations (voters, joining, linked) and which leads, or removes one.
+- `socketley <name> service list | add <name> --host <node> --port <port> [--tags <tags>] | del <name>`: Lists, adds or removes a named service of the network (a node and port), which nodes find by name.
+- `socketley <name> dns-record list | add <name> <address> | del <name> [<address>]`: Lists, adds or removes a name the network's DNS answers with an address.
+- `socketley <name> approve <node>`: Lets a pending node into the network.
+- `socketley <name> expire <node>`: Ends a node's key now; it must sign in again.
+- `socketley <name> forget <node>`: Removes a node from the network.
+- `socketley <name> rename <node> <name>`: Gives a node another name.
+- `socketley <name> tag <node> <tags>`: Sets a node's tags, which the policy's rules refer to.
+- `socketley <name> address <node> <address>`: Gives a node another address in the network.
+- `socketley <name> key create [--reusable] [--preapproved] [--ephemeral] [--control] [--expires <duration>] [--tags <tags>] [--user <name>] | list | revoke <id>`: Creates a pre-auth key for servers to join with (printed once), lists the keys, or revokes one.
+- `socketley <name> member add <name> [--hub <node>] [--public-key <key>] [--format conf|qr] [--link] [--keepalive <seconds>] [--tags <tags>] [--user <name>] | find <text> | list | remove <name>`: Adds a static WireGuard member (a phone, a router) and prints its configuration or QR code; finds, lists or removes members.
+- `socketley <name> peers`: On a node: its state and address, and each peer with its path (direct, relay), endpoint, last handshake and traffic.
+- `socketley <name> wireguard`: On a node: its WireGuard state as wg show prints it, without the private key.
+- `socketley <name> status`: On a node: as peers, plus whether its rules are in place, a firewall in the way, its DNS stub and its NAT.
+- `socketley <name> netcheck`: On a node: what its network allows: UDP, the address the internet sees, the kind of NAT, and each peer's path.
+- `socketley <name> cert`: On a node: gets an HTTPS certificate for the node's name in the network.
+- `socketley <name> whois <address or name>`: Says which node and user an address or name of the network belongs to.
+- `socketley <name> ping <peer>`: Pings a peer through the mesh and says which way the answer came (direct or relayed).
+- `socketley <name> policy set <file> | check <file> | test <source> <destination>:<port> [proto] | show | clear`: Shows, sets, checks or clears the network's access policy, or tests whether one node may reach another's port.
 
 ## Flags
 

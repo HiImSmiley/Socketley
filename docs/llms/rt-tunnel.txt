@@ -4,13 +4,19 @@ Makes a machine without an address of its own reachable through an edge it dials
 
 A **tunnel** makes a machine with no address of its own reachable, such as one at home behind a router. An **agent** there dials out to an **edge** the internet reaches; nothing is opened on the router.
 
-```
-# on the machine with the address
-socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s
-# on the machine at home, signed in as an admin of auth
-socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
-    --tcp mc:25565=127.0.0.1:25565
-```
+## Set one up
+
+1. On a machine the internet reaches, create the edge behind the entrance; admins of your [idp](rt-idp.txt) approve agents.
+
+   ```
+   socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s
+   ```
+2. On the machine at home, join and name what it offers: a website (served under the edge's domain as `home`) and a TCP port, here a Minecraft server.
+
+   ```
+   socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
+       --tcp mc:25565=127.0.0.1:25565
+   ```
 
 ## What it does
 
@@ -24,6 +30,20 @@ socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
 
 The edge machine needs what the [public HTTPS recipe](deploy.txt) sets up: a [dns](rt-dns.txt) runtime, which answers the services' names, and its entrance [proxy](rt-proxy.txt), which terminates TLS. It also needs an [idp](rt-idp.txt) runtime, here `auth`: its admins may join agents, and its users sign in for `--forward`.
 
+## Commands
+
+`<name>` is the runtime's name; `socketley <name> help` lists the same.
+
+- `socketley tunnel join <edge address> [--name <agent>] [--http <service>=<host>:<port>,...] [--tcp <service>:<edge port>=<host>:<port>,...] [--udp <service>:<edge port>=<host>:<port>,...] [--replace] [--idp <idp address>]`: Makes this machine an agent of a tunnel edge, offering the services named, authorized by an admin of the edge's idp.
+- `socketley tunnel connect <edge address> <host>:<port>|<agent>/<service> [--idp <idp address>]`: Connects stdin and stdout to a service behind an edge, for ssh's ProxyCommand and the like.
+- `socketley tunnel ssh <edge address> [--agent <agent>] [--idp <idp address>]`: Connects stdin and stdout to ssh on the edge's own machine, or on an agent with --agent: ssh's ProxyCommand, through port 443.
+- `socketley tunnel share <edge address> <port>|<address>:<port> [--public] [--for <1m to 24h>] [--idp <idp address>]`: Shares a local port through an edge under a short random name, for people you choose or, with --public, for anyone, until it ends.
+- `socketley <name> invite <agent> [--http ..] [--tcp ..] [--udp ..]`: Prints a one-time invitation for an agent, naming the HTTP, TCP and UDP services it may offer through this edge.
+- `socketley <name> set <agent> [--http ..] [--tcp ..] [--udp ..]`: Changes the services an agent that already joined may offer.
+- `socketley <name> list`: Lists the agents of this edge, whether each is connected, and its services.
+- `socketley <name> shares`: Lists the shares open on this edge: their names, where they lead, who may use them and when they end.
+- `socketley <name> revoke <agent>`: Takes an agent's right away; its connection ends and its invitation no longer works.
+
 ## Flags
 
 Every flag a tunnel runtime takes, by group.
@@ -34,6 +54,7 @@ Every flag a tunnel runtime takes, by group.
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). |
 | `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
 
 **Network**
 
