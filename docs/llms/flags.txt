@@ -570,7 +570,7 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. Types: sql. |
+| `--web` | int | Studio and changes port: HTTP on 127.0.0.1 behind the entrance: the studio at / (browse, edit and design the databases, signed in with an account of --users) and /_changes, each committed row change as a server-sent event. Types: sql. |
 | `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. Types: sql. |
 
 **Durability**

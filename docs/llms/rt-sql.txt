@@ -126,7 +126,7 @@ Every flag a sql runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. |
+| `--web` | int | Studio and changes port: HTTP on 127.0.0.1 behind the entrance: the studio at / (browse, edit and design the databases, signed in with an account of --users) and /_changes, each committed row change as a server-sent event. |
 | `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. |
 
 **Durability**
