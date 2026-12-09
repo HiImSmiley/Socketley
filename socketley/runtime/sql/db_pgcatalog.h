@@ -157,6 +157,10 @@ std::optional<oid> reg_in(type_oid t, const catalog_view& cat, const reg_globals
 // regroleout and regdatabaseout: the name of `id`, none for an OID that is no role or database.
 std::optional<std::string> reg_out(type_oid t, const catalog_view& cat, const reg_globals& g, oid id);
 
+// A btree class `named` for a part of type `t`: 1 when it takes the type, -1 when it is another type's, 0 when no
+// class has the name.
+int btree_class_fit(const catalog_view& cat, const std::string& named, type_oid t);
+
 // pg_get_constraintdef's text of `r`'s constraint `c`, every table it names qualified by its schema.
 std::string constraint_definition(const catalog_view& cat, const relation_desc& r, const constraint_desc& c);
 

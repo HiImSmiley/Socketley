@@ -2355,7 +2355,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 }
                 else
                     return false;
-                usable = gist::index_class(x.method, k < x.opclass.size() ? x.opclass[k] : std::string(), t,
+                usable = gist::index_class(x.am.empty() ? x.method : x.am, k < x.opclass.size() ? x.opclass[k] : std::string(), t,
                                            std::string(), true, c, state, msg);
                 gi.classes.push_back(c);
                 gi.exprs.push_back(std::move(b));
@@ -5359,7 +5359,7 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                 const type_oid ty = t.slot_types[ix.columns[k]].oid;
                 gin::opclass c{};
                 std::string state, msg;
-                if (!gist::index_class(x.method, k < x.opclass.size() ? x.opclass[k] : std::string(), ty,
+                if (!gist::index_class(x.am.empty() ? x.method : x.am, k < x.opclass.size() ? x.opclass[k] : std::string(), ty,
                                        format_type(ty, -1), true, c, state, msg))
                     return fail(state, msg);
                 ix.gin.push_back(c);

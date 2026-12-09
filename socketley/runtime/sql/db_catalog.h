@@ -91,6 +91,8 @@ struct index_desc
     std::optional<std::string> where_sql;   // a partial index
     bool valid{true};                       // false while CREATE INDEX builds it
     std::string method;                     // "hash" for USING hash, which the same B+-tree serves; empty for btree
+    // EXCLUDE USING btree or hash: the method declared, served by GiST's keyed layout of scalars (`method` "gist").
+    std::string am;
     oid parent{0};                          // a partition's index: the partitioned table's index it is part of
 };
 

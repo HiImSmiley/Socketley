@@ -575,6 +575,8 @@ private:
         std::function<void(std::string)> running;   // the answer of the statement that runs, given once
         std::deque<part_call> queued;               // statements sent while one runs, in the order they came
         uint64_t pinned{0};                         // the group whose lead it holds here (sql_nodes::pin_lead), 0 none
+        // Lets the running statement's sink go of itself and its session, and hands the sink over to be kept.
+        std::function<std::shared_ptr<void>()> unhook;
     };
     std::map<uint64_t, part_session> m_part_sessions;
     uint64_t m_part_seq{0};

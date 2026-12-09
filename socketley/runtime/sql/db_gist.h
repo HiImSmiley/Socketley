@@ -62,10 +62,12 @@ void scalar_key(uint8_t part, type_oid t, const datum& v, std::string& out);
 
 // An index whose parts' values are kept as items of a class: GIN's and GiST's.
 inline bool keyed_items(std::string_view method) { return method == "gin" || method == "gist"; }
-// The class of an index part by the index's method.
+// The class of an index part by the index's method; EXCLUDE's btree or hash keys every part as a scalar.
 inline bool index_class(std::string_view method, const std::string& named, type_oid t, const std::string& type_name,
                         bool btree_gist, gin::opclass& out, std::string& sqlstate, std::string& message)
 {
+    if (method == "btree" || method == "hash")
+        return out = gin::opclass::scalar_ops, true;
     return method == "gist" ? class_for(named, t, type_name, btree_gist, out, sqlstate, message)
                             : gin::class_for(named, t, type_name, out, sqlstate, message);
 }

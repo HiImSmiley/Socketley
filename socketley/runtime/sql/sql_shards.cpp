@@ -2034,6 +2034,16 @@ void sql_run::part_here(std::string name, uint64_t key, std::string user, std::s
                       next.fresh, 0, std::move(next.answer));
         });
     };
+    // The sink's done holds the sink until the session answers; a stop that ends the session first lets go of it.
+    ps.unhook = [weak = std::weak_ptr<part_sink>(sink)]() -> std::shared_ptr<void> {
+        auto held = weak.lock();
+        if (held)
+        {
+            const auto done = std::exchange(held->done, nullptr);
+            const auto copy = std::exchange(held->copy_wanted, nullptr);
+        }
+        return held;
+    };
     if (fresh)
         s->part_fresh();
     s->run(sql, *sink);

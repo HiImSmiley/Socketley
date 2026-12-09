@@ -929,6 +929,8 @@ void register_type(const type_info& t, std::vector<std::string> enum_labels, std
 
 void register_composite(std::shared_ptr<const composite_shape> s, type_oid array)
 {
+    // An OID a dropped base type had is no base type now, as for an enum, a domain and a range.
+    unregister_base_type(s->oid);
     type_info t{};
     t.oid = s->oid;
     t.name = s->name;

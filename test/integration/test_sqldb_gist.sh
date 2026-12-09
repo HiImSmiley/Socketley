@@ -451,6 +451,72 @@ SQL
    'ERROR:  conflicting key value violates exclusion constraint "ex5_r_excl" DETAIL:  Key (r)=([4,7)) conflicts with existing key (r)=([1,5)). ERROR:  conflicting key value violates exclusion constraint "ex6_p_excl" DETAIL:  Key (p)=((1.0000001,1)) conflicts with existing key (p)=((1,1)). 3' \
    'a partial EXCLUDE (WHERE) and EXCLUDE over points'
 
+# EXCLUDE USING btree and hash: `=` alone, as a unique index would hold it but with 23P01 and NULLs never equal.
+ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
+CREATE TABLE exb (id int, k text, v int, EXCLUDE USING btree (k WITH =) INCLUDE (v) WITH (fillfactor = 70));
+INSERT INTO exb VALUES (1, 'a', 1), (2, 'b', 2), (3, NULL, 3), (4, NULL, 4);
+INSERT INTO exb VALUES (5, 'a', 5);
+UPDATE exb SET k = 'b' WHERE id = 1;
+CREATE TABLE exh (k int, EXCLUDE USING hash (k WITH =));
+INSERT INTO exh VALUES (1), (2);
+UPDATE exh SET k = 1 WHERE k = 2;
+CREATE TABLE exb2 (a int, b int, EXCLUDE USING btree (a DESC WITH =, b WITH =) DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO exb2 VALUES (1, 1), (1, 1);
+UPDATE exb2 SET b = 2 WHERE ctid = (SELECT min(ctid) FROM exb2);
+COMMIT;
+SELECT string_agg(a || '/' || b, ',' ORDER BY b) FROM exb2;
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid IN ('exb'::regclass, 'exh'::regclass, 'exb2'::regclass) AND contype = 'x' ORDER BY 1;
+SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname IN ('exb_k_v_excl', 'exh_k_excl') ORDER BY 1;
+SELECT indexdef FROM pg_indexes WHERE indexname = 'exb_k_v_excl';
+SELECT id FROM exb WHERE k = 'a';
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "exb_k_v_excl" DETAIL:  Key (k)=(a) conflicts with existing key (k)=(a). ERROR:  conflicting key value violates exclusion constraint "exb_k_v_excl" DETAIL:  Key (k)=(b) conflicts with existing key (k)=(b). ERROR:  conflicting key value violates exclusion constraint "exh_k_excl" DETAIL:  Key (k)=(1) conflicts with existing key (k)=(1). 1/1,1/2 exb2_a_b_excl|EXCLUDE USING btree (a DESC WITH =, b WITH =) DEFERRABLE INITIALLY DEFERRED exb_k_v_excl|EXCLUDE USING btree (k WITH =) INCLUDE (v) WITH (fillfactor='\''70'\'') exh_k_excl|EXCLUDE USING hash (k WITH =) exb_k_v_excl|btree exh_k_excl|hash CREATE INDEX exb_k_v_excl ON public.exb USING btree (k) INCLUDE (v) WITH (fillfactor='\''70'\'') 1' \
+   'EXCLUDE USING btree and hash: 23P01 on equal keys, NULLs apart, DEFERRABLE, shown with their method'
+
+ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
+CREATE TABLE exr1 (a int, b int, EXCLUDE USING hash (a WITH =, b WITH =));
+CREATE TABLE exr2 (a int, EXCLUDE USING hash (a DESC WITH =));
+CREATE TABLE exr3 (a int, b int, EXCLUDE USING hash (a WITH =) INCLUDE (b));
+CREATE TABLE exr4 (a int, EXCLUDE USING hash (a WITH =) WITH (deduplicate_items = off));
+CREATE TABLE exr5 (a int, EXCLUDE USING btree (a WITH <>));
+CREATE TABLE exr6 (a int, EXCLUDE USING btree (a WITH <));
+CREATE TABLE exr7 (p point, EXCLUDE USING btree (p WITH ~=));
+CREATE TABLE exr8 (a int, EXCLUDE USING btree (a nope_ops WITH =));
+CREATE TABLE exr9 (a int, EXCLUDE USING btree (a text_ops WITH =));
+CREATE TABLE exr10 (a int, EXCLUDE USING gin (a WITH =));
+CREATE TABLE exr11 (a int, EXCLUDE USING brin (a WITH =));
+CREATE TABLE exr12 (a int);
+CREATE INDEX ON exr12 (a nope_ops);
+CREATE INDEX ON exr12 (a text_ops);
+SQL
+)" \
+   'ERROR:  access method "hash" does not support multicolumn indexes ERROR:  access method "hash" does not support ASC/DESC options ERROR:  access method "hash" does not support included columns ERROR:  unrecognized parameter "deduplicate_items" ERROR:  operator <>(integer,integer) is not a member of operator family "integer_ops" DETAIL:  The exclusion operator must be related to the index operator class for the constraint. ERROR:  operator <(integer,integer) is not commutative DETAIL:  Only commutative operators can be used in exclusion constraints. ERROR:  data type point has no default operator class for access method "btree" HINT:  You must specify an operator class for the index or define a default operator class for the data type. ERROR:  operator class "nope_ops" does not exist for access method "btree" ERROR:  operator class "text_ops" does not accept data type integer ERROR:  access method "gin" does not support exclusion constraints ERROR:  access method "brin" does not support exclusion constraints ERROR:  operator class "nope_ops" does not exist for access method "btree" ERROR:  operator class "text_ops" does not accept data type integer' \
+   'what EXCLUDE over btree and hash refuses, in Postgres 19 words, and a btree class that does not exist or fit'
+
+# ON CONFLICT with an exclusion constraint: DO NOTHING skips the row in the way, named or not; DO UPDATE is refused.
+ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
+CREATE TABLE exo (id serial PRIMARY KEY, r int4range, CONSTRAINT exo_x EXCLUDE USING gist (r WITH &&));
+INSERT INTO exo (r) VALUES ('[1,5)');
+INSERT INTO exo (r) VALUES ('[3,8)') ON CONFLICT ON CONSTRAINT exo_x DO NOTHING RETURNING id;
+INSERT INTO exo (r) VALUES ('[5,8)') ON CONFLICT ON CONSTRAINT exo_x DO NOTHING RETURNING r;
+INSERT INTO exo (r) VALUES ('[6,7)'), ('[20,30)'), ('[25,26)') ON CONFLICT DO NOTHING;
+INSERT INTO exo (id, r) VALUES (1, '[50,60)') ON CONFLICT DO NOTHING;
+INSERT INTO exo (r) VALUES ('[1,2)') ON CONFLICT ON CONSTRAINT exo_x DO UPDATE SET r = '[100,101)';
+INSERT INTO exo (r) VALUES ('[1,2)') ON CONFLICT ON CONSTRAINT exo_x DO SELECT RETURNING r;
+INSERT INTO exo (r) VALUES ('[1,2)') ON CONFLICT (r) DO NOTHING;
+SELECT string_agg(id || ':' || r, ' ' ORDER BY id) FROM exo;
+CREATE TABLE exo2 (r int4range, CONSTRAINT exo2_x EXCLUDE USING gist (r WITH &&) DEFERRABLE);
+INSERT INTO exo2 VALUES ('[1,2)') ON CONFLICT ON CONSTRAINT exo2_x DO NOTHING;
+CREATE TABLE exo3 (k text, CONSTRAINT exo3_x EXCLUDE USING btree (k WITH =));
+INSERT INTO exo3 VALUES ('a'), ('a'), ('b') ON CONFLICT ON CONSTRAINT exo3_x DO NOTHING;
+SELECT string_agg(k, ',' ORDER BY k) FROM exo3;
+SQL
+)" \
+   '[5,8) ERROR:  ON CONFLICT DO UPDATE not supported with exclusion constraints ERROR:  ON CONFLICT DO SELECT not supported with exclusion constraints ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification 1:[1,5) 3:[5,8) 5:[20,30) ERROR:  ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters a,b' \
+   'ON CONFLICT ON CONSTRAINT over EXCLUDE: DO NOTHING skips a conflicting row, DO UPDATE and DO SELECT refused'
+
 ok "$(s <<'SQL'
 CREATE TABLE ex7 (id int, r int4range, EXCLUDE USING gist (r WITH &&) DEFERRABLE);
 CREATE TABLE ex8 (id int, r int4range, EXCLUDE USING gist (r WITH &&));

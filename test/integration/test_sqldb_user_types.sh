@@ -215,6 +215,20 @@ SQL
 )" 'ERROR:  type "semver" already exists ERROR:  type output function must be specified ERROR:  type input function semver_in must return type semver2 ERROR:  function nope_in(cstring) does not exist ERROR:  conflicting or redundant options ERROR:  alignment "weird" not recognized ERROR:  type "semver3" does not exist HINT:  Create the type as a shell type, then create its I/O functions, then do a full CREATE TYPE. ERROR:  could not make operator class "semver_ops2" be default for type semver DETAIL:  Operator class "semver_ops" already is the default. ERROR:  invalid operator number 6, must be between 1 and 5 ERROR:  ordering comparison functions must have two arguments ERROR:  access method "nope" does not exist ERROR:  operator class "nope" does not exist for access method "btree" NOTICE:  operator class "nope" does not exist for access method "btree", skipping' \
    'CREATE TYPE and CREATE/DROP OPERATOR CLASS refused as Postgres refuses them'
 
+# A shell, a domain and an enum share pg_type's names, so none takes the name another holds.
+ok "$(s <<'SQL'
+CREATE TYPE sh3;
+CREATE DOMAIN sh3 AS int;
+CREATE DOMAIN dm1 AS int;
+CREATE TYPE dm1 AS ENUM ('a');
+ALTER DOMAIN dm1 RENAME TO sh3;
+SELECT typname, typtype FROM pg_type WHERE typname IN ('sh3', 'dm1') ORDER BY 1, 2;
+DROP DOMAIN dm1;
+DROP TYPE sh3;
+SQL
+)" 'ERROR:  type "sh3" already exists ERROR:  type "dm1" already exists ERROR:  type "sh3" already exists dm1|d sh3|p' \
+   'a domain or an enum does not take the name of a shell type or of a domain'
+
 # ── after a restart ─────────────────────────────────────────────────────────
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" || echo "  FAIL: the runtime does not answer after its restart"

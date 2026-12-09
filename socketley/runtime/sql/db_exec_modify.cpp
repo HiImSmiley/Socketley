@@ -3097,6 +3097,41 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                         const table_row* ns = &nr;
                         std::vector<evaluator> xev;
                         SQL_TRY_EVAL(slot_row(t, nr, e, xev, nx, ns));
+                        // An EXCLUDE arbiter (DO NOTHING alone): a row the new one's values conflict with is in the way.
+                        if (ix.exclude)
+                        {
+                            std::unique_ptr<bool[]> nb;
+                            const std::span<const bool> nulls = nulls_of(*ns, nb);
+                            std::vector<datum> parts(ix.columns.size());
+                            std::unique_ptr<bool[]> pn(new bool[ix.columns.size()]());
+                            bool any_null = false;
+                            for (size_t k = 0; k < ix.columns.size(); ++k)
+                            {
+                                parts[k] = ns->v[ix.columns[k]];
+                                pn[k] = nulls[ix.columns[k]];
+                                any_null |= pn[k];
+                            }
+                            if (!takes || any_null)
+                                continue;
+                            std::string values;
+                            exclusion_values(*ix.exclude, parts, std::span<const bool>(pn.get(), parts.size()), values);
+                            reply<std::pair<db_error, std::string>> rp;
+                            auto sink = rp.sink();
+                            exclusion_check(e.t, ix.tree, ix.exclude, std::move(values), {nr.key}, e.cx.tz, e.cx.session,
+                                            [sink](db_error err, std::string other) {
+                                                sink({std::move(err), std::move(other)});
+                                            });
+                            SQL_AWAIT_REPLY(rp);
+                            const db_error& err = (*rp.v)->first;
+                            if (err.sqlstate == "23P01")
+                                existing = nr.key;
+                            else if (!err.sqlstate.empty())
+                            {
+                                e.fail(err);
+                                SQL_FAIL();
+                            }
+                            continue;
+                        }
                         if (takes && unique_applies(ix, *ns))
                         {
                             std::unique_ptr<bool[]> nb;

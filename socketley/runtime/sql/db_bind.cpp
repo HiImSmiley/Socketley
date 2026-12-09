@@ -2863,8 +2863,14 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 if (c.name == s.conflict->constraint)
                 {
                     found = true;
-                    if (c.k != constraint_desc::kind::unique && c.k != constraint_desc::kind::primary)
+                    if (c.k != constraint_desc::kind::unique && c.k != constraint_desc::kind::primary &&
+                        c.k != constraint_desc::kind::exclusion)
                         return fail("42809", "constraint in ON CONFLICT clause has no associated index", s.loc);
+                    // An exclusion constraint names no row to update or return, as infer_arbiter_indexes refuses it.
+                    if (c.k == constraint_desc::kind::exclusion && (s.conflict->do_update || s.conflict->do_select))
+                        return fail("42809", std::string("ON CONFLICT DO ") +
+                                                 (s.conflict->do_update ? "UPDATE" : "SELECT") +
+                                                 " not supported with exclusion constraints", s.loc);
                     for (size_t i = 0; i < r->indexes.size(); ++i)
                         if (r->indexes[i].id == c.index)
                             cc.arbiters.push_back(r->indexes[i].primary ? -1 : static_cast<int>(i));
@@ -2975,9 +2981,17 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
         else
         {
             cc.untargeted = true;
+            // Every unique and exclusion index, as ExecCheckIndexConstraints reads them with no arbiter named; MySQL's
+            // ON DUPLICATE KEY UPDATE updates the row a unique key finds alone.
             for (size_t i = 0; i < r->indexes.size(); ++i)
-                if (r->indexes[i].unique && r->indexes[i].valid)
-                    cc.arbiters.push_back(r->indexes[i].primary ? -1 : static_cast<int>(i));
+            {
+                const index_desc& x = r->indexes[i];
+                const bool exclusion = !s.conflict->do_update && std::any_of(r->constraints.begin(), r->constraints.end(), [&](const constraint_desc& c) {
+                    return c.k == constraint_desc::kind::exclusion && c.index == x.id;
+                });
+                if ((x.unique || exclusion) && x.valid)
+                    cc.arbiters.push_back(x.primary ? -1 : static_cast<int>(i));
+            }
         }
         cc.do_update = s.conflict->do_update;
         cc.do_select = s.conflict->do_select;

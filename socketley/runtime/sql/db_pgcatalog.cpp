@@ -384,6 +384,40 @@ std::string index_expr(const system_context& cx, const std::shared_ptr<const rel
     return predicate || bare_call(*t) ? *t : "(" + *t + ")";
 }
 
+// An index's INCLUDE list and its reloptions as flatten_reloptions writes them: each name=value, the value quoted
+// unless it reads as an identifier.
+std::string index_tail(const relation_desc& r, const index_desc& x)
+{
+    std::string s;
+    if (!x.include.empty())
+    {
+        s += " INCLUDE (";
+        for (size_t i = 0; i < x.include.size(); ++i)
+            s += (i ? ", " : "") + quote_ident(r.columns[static_cast<size_t>(x.include[i] - 1)].name);
+        s += ")";
+    }
+    if (x.nulls_not_distinct)
+        s += " NULLS NOT DISTINCT";
+    for (size_t i = 0; i < x.options.size(); ++i)
+    {
+        const size_t eq = x.options[i].find('=');
+        const std::string v = eq == std::string::npos ? std::string() : x.options[i].substr(eq + 1);
+        s += (i ? ", " : " WITH (") + x.options[i].substr(0, eq) + "=";
+        if (!v.empty() && quote_ident(v) == v)
+            s += v;
+        else
+        {
+            s += "'";
+            for (const char c : v)
+                s += c == '\'' ? std::string("''") : std::string(1, c);
+            s += "'";
+        }
+    }
+    if (!x.options.empty())
+        s += ")";
+    return s;
+}
+
 std::string index_def(const catalog_view& cat, const system_context& cx, const std::shared_ptr<const relation_desc>& rp,
                       const index_desc& x, bool pretty)
 {
@@ -391,7 +425,7 @@ std::string index_def(const catalog_view& cat, const system_context& cx, const s
     // An index of a partitioned table is its own alone (ON ONLY), as ruleutils prints it.
     std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
                     (r.k == relation_desc::kind::partitioned ? "ONLY " : "") + quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING " +
-                    (x.method.empty() ? "btree" : x.method) + " (";
+                    (!x.am.empty() ? x.am : x.method.empty() ? "btree" : x.method) + " (";
     for (size_t i = 0; i < x.columns.size(); ++i)
     {
         s += i ? ", " : "";
@@ -410,34 +444,7 @@ std::string index_def(const catalog_view& cat, const system_context& cx, const s
         if (nulls_first != desc)
             s += nulls_first ? " NULLS FIRST" : " NULLS LAST";
     }
-    s += ")";
-    if (!x.include.empty())
-    {
-        s += " INCLUDE (";
-        for (size_t i = 0; i < x.include.size(); ++i)
-            s += (i ? ", " : "") + quote_ident(r.columns[static_cast<size_t>(x.include[i] - 1)].name);
-        s += ")";
-    }
-    if (x.nulls_not_distinct)
-        s += " NULLS NOT DISTINCT";
-    // flatten_reloptions: each name=value, the value quoted unless it reads as an identifier.
-    for (size_t i = 0; i < x.options.size(); ++i)
-    {
-        const size_t eq = x.options[i].find('=');
-        const std::string v = eq == std::string::npos ? std::string() : x.options[i].substr(eq + 1);
-        s += (i ? ", " : " WITH (") + x.options[i].substr(0, eq) + "=";
-        if (!v.empty() && quote_ident(v) == v)
-            s += v;
-        else
-        {
-            s += "'";
-            for (const char c : v)
-                s += c == '\'' ? std::string("''") : std::string(1, c);
-            s += "'";
-        }
-    }
-    if (!x.options.empty())
-        s += ")";
+    s += ")" + index_tail(r, x);
     if (x.where_sql)
         s += " WHERE " + index_expr(cx, rp, *x.where_sql, pretty, true);
     return s;
@@ -642,17 +649,24 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
         for (const index_desc& i : r.indexes)
             if (i.id == c.index)
                 x = &i;
-        s = "EXCLUDE USING " + (x ? x->method : std::string("gist")) + " (";
+        s = "EXCLUDE USING " + (x ? (x->am.empty() ? x->method : x->am) : std::string("gist")) + " (";
         for (size_t i = 0; x && i < x->columns.size(); ++i)
         {
             s += i ? ", " : "";
             s += x->columns[i] ? quote_ident(r.columns[static_cast<size_t>(x->columns[i] - 1)].name)
                                : index_expression_text(i < x->exprs.size() ? x->exprs[i] : std::string());
+            if (i < x->collation.size() && !x->collation[i].empty())
+                s += " COLLATE " + quote_ident(x->collation[i]);
             if (i < x->opclass.size() && !x->opclass[i].empty())
                 s += " " + x->opclass[i];
+            const bool desc = i < x->desc.size() && x->desc[i];
+            const bool nulls_first = i < x->nulls_first.size() ? x->nulls_first[i] : desc;
+            s += std::string(desc ? " DESC" : "") + (nulls_first == desc ? "" : nulls_first ? " NULLS FIRST" : " NULLS LAST");
             s += " WITH " + (i < c.exclude_names.size() ? c.exclude_names[i] : std::string("="));
         }
         s += ")";
+        if (x)
+            s += index_tail(r, *x);
         if (x && x->where_sql)
             s += " WHERE (" + *x->where_sql + ")";
         break;
@@ -1206,6 +1220,34 @@ std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx,
 }
 
 }   // namespace
+
+int btree_class_fit(const catalog_view& cat, const std::string& named, type_oid t)
+{
+    // varchar and cidr take text's and inet's classes, arrays, enums and ranges the generic ones.
+    const range_shape* rs = range_of(t);
+    type_oid in = t == types::varchar ? types::text : t == types::cidr ? types::inet : t;
+    if (const type_info* ti = type_of(t); ti && ti->cat == category::array)
+        in = 2277;
+    else if (rs)
+        in = rs->oid == t ? types::anyrange : types::anymultirange;
+    else if (!type_of(t) && cat.enum_type(t))
+        in = 3500;
+    for (const opclass_row& o : btree_opclasses)
+        if (named == o.name)
+            return o.intype == in ? 1 : -1;
+    // Postgres' classes of the types the table above leaves out.
+    static constexpr std::pair<std::string_view, type_oid> others[] = {
+        {"money_ops", types::money}, {"macaddr_ops", types::macaddr}, {"macaddr8_ops", types::macaddr8},
+        {"bit_ops", types::bit},     {"varbit_ops", types::varbit},   {"pg_lsn_ops", types::pg_lsn},
+        {"range_ops", types::anyrange}, {"multirange_ops", types::anymultirange}};
+    for (const auto& [name, type] : others)
+        if (named == name)
+            return type == in ? 1 : -1;
+    for (const opclass_desc& c : cat.opclasses())
+        if (c.method == "btree" && c.name == named)
+            return c.type == t ? 1 : -1;
+    return 0;
+}
 
 namespace
 {
@@ -2337,7 +2379,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, part_parent ? t(bound_text(*part_parent, r->bound)) : null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "gist" ? 783 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.am == "btree" ? 403 : x.method == "hash" || x.am == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "gist" ? 783 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
                                b(false), b(false), t("p"), t(parted ? "I" : "i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
@@ -2520,8 +2562,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                     if (!c && k < x.columns.size() && k < x.exprs.size() && cx.expr_type)
                         et = cx.expr_type(r, x.exprs[k]);
                     cls.push_back(k >= x.columns.size() ? 0
-                                  : c                   ? opclass_of(cat, named, c->type.oid, x.method)
-                                  : et                  ? opclass_of(cat, named, *et, x.method)
+                                  : c                   ? opclass_of(cat, named, c->type.oid, x.am.empty() ? x.method : x.am)
+                                  : et                  ? opclass_of(cat, named, *et, x.am.empty() ? x.method : x.am)
                                                         : 0);
                     const bool desc = k < x.desc.size() && x.desc[k];
                     opt.push_back(static_cast<int16_t>((desc ? 1 : 0) |

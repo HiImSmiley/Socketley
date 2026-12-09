@@ -162,6 +162,9 @@ private:
     bool creation_schema(const ast::qname& n, oid& schema, std::string& name, bool& temp);
     const relation_desc* lookup(const ast::qname& n, bool missing_ok, const char* what);
     bool name_taken(oid schema, std::string_view name) const;
+    // Whether pg_type holds the name in the schema: an enum, a domain, a range or its multirange, a base or shell
+    // type, or a relation's row type.
+    bool type_taken(oid schema, std::string_view name) const;
     // An index by its (schema-qualified) name, found among its tables' entries; `owner` set to its table.
     const index_desc* index_named(const ast::qname& n, const relation_desc*& owner) const;
     // Postgres' ChooseRelationName: name1_name2_suffix as makeObjectName cuts it, numbered until free, also of the
@@ -522,6 +525,12 @@ const index_desc* ddl::index_named(const ast::qname& n, const relation_desc*& ow
     return nullptr;
 }
 
+bool ddl::type_taken(oid schema, std::string_view name) const
+{
+    return m_cur->enum_type(schema, name) || m_cur->domain(schema, name) || m_cur->range_type(schema, name) ||
+           m_cur->base_type(schema, name) || m_cur->relation(schema, name);
+}
+
 bool ddl::name_taken(oid schema, std::string_view name) const
 {
     // Tables, views, sequences and indexes share one namespace per schema, as pg_class does.
@@ -550,6 +559,35 @@ type_oid btree_family(type_oid t)
     case types::text: case types::varchar: case types::name: return types::text;
     default: return t;
     }
+}
+
+// The operator family of a type's default btree or hash class, by the name a refusal gives it.
+std::string family_name(const catalog_view& cat, std::string_view am, type_oid t)
+{
+    if (const opclass_desc* c = cat.default_opclass(t, "btree"))
+        return c->family;
+    switch (t)
+    {
+    case types::int2: case types::int4: case types::int8: return "integer_ops";
+    case types::float4: case types::float8: return "float_ops";
+    case types::text: case types::varchar: case types::name: return "text_ops";
+    case types::inet: case types::cidr: return "network_ops";
+    case types::date: return am == "hash" ? "date_ops" : "datetime_ops";
+    case types::timestamp: return am == "hash" ? "timestamp_ops" : "datetime_ops";
+    case types::timestamptz: return am == "hash" ? "timestamptz_ops" : "datetime_ops";
+    default: break;
+    }
+    const range_shape* r = range_of(t);
+    if (r)
+        return r->oid == t ? "range_ops" : "multirange_ops";
+    const type_info* ti = type_of(t);
+    if (ti && ti->cat == category::array)
+        return "array_ops";
+    if (cat.enum_type(t) || (ti && ti->cat == category::enumeration))
+        return "enum_ops";
+    if (ti && ti->cat == category::composite)
+        return "record_ops";
+    return format_type(t, -1) + "_ops";
 }
 
 // The first `n` bytes of `s`, less any UTF-8 character cut in two (pg_mbcliplen).
@@ -1419,21 +1457,29 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
     case ast::constraint::type::exclude:
     {
         // A GiST index whose parts' operators no two rows may all satisfy (Postgres' index_create from
-        // ComputeIndexAttrs with the exclusion operators).
-        if (c.method != "gist")
+        // ComputeIndexAttrs with the exclusion operators); btree's and hash's key their parts as btree_gist's scalars.
+        const bool scalar_am = c.method == "btree" || c.method == "hash";
+        if (c.method != "gist" && !scalar_am)
         {
-            if (c.method == "btree" || c.method == "hash" || c.method == "gin" || c.method == "spgist" || c.method == "brin")
-                return fail("0A000", "access method \"" + c.method + "\" is not supported for EXCLUDE constraints yet", c.loc);
+            if (c.method == "gin" || c.method == "brin")
+                return fail("0A000", "access method \"" + c.method + "\" does not support exclusion constraints", c.loc);
+            if (c.method == "spgist")
+                return fail("0A000", "access method \"spgist\" is not supported yet", c.loc);
             return fail("42704", "access method \"" + c.method + "\" does not exist", c.loc);
         }
         if (r.k == relation_desc::kind::partitioned)
             return fail("0A000", "EXCLUDE constraints on partitioned tables are not supported yet", c.loc);
         if (c.not_enforced)
             return fail("42601", "EXCLUDE constraints cannot be marked NOT ENFORCED", c.enforced_loc ? c.enforced_loc : c.loc);
-        if (!c.include.empty())
-            return fail("0A000", "access method \"gist\" does not support included columns", c.loc);
+        const bool hash_am = c.method == "hash";
+        if (hash_am && c.exclude.size() > 1)
+            return fail("0A000", "access method \"hash\" does not support multicolumn indexes", c.loc);
+        if (hash_am && !c.include.empty())
+            return fail("0A000", "access method \"hash\" does not support included columns", c.loc);
         index_desc x;
         x.method = "gist";
+        if (scalar_am)
+            x.am = c.method;
         const bool btree_gist = m_cx.catalog->extension("btree_gist") != nullptr;
         constraint_desc d;
         std::string cols;
@@ -1470,7 +1516,23 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             gin::opclass cls{};
             std::string state, msg;
             const std::string named = e.opclass.parts.empty() ? std::string() : e.opclass.last();
-            if (!gist::index_class("gist", named, part_type, format_type(part_type, -1), btree_gist, cls, state, msg))
+            if (scalar_am && !keyable(part_type, named, at))
+                return false;
+            // A built-in type has a btree class where it has an order, as no geometric type, json or xml does.
+            if (scalar_am && !m_cur->base_type(part_type))
+            {
+                const type_info* ti = type_of(part_type);
+                resolved lt;
+                db_error le;
+                if ((ti && ti->cat == category::geometric) || part_type == types::json || part_type == types::xml ||
+                    !resolve_operator("<", part_type, part_type, lt, le))
+                    return fail("42704", "data type " + format_type(part_type, -1) +
+                                             " has no default operator class for access method \"" + c.method +
+                                             "\"\nHINT:  You must specify an operator class for the index or define a "
+                                             "default operator class for the data type.", at);
+            }
+            if (!gist::index_class(scalar_am ? c.method : "gist", named, part_type, format_type(part_type, -1),
+                                   btree_gist, cls, state, msg))
                 return fail(state, msg + (state == "42704" && named.empty()
                                               ? "\nHINT:  You must specify an operator class for the index or define a "
                                                 "default operator class for the data type."
@@ -1478,10 +1540,11 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             if (cls == gin::opclass::lua_ops)
                 return fail("0A000", "EXCLUDE over operator class \"" + gist::class_name(cls, part_type) +
                                          "\" in Lua is not supported yet", at);
-            if (e.d != ast::sort_by::dir::none)
-                return fail("0A000", "access method \"gist\" does not support ASC/DESC options", at);
-            if (e.n != ast::sort_by::nulls::none)
-                return fail("0A000", "access method \"gist\" does not support NULLS FIRST/LAST options", at);
+            // btree takes an order, as Postgres' does, which an equality alone never reads.
+            if (c.method != "btree" && e.d != ast::sort_by::dir::none)
+                return fail("0A000", "access method \"" + c.method + "\" does not support ASC/DESC options", at);
+            if (c.method != "btree" && e.n != ast::sort_by::nulls::none)
+                return fail("0A000", "access method \"" + c.method + "\" does not support NULLS FIRST/LAST options", at);
             // The operator: over the part's type on both sides, its own commutator, one the class serves.
             const std::string& op = i < c.exclude_ops.size() ? c.exclude_ops[i] : std::string("=");
             resolved res;
@@ -1510,18 +1573,28 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             if (!gist::operator_serves(cls, op))
             {
                 fail("42809", "operator " + sig + " is not a member of operator family \"" +
-                                  gist::class_name(cls, part_type) + "\"", at);
+                                  (scalar_am ? family_name(*m_cur, c.method, part_type) : gist::class_name(cls, part_type)) +
+                                  "\"", at);
                 m_err.detail = "The exclusion operator must be related to the index operator class for the constraint.";
                 return false;
             }
             d.exclude_ops.push_back(row->oid);
             d.exclude_names.push_back(op);
-            x.desc.push_back(false);
-            x.nulls_first.push_back(false);
+            x.desc.push_back(e.d == ast::sort_by::dir::desc);
+            x.nulls_first.push_back(e.n == ast::sort_by::nulls::none ? x.desc.back() : e.n == ast::sort_by::nulls::first);
             x.opclass.push_back(named);
             x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
         }
-        if (!gin_options(c.with, x.options, true))
+        bool found = true;
+        x.include = attnums(r, c.include, c.loc, found);
+        if (!found)
+            return false;
+        for (const std::string& n : c.include)
+            cols += (cols.empty() ? "" : "_") + n;
+        for (const ast::option& o : c.with)
+            if (hash_am && o.name != "fillfactor")
+                return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        if (scalar_am ? !index_options(c.with, x.options) : !gin_options(c.with, x.options, true))
             return false;
         if (c.e)
         {
@@ -3750,8 +3823,7 @@ bool ddl::create_type(const ast::create_type_statement& s)
     bool temp = false;
     if (!creation_schema(s.name, d.schema, name, temp))
         return false;
-    if (m_cur->enum_type(d.schema, name) || m_cur->relation(d.schema, name) || m_cur->range_type(d.schema, name) ||
-        m_cur->base_type(d.schema, name))
+    if (type_taken(d.schema, name))
         return fail("42710", "type \"" + name + "\" already exists", s.loc);
     std::tie(d.id, d.array_id) = enum_oids();
     if (!d.id)
@@ -3796,7 +3868,15 @@ bool ddl::keyable(type_oid t, const std::string& named, ast::loc_t loc)
 {
     const base_type_desc* b = m_cur->base_type(t);
     if (!b || b->id != t)
+    {
+        const int fit = named.empty() ? 1 : btree_class_fit(*m_cur, named, t);
+        if (fit == 0)
+            return fail("42704", "operator class \"" + named + "\" does not exist for access method \"btree\"", loc);
+        if (fit < 0)
+            return fail("42804", "operator class \"" + named + "\" does not accept data type " +
+                                     format_type(*m_cur, t, -1, m_cx.search_path), loc);
         return true;
+    }
     const std::string tn = format_type(*m_cur, t, -1, m_cx.search_path);
     const opclass_desc* c = m_cur->default_opclass(t, "btree");
     if (!c)
@@ -4315,7 +4395,7 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
         break;
     }
     case A::rename:
-        if (s.new_name != d.name && (m_cur->enum_type(d.schema, s.new_name) || m_cur->relation(d.schema, s.new_name)))
+        if (s.new_name != d.name && type_taken(d.schema, s.new_name))
             return fail("42710", "type \"" + s.new_name + "\" already exists in schema \"" + schema_of(d.schema) +
                                      "\"", s.loc);
         d.name = s.new_name;
@@ -4351,7 +4431,7 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
             m_out.view = m_cur;
             return true;
         }
-        if (m_cur->enum_type(sc->id, d.name) || m_cur->relation(sc->id, d.name))
+        if (type_taken(sc->id, d.name))
             return fail("42710", "type \"" + d.name + "\" already exists in schema \"" + sc->name + "\"", s.loc);
         if (!may_create_in(*sc, s.loc))
             return false;
@@ -4604,8 +4684,7 @@ bool ddl::create_domain(const ast::create_domain_statement& s)
     bool temp = false;
     if (!creation_schema(s.name, d.schema, name, temp))
         return false;
-    if (m_cur->enum_type(d.schema, name) || m_cur->domain(d.schema, name) || m_cur->relation(d.schema, name) ||
-        m_cur->range_type(d.schema, name))
+    if (type_taken(d.schema, name))
         return fail("42710", "type \"" + name + "\" already exists", s.loc);
     d.name = name;
     d.owner = m_cx.user;
@@ -4846,8 +4925,7 @@ bool ddl::alter_domain(const ast::alter_domain_statement& s)
         break;
     }
     case A::rename:
-        if (m_cur->enum_type(d.schema, s.new_name) || m_cur->domain(d.schema, s.new_name) ||
-            m_cur->relation(d.schema, s.new_name))
+        if (type_taken(d.schema, s.new_name))
             return fail("42710", "type \"" + s.new_name + "\" already exists", s.loc);
         d.name = s.new_name;
         break;
@@ -8635,7 +8713,7 @@ bool ddl::same_index(const relation_desc& a, const index_desc& x, const relation
             out.push_back("+" + r.columns[static_cast<size_t>(c - 1)].name);
         return out;
     };
-    return y.unique == x.unique && y.where_sql == x.where_sql && y.method == x.method &&
+    return y.unique == x.unique && y.where_sql == x.where_sql && y.method == x.method && y.am == x.am &&
            y.nulls_not_distinct == x.nulls_not_distinct && y.desc == x.desc && y.opclass == x.opclass &&
            y.collation == x.collation && parts(b, y) == parts(a, x);
 }

@@ -1894,12 +1894,18 @@ void sql_run::stop()
         ::close(fd);
     // Sessions run here for other shards' ranges and participants hold transactions of the engines the close takes.
     {
+        // Declared before the sessions, so a participant's sink outlives the session that writes into it.
+        std::vector<std::shared_ptr<void>> sinks;
         // Moved out first: an ending session can reach part_end, which erases from m_part_sessions.
         const auto ranges = std::exchange(m_ranges, {});
         const auto parts = std::exchange(m_part_sessions, {});
         for (const auto& [key, ps] : parts)
+        {
             if (ps.pinned && m_nodes)
                 m_nodes->pin_lead(ps.pinned, false);
+            if (ps.unhook)
+                sinks.push_back(ps.unhook());
+        }
     }
     // Calls put off to a later turn hold sessions too, and one ending can put off another; their timers find none.
     const auto drop_put_off = [this] {

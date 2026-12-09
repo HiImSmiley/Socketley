@@ -246,7 +246,7 @@ std::string encode(const relation_desc& d)
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
     // their ON UPDATE, 15 the replica identity's index, 16 the clustered index, 17 the partitioning and a partition's
     // bound, 18 the indexes' parent index and the constraints' parent constraint.
-    w.u(20);
+    w.u(21);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -397,6 +397,7 @@ std::string encode(const relation_desc& d)
         w.list(c.exclude_ops, [&](oid o) { w.u(o); });
         w.list(c.exclude_names, [&](const std::string& n) { w.s(n); });
     });
+    w.list(d.indexes, [&](const index_desc& x) { w.s(x.am); });
     return w.out;
 }
 
@@ -404,7 +405,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 20)
+    if (version < 1 || version > 21)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -695,6 +696,13 @@ bool decode(std::string_view row, relation_desc& d)
             for (std::string& n : c.exclude_names)
                 n = r.s();
         }
+    }
+    if (version >= 21)
+    {
+        if (r.count() != d.indexes.size())
+            return false;
+        for (index_desc& x : d.indexes)
+            x.am = r.s();
     }
     return r.ok && r.at == row.size();
 }
@@ -1464,6 +1472,7 @@ std::string domain_check_text(std::string_view sql)
 
 void register_domain(const domain_desc& d)
 {
+    unregister_base_type(d.id);
     const type_info* b = type_of(d.base.oid);
     if (!b)
         return;
@@ -1844,6 +1853,7 @@ void register_base_types(const catalog_view& v)
 
 void register_enum(const enum_desc& e)
 {
+    unregister_base_type(e.id);
     type_info t{};
     t.oid = e.id;
     t.name = e.name;
