@@ -90,6 +90,24 @@ embedded tunnel  $((P+11)) "--mode edge -p $((P+11))"
 embedded metrics $((P+12)) "-p $((P+12)) --every 1s"
 embedded mcp     $((P+13)) "-p $((P+13)) --anonymous"
 
+# ── a script, embedded ───────────────────────────────────────────────────────
+# A type whose create runs --lua runs it embedded too. stream and mesh were refused here ("runs no script of its own")
+# after each had gained callbacks of its own, while the daemon's create ran their scripts; server is the control.
+printf 'function on_start() socketley.log("lua ran") end\n' > "$T/start.lua"
+mkdir -p "$T/stream"
+scripted() {   # type port flags
+    ( cd "$T"; exec env HOME="$T/home" "$T/any" "$1" "s_$1" "$3 --lua $T/start.lua" ) > "$T/s.$1" 2>&1 &
+    local pid=$! n=0
+    PIDS+=("$pid")
+    # Until it listens, or it has ended (a refusal ends it at once).
+    until listening "$2" || ! kill -0 "$pid" 2>/dev/null || [ "$n" -gt 300 ]; do n=$((n+1)); sleep 0.1; done
+    kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    expect "an embedded $1 runs its --lua" "$(grep -c 'lua ran' "$T/s.$1")" 1
+}
+scripted server $((P+18)) "-p $((P+18))"
+scripted stream $((P+19)) "-p $((P+19)) --anonymous --dir $T/stream"
+scripted mesh   $((P+20)) "--mode control -p $((P+20))"
+
 # ── flags() on a typed class ─────────────────────────────────────────────────
 "$T/typed" $((P+14)) "--bind 127.0.0.1" > "$T/o.typed" 2>&1 &
 pid=$!; PIDS+=("$pid")

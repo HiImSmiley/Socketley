@@ -221,6 +221,8 @@ Three more come with the fleet:
 
 - dashboard: the create form offers a script (`--lua`) for an idp, db, sync, tunnel and metrics runtime, and "start
   now" (`-s`) for a sync; each took and ran them from the command line, but the form left the fields out.
+- sdk: a stream or a mesh embedded with `--lua` runs its script, as under the daemon; `any_runtime` refused it with
+  "runs no script of its own", a sentence true before each gained its callbacks.
 - search: `search repair` ends once the task log written again without the deleted documents is in place; under load
   it said `succeeded` while a deleted document's text was still in `tasks.log` for a moment.
 - search: with `--shards`, a change of the keys (`/keys`) is answered once `keys.json` holds it, which the other shards
