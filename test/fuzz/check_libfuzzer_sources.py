@@ -7,7 +7,8 @@ need, and three targets premake builds had no libFuzzer build at all, which no r
 not build is one nobody fuzzes. For each premake project fuzz_*, this says:
 
   - it is in build_libfuzzer.sh's ALL_TARGETS, and nothing else is;
-  - its .cpp sources there are premake's, less the replay driver (fuzz_replay_main.cpp), which libFuzzer replaces.
+  - its .cpp sources there are premake's, less the replay driver (fuzz_replay_main.cpp), which libFuzzer replaces;
+  - and, where premake links the core (fuzz_target_settings()), the rest of them are core sources that exist.
 
 usage: check_libfuzzer_sources.py [<root>]; exit 0 when they agree, 1 with each difference on a line of its own.
 """
@@ -27,12 +28,14 @@ for block in blocks[1:]:
     if not name.startswith("fuzz_"):
         continue
     sources = set()
+    # A target linking the core takes its socketley/ sources from the library, which the libFuzzer build compiles in.
+    core = "fuzz_target_settings()" in block
     for files in re.findall(r"files\s*\{(.*?)\}", block, flags=re.S):
         for s in re.findall(r'"([^"]+\.cpp)"', files):
             # premake's "dir/**.cpp" is every .cpp under dir, so it is compared as the files it names.
             found = [str(f.relative_to(root)) for f in sorted(root.glob(s.replace("**.cpp", "**/*.cpp")))] if "*" in s else [s]
             sources.update(f for f in found if not f.endswith("fuzz_replay_main.cpp"))
-    projects[name] = sources
+    projects[name] = (sources, core)
 
 # build_libfuzzer.sh: ALL_TARGETS, and each "want X && build X ..." line with its continuations; arrays it expands
 # ("${QUIC[@]}") are flags and libraries, not sources.
@@ -54,9 +57,14 @@ for name in sorted(set(projects) & targets):
     if name not in built:
         faults.append("%s: in ALL_TARGETS with no build line" % name)
         continue
-    for s in sorted(projects[name] - built[name]):
+    sources, core = projects[name]
+    for s in sorted(sources - built[name]):
         faults.append("%s: premake builds %s, the libFuzzer build does not" % (name, s))
-    for s in sorted(built[name] - projects[name]):
+    for s in sorted(built[name] - sources):
+        if core and s.startswith("socketley/"):
+            if not (root / s).is_file():
+                faults.append("%s: the libFuzzer build has %s, which does not exist" % (name, s))
+            continue
         faults.append("%s: the libFuzzer build has %s, premake does not" % (name, s))
 for f in faults:
     print(f)
