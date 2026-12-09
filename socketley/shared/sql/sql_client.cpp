@@ -1,6 +1,9 @@
 #include "sql_client.h"
 
+#include <sys/stat.h>
+
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -87,6 +90,7 @@ public:
         columns_fn on_columns;
         row_fn on_row;
         done_fn on_done;
+        tag_fn on_tag;
         uint32_t timeout_ms{0};
         // A replication start: its CopyData goes to on_xlog.
         bool replication{false};
@@ -219,7 +223,9 @@ void pg_conn::resolve()
         // A directory as libpq takes it: the socket inside is .s.PGSQL.<port>; a path to the socket itself too.
         std::string path = h;
         // MySQL's socket is named as it is, mysqld.sock or any other name.
-        if (!my() && path.find(".s.PGSQL.") == std::string::npos)
+        struct stat st{};
+        const bool socket_itself = ::stat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode);
+        if (!my() && !socket_itself && path.find(".s.PGSQL.") == std::string::npos)
             path += (path.back() == '/' ? "" : "/") + std::string(".s.PGSQL.") + std::to_string(m_t.port);
         sockaddr_un u{};
         if (path.size() >= sizeof u.sun_path)
@@ -308,6 +314,8 @@ void pg_conn::send_startup()
         params.push_back({"application_name", m_t.application_name});
     if (m_t.replication)
         params.push_back({"replication", "database"});
+    for (const auto& [k, v] : m_t.startup)
+        params.push_back({k, v});
     std::string out;
     pg::build_startup(out, pg::version_3_0, params.data(), params.size());
     send(out);
@@ -788,6 +796,8 @@ bool pg_conn::on_message(char type, std::string_view body)
         {
             m_res.tag.assign(tag);
             m_res.rows = rows;
+            if (m_has_cur && m_cur.on_tag)
+                m_cur.on_tag(tag);
         }
         return true;
     }
@@ -800,6 +810,11 @@ bool pg_conn::on_message(char type, std::string_view body)
         {
             m_res.sqlstate.assign(e.sqlstate);
             m_res.message.assign(e.message);
+            m_res.detail.assign(e.detail);
+            m_res.hint.assign(e.hint);
+            uint32_t at = 0;
+            const auto r = std::from_chars(e.position.data(), e.position.data() + e.position.size(), at);
+            m_res.position = r.ec == std::errc() ? at : 0;
         }
         if (m_phase == phase::copy_both)
         {
@@ -809,6 +824,10 @@ bool pg_conn::on_message(char type, std::string_view body)
         return true;
     }
     case 'I':
+        // EmptyQueryResponse: a statement of nothing but space or comments, which a reader counts as one all the same.
+        if (m_has_cur && m_cur.on_tag)
+            m_cur.on_tag({});
+        return true;
     case '1':
     case '2':
     case 'n':
@@ -1451,7 +1470,7 @@ sql_client::~sql_client()
 }
 
 void sql_client::query(std::string_view sql, std::span<const param> params, columns_fn on_columns, row_fn on_row,
-                       done_fn on_done, uint32_t timeout_ms)
+                       done_fn on_done, uint32_t timeout_ms, tag_fn on_tag)
 {
     if (m->c->my() && !params.empty())
     {
@@ -1473,6 +1492,7 @@ void sql_client::query(std::string_view sql, std::span<const param> params, colu
     p.on_columns = std::move(on_columns);
     p.on_row = std::move(on_row);
     p.on_done = std::move(on_done);
+    p.on_tag = std::move(on_tag);
     p.timeout_ms = timeout_ms;
     m->c->enqueue(std::move(p));
 }

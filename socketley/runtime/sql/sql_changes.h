@@ -1,5 +1,6 @@
 #pragma once
-// A sql runtime's change feed outside the database (plan sqldb_P61 6.8): /_changes on --web, server-sent events as the
+// A sql runtime's change feed outside the database (plan sqldb_P61 6.8): /_changes on --web, beside the studio's
+// page and calls (sql_studio.h), server-sent events as the
 // db runtime's /_feed sends them (id = the commit's position, `reset`, `synced`, Last-Event-ID and ?since= to resume,
 // a key of --keys as Bearer), and the in-daemon cdc call stream's and search's sql:// sources make, which answers a
 // page of the same events.  A database another shard owns is read through that shard's cdc call.
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "db_changes.h"
+#include "sql_studio.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/http/key_bar.h"
 #include "../../shared/json/json_doc.h"
@@ -77,8 +79,10 @@ private:
     // The next page asked for while the window has room.
     void pump(const std::shared_ptr<feed_conn>& c);
     void took(const std::shared_ptr<feed_conn>& c, db::feed_page p);
+    void answer_studio(const std::shared_ptr<feed_conn>& c, const studio::reply& r);
 
     sql_run& m_run;
+    studio m_studio;
     socketley::http::conn_server m_http;
     socketley::http::key_bar m_bar;
     size_t m_streams{0};

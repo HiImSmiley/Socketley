@@ -176,7 +176,7 @@ bool feed_page_of(std::string_view reply, db::feed_page& out, std::string& why)
 }
 
 changes_front::changes_front(sql_run& run)
-    : m_run(run), m_http(run.m_loop, &run, run.m_owner, *this, 4096)
+    : m_run(run), m_studio(run), m_http(run.m_loop, &run, run.m_owner, *this, 4096)
 {
 }
 
@@ -197,6 +197,7 @@ bool changes_front::start(uint16_t port, bool shared, std::string& why)
 
 void changes_front::stop()
 {
+    m_studio.stop();
     m_http.for_each([this](const std::shared_ptr<socketley::http::server_conn>& sc) {
         auto c = std::static_pointer_cast<feed_conn>(sc);
         if (c->listener)
@@ -217,6 +218,17 @@ void changes_front::answer(const std::shared_ptr<feed_conn>& c, int status, std:
     m_http.flush(c);
 }
 
+void changes_front::answer_studio(const std::shared_ptr<feed_conn>& c, const studio::reply& r)
+{
+    std::string out = "HTTP/1.1 " + std::to_string(r.status) + " " + std::string(socketley::http::status_text(r.status)) +
+                      "\r\nContent-Type: " + r.type + "\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n";
+    out.append(r.extra);
+    out += c->keep_alive ? "\r\n" : "Connection: close\r\n\r\n";
+    out.append(r.body);
+    c->queue_out(std::move(out));
+    m_http.flush(c);
+}
+
 void changes_front::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
 {
     auto c = std::static_pointer_cast<feed_conn>(sc);
@@ -225,8 +237,9 @@ void changes_front::serve(const std::shared_ptr<socketley::http::server_conn>& s
         socketley::http::request_view v;
         int refusal = 400;
         std::string authorization, last_event_id, forwarded_for;
+        studio::request sr;
         const int r = socketley::http::take_request(
-            *c, max_head, 0, v, refusal,
+            *c, max_head, studio::max_body, v, refusal,
             [&](std::string_view line, std::string_view value) {
                 if (header_name_equals(line, "authorization", 13))
                     authorization.assign(value);
@@ -234,8 +247,23 @@ void changes_front::serve(const std::shared_ptr<socketley::http::server_conn>& s
                     last_event_id.assign(value);
                 else if (header_name_equals(line, "x-forwarded-for", 15))
                     forwarded_for.assign(value);
+                else if (header_name_equals(line, "cookie", 6))
+                    sr.cookie.assign(value);
+                else if (header_name_equals(line, "origin", 6))
+                    sr.origin.assign(value);
+                else if (header_name_equals(line, "host", 4))
+                    sr.host.assign(value);
+                else if (header_name_equals(line, "x-forwarded-proto", 17))
+                    sr.forwarded_proto.assign(value);
+                else if (header_name_equals(line, "x-studio", 8))
+                    sr.studio_header.assign(value);
+                else if (header_name_equals(line, "accept-encoding", 15))
+                    sr.accept_encoding.assign(value);
+                else if (header_name_equals(line, "if-none-match", 13))
+                    sr.if_none_match.assign(value);
             },
-            [] { return true; });
+            // Only the studio's calls carry a body; /_changes is a GET.
+            [&] { return studio::owns(v.path) || v.body_len == 0; });
         if (r == 0)
             break;
         if (r < 0)
@@ -245,11 +273,36 @@ void changes_front::serve(const std::shared_ptr<socketley::http::server_conn>& s
             break;
         }
         const std::string method(v.method), path(v.path), query(v.query);
+        if (studio::owns(path))
+        {
+            sr.method = method;
+            sr.path = path;
+            sr.body.assign(c->in.view().substr(v.head_len, v.body_len));
+            sr.forwarded_for = forwarded_for;
+            sr.peer = c->peer;
+            c->in.consume(v.head_len + v.body_len);
+            c->keep_alive = !v.close;
+            // A call answers on a later turn, and nothing more is read off the connection meanwhile.
+            auto in_line = std::make_shared<bool>(true);
+            std::weak_ptr<socketley::http::server_conn> weak = c;
+            c->waiting = true;
+            m_studio.handle(std::move(sr), [this, weak, in_line](studio::reply rep) {
+                auto cc = std::static_pointer_cast<feed_conn>(weak.lock());
+                if (!cc || cc->dead)
+                    return;
+                cc->waiting = false;
+                answer_studio(cc, rep);
+                if (!*in_line)
+                    m_http.resume(cc);
+            });
+            *in_line = false;
+            continue;
+        }
         c->in.consume(v.head_len + v.body_len);
         c->keep_alive = !v.close;
         if (path != "/_changes")
         {
-            answer(c, 404, R"({"error":"not_found","message":"this port answers /_changes alone"})");
+            answer(c, 404, R"({"error":"not_found","message":"this port answers the studio at / and /_changes"})");
             continue;
         }
         if (method != "GET")
@@ -440,6 +493,7 @@ void changes_front::closing(const std::shared_ptr<socketley::http::server_conn>&
 
 void changes_front::tick(int64_t now_ms)
 {
+    m_studio.tick(now_ms);
     const int64_t now_s = now_ms / 1000;
     std::vector<std::shared_ptr<feed_conn>> poll;
     m_http.for_each([&](const std::shared_ptr<socketley::http::server_conn>& sc) {

@@ -315,8 +315,24 @@ std::optional<pg::sql_error> expiry_warning(const db::role_desc& r, std::string_
 
 }   // namespace
 
+void client_link::take_studio_hop()
+{
+    if (!s || studio_hop)
+        return;
+    const auto& p = s->startup_params();
+    const auto it = p.find(std::string(studio_hop_param));
+    if (it == p.end())
+        return;
+    // The studio's connections come from this machine for a browser elsewhere and act with that browser's rights, never
+    // with this machine's: no --anonymous trust, no console without admin, no admin of an anonymous runtime. Their
+    // channel is still this machine's, so a password may go over it. Any client may give up being local.
+    studio_hop = true;
+    addr = it->second.empty() ? std::string("studio") : "studio:" + it->second.substr(0, 64);
+}
+
 pg::account client_link::account_of(std::string_view u)
 {
+    take_studio_hop();
     pg::account a;
     // An account added a moment ago signs in now rather than at the next tick's look at the file.
     if (!run.m_users.hash_of(u) && !run.m_users.scram_of(u, false))
@@ -338,7 +354,7 @@ pg::account client_link::account_of(std::string_view u)
         }
     }
     // --anonymous: this machine's connections need no password, as Postgres' trust method lets them in.
-    a.trust = run.m_owner.get_anonymous() && local;
+    a.trust = run.m_owner.get_anonymous() && trusted_local();
     if (scram)
         a.scram_sha256 = *scram;
     if (const std::string* ed = run.m_users.ed25519_of(u))
@@ -581,7 +597,8 @@ static std::vector<std::pair<std::string, std::string>> startup_settings(const s
     for (const auto& [k, v] : p)
     {
         const std::string n = lower(k);
-        if (n != "user" && n != "database" && n != "options" && n != "replication" && n.rfind("_pq_.", 0) != 0)
+        if (n != "user" && n != "database" && n != "options" && n != "replication" && n != studio_hop_param &&
+            n.rfind("_pq_.", 0) != 0)
             out.emplace_back(n, v);
     }
     if (const auto it = p.find("options"); it != p.end())
@@ -646,7 +663,7 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     // The console is for the accounts --users marks admin, or for this machine's connections.
     if (db == "socketley")
     {
-        if (!local && !run.m_users.is_admin(u))
+        if (!trusted_local() && !run.m_users.is_admin(u))
         {
             why = refusal("42501", "only an admin account or a local connection may use the console");
             return nullptr;
@@ -674,7 +691,7 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
                 warnings.push_back(std::move(*w));
     }
     auto engine = run.engine_of(
-        db, run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty()),
+        db, run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && trusted_local() && run.m_owner.get_users_path().empty()),
         why);
     if (!engine)
         return nullptr;
@@ -703,9 +720,9 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     }
     w.client = addr;
     w.peer = peer;
-    w.local = local;
+    w.local = trusted_local();
     // Without --users an anonymous runtime has no accounts to tell admins by: its local sessions are all admins.
-    w.admin = run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty());
+    w.admin = run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && trusted_local() && run.m_owner.get_users_path().empty());
     // A session moved from another shard was signed in there by its token: its groups are read here as they are now.
     if (resumed && sign_in_method == "oauth" && run.m_idp)
         idp = run.m_idp->groups_of(u, idp_admin, idp_groups);
@@ -816,6 +833,7 @@ bool sql_run::load_users(std::string& why)
     if (!socketley::persist::read_secret_file(path, text, why) || !fresh.parse(text, why))
         return false;
     m_users = std::move(fresh);
+    ++m_users_gen;
     return true;
 }
 

@@ -7,6 +7,8 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 #include <string_view>
 
 #include "pg_repl.h"
@@ -30,6 +32,8 @@ struct target
     // A logical replication connection (Postgres' replication=database): IDENTIFY_SYSTEM and the slot commands as
     // queries, then start_replication.
     bool replication{false};
+    // Further startup parameters of a Postgres connection, sent as they are.
+    std::vector<std::pair<std::string, std::string>> startup;
 };
 
 // A parameter of an extended query: text, or SQL NULL.
@@ -60,11 +64,17 @@ struct result
     std::string tag;
     uint64_t rows{0};
     std::string sqlstate, message;
+    // The server's error beyond its code and message, where it gave them: DETAIL, HINT, and the 1-based character in
+    // the query where it went wrong (0 for none).
+    std::string detail, hint;
+    uint32_t position{0};
 };
 
 using columns_fn = std::function<void(std::span<const column_desc>)>;
 using row_fn = std::function<void(const row_view&)>;
 using done_fn = std::function<void(const result&)>;
+// Each statement of a query as it completes (Postgres' CommandComplete, "" for an empty one): its tag, after its rows.
+using tag_fn = std::function<void(std::string_view tag)>;
 // One XLogData of a replication stream: where its WAL begins and ends, and the pgoutput message it carries.
 using xlog_fn = std::function<void(uint64_t wal_start, uint64_t wal_end, std::string_view data)>;
 
@@ -81,7 +91,7 @@ public:
     // One query; with params it is Parse/Bind/Execute/Sync of an unnamed statement, without, a simple Query.  Queries
     // given while one runs wait their turn.  `on_done` is called once, also on error and on close.
     void query(std::string_view sql, std::span<const param> params, columns_fn on_columns, row_fn on_row,
-               done_fn on_done, uint32_t timeout_ms);
+               done_fn on_done, uint32_t timeout_ms, tag_fn on_tag = {});
     // Asks the server to cancel the query that runs now, over a connection of its own.
     void cancel();
     // On a replication connection: START_REPLICATION of `spec` from `from_lsn`, each XLogData to `on_xlog`, keepalives

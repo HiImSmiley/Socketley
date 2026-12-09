@@ -68,6 +68,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     bool tls_asked{false};        // start_tls() was asked inside feed(), begun once its bytes are consumed
     std::string tls_plain;
     bool local{false};
+    bool studio_hop{false};       // the studio's connection for a browser, taken as not local (take_studio_hop)
     std::string net;              // the address_key of the peer, for the sign-in bar
     std::string addr;             // the peer's address as text, "local" for the unix socket
     bool signed_in_ok{false};
@@ -134,6 +135,9 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     std::string certificate_user() const override;
     std::string_view channel_binding() const override;
     pg::account account_of(std::string_view user) override;
+    void take_studio_hop();
+    // This machine's own connection, with what that grants; the studio's are not, though their channel is private.
+    bool trusted_local() const { return local && !studio_hop; }
     void check_password(std::string_view user, std::string_view password, std::function<void(bool ok)> done) override;
     void check_token(std::string_view user, std::string_view token, std::function<void(bool ok)> done) override;
     std::string oauth_error() override;
@@ -232,6 +236,8 @@ public:
     // The ring's file operations, for a sync the loop must not wait on.
     file_io& fio() { return m_fio; }
     const user_table& users() const { return m_users; }
+    // Counts each read of --users, so a holder of signed-in connections (the studio's) knows to sign in again.
+    uint64_t users_generation() const { return m_users_gen; }
     // The engine of database `name` for a session, which keeps it open; null with `refusal` (3D000 for one that does
     // not exist, 55000 for one that takes no connections, 53300 past its limit, which a superuser may pass).
     std::shared_ptr<db::db_engine> engine_of(std::string_view name, bool superuser, pg::sql_error& refusal);
@@ -301,6 +307,7 @@ public:
 private:
     friend struct client_link;
     friend class changes_front;
+    friend class studio;
     friend struct core_call;
     friend class console_session;
 
@@ -640,6 +647,7 @@ private:
     std::vector<core_call*> m_call_steps;
 
     user_table m_users;
+    uint64_t m_users_gen{0};
     // --protocol mysql: caching_sha2_password's verifiers of full sign-ins, each beside the password form it was
     // checked against so a changed password drops it, and the key a client without TLS encrypts its password with.
     struct sha2_entry
