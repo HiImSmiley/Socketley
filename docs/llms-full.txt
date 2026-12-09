@@ -3898,6 +3898,7 @@ An **idp** is an OpenID Connect provider with its own accounts. A user signs in 
 - **OpenID Connect**: Authorization code flow with PKCE, refresh tokens, discovery at `/.well-known/openid-configuration`.
 - **Accounts**: Fields without a schema; fields it does not use are kept for your applications.
 - **Sign-in**: Passwords, a second step and app passwords; users manage themselves at `/account`.
+- **Admin page**: Members of `admins` manage the people, groups and passwords in a browser at `/admin`, each change confirmed with their password.
 - **Applications**: Listed in `--clients` with an id, a secret or `-`, and redirect addresses.
 - **Tokens for other servers**: `--resources` gives tokens for, say, an [mcp](rt-mcp.txt) runtime, to MCP clients like Claude Code too, once the user allows it.
 - **SSH certificates**: `--ssh-ca hours` signs short-lived SSH certificates for signed-in users.
@@ -13797,7 +13798,8 @@ The provider serves:
 - its key at **/jwks**;
 - **/userinfo**, which answers from the account as it is now;
 - **/logout**;
-- **/account**, where a user changes their name, address and password, and signs out everywhere.
+- **/account**, where a user changes their name, address and password, and signs out everywhere;
+- **/admin**, where a member of the **admins** group manages the accounts in a browser: adds one, sets its name, e-mail, groups and fields, sets its password (and asks for a new one at the next sign-in), turns its second step off, removes an app or a drive password, signs it out everywhere, disables, enables or deletes it; and reads the groups and the clients of **--clients**, which it does not change. Each change is the **idp-user** command of the same name, with its checks, made by shard 0 whatever shard the page reached. A change waits on the admin giving their password, or their code where a second step is on, again within ten minutes, counted as a sign-in is. The page reads no hash, and does not run **show**, turn a second step on or make an app or drive password, which their owner does on **/account**. An admin does not disable, delete, demote, rename or sign themselves out there, nor set their own password. Each change is in the log with who made it.
 
 Turning a second step on or off, and making an app password, ask for the password again. Where a second step is on, they also ask for a code. These checks count as a sign-in's do, so a session alone can change neither. A second step that is on can be replaced only by turning it off. Signing out everywhere, setting a new password and disabling the account end the account's app and device passwords along with its sessions.
 

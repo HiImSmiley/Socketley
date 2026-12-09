@@ -24,6 +24,7 @@ An **idp** is an OpenID Connect provider with its own accounts. A user signs in 
 - **OpenID Connect**: Authorization code flow with PKCE, refresh tokens, discovery at `/.well-known/openid-configuration`.
 - **Accounts**: Fields without a schema; fields it does not use are kept for your applications.
 - **Sign-in**: Passwords, a second step and app passwords; users manage themselves at `/account`.
+- **Admin page**: Members of `admins` manage the people, groups and passwords in a browser at `/admin`, each change confirmed with their password.
 - **Applications**: Listed in `--clients` with an id, a secret or `-`, and redirect addresses.
 - **Tokens for other servers**: `--resources` gives tokens for, say, an [mcp](rt-mcp.txt) runtime, to MCP clients like Claude Code too, once the user allows it.
 - **SSH certificates**: `--ssh-ca hours` signs short-lived SSH certificates for signed-in users.
