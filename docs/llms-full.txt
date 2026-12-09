@@ -3558,6 +3558,7 @@ A db needs an [idp](rt-idp.txt) for its users (here `auth`), a schema that says 
 - **Queries**: `POST /c/collection/_query` filters, sorts and pages on the indexes in `--schema`.
 - **Access per collection**: `private`, `owner`, `shared`, `public` or `catalog`; services use `--keys`.
 - **Transactions and changes**: Several writes as one, and a live stream of changes.
+- **In a browser**: `/_ui` browses the collections, filters and edits documents and shows changes live, as the account signed in or with a key typed in.
 - **Replicas**: `--replicate` keeps a read-only copy of another db.
 - **Backups**: Scheduled with `--backup-dir`, or now with `socketley <db> backup|restore`.
 
@@ -13899,6 +13900,10 @@ A request comes from one of three kinds of caller:
 - nobody.
 
 A write made with the cookie must be **application/json** and come from the database's own host or an origin in **--origins**. A form that another site posts cannot meet that. A document over 1 MiB, or nested deeper than 16 levels, is refused.
+
+**In a browser.** **GET /_ui** is a page that browses the database. It shows the collections with their access, indexes and expiry, and each collection's documents in a grid with a filter, a sort and pages. A document is read, changed, made or deleted in a JSON editor, and a collection's changes can be shown as they happen. The filter takes **level >= 3 and name ^= A** (the operators **= != > >= < <= ^=**, the last a prefix) or the JSON of a **where**. The page is shown to anyone. It asks the API as whoever opens it: the account signed in at the **--idp** runtime, by its cookie, or a key typed into the page. The page keeps a key in that browser tab only and sends it as **Authorization: Bearer**. So the page does nothing the API would not let that caller do. A change is written at the version the editor read, and one that another caller saved meanwhile is offered to be loaded instead. On a copy (**--replicate**) the page only reads. A browser that opens **/** without an **Authorization** header is sent to **/_ui**.
+
+**GET /_meta** tells the page what the caller reaches: the database's name, who is asking, the provider's address, and the collections with their access, indexes and expiry. A key sees every collection, a collection that only a document made among them, with each one's number of documents and the database's size. An account sees the collections that are not private, and a caller who is not signed in sees the public and catalog ones. Neither is given a count, which would say how many of others' documents an owner collection holds.
 
 The documents live on the disk, in segments under the state directory. Each write is one record, appended to the newest segment. A segment is closed at 64 MiB and another is begun. Memory holds where each document lies, its version, its owner and the values its indexes order it by. Memory also holds a cache of the documents last read (**--cache**). The rest are read from the disk, so a database holds far more than memory.
 

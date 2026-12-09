@@ -26,6 +26,7 @@ A db needs an [idp](rt-idp.txt) for its users (here `auth`), a schema that says 
 - **Queries**: `POST /c/collection/_query` filters, sorts and pages on the indexes in `--schema`.
 - **Access per collection**: `private`, `owner`, `shared`, `public` or `catalog`; services use `--keys`.
 - **Transactions and changes**: Several writes as one, and a live stream of changes.
+- **In a browser**: `/_ui` browses the collections, filters and edits documents and shows changes live, as the account signed in or with a key typed in.
 - **Replicas**: `--replicate` keeps a read-only copy of another db.
 - **Backups**: Scheduled with `--backup-dir`, or now with `socketley <db> backup|restore`.
 
