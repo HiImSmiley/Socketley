@@ -27963,12 +27963,19 @@ COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 .PP
 .nf
 .RS 4
-socketley sql passwd /etc/socketley/pg.users alice
+socketley sql passwd /etc/socketley/pg.users alice \-\-admin
 socketley create sql pg \-\-users /etc/socketley/pg.users \e
     \-\-listen unix:/run/socketley \-s
 psql \-h /run/socketley \-U alice postgres
 .RE
 .fi
+.PP
+The first account wants
+.BR \-\-admin ,
+as Postgres' first role is its superuser: an account without it may not
+create a database, nor a table in
+.B postgres
+or any database it does not own, and is answered "permission denied".
 .PP
 Without
 .B \-\-tls
