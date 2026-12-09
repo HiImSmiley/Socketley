@@ -198,6 +198,9 @@ field_list sign_out_fields(const account& who, std::string_view sid, int64_t exp
     return out;
 }
 
+}   // namespace
+
+// Shared with idp_admin.cpp (declared in idp_run.h), so it reads the drive passwords and frames a notice as these do.
 // An account's app passwords, a line each: label, hash and when it was made, apart by tabs.
 std::vector<std::string> app_password_lines(std::string_view field)
 {
@@ -211,14 +214,6 @@ std::vector<std::string> app_password_lines(std::string_view field)
     }
     return out;
 }
-
-struct drive_key
-{
-    std::string label, id, nt_hash;
-    int64_t     created{0}, used{0};
-    // Its Kerberos keys (idp_kerberos.h drive_kerberos_keys), empty for one made without a realm.
-    std::string krb;
-};
 
 // An account's drive passwords, a line each: label, device id, NT hash (hex) and when it was made and last used.
 std::vector<drive_key> drive_keys_of(const account& a)
@@ -287,6 +282,9 @@ std::string page(std::string_view title, std::string_view body)
            "content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='g' x2='1' y2='1'%3E%3Cstop stop-color='%23c084fc'/%3E%3Cstop offset='.55' stop-color='%23f472b6'/%3E%3Cstop offset='1' stop-color='%23fb923c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='24' height='24' rx='6' fill='url(%23g)'/%3E%3Cpath d='M14.5 9.5a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM13.6 11.8 18 16.2v2.3h-2.3v-1.6h-1.6v-1.6l-2-2' fill='none' stroke='%23fff' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\"><title>" +
            html_escape(title) + "</title>" + head + std::string(body) + "</main></div></body></html>";
 }
+
+namespace
+{
 
 // The parameters an authorize request carries through the sign-in form, and nothing else.
 constexpr std::string_view carried[] = {"client_id", "redirect_uri", "response_type", "scope", "state", "nonce",
@@ -735,6 +733,10 @@ int idp_run::take_request(conn& c, request& rq, int& refusal)
             rq.referer.assign(value);
         else if (header_name_equals(f, "sec-fetch-site", 14))
             rq.fetch_site.assign(value);
+        else if (header_name_equals(f, "accept-encoding", 15))
+            rq.gzip = rq.gzip || value.find("gzip") != std::string_view::npos;
+        else if (header_name_equals(f, "x-idp-admin", 11))
+            rq.admin_call = value == "1";
     }, [] { return true; });
     if (r <= 0)
         return r;
@@ -881,6 +883,8 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         logout(c, rq);
     else if (p == "/" && get)
         home(c, rq);
+    else if (p == "/admin" || p.starts_with("/admin/"))
+        admin(c, rq);
     else if (p == "/account" && get)
         account_page(c, rq, {}, {}, 200);
     else if ((p == "/account" || p == "/account/everywhere") && post)
@@ -4224,9 +4228,47 @@ void idp_run::answer_command(uint64_t ticket, std::string_view text)
 {
     // A change a command made is said to the other shards before it is answered, so none answers from before it.
     publish_accounts([this, ticket, text = std::string(text)] {
+        // One run_command() made here: its own answer, not the request channel's.
+        if (ticket & local_ticket)
+        {
+            const auto it = m_local_commands.find(ticket);
+            if (it == m_local_commands.end())
+                return;
+            auto then = std::move(it->second);
+            m_local_commands.erase(it);
+            then(text);
+            return;
+        }
         if (auto* mgr = m_owner.get_runtime_manager())
             mgr->requests().complete_deferred(ticket, request_status::ok, text);
     });
+}
+
+void idp_run::run_command(std::vector<std::string> args, std::function<void(std::string)> then)
+{
+    if (m_reader)
+    {
+        // Shard 0 makes the change; this shard answers once it reads it, so the next request sees it here too.
+        shard_call call{shard_call::command, "command", {}, 0};
+        for (auto& a : args)
+            call.fields.emplace_back("a", std::move(a));
+        if (!cross(0, call, [this, then](bool ok, std::string_view reply) {
+                if (!ok)
+                {
+                    then("error: shard 0 did not answer");
+                    return;
+                }
+                catch_up([then, text = std::string(reply)] { then(text); });
+            }))
+            then("error: shard 0 could not be asked");
+        return;
+    }
+    std::string payload(command_marker);
+    for (size_t i = 0; i < args.size(); ++i)
+        payload += (i ? "\n" : "") + args[i];
+    const uint64_t ticket = local_ticket | m_next_local++;
+    m_local_commands.emplace(ticket, std::move(then));
+    command(ticket, payload);
 }
 
 void idp_run::command(uint64_t ticket, std::string_view payload)
@@ -5455,6 +5497,23 @@ void idp_run::shard_answer(uint64_t ticket, std::string_view payload)
             }
             note_session(call.key, sid, call.at, on);
             mgr->requests().complete_deferred(ticket, request_status::ok, {});
+            return;
+        }
+        case shard_call::command:
+        {
+            // A change another shard's admin page asks for, made here as `socketley idp-user` would make it.
+            if (m_reader)
+            {
+                mgr->requests().complete_deferred(ticket, request_status::ok, "error: the accounts are written by shard 0");
+                return;
+            }
+            std::vector<std::string> args;
+            for (auto& [k, v] : call.fields)
+                if (k == "a")
+                    args.push_back(std::move(v));
+            run_command(std::move(args), [mgr, ticket](std::string text) {
+                mgr->requests().complete_deferred(ticket, request_status::ok, text);
+            });
             return;
         }
         case shard_call::kdc:

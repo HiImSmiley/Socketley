@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -37,6 +38,20 @@ class idp_instance;
 
 namespace socketley::idp
 {
+
+// A drive password of an account (`drive_keys`, a line each): label, device id, NT hash, when made and last used, and
+// its Kerberos keys (idp_kerberos.h drive_kerberos_keys), empty for one made without a realm.
+struct drive_key
+{
+    std::string label, id, nt_hash;
+    int64_t     created{0}, used{0};
+    std::string krb;
+};
+// An account's app passwords, a line each: label, hash and when made, apart by tabs.
+std::vector<std::string> app_password_lines(std::string_view field);
+std::vector<drive_key> drive_keys_of(const account& a);
+// A notice in the storage interface's sign-in card, as every page of this provider's but the admin page is framed.
+std::string page(std::string_view title, std::string_view body);
 
 class idp_run : public io_handler, public request_origin, public socketley::http::conn_hooks
 {
@@ -82,6 +97,10 @@ private:
         std::string referer;
         // Where a browser says the request came from: same-origin, same-site, cross-site or none.
         std::string fetch_site;
+        // Whether the browser takes a gzip body, and whether the admin page's script sent it (X-Idp-Admin: 1), which a
+        // form or a page elsewhere cannot set without asking first.
+        bool gzip{false};
+        bool admin_call{false};
     };
 
 
@@ -118,6 +137,27 @@ private:
     // GET /users?q=&limit=: people search with an access token of this idp.
     // GET /groups?q=&limit=: the same for the groups the accounts are in (`groups`).
     void users(const std::shared_ptr<conn>& c, const request& rq, bool groups);
+    // ─── /admin: the accounts managed in a browser by a member of the admins group (idp_admin.cpp) ───
+    // The page, and its calls under /admin/api/: state (GET), prove and run (POST).
+    void admin(const std::shared_ptr<conn>& c, const request& rq);
+    void admin_state(const std::shared_ptr<conn>& c, const request& rq, const account& me);
+    // The admin proving again who they are, which the changes then take for ten minutes.
+    void admin_prove(const std::shared_ptr<conn>& c, const request& rq, const account& me);
+    // One change, as the command `socketley <idp> user` sends: the same checks and the same door to the accounts.
+    void admin_run(const std::shared_ptr<conn>& c, const request& rq, const account& me);
+    // Seconds left on the proof the request's cookie carries for `me`, 0 for none.
+    int64_t admin_proved(const request& rq, const account& me) const;
+    std::string admin_proof_cookie(const account& me, int64_t until) const;
+    // A page of its own whose one script runs by the hash in `csp`, which respond()'s policy for HTML would not let run.
+    void respond_page(const std::shared_ptr<conn>& c, const request& rq, std::string_view html, std::string_view gz,
+                      std::string_view etag, std::string_view csp);
+    // A command as `socketley idp-user` sends it, one word an argument, run by shard 0 (asked of it from another), and
+    // `then` given its answer once this shard reads what it changed.
+    void run_command(std::vector<std::string> args, std::function<void(std::string)> then);
+    // The answers command() gives one of those, by the ticket answer_command() is handed: tickets with the top bit set.
+    static constexpr uint64_t local_ticket = uint64_t(1) << 63;
+    std::unordered_map<uint64_t, std::function<void(std::string)>> m_local_commands;
+    uint64_t m_next_local{1};
     void logout(const std::shared_ptr<conn>& c, const request& rq);
     void home(const std::shared_ptr<conn>& c, const request& rq);
     void account_page(const std::shared_ptr<conn>& c, const request& rq, std::string_view note, std::string_view error,

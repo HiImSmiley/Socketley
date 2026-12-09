@@ -122,6 +122,11 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- idp: `/admin`, a page where a member of `admins` manages the accounts in a browser: people with their groups,
+  state and fields, set a password (and ask for a new one), turn a second step off, remove an app or drive password,
+  sign out everywhere, disable, enable, delete; the groups; the clients of `--clients`, read-only. Each change is the
+  `idp-user` command of that name, made by shard 0, and waits on the admin confirming their password or code within
+  ten minutes. An admin cannot lock themselves out there.
 - `socketley <name> help` says what each of a runtime's commands does, in a sentence under its usage, and lists the
   commands of its type that need no runtime (`sql passwd`, `stream dump`, `mesh join`, `tunnel share`, ...). The
   docs' runtime pages show the same as a CLI tab, read from the same tables.
