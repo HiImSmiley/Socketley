@@ -27953,7 +27953,7 @@ A
 .B sql
 runtime is a SQL database of its own that speaks Postgres' protocol: psql,
 libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them
-connect to it as to Postgres 18.
+connect to it as to Postgres 19.
 It runs no Postgres; its tables, indexes and transactions are its own, kept
 in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ
 COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
@@ -37175,10 +37175,10 @@ to a bound; past it the transaction holding the oldest snapshot ends with
 SQLSTATE 72000 ("snapshot too old"), and its next statement says so.
 A transaction's own changes are held in memory until its commit, up to 1 GiB;
 past it the statement ends with SQLSTATE 54000.
-.SS sql: what Postgres 18 does that the runtime does not
+.SS sql: what Postgres 19 does that the runtime does not
 The
 .B sql
-runtime answers as Postgres 18 answers; where it does not, it refuses with
+runtime answers as Postgres 19 answers; where it does not, it refuses with
 the SQLSTATE named here rather than answering differently.
 .IP \(bu 2
 Extensions: plpgsql, pgcrypto, uuid\-ossp, citext and vector are built in and
@@ -37277,7 +37277,7 @@ a sql body of several statements, and OUT arguments of a plpgsql function a
 query calls. CALL resolves the procedure as Postgres does (overloads, named
 arguments, defaults, VARIADIC, OUT arguments given in the list) and answers its
 INOUT and OUT values as one row. COMMIT and ROLLBACK [AND CHAIN] in a plpgsql
-or lua procedure end its transaction and begin the next, as in Postgres 18,
+or lua procedure end its transaction and begin the next, as in Postgres 19,
 when CALL runs outside a transaction block; in a block, in a string of several
 statements, under a function or in a sql procedure they are refused (2D000,
 0A000 for sql) as Postgres refuses them.
@@ -37394,7 +37394,7 @@ int[][] names the same type as int[], as in Postgres: an array type does not fix
 its number of dimensions.
 .IP \(bu 2
 Text compares byte by byte (the C collation) unless a collation says otherwise:
-a column, an index part or an expression takes COLLATE of any of Postgres 18's
+a column, an index part or an expression takes COLLATE of any of Postgres 19's
 predefined collations (ICU's "de\-x\-icu", "und\-x\-icu", ... with
 ICU's own rules, and "C", "POSIX", "ucs_basic", "pg_c_utf8", "pg_unicode_fast"),
 and CREATE COLLATION makes ICU ones (provider = icu, locale, rules,
@@ -37445,7 +37445,7 @@ COALESCE argument after a non\-NULL constant are not computed.
 Postgres does not promise an order of evaluation either.
 .IP \(bu 2
 EXPLAIN ANALYZE gives each node's actual time, rows and loops, "Rows Removed
-by Filter" and the planning and execution times as Postgres 18 prints them;
+by Filter" and the planning and execution times as Postgres 19 prints them;
 there are no Buffers lines (BUFFERS, WAL, MEMORY, SETTINGS and SERIALIZE are
 taken and add nothing) and no "Rows Removed by Join Filter".
 .SS WebSocket and other protocol upgrades

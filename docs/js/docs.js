@@ -49,7 +49,7 @@ const RT = [
   ['sync', 'One job that carries a directory to a storage, from it, or both ways', 'rclone, mc'],
   ['tunnel', 'Makes a machine without an address of its own reachable through an edge it dials', 'frp'],
   ['web', 'Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in', 'nginx'],
-  ['sql', 'A sql runtime is a SQL database of its own that speaks Postgres\' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.', ''],
+  ['sql', 'A sql runtime is a SQL database of its own that speaks Postgres\' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.', ''],
 ];
 const RTI = Object.fromEntries(RT.map(r => [r[0], r]));
 // The guide page of a benchmark set that is about no runtime type.
