@@ -28264,10 +28264,39 @@ and does not go with
 .BR \-\-archive .
 .TP
 .BI \-\-web " port"
+HTTP at 127.0.0.1, which the entrance reaches by
+.BR \-\-domain ,
+serving the studio and
+.BR /_changes .
+.IP
+The studio, at
+.BR / ,
+is a page in the storage interface's look for browsing, editing and designing
+the runtime's databases: a table's rows to search, sort, edit in place, add,
+delete, import from CSV and export as CSV, JSON or INSERTs; its columns, keys,
+references, indexes and definition, changed through dialogs; new tables,
+views, schemas and databases; a SQL editor with completion from the catalog,
+several results and the error's place; and a diagram of the tables and their
+references.
+Every change it makes is shown as its SQL before it runs.
+It signs in with an account of
+.B \-\-users
+and its password, and runs everything as that account over the runtime's own
+listener, so its rights, rules and limits are exactly psql's; its connections
+are never this machine's own, so
+.B \-\-anonymous
+trusts none of them and the console is an admin's alone.
+The session is a cookie (HttpOnly, SameSite=Strict, and Secure with the
+__Host- prefix behind the entrance's TLS) that lasts 12 hours, holding the
+account sealed under a key in the runtime's directory; signing out revokes
+it, and a password changed or an account taken out of
+.B \-\-users
+ends it at its next call.
+Ten failed sign-ins from an address in fifteen minutes bar it for the rest of
+them.
+.IP
 .B /_changes
-on HTTP at 127.0.0.1, which the entrance reaches by
-.BR \-\-domain :
-each committed row change of a database as a server-sent event, as the db
+sends each committed row change of a database as a server-sent event, as the db
 runtime's
 .B /_feed
 sends documents.

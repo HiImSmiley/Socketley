@@ -1020,6 +1020,16 @@ ROW_FN(int2_to_oid)
     return true;
 }
 
+// oid (and a reg* type) to bigint, zero-extended: an oid is unsigned and four bytes wide, so the eight its datum shares
+// with int8 are not all written; read as they lie, the upper four held whatever was there (c.oid::int8 on pg_class gave
+// 96757023260674 for 16386 in a G++ 15 build, the right value only by chance in a G++ 13 one).
+ROW_FN(oid_to_int8)
+{
+    UNUSED_ROW;
+    o.i64 = static_cast<int64_t>(static_cast<uint32_t>(a[0].i32));
+    return true;
+}
+
 ROW_FN(int8_to_oid)
 {
     UNUSED_ROW;
@@ -3311,7 +3321,7 @@ registry& reg()
         add_cast(g, int4, oid, I, nullptr);
         add_cast(g, int8, oid, I, int8_to_oid);
         add_cast(g, oid, int4, S, nullptr);
-        add_cast(g, oid, int8, S, nullptr);
+        add_cast(g, oid, int8, S, oid_to_int8);
         add_cast(g, regproc, regprocedure, I, nullptr);
         add_cast(g, regprocedure, regproc, I, nullptr);
         for (const type_oid r : {regclass, regtype, regproc, regprocedure, regnamespace, regrole, regdatabase})
@@ -3321,7 +3331,7 @@ registry& reg()
             add_cast(g, int2, r, I, int2_to_oid);
             add_cast(g, int4, r, I, nullptr);
             add_cast(g, int8, r, I, int8_to_oid);
-            add_cast(g, r, int8, S, nullptr);
+            add_cast(g, r, int8, S, oid_to_int8);
         }
         // the string types among themselves: binary-coercible, or bpchar's blanks taken off
         add_cast(g, text, varchar, I, nullptr);

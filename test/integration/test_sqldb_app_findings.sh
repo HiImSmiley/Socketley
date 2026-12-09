@@ -13,6 +13,8 @@
 #   * a WITH RECURSIVE inside a correlated subquery reading the outer row computed once, without it: NULL for every row
 #   * last_value of a sequence (and pg_sequences.last_value) on a reading shard the end of the owner's block in hand
 #   * CREATE_REPLICATION_SLOT on a connection that landed on a reading shard: "served by a database of one node only"
+#   * oid::int8 and regclass::int8 read as a binary cast, eight bytes of a four-byte datum: garbage above the oid (the
+#     studio's catalog query found it; the right value only by chance under some compilers)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -127,6 +129,11 @@ got=$(for _ in $(seq 1 8); do echo "$(q "$P4" "SELECT count(*) FROM pg_replicati
 ok "$got" "8" "and every shard lists them"
 for i in $(seq 1 8); do q "$P4" "DROP_REPLICATION_SLOT r$i" "replication=database" >/dev/null; done
 ok "$(q "$P4" "SELECT count(*) FROM pg_replication_slots")" "0" "and drops them"
+
+# oid and reg* to bigint: zero-extended, for every row of the catalog, not only for a constant the planner folds.
+ok "$(q "$P1" "SELECT count(*) FROM pg_class c WHERE c.oid::int8 <> c.oid::text::int8 OR c.oid::regclass::int8 <> c.oid::text::int8")" "0" \
+   "oid::int8 and regclass::int8 of every pg_class row are the oid"
+ok "$(q "$P1" "SELECT 4000000000::oid::int8, 'pg_class'::regclass::int8")" "4000000000|1259" "and an oid past 2^31 stays unsigned"
 
 echo
 echo "  $PASS/$TOTAL passed, $FAIL failed"

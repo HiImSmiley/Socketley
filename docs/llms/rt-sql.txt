@@ -23,6 +23,7 @@ The first account wants `--admin`, as Postgres' first role is its superuser: an 
 - **Code in the database**: PL/pgSQL and sql functions, procedures and triggers; `LANGUAGE lua` functions run in a sandbox of the runtime's own.
 - **Scales out**: `--shards` spreads a partitioned table's partitions over cores with a two-phase commit; `--nodes` makes each database a Raft group.
 - **Backups and changes**: `--archive` copies each database's log and base backups to an S3 bucket; `--web` sends every committed row change as a server-sent event.
+- **Studio**: `--web` also serves the studio at `/`: browse and edit rows, design tables, keys and indexes, run SQL and see the tables' diagram in the browser, signed in with an account of `--users`. Every change is shown as its SQL first.
 
 > Without `--tls` the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; `--bind` opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the [manual](rt-sql.txt) lists each case.
 

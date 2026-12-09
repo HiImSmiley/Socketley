@@ -246,7 +246,9 @@ pre.code{margin:0;padding:16px 18px;border-radius:12px;background:#0b0d13;border
 .erd .box .bc{display:flex;gap:8px;padding:4px 10px;font-family:var(--mono);font-size:11.5px}
 .erd .box .bc:last-child{padding-bottom:8px}
 .erd .box .bc .ty{margin-left:auto;color:var(--dim);padding-left:14px}
-.erd .box .bc.pk{color:var(--a1)}.erd .box .bc.fk{color:var(--a2)}
+.erd .box .bc.pk{color:var(--a1)}
+.erd .box .bc .ty.k-num{color:var(--c-num)}.erd .box .bc .ty.k-bool{color:var(--c-bool)}.erd .box .bc .ty.k-time{color:var(--c-time)}.erd .box .bc .ty.k-json{color:var(--c-json)}
+.erd .box .bc .ty.k-uuid{color:var(--c-uuid)}.erd .box .bc .ty.k-arr{color:var(--c-arr)}.erd .box .bc .ty.k-enum{color:var(--c-enum)}.erd .box .bc .ty{opacity:.8}.erd .box .bc.fk{color:var(--a2)}
 .erd .zoom{position:absolute;right:12px;bottom:12px;display:flex;gap:4px;z-index:3}
 .erd .zoom .ib{background:rgba(20,23,34,.9);border:1px solid var(--line)}
 @media (max-width:900px){.th-h{padding:16px}.bar,.pager,.tabs{padding-left:16px;padding-right:16px}.dgw,.sqled .edbox,.erd{margin-left:12px;margin-right:12px}.dlg .two{grid-template-columns:1fr}}
@@ -1748,7 +1750,7 @@ function showErd() {
     const p = pos[k] || { x: 40 + level(t) * 320, y: 40 };
     const b = el('div', { class: 'box' },
       el('div', { class: 'bh', ondblclick: () => go({ v: 'rel', schema: t.schema, name: t.name, tab: 'struct' }) }, ico('table'), el('span', { text: (t.schema !== 'public' ? t.schema + '.' : '') + t.name })),
-      ...t.cols.map(c => el('div', { class: 'bc' + (c.pk ? ' pk' : c.fk ? ' fk' : '') }, c.pk ? ico('key') : null, el('span', { text: c.name }), el('span', { class: 'ty', text: shortType(c.type) }))));
+      ...t.cols.map(c => el('div', { class: 'bc' + (c.pk ? ' pk' : c.fk ? ' fk' : '') }, c.pk ? ico('key') : null, el('span', { text: c.name }), el('span', { class: 'ty k-' + kindOf(c), text: shortType(c.type) }))));
     b.querySelectorAll('.bc .i').forEach(i => { i.style.width = '12px'; i.style.height = '12px'; });
     world.append(b);
     boxes.set(k, { b, t, p });

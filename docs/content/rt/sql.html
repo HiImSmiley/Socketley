@@ -15,6 +15,7 @@ psql -h /run/socketley -U alice postgres</pre>
 <div><b>Code in the database</b><p>PL/pgSQL and sql functions, procedures and triggers; <code>LANGUAGE lua</code> functions run in a sandbox of the runtime's own.</p></div>
 <div><b>Scales out</b><p><code>--shards</code> spreads a partitioned table's partitions over cores with a two-phase commit; <code>--nodes</code> makes each database a Raft group.</p></div>
 <div><b>Backups and changes</b><p><code>--archive</code> copies each database's log and base backups to an S3 bucket; <code>--web</code> sends every committed row change as a server-sent event.</p></div>
+<div><b>Studio</b><p><code>--web</code> also serves the studio at <code>/</code>: browse and edit rows, design tables, keys and indexes, run SQL and see the tables' diagram in the browser, signed in with an account of <code>--users</code>. Every change is shown as its SQL first.</p></div>
 </div>
 
 <div class="callout"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></svg><div>Without <code>--tls</code> the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; <code>--bind</code> opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the <a href="#/rt/sql/more">manual</a> lists each case.</div></div>
