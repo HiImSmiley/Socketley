@@ -11,7 +11,8 @@
 #   * a non-superuser allowed to make a luau function or run a luau block
 #   * luau sharing lua's sandbox (no io, os or compiler) or lua reaching luau's libraries or globals
 #   * require("ffi") open without --lua-ffi, or closed with it; package.loadlib, a C searcher or debug.sethook left
-#   * a compiled endless loop holding the runtime past its deadline instead of ending its worker
+#   * a compiled endless loop holding the runtime past its deadline instead of ending its worker (on aarch64: of
+#     being stopped in it)
 #   * pg_language or pg_proc without the language, a luau function lost on restart
 set -uo pipefail
 
@@ -152,8 +153,15 @@ for i in $(seq 1 30); do
     sleep 0.5
 done
 pid1=$("$BIN" stats db 2>/dev/null | sed -n 's/^pid://p')
-ok "$([ "$ms" -lt 5000 ] && [ "$back" = 1 ] && [ -n "$pid1" ] && [ "$pid0" != "$pid1" ] && echo yes)" yes \
-   'a compiled endless loop under statement_timeout ends the worker within its watch, and the runtime answers again'
+if [ "$(uname -m)" = aarch64 ]; then
+    # A compiled trace sees the hook the watch's signal sets on aarch64 (test_lua_deadline_watched): 57014, same worker.
+    ok "$([ "$ms" -lt 5000 ] && [ "$back" = 1 ] && [ "$pid0" = "$pid1" ] &&
+          [ "$out" = 'ERROR:  canceling statement due to statement timeout' ] && echo yes)" yes \
+       'a compiled endless loop under statement_timeout is stopped in its worker on aarch64, which answers again'
+else
+    ok "$([ "$ms" -lt 5000 ] && [ "$back" = 1 ] && [ -n "$pid1" ] && [ "$pid0" != "$pid1" ] && echo yes)" yes \
+       'a compiled endless loop under statement_timeout ends the worker within its watch, and the runtime answers again'
+fi
 
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" >/dev/null || { echo "  FAIL: the runtime does not answer after a restart"; exit 1; }
