@@ -47,7 +47,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)
 - [tunnel](rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials (compared with frp)
 - [web](rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in (compared with nginx)
-- [sql](rt-sql.txt): A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.
+- [sql](rt-sql.txt): A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
 
 ## Built in: the pages people use
 
@@ -1003,8 +1003,8 @@ Only one runtime can hold 443 on an address, so for several sites the entrance i
 - More in the manual: **Where state lives** (man-files.txt): The two directories above are where a daemon's runtimes live when the daemon serves the default socket.
 - More in the manual: **Daemon Configuration** (man-files.txt): The daemon configuration file is a Lua script that sets a daemon table: daemon = { name = "node1", -- this daemon's name in a cluster cluster = "/shared/dir", -- cluster directory; needs name log_leve
 
-- More in the manual: **sql: no SERIALIZABLE yet** (man-limitations.txt): A sql database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot isolation) as Postgres runs them.
-- More in the manual: **sql: what Postgres 18 does that the runtime does not** (man-limitations.txt): The sql runtime answers as Postgres 18 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
+- More in the manual: **sql: SERIALIZABLE** (man-limitations.txt): A sql database runs READ COMMITTED, its default, REPEATABLE READ (snapshot isolation) and SERIALIZABLE as Postgres runs them: SERIALIZABLE is Postgres' serializable snapshot isolation, and a transacti
+- More in the manual: **sql: what Postgres 19 does that the runtime does not** (man-limitations.txt): The sql runtime answers as Postgres 19 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
 - More in the manual: **WebSocket and other protocol upgrades** (man-limitations.txt): A proxy in http mode relays a connection that has switched protocols.
 - More in the manual: **The stream and Kafka's ecosystem** (man-limitations.txt): A stream speaks Kafka's protocol and keeps Kafka's files, and leaves out what lives in the JVM: no JMX (its figures are in stats and /metrics ), no broker plugins (an authorizer, a principal builder o
 - More in the manual: **What can stop the event loop** (man-limitations.txt): A process serves its runtimes on one thread: a worker serves its one runtime, and the daemon serves the runtimes that scripts make in it.
@@ -5667,9 +5667,9 @@ Every flag in full, and the rest: man-web-flags.txt
 
 # sql runtime
 
-A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.
+A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
 
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.
 
 ```
 socketley sql passwd /etc/socketley/pg.users alice
@@ -5678,7 +5678,22 @@ socketley create sql pg --users /etc/socketley/pg.users \
 psql -h /run/socketley -U alice postgres
 ```
 
-Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
+## What it does
+
+- **Transactions as Postgres runs them**: READ COMMITTED, REPEATABLE READ and SERIALIZABLE (serializable snapshot isolation, 40001 on a cycle), over a write-ahead log.
+- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP's mysqlnd and the connectors, with AUTO_INCREMENT, ON DUPLICATE KEY UPDATE and _ci collations.
+- **Indexes**: B-tree and hash, GIN over jsonb and arrays, GiST over ranges, points and boxes with EXCLUDE constraints, and pgvector's hnsw.
+- **Types**: jsonb and jsonpath, ranges and multiranges, pgvector's vector types, citext, ICU collations, enums, composites and domains.
+- **Your own types in Lua**: CREATE TYPE with INPUT and OUTPUT in Lua, a btree or GiST operator class for it, CREATE OPERATOR and CREATE CAST.
+- **Code in the database**: PL/pgSQL and sql functions, procedures and triggers; `LANGUAGE lua` functions run in a sandbox of the runtime's own.
+- **Scales out**: `--shards` spreads a partitioned table's partitions over cores with a two-phase commit; `--nodes` makes each database a Raft group.
+- **Backups and changes**: `--archive` copies each database's log and base backups to an S3 bucket; `--web` sends every committed row change as a server-sent event.
+
+> Without `--tls` the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; `--bind` opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the [manual](rt-sql.txt) lists each case.
+
+## Works with
+
+An [idp](rt-idp.txt) signs users in (`--idp`), `--audit` keeps every statement as a record in a [stream](rt-stream.txt) topic, and the `--archive` bucket may be a [storage](rt-storage.txt) runtime of the same daemon.
 
 ## Flags
 
@@ -5739,6 +5754,50 @@ Every flag a sql runtime takes, by group.
 | `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. |
 | `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. |
 | `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. |
+| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. |
+| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. |
+| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. |
+
+**Database**
+
+| flag | value | what it does |
+|---|---|---|
+| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. |
+| `--cache` | size | Cache: The pages kept in memory; 256M unless given. |
+| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. |
+| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. |
+| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
+
+**Changes**
+
+| flag | value | what it does |
+|---|---|---|
+| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. |
+| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. |
 
 ## Benchmarks
 
@@ -6287,6 +6346,50 @@ Every flag of every runtime type, with the types that take it.
 | `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. Types: sql. |
 | `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. Types: sql. |
 | `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. Types: sql. |
+| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. Types: sql. |
+| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. Types: sql. |
+| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. Types: sql. |
+
+**Database**
+
+| flag | value | what it does |
+|---|---|---|
+| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. Types: sql. |
+| `--cache` | size | Cache: The pages kept in memory; 256M unless given. Types: sql. |
+| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. Types: sql. |
+| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. Types: sql. |
+| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. Types: sql. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. Types: sql. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. Types: sql. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: sql. |
+
+**Changes**
+
+| flag | value | what it does |
+|---|---|---|
+| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. Types: sql. |
+| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. Types: sql. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. Types: sql. |
 
 **MQTT**
 
@@ -7139,7 +7242,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
 - [Mesh flags](man-mesh-flags.txt) (57 entries)
-- [Sql flags](man-sql-flags.txt) (24 entries)
+- [Sql flags](man-sql-flags.txt) (35 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -8217,6 +8320,8 @@ For a running runtime, the STATUS column shows its uptime, followed by up to two
 
 **NOT RESPONDING** means the worker process is alive but has answered nothing for fifteen seconds while using at least half a core. A worker publishes whenever what it has done changes, its own figures or the requests of other runtimes it has answered (**requests_answered** in **stats**), so one answering anything is heard from within a quarter second, whether the answer was computed on its loop or on a helper thread. Silence means the worker is either idle, which costs no CPU, or stuck inside a callback, which costs a core. Only the second case is reported, and it is only reported: nothing is killed. The daemon log says how long it has answered nothing, counted from its last answer. The report ends when the worker answers again, or when it has spent less than half a core for fifteen seconds more without answering, which is a worker idle or blocked; a dip of a second ends nothing. A script that deliberately computes for a long time looks the same from outside the process. A worker that is stuck without using CPU (blocked rather than spinning) looks like an idle one and is not reported.
 
+**(last stop:** *how***)** follows the state when a worker did not end cleanly the last time the runtime was stopped: it crashed on a signal, exited with an error status, or was killed because it did not exit on SIGTERM; a runtime of several shards names the shard. The daemon log has the same line. The next stop clears it. The JSON form reports it in **last_stop**, empty after a clean stop.
+
 The JSON form has a **listen** field beside **port**. It is empty for an ordinary runtime, and **unix:***/path/to.sock* for a server started with **--listen**. The PORT column shows **-** for such a runtime, since it has no port.
 
 When more than one daemon is running, a line under the table says how many there are and which one answered. The line appears even when the table is empty, because a listing from the wrong daemon looks exactly like an idle machine. It is printed only for the default table. **--json**, **-s** and the column selectors are what scripts read, and they carry nothing extra. **ps** does the same.
@@ -8321,6 +8426,10 @@ The same as *db* **query** *collection*.
 #### `sql-query sql statement`
 
 The same as *sql* **query** *statement*, with its **--db**, **--user** and **--json**.
+
+#### `sql-restore sql url`
+
+The same as *sql* **restore** *url*, with its **--at**.
 
 #### `mqtt-pub mqtt`
 
@@ -14196,6 +14305,15 @@ Each sample from a target gets **job** set to the target's name, **instance** se
 
 A daemon at home that is reached through a **tunnel** is scraped as a loopback TCP service of its agent, so nothing is opened on its router.
 
+A database is a line of its own, with no exporter beside it:
+
+```
+pg postgres://monitor@10.0.0.5:5432/postgres credentials=/etc/socketley/mon.creds
+my mysql://monitor@10.0.0.6:3306 credentials=/etc/socketley/my.creds query=/etc/socketley/my.queries
+```
+
+Each scrape is one round of queries on a connection kept between them, and answers the series of postgres_exporter or mysqld_exporter's default collectors with their names, labels and help (**pg_up**, **pg_stat_database_***, **pg_settings_***, **pg_locks_count**, **pg_stat_activity_count**, **pg_replication_lag_seconds**; **mysql_up**, **mysql_global_status_***, **mysql_global_variables_***, **mysql_slave_status_***), so their Grafana dashboards read them unchanged. **instance** is the server's host and port. **credentials=** names a file, readable by its owner alone, whose first line is the password; **query=** a file of **name SQL** lines, whose numeric columns become gauges *name***_***column* and whose other columns their labels. The url takes **?sslmode=disable|prefer|require|verify-full**, prefer by default, and **?host=/run/postgresql** for a unix socket. A server that does not answer writes **pg_up** or **mysql_up** 0, and the reason is shown by **targets**. MySQL is asked in its text protocol, so a query= line holds its values written into it.
+
 ### `--every duration`
 
 How often the runtime collects this daemon's series and scrapes a target that has no every= of its own. Default: 10s; takes 1s to 1h.
@@ -15286,7 +15404,7 @@ An HTTPS certificate for the node's name, as above.
 
 From the manual page socketley(1).
 
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 
 ```
 socketley sql passwd /etc/socketley/pg.users alice
@@ -15297,9 +15415,9 @@ psql -h /run/socketley -U alice postgres
 
 Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
 
-### `--protocol postgres`
+### `--protocol postgres|mysql`
 
-What the port speaks; postgres, the only one for now.
+What the port speaks; postgres unless given. **mysql** speaks MySQL 8.4's protocol and dialect to the mysql client, PHP's mysqlnd and the connectors: sign-in by caching_sha2_password (a client without TLS fetches the server's RSA key for its first sign-in, as with MySQL), MySQL's databases as the schemas of database postgres, its CREATE TABLE with AUTO_INCREMENT and its keys, SHOW and DESCRIBE, ON DUPLICATE KEY UPDATE, REPLACE, UPDATE and DELETE with ORDER BY and LIMIT, autocommit, a failed statement rolled back alone inside a transaction, user and system variables, several statements in one packet and prepared statements. A type Postgres has no name for (UNSIGNED, TINYINT, YEAR, CHAR, the TEXT and BLOB sizes, ENUM) is a domain of schema mysql. A text column of a _ci collation, the default, compares, sorts, keys its indexes and matches LIKE without regard to case or accents as utf8mb4_0900_ai_ci does (ss as ss), by Unicode's decomposition and case folding rather than MySQL's weight tables; a _bin collation compares bytes. Refused with MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. With **--shards** every shard reads database postgres from a mirror of its owner's pages, and a connection moves to the owner at its first statement that must write there, with its variables, settings, prepared statements and open transaction; the statement runs again on the owner. KILL reaches a connection on any shard. A partitioned table's partitions may lie on other shards; a transaction that wrote on several commits there in two phases (PREPARE TRANSACTION on each, the decision on its own shard, then COMMIT PREPARED) and is all or nothing, a kill -9 at any step included. It is not isolated in between: from the decision until the last COMMIT PREPARED a reader can see one shard's part before another's, and if the deciding shard stops there, the others settle by its decision within 30 seconds, their rows locked until then.
 
 ### `-p port`
 
@@ -15323,11 +15441,15 @@ The pages kept in memory, 256M unless given.
 
 ### `--max-tx-bytes size`
 
-The most a transaction may write; past it the statement ends with SQLSTATE 54000. 1G unless given.
+The memory the open transactions' changes may hold together until they commit. A transaction whose changes pass an eighth of it, at most 64M, moves them to pages of the database file, sorted, and keeps only their keys in memory, about 20 bytes a changed row or index entry; its commit applies them from those pages. On a node of --nodes the commit sends those pages into the log a megabyte at a time, and the other nodes build them again from it. Under --archive, whose log holds every row, the commit reads them back from the pages and logs them, so the rows are in memory once while it commits. Past the bound with the keys alone the statement that writes ends with SQLSTATE 54000 instead of ending the runtime. A statement with a change in WITH cannot change a row its transaction moved to pages (54000). Half the machine's memory unless given.
+
+### `--max-prepared-transactions n`
+
+How many transactions PREPARE TRANSACTION may hold at once, as Postgres' max_prepared_transactions; 0 unless given, which refuses PREPARE TRANSACTION with SQLSTATE 55000. A prepared transaction keeps its locks and its changes, across a restart too, until COMMIT PREPARED or ROLLBACK PREPARED in the same database by its role or a superuser; pg_prepared_xacts lists them. Unlike Postgres, a transaction identifier is unique per database rather than per runtime, and pg_prepared_xacts lists the current database's.
 
 ### `--max-bytes size`
 
-The disk the database may take, its page file and the log since the last checkpoint. Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room comes back with the next checkpoint. No bound unless given. A disk that fills before the bound does the same to every commit: it ends with 53100 and the database is read-only, its reads still answered and **stats** saying **db_read_only**, until the disk has room again, when commits are taken without a restart. A start on a full disk serves what its log holds, read-only.
+The disk the database may take: its page file less the pages freed by DROP, DELETE or VACUUM, which later writes take before the file grows, and the log since the last checkpoint. The page file keeps its size after a DROP; **VACUUM FULL** gives the freed pages back to the filesystem. Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room comes back with the next checkpoint. No bound unless given. A disk that fills before the bound does the same to every commit: it ends with 53100 and the database is read-only, its reads still answered and **stats** saying **db_read_only**, until the disk has room again, when commits are taken without a restart. A start on a full disk serves what its log holds, read-only.
 
 ### `--anonymous`
 
@@ -15353,6 +15475,34 @@ The longest a statement may run, its waits for locks and pages included; the cli
 
 A statement that takes longer is logged with its fingerprint; 1s unless given, as 250ms or 1s, and 0 for none.
 
+### `--audit all|refused`
+
+Each statement, or each one **--rules** or **on_query** refused, as a JSON record to every target of **--notify-targets**: **event**, **sql**, **at_ms** (the wall clock), **user**, **database**, **application**, **client**, **fingerprint** (16 hex digits), **statement** (normalized, its constants as $n), **result** (ok or the SQLSTATE), **rows** (sent, or counted by its command tag) and **took_us**. A target such as **audit stream://events/sql.audit** keeps them in a stream topic, read back by any Kafka client. Delivered at least once, through the outbox under the database directory's **.notify**; a refused statement is recorded before its error is sent.
+
+### `--notify-targets file`
+
+Where **--audit**'s records go, one **name url** a line as for the other runtimes: a webhook, or cache://, server://, mqtt://, stream:// or mail:// of another runtime.
+
+### `--archive url`
+
+An S3 bucket, with an optional key prefix, that each database's log and base backups are copied to, as with **archive_command** and **pg_basebackup**. The URL has the form **http[s]://***host***/***bucket*[/*prefix*] and may point at a storage runtime of this daemon or at any S3. A segment of the log is copied once the next one began, the open one's durable part every ten seconds; a base backup is taken at the first start and when **backup** asks for one. A base is whole only once its **done** object is in the bucket, written after its page file; one cut short is never restored. Bulk loads are logged in full while the flag is set, as Postgres does with **wal_level=replica**. A refused copy is tried again after five seconds and shown in **backups**.
+
+### `--archive-credentials file`
+
+A file with the bucket's **access_key** and **secret_key**, and also **region** when the bucket wants one, as **--archive** of the metrics runtime reads it; a runtime that only restores needs this flag alone.
+
+### `--nodes file`
+
+Makes the runtime a node of a cluster, in the form of a stream's nodes file: **self** *name*, one **node** *name client-host:port node-host:port* [**ca=***file*] line for every node, this one too, **voters** *name ...* and **key** *name secret.* Each database (and the runtime's catalog of databases and roles) is a Raft group over the nodes: a commit is answered once most voters hold it in their logs, and every node applies it. Shard *s* of a node speaks to shard *s* of the others on the node port plus *s*, so every node runs the same **--shards**. The links are TLS when the file gives a **ca=**, presenting **--cert** and **--key**; cleartext links go only to addresses that are not public. A node that does not lead a database answers reads from what it has applied, as a hot standby, and refuses writes with 25006 and the leader's address; **SHOW transaction_read_only** and the **in_hot_standby** parameter tell **target_session_attrs=read-write**. **SET socketley.read = 'leader'** makes a session's reads wait for a read round of the leader (Raft's ReadIndex), so they see every commit answered before them; a node that cannot reach the leader within two seconds refuses such a read with 40001. A node that fell behind the leader's last checkpoint copies its page file and control from the leader, ending the sessions on that database for the moment the files are swapped; the catalog's log is kept whole, so a node behind it catches up by its entries. **CREATE DATABASE** with a **TEMPLATE** other than template0 or template1 is refused with 0A000, since its files would be copied on one node alone. **VACUUM FULL** is refused with 0A000 on a node, as with **--archive**: its new trees are page loads, which a database that logs every row does not take; VACUUM without FULL frees the room for reuse. **--nodes** takes **--fsync always** and does not go with **--archive**.
+
+### `--web port`
+
+**/_changes** on HTTP at 127.0.0.1, which the entrance reaches by **--domain**: each committed row change of a database as a server-sent event, as the db runtime's **/_feed** sends documents. **GET /_changes?db=***name***&tables=***schema.table*[,...] follows one database (postgres unless named), all its tables or those listed. An event is named by its op: **c** insert, **u** update, **d** delete, **t** truncate, **r** a row of a copy; its data is one JSON line {**op**, **pos**, **xid**, **ts**, **db**, **schema**, **table**, **key**, **before**, **after**, **columns**}, numbers and booleans typed, the columns with their types sent with a table's first change on the stream. Its **id** is the commit's position, written on a transaction's last change only, so a reader cut inside one reads it again. Without **since** the stream starts now; **?since=** or **Last-Event-ID** resumes after that position while it is kept (32 MiB of changes per database while a reader was seen within two minutes, 1 MiB otherwise), and otherwise the stream says **reset**, copies the tables as **r** events, says **synced** with the copy's position and goes on from there. As Postgres' REPLICA IDENTITY DEFAULT, a delete's **before** is its key and an update's only when the key changed; **?before=1** gives the whole old row, as FULL does. Rows a DDL statement writes itself (a rewrite, a materialized view's refresh) and temporary tables are not in it. The runtime keeps changes from its start on; stream's and search's **sql://** sources read the same feed inside the daemon without this flag.
+
+### `--keys file`
+
+The keys a reader of **/_changes** sends as **Authorization: Bearer**, one *name secret* a line as the db runtime's; without it only **--anonymous** lets this machine's readers in.
+
 **The console** is the database **socketley** on the same port, for an account **--users** marks admin or a local connection: psql to it and **SHOW SESSIONS**, **STATS**, **STATEMENTS**, **SLOW**, **VERSION** and **CONFIG** answer for the shard the connection reached; **KILL_SESSION** *id* and **RELOAD** act as the verbs below do.
 
 **The rules file** (**--rules**) holds a rule a line, a selection and its actions, the first that matches a statement deciding: **fingerprint** *hex***,** **statement** *"normalized text"***,** **regex** *re***,** **table** *name***,** **kind** **select**|**insert**|**update**|**delete**|**ddl**|**copy**|**other**, **user** *name***,** **db** *name***,** **app** *name***,** **client** *network***;** then **refuse**[**="text"**], **timeout=***duration* and **log=**slow**|**all**|**full**|**none**.** A fingerprint rule takes only **log=** and **timeout=**: a fingerprint is a hash anyone can make two statements share, so what is refused is decided by the text. **profile strict** refuses several statements in one query, COPY to or from a file or a program, pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD and functions in untrusted languages. **on_hook_error refuse** refuses a statement the script's on_query gave no answer for. A refused statement gets SQLSTATE 42501 and the rule's text, before the database sees it; a prepared statement is judged when it is parsed. The file is read again within a second of a change; one that cannot be read keeps the rules before it, and **stats** says why.
@@ -15363,17 +15513,17 @@ Any runtime's script runs statements in a sql runtime with **socketley.sql.query
 
 Verbs, each answered by every shard together:
 
-### `socketley sql passwd file user [--admin] [--delete]`
+### `socketley sql passwd file user [--admin] [--ed25519] | --delete`
 
-A **--users** line written without a daemon, the password from stdin or a terminal: its scrypt hash, which a cleartext password is checked against, and its SCRAM-SHA-256 credential, which psql and the drivers sign in with; the line **socketley mqtt passwd** writes.
+A **--users** line written without a daemon, the password from stdin or a terminal: its scrypt hash, which a cleartext password is checked against, and its SCRAM-SHA-256 credential, which psql and the drivers sign in with; the line **socketley mqtt passwd** writes. **--admin** makes the account a superuser; one without it makes tables in the schema **public** of a database it owns, and elsewhere after **GRANT CREATE ON SCHEMA public**, as since Postgres 15. **--ed25519** adds the field **ed25519=**, MariaDB's **client_ed25519** key of the same password in base64 (as its **authentication_string** holds it, which may be pasted there instead): a client of **--protocol mysql** is then switched to that plugin and signs a 32-byte nonce, as MariaDB's **ed25519** accounts sign in; the password never crosses the connection, with or without TLS.
 
 ### `socketley name query 'statement' [--db database] [--user user] [--json]`
 
 One statement as socketley.sql runs it, printed as a table or as its JSON.
 
-### `socketley name psql [database] [user]`
+### `socketley name psql|mysql [database] [user]`
 
-psql at the runtime's own address: its unix socket's directory when it has one, else its port on loopback.
+The client of the runtime's protocol at its own address, by either word: psql, or the mysql client for **--protocol mysql**, which asks for the password unless **MYSQL_PWD** gives it. The address is the **--listen** socket (psql takes its directory, and a socket of another name than **.s.PGSQL.***port* is refused for psql, which cannot find it), else the **--bind** address, 127.0.0.1 for 0.0.0.0 and none.
 
 ### `socketley name sessions`
 
@@ -15402,6 +15552,18 @@ Every lock held or waited for, as pg_locks has them: the database, the session a
 ### `socketley name checkpoint [database]`
 
 Starts a checkpoint of every database, or of the one named; **CHECKPOINT** through **query** waits for it.
+
+### `socketley name backup [database]`
+
+Starts a base backup of every database, or of the one named, into **--archive**.
+
+### `socketley name backups [database]`
+
+Each database's archive: its newest whole base, the state of the one being taken (**done**, **running**, **failed**), the log position archived and the one durable, and the last refusal. A restore under way is the row **restore**.
+
+### `socketley name restore url [--at time]`
+
+Fills the sql runtime *name*, which must hold no databases yet, from the archive at *url*: each database from its newest whole base and the log after it, or with **--at** (2026-12-05T10:30:00Z, 10:30 or 15m ago) as it was at that time. The runtime is started for it and answers 57P03 until the restore ends. A point in time needs a runtime whose own **--archive** is another one, so the log after that time stays where it is.
 
 The common flags **--bind**, **--shards**, **--tls**, **--cert**, **--key**, **--ca**, **--max-connections**, **--idle-timeout**, **--rate-limit**, **--read-buffer**, **--write-buffer**, **--drain**, **--lua**, **--log**, **--cpus** and **--domain** mean what they mean everywhere. With **--tls** and **--domain** the entrance on 443 passes a ClientHello offering ALPN **postgresql** for that name to the runtime (libpq 17's **sslnegotiation=direct**).
 
@@ -19584,33 +19746,44 @@ Use it for an embedded engine with daemon monitoring: maximum performance with f
 
 From the manual page socketley(1).
 
-## sql: no SERIALIZABLE yet
+## sql: SERIALIZABLE
 
-A **sql** database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot isolation) as Postgres runs them. SERIALIZABLE is refused with SQLSTATE 0A000, "SERIALIZABLE is not supported yet; use REPEATABLE READ or READ COMMITTED", in each form a client can ask for it: BEGIN or START TRANSACTION ISOLATION LEVEL SERIALIZABLE, SET TRANSACTION, SET default_transaction_isolation and the startup parameter of that name. It is never run as REPEATABLE READ instead, since that lets write skew through that a client choosing SERIALIZABLE relies on not happening.
+A **sql** database runs READ COMMITTED, its default, REPEATABLE READ (snapshot isolation) and SERIALIZABLE as Postgres runs them: SERIALIZABLE is Postgres' serializable snapshot isolation, and a transaction that would close a cycle of read/write dependencies ends with SQLSTATE 40001, "could not serialize access due to read/write dependencies among transactions", with Postgres' reason code in its DETAIL; the client retries it. What a transaction read is noted per key range, where Postgres notes index pages, so a write next to a range read but outside it conflicts with nothing here and may in Postgres. SERIALIZABLE READ ONLY DEFERRABLE waits, as in Postgres, until no transaction that may write runs beside its snapshot, then runs without a chance of 40001. A session on a mirror moves to the owner for a SERIALIZABLE transaction, and a follower refuses one with 0A000 as a hot standby does. Over **--protocol mysql** transaction_isolation = 'SERIALIZABLE' takes the same level, and its 40001 comes as error 1213, as InnoDB's SERIALIZABLE ends a transaction caught in a cycle.
 
 Older versions of the rows are kept for the snapshots that still read them, up to a bound; past it the transaction holding the oldest snapshot ends with SQLSTATE 72000 ("snapshot too old"), and its next statement says so. A transaction's own changes are held in memory until its commit, up to 1 GiB; past it the statement ends with SQLSTATE 54000.
 
-## sql: what Postgres 18 does that the runtime does not
+## sql: what Postgres 19 does that the runtime does not
 
-The **sql** runtime answers as Postgres 18 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
+The **sql** runtime answers as Postgres 19 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
 
-- Extensions: plpgsql, pgcrypto and uuid-ossp are built in and recorded by CREATE EXTENSION; any other name is refused with 0A000. citext comes later; hstore, bloom, pg_trgm, btree_gist and unaccent are not planned. The uuid-ossp functions answer without CREATE EXTENSION, and DROP EXTENSION plpgsql is refused with 2BP01, since the built-in functions cannot be taken away.
+- Extensions: plpgsql, pgcrypto, uuid-ossp, citext and vector are built in and recorded by CREATE EXTENSION; any other name is refused with 0A000. citext's type is known only in a database that made the extension, and DROP EXTENSION citext is refused with 2BP01 while a column uses it; its case-insensitive variants of strpos, replace, split_part, translate and the regexp functions are not there, those take citext as text. hstore, bloom, pg_trgm, btree_gist and unaccent are not planned. The uuid-ossp functions answer without CREATE EXTENSION, and DROP EXTENSION plpgsql is refused with 2BP01, since the built-in functions cannot be taken away.
 - INSERT, UPDATE and DELETE go through a view as through Postgres' automatically updatable one, WITH LOCAL and CASCADED CHECK OPTION included; ON CONFLICT on a view is refused with 0A000, and MERGE is a syntax error. When a view over a view sets a column the inner view computes, the refusal (0A000, cannot update column) names the outer view where Postgres names the inner one. pg_get_viewdef gives a view's query on one line, in a form of its own that reads back to the same view, where Postgres prints it over several.
-- Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY, JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG, JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions (jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not there (42704, 42883); the jsonb operators and json_agg do the same work.
-- CREATE FUNCTION and CREATE PROCEDURE, in SQL and PL/pgSQL alike, are a syntax error; a trigger language comes later.
-- DO runs the part of PL/pgSQL that ORMs send: SQL statements, PERFORM, NULL, nested BEGIN ... END and IF ... ELSIF ... ELSE ... END IF; DECLARE, loops, EXECUTE, RAISE and EXCEPTION are refused with 0A000. The system catalogs are read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint from such a loop, wants **config.active_record.verify_foreign_keys_for_fixtures = false** in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures use, is there.
-- The range and multirange types (int4range, tstzrange, datemultirange ...) are not there (42704), nor are GIN and GiST indexes (USING gin is 0A000; a btree index serves equality on an array column).
+- Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY, JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG, JSON_ARRAYAGG) are a syntax error; the jsonpath type with its functions (jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators does the same work.
+- GROUP BY ROLLUP, CUBE and GROUPING SETS are always hashed: EXPLAIN shows HashAggregate or MixedAggregate where Postgres may sort (GroupAggregate), and without ORDER BY the rows come in another order. A subquery as an argument of GROUPING is refused with 42803, since no two subqueries count as the same grouping expression here.
+- REINDEX builds the indexes it names again from their table's rows, with CONCURRENTLY as without it; a primary key is the table's own tree, which VACUUM FULL rebuilds, and VERBOSE prints no INFO lines.
+- A statement parsed with the extended protocol while a DDL that changes its result's columns holds its lock, and run after it commits, is refused with 0A000 "cached plan must not change result type"; Postgres already waits for the DDL's lock at Parse and describes the new columns. Over MySQL's protocol each execution describes the columns it sends, as MySQL does after it prepares a statement again.
+- A REPEATABLE READ or SERIALIZABLE transaction whose snapshot is older than another session's VACUUM FULL, CLUSTER, TRUNCATE or REINDEX of a table reads the rows its snapshot holds, as Postgres' MVCC-safe rewrites keep them (after TRUNCATE Postgres reads the table as empty); an index made or built again after the snapshot is not used for it. A write to a table whose rows another transaction moved so (UPDATE, DELETE, INSERT, SELECT FOR UPDATE) is refused with 40001 "could not serialize access due to concurrent update", where Postgres goes on. A session on a shard other than the table's owner does not wait for a DDL's lock: until the DDL commits it reads the table as it was before.
+- GIN indexes (USING gin) serve jsonb's @>, ?, ?| and ?& (jsonb_ops), @> (jsonb_path_ops), jsonpath's @? and @@ (both, with the items Postgres draws from the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and = (array_ops), on a column or an expression, as a Bitmap Heap Scan over a Bitmap Index Scan, each row checked again; BitmapAnd and BitmapOr join them, an OR's arms also over B-tree indexes.
+- vector is pgvector 0.8: the types vector, halfvec, sparsevec and bit with their operators (<->, <#>, <=>, <+>, <~>, <%>), functions, casts and aggregates, and hnsw indexes over them with pgvector's operator classes, WITH (m, ef_construction) and the hnsw.ef_search, hnsw.iterative_scan and hnsw.max_scan_tuples settings; ORDER BY a distance LIMIT n reads the index as an Index Scan. The graph is held in memory, built from the table at the first read after a start and kept in step with each commit; its searches run on the runtime's helper threads. Rows come in the graph's order; for the cosine classes they are ordered again by the exact distance, where pgvector keeps the graph's order. An ivfflat index is created and listed (pg_am, pg_opclass, its lists option and the ivfflat.* settings) but not read: the query is a Seq Scan with an exact Sort, so it answers the true nearest rows where pgvector answers those of its probed lists.
+- A row longer than 2048 bytes is stored LZ4-compressed when that makes it at least an eighth shorter, and read back whole; the compression is per row, not per value as Postgres' TOAST. A column's COMPRESSION (pglz or lz4, CREATE TABLE and ALTER TABLE ... SET COMPRESSION) and default_toast_compression are kept as Postgres keeps them, and every compressed row is LZ4 whatever they say: pg_column_compression answers lz4 for a value longer than 2048 bytes that LZ4 shortens, else NULL.
+- CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO, SET SCHEMA); triggers run them, CALL runs a procedure in any of plpgsql, sql and lua, and LANGUAGE c, plpython and the other languages but lua are refused (0A000). A query calls a plpgsql or sql function as Postgres does (overloads, named arguments, defaults, STRICT, a VOLATILE one per row, the body under the caller's rights): a sql function's body is one SELECT or RETURN whose first row is the result, a row of several columns for OUT arguments or a composite type. Not there (0A000): SETOF and RETURNS TABLE from them, a function calling itself, a sql body of several statements, and OUT arguments of a plpgsql function a query calls. CALL resolves the procedure as Postgres does (overloads, named arguments, defaults, VARIADIC, OUT arguments given in the list) and answers its INOUT and OUT values as one row. COMMIT and ROLLBACK [AND CHAIN] in a plpgsql or lua procedure end its transaction and begin the next, as in Postgres 19, when CALL runs outside a transaction block; in a block, in a string of several statements, under a function or in a sql procedure they are refused (2D000, 0A000 for sql) as Postgres refuses them.
+- CREATE FUNCTION ... LANGUAGE lua makes a function any query calls (an IMMUTABLE one in an index expression too); only a superuser makes one, as in an untrusted language. The body is a Lua function's: the arguments by their names (and all of them in ...), its return value the result, nil NULL. Booleans, smallint, integer, real, double precision and a bigint up to 2^53 are Lua numbers; numeric and a larger bigint their text, which Lua's arithmetic reads as numbers; an array a sequence (nested for more dimensions, a NULL element nil); any other type its text form. A sequence is returned as an array, a table as json or jsonb (an empty one {}), a string or number through the result type's input. It runs in a sandbox of the runtime's own: base, string, table and math, no io, os, require, load, ffi or socketley.*, no global written, 256 MiB per call, stopped at statement_timeout (else the Lua callback deadline) with 57014; an error in it is 38000 with Lua's message. A set (SETOF, RETURNS TABLE) is the sequence it returns, a row of several columns (OUT arguments, RETURNS TABLE, a composite type, SETOF record with a column definition list) a table by the columns' names or a sequence in their order, nil a row of NULLs; FROM, the select list, WITH ORDINALITY and LATERAL take them. VARIADIC values come as the parameter's array. DO LANGUAGE lua runs a block in the same sandbox, a superuser's only. A trigger's function (RETURNS trigger) sees trigger (name, when, level, op, table, schema, args), old and new, a row by column name: false drops the row, a table is the row kept, nil keeps new as the function left it. Arguments take defaults and names; the polymorphic anyelement, anyarray, anynonarray, anyenum and the anycompatible family are bound per call as Postgres binds them; a composite argument is a table of its fields, a composite result a table by field names or a sequence in their order. A procedure (CREATE PROCEDURE an AFTER or statement-level trigger, sql.query(text, params) and sql.exec(text, params) run a statement in the caller's transaction, $1 ... from the params sequence (nil a NULL), and answer as socketley.sql does: count, command, and for sql.query columns (name, type) and rows by column name; the statement's error ends the block with that error. A function a query calls and a BEFORE ROW trigger cannot wait for a statement: sql.* there is 0A000.
+- LANGUAGE luau is Lua for a superuser's own code, in CREATE FUNCTION, CREATE PROCEDURE and DO alike (42501 for anybody else): a state of its own per runtime, with io, os, package, load and globals it may write, LuaJIT's compiler where the daemon watches the worker's deadline, and require("ffi") only on a runtime made with --lua-ffi. It loads no C module and has no debug library. Its values, sql.query and sql.exec, the 256 MiB per call and the deadline are LANGUAGE lua's; a compiled loop the deadline's hook cannot reach ends the worker, which the daemon starts again.
+- Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT, UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres fires them (pg_trigger, pg_get_triggerdef, ENABLE and DISABLE TRIGGER, pg_dump). A trigger firing itself ends at a depth of 256 with 54001. Not there (0A000): INSTEAD OF triggers and triggers on views, transition tables (REFERENCING), deferred constraint triggers, and SQL statements other than SELECT ... INTO and PERFORM in a BEFORE ROW trigger's function (an AFTER trigger runs them).
+- Functions, procedures, DO and trigger functions run this part of PL/pgSQL: DECLARE (with %TYPE, NOT NULL, CONSTANT and a default), :=, IF ... ELSIF ... ELSE, nested BEGIN ... END, RETURN, RAISE with its levels, format and USING options, ASSERT, PERFORM, SELECT ... INTO [STRICT] and FOUND, NEW, OLD and the TG_ variables, SQL statements, CALL, COMMIT and ROLLBACK; loops, EXECUTE, EXCEPTION, GET DIAGNOSTICS and record variables are refused with 0A000, and an error carries no CONTEXT line naming the function's line. The system catalogs are read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint from such a loop, wants **config.active_record.verify_foreign_keys_for_fixtures = false** in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures use, is there.
+- The range and multirange types (int4range, int8range, numrange, tsrange, tstzrange, daterange and their multiranges, CREATE TYPE ... AS RANGE with a SUBTYPE_DIFF in sql or Lua) with their constructors, functions, operators, range_agg and range_intersect_agg, as Postgres writes and orders them; point and box with their constructors and operators. A CANONICAL function of a range made here is refused with 0A000, and a user range's binary wire form is its text.
+- CREATE INDEX ... USING gist over ranges, multiranges, points, boxes and, after CREATE EXTENSION btree_gist, the scalar types; it serves &&, @>, <@, <<, >>, &<, &>, -|-, ~= and the box operators as Bitmap and Index Scans, and ORDER BY col <-> value LIMIT n over points and boxes nearest first. EXCLUDE USING gist (col WITH op, ...) [WHERE ...] [DEFERRABLE [INITIALLY DEFERRED]] refuses a conflicting row with 23P01 as Postgres words it; a writer whose value may conflict with another's uncommitted row waits for it, one whose value cannot does not. EXCLUDE over btree or hash and an exclusion constraint as ON CONFLICT's arbiter are 0A000. SP-GiST and BRIN indexes are not there (USING spgist and brin are 0A000). Under SERIALIZABLE a read through a GiST index takes its predicate on the cells it read, so two writers into each other's regions end one with 40001.
 - A regular expression (~, regexp_replace ...) is matched in linear time, without back-references (\1): one is refused with 2201B.
-- Range and multirange types (int4range, tstzrange ...) and tsvector are not types here: their names are 42704. CREATE TYPE makes enums alone; a composite, range, base or shell type is refused with 0A000. A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with 0A000 once about sixteen labels have gone between the same two, where Postgres renumbers the type.
+- tsvector is not a type here: its name is 42704. CREATE TYPE makes enums, composites, ranges, shells and base types whose INPUT and OUTPUT (and a btree class's comparison) are LANGUAGE lua functions; a base type's value is the bytes its input function returns. CREATE OPERATOR and CREATE CAST (WITH FUNCTION, WITHOUT FUNCTION, WITH INOUT, AS ASSIGNMENT and AS IMPLICIT) take functions in sql, plpgsql and lua. CREATE OPERATOR CLASS ... USING btree orders a base type for ORDER BY, DISTINCT and its indexes; ... USING gist with FUNCTION 1 consistent, 2 union, 5 penalty, 6 picksplit, 7 same and 8 distance in Lua makes a GiST index over a base type of one column, its operators and a FOR ORDER BY one served from it. Its writers take the index in turn, and EXCLUDE, an expression and a WHERE over such a class are refused. A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with 0A000 once about sixteen labels have gone between the same two, where Postgres renumbers the type.
 - A domain's NOT NULL and CHECKs hold for its columns and for arrays of it, on every write and in COPY, and for a cast to it (x::d, x::d[]) and a parameter of PREPARE declared with it. A domain over a domain is refused with 0A000, and so is ALTER DOMAIN adding a NOT NULL or CHECK while a table has a column of an array of the domain. Under COPY's ON_ERROR ignore a row whose value fails a domain's CHECK ends the COPY, where Postgres skips it as it skips a NULL for a NOT NULL domain. information_schema has no domains or domain_constraints view (42P01); pg_type and pg_constraint list the domains and their constraints. int[][] names the same type as int[], as in Postgres: an array type does not fix its number of dimensions.
-- Text compares byte by byte (the C collation); a column or an expression takes COLLATE "C", "POSIX" or "default", any other collation is 42704, and CREATE COLLATION is refused with 0A000, since ICU collations, case-insensitive ones among them, come later.
+- Text compares byte by byte (the C collation) unless a collation says otherwise: a column, an index part or an expression takes COLLATE of any of Postgres 19's predefined collations (ICU's "de-x-icu", "und-x-icu", ... with ICU's own rules, and "C", "POSIX", "ucs_basic", "pg_c_utf8", "pg_unicode_fast"), and CREATE COLLATION makes ICU ones (provider = icu, locale, rules, deterministic = false) and builtin or libc C ones; libc locales other than C and POSIX are refused with 0A000. An index part with a COLLATE of its own is kept and checked, but a range or an ORDER BY is read through it only when its collation is the column's.
 - A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held in memory, up to 256 MiB per session; past it the DECLARE ends with 54000. DECLARE BINARY is refused with 0A000.
 - Rows a query does not order come in a table's primary-key order, not in Postgres' heap order, and an UPDATE goes through them in that order too: one that moves a unique key onto its neighbour's (SET k = k + 1) can end with 23505 where Postgres, going in its order, gets through, and the other way round.
 - An error raised inside a foreign key's action (a CHECK of the child table, a key out of the child column's range) or by a constraint during COPY has no CONTEXT line naming the statement or the COPY line it came from. A CHECK constraint that reads a system column (tableoid) beside one column of its table is named after that column, <table>_<column>_check, where Postgres, counting the system column, names it <table>_check.
 - A sequence hands out its values from blocks the session keeps, so what pg_get_sequence_data shows is the last value given, not Postgres' cached maximum, and log_cnt is 0; pg_sequences has no last_value column (42703), pg_sequence_parameters is not there (42883), and UNLOGGED SEQUENCE makes an ordinary sequence. OWNED BY a system catalog's column names a relation the runtime does not have (42P01).
 - pg_stat_activity lists the sessions of the shard that answers, which holds every session of its databases; backend_xid, backend_xmin and wait_event are NULL.
 - Postgres' planner proves some subexpressions unneeded before a row is read: a WHERE that folds to NULL or false reads no row at all, and a strict call with a NULL constant argument is NULL. The runtime folds the strict calls, IN lists and NULL constants as Postgres does, and AND, OR, CASE and IN stop at the first part that decides; any other subexpression is computed per row as written, so an error in it (22003, 22012) can end a statement for which Postgres answers no row. A subexpression of constants alone is computed while the statement is planned, as Postgres' eval_const_expressions does, so SELECT 1/0 FROM t ends with 22012 even when t has no rows; a CASE branch after a constant true test and a COALESCE argument after a non-NULL constant are not computed. Postgres does not promise an order of evaluation either.
-- EXPLAIN ANALYZE gives each node's actual time, rows and loops, "Rows Removed by Filter" and the planning and execution times as Postgres 18 prints them; there are no Buffers lines (BUFFERS, WAL, MEMORY, SETTINGS and SERIALIZE are taken and add nothing) and no "Rows Removed by Join Filter".
+- EXPLAIN ANALYZE gives each node's actual time, rows and loops, "Rows Removed by Filter" and the planning and execution times as Postgres 19 prints them; there are no Buffers lines (BUFFERS, WAL, MEMORY, SETTINGS and SERIALIZE are taken and add nothing) and no "Rows Removed by Join Filter".
 
 ## WebSocket and other protocol upgrades
 

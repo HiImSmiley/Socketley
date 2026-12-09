@@ -26,7 +26,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
 - [Mesh flags](man-mesh-flags.txt) (57 entries)
-- [Sql flags](man-sql-flags.txt) (24 entries)
+- [Sql flags](man-sql-flags.txt) (35 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)

@@ -47,6 +47,15 @@ Each sample from a target gets **job** set to the target's name, **instance** se
 
 A daemon at home that is reached through a **tunnel** is scraped as a loopback TCP service of its agent, so nothing is opened on its router.
 
+A database is a line of its own, with no exporter beside it:
+
+```
+pg postgres://monitor@10.0.0.5:5432/postgres credentials=/etc/socketley/mon.creds
+my mysql://monitor@10.0.0.6:3306 credentials=/etc/socketley/my.creds query=/etc/socketley/my.queries
+```
+
+Each scrape is one round of queries on a connection kept between them, and answers the series of postgres_exporter or mysqld_exporter's default collectors with their names, labels and help (**pg_up**, **pg_stat_database_***, **pg_settings_***, **pg_locks_count**, **pg_stat_activity_count**, **pg_replication_lag_seconds**; **mysql_up**, **mysql_global_status_***, **mysql_global_variables_***, **mysql_slave_status_***), so their Grafana dashboards read them unchanged. **instance** is the server's host and port. **credentials=** names a file, readable by its owner alone, whose first line is the password; **query=** a file of **name SQL** lines, whose numeric columns become gauges *name***_***column* and whose other columns their labels. The url takes **?sslmode=disable|prefer|require|verify-full**, prefer by default, and **?host=/run/postgresql** for a unix socket. A server that does not answer writes **pg_up** or **mysql_up** 0, and the reason is shown by **targets**. MySQL is asked in its text protocol, so a query= line holds its values written into it.
+
 ### `--every duration`
 
 How often the runtime collects this daemon's series and scrapes a target that has no every= of its own. Default: 10s; takes 1s to 1h.

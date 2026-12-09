@@ -1,8 +1,8 @@
 # sql runtime
 
-A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.
+A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19.
 
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.
 
 ```
 socketley sql passwd /etc/socketley/pg.users alice
@@ -11,7 +11,22 @@ socketley create sql pg --users /etc/socketley/pg.users \
 psql -h /run/socketley -U alice postgres
 ```
 
-Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
+## What it does
+
+- **Transactions as Postgres runs them**: READ COMMITTED, REPEATABLE READ and SERIALIZABLE (serializable snapshot isolation, 40001 on a cycle), over a write-ahead log.
+- **MySQL too**: `--protocol mysql` speaks MySQL 8.4 to the mysql client, PHP's mysqlnd and the connectors, with AUTO_INCREMENT, ON DUPLICATE KEY UPDATE and _ci collations.
+- **Indexes**: B-tree and hash, GIN over jsonb and arrays, GiST over ranges, points and boxes with EXCLUDE constraints, and pgvector's hnsw.
+- **Types**: jsonb and jsonpath, ranges and multiranges, pgvector's vector types, citext, ICU collations, enums, composites and domains.
+- **Your own types in Lua**: CREATE TYPE with INPUT and OUTPUT in Lua, a btree or GiST operator class for it, CREATE OPERATOR and CREATE CAST.
+- **Code in the database**: PL/pgSQL and sql functions, procedures and triggers; `LANGUAGE lua` functions run in a sandbox of the runtime's own.
+- **Scales out**: `--shards` spreads a partitioned table's partitions over cores with a two-phase commit; `--nodes` makes each database a Raft group.
+- **Backups and changes**: `--archive` copies each database's log and base backups to an S3 bucket; `--web` sends every committed row change as a server-sent event.
+
+> Without `--tls` the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; `--bind` opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the [manual](rt-sql.txt) lists each case.
+
+## Works with
+
+An [idp](rt-idp.txt) signs users in (`--idp`), `--audit` keeps every statement as a record in a [stream](rt-stream.txt) topic, and the `--archive` bucket may be a [storage](rt-storage.txt) runtime of the same daemon.
 
 ## Flags
 
@@ -72,6 +87,50 @@ Every flag a sql runtime takes, by group.
 | `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. |
 | `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. |
 | `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. |
+| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. |
+| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. |
+| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. |
+
+**Database**
+
+| flag | value | what it does |
+|---|---|---|
+| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. |
+| `--cache` | size | Cache: The pages kept in memory; 256M unless given. |
+| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. |
+| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. |
+| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. |
+
+**Changes**
+
+| flag | value | what it does |
+|---|---|---|
+| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. |
+| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. |
 
 ## Benchmarks
 

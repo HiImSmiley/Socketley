@@ -534,6 +534,50 @@ Every flag of every runtime type, with the types that take it.
 | `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. Types: sql. |
 | `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. Types: sql. |
 | `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. Types: sql. |
+| `--audit` | one of all, refused | Audit: Statements as records to --notify-targets (a stream topic such as stream://events/sql.audit): all of them, or those the rules refused. Types: sql. |
+| `--notify-targets` | path | Event targets: Where the audit records go: webhooks and other runtimes, one `name url` per line. Types: sql. |
+| `--anonymous` |  | Anonymous: Let clients on the unix socket or the loopback in without a password; only where no one else reaches them. Types: sql. |
+
+**Database**
+
+| flag | value | what it does |
+|---|---|---|
+| `--dir` | path | Directory: Where the databases live; <state>/sql/<name> unless given. Types: sql. |
+| `--cache` | size | Cache: The pages kept in memory; 256M unless given. Types: sql. |
+| `--max-tx-bytes` | size | Transaction memory: The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given. Types: sql. |
+| `--max-prepared-transactions` | int | Prepared transactions: How many transactions PREPARE TRANSACTION may hold at once for a later COMMIT PREPARED; 0, Postgres' default, refuses it. Types: sql. |
+| `--max-bytes` | size | Quota: The disk the databases may take before a write is refused; no bound unless given. Types: sql. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive` | text | Archive: An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`. Types: sql. |
+
+**Cluster**
+
+| flag | value | what it does |
+|---|---|---|
+| `--nodes` | path | Cluster nodes: A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it. Types: sql. |
+
+**Archive**
+
+| flag | value | what it does |
+|---|---|---|
+| `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: sql. |
+
+**Changes**
+
+| flag | value | what it does |
+|---|---|---|
+| `--web` | int | Changes port: /_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event. Types: sql. |
+| `--keys` | path | Keys: Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line. Types: sql. |
+
+**Durability**
+
+| flag | value | what it does |
+|---|---|---|
+| `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. Types: sql. |
 
 **MQTT**
 

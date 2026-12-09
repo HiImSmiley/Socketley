@@ -2,7 +2,7 @@
 
 From the manual page socketley(1).
 
-A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 19. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 
 ```
 socketley sql passwd /etc/socketley/pg.users alice
@@ -13,9 +13,9 @@ psql -h /run/socketley -U alice postgres
 
 Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
 
-### `--protocol postgres`
+### `--protocol postgres|mysql`
 
-What the port speaks; postgres, the only one for now.
+What the port speaks; postgres unless given. **mysql** speaks MySQL 8.4's protocol and dialect to the mysql client, PHP's mysqlnd and the connectors: sign-in by caching_sha2_password (a client without TLS fetches the server's RSA key for its first sign-in, as with MySQL), MySQL's databases as the schemas of database postgres, its CREATE TABLE with AUTO_INCREMENT and its keys, SHOW and DESCRIBE, ON DUPLICATE KEY UPDATE, REPLACE, UPDATE and DELETE with ORDER BY and LIMIT, autocommit, a failed statement rolled back alone inside a transaction, user and system variables, several statements in one packet and prepared statements. A type Postgres has no name for (UNSIGNED, TINYINT, YEAR, CHAR, the TEXT and BLOB sizes, ENUM) is a domain of schema mysql. A text column of a _ci collation, the default, compares, sorts, keys its indexes and matches LIKE without regard to case or accents as utf8mb4_0900_ai_ci does (ss as ss), by Unicode's decomposition and case folding rather than MySQL's weight tables; a _bin collation compares bytes. Refused with MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. With **--shards** every shard reads database postgres from a mirror of its owner's pages, and a connection moves to the owner at its first statement that must write there, with its variables, settings, prepared statements and open transaction; the statement runs again on the owner. KILL reaches a connection on any shard. A partitioned table's partitions may lie on other shards; a transaction that wrote on several commits there in two phases (PREPARE TRANSACTION on each, the decision on its own shard, then COMMIT PREPARED) and is all or nothing, a kill -9 at any step included. It is not isolated in between: from the decision until the last COMMIT PREPARED a reader can see one shard's part before another's, and if the deciding shard stops there, the others settle by its decision within 30 seconds, their rows locked until then.
 
 ### `-p port`
 
@@ -39,11 +39,15 @@ The pages kept in memory, 256M unless given.
 
 ### `--max-tx-bytes size`
 
-The most a transaction may write; past it the statement ends with SQLSTATE 54000. 1G unless given.
+The memory the open transactions' changes may hold together until they commit. A transaction whose changes pass an eighth of it, at most 64M, moves them to pages of the database file, sorted, and keeps only their keys in memory, about 20 bytes a changed row or index entry; its commit applies them from those pages. On a node of --nodes the commit sends those pages into the log a megabyte at a time, and the other nodes build them again from it. Under --archive, whose log holds every row, the commit reads them back from the pages and logs them, so the rows are in memory once while it commits. Past the bound with the keys alone the statement that writes ends with SQLSTATE 54000 instead of ending the runtime. A statement with a change in WITH cannot change a row its transaction moved to pages (54000). Half the machine's memory unless given.
+
+### `--max-prepared-transactions n`
+
+How many transactions PREPARE TRANSACTION may hold at once, as Postgres' max_prepared_transactions; 0 unless given, which refuses PREPARE TRANSACTION with SQLSTATE 55000. A prepared transaction keeps its locks and its changes, across a restart too, until COMMIT PREPARED or ROLLBACK PREPARED in the same database by its role or a superuser; pg_prepared_xacts lists them. Unlike Postgres, a transaction identifier is unique per database rather than per runtime, and pg_prepared_xacts lists the current database's.
 
 ### `--max-bytes size`
 
-The disk the database may take, its page file and the log since the last checkpoint. Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room comes back with the next checkpoint. No bound unless given. A disk that fills before the bound does the same to every commit: it ends with 53100 and the database is read-only, its reads still answered and **stats** saying **db_read_only**, until the disk has room again, when commits are taken without a restart. A start on a full disk serves what its log holds, read-only.
+The disk the database may take: its page file less the pages freed by DROP, DELETE or VACUUM, which later writes take before the file grows, and the log since the last checkpoint. The page file keeps its size after a DROP; **VACUUM FULL** gives the freed pages back to the filesystem. Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room comes back with the next checkpoint. No bound unless given. A disk that fills before the bound does the same to every commit: it ends with 53100 and the database is read-only, its reads still answered and **stats** saying **db_read_only**, until the disk has room again, when commits are taken without a restart. A start on a full disk serves what its log holds, read-only.
 
 ### `--anonymous`
 
@@ -69,6 +73,34 @@ The longest a statement may run, its waits for locks and pages included; the cli
 
 A statement that takes longer is logged with its fingerprint; 1s unless given, as 250ms or 1s, and 0 for none.
 
+### `--audit all|refused`
+
+Each statement, or each one **--rules** or **on_query** refused, as a JSON record to every target of **--notify-targets**: **event**, **sql**, **at_ms** (the wall clock), **user**, **database**, **application**, **client**, **fingerprint** (16 hex digits), **statement** (normalized, its constants as $n), **result** (ok or the SQLSTATE), **rows** (sent, or counted by its command tag) and **took_us**. A target such as **audit stream://events/sql.audit** keeps them in a stream topic, read back by any Kafka client. Delivered at least once, through the outbox under the database directory's **.notify**; a refused statement is recorded before its error is sent.
+
+### `--notify-targets file`
+
+Where **--audit**'s records go, one **name url** a line as for the other runtimes: a webhook, or cache://, server://, mqtt://, stream:// or mail:// of another runtime.
+
+### `--archive url`
+
+An S3 bucket, with an optional key prefix, that each database's log and base backups are copied to, as with **archive_command** and **pg_basebackup**. The URL has the form **http[s]://***host***/***bucket*[/*prefix*] and may point at a storage runtime of this daemon or at any S3. A segment of the log is copied once the next one began, the open one's durable part every ten seconds; a base backup is taken at the first start and when **backup** asks for one. A base is whole only once its **done** object is in the bucket, written after its page file; one cut short is never restored. Bulk loads are logged in full while the flag is set, as Postgres does with **wal_level=replica**. A refused copy is tried again after five seconds and shown in **backups**.
+
+### `--archive-credentials file`
+
+A file with the bucket's **access_key** and **secret_key**, and also **region** when the bucket wants one, as **--archive** of the metrics runtime reads it; a runtime that only restores needs this flag alone.
+
+### `--nodes file`
+
+Makes the runtime a node of a cluster, in the form of a stream's nodes file: **self** *name*, one **node** *name client-host:port node-host:port* [**ca=***file*] line for every node, this one too, **voters** *name ...* and **key** *name secret.* Each database (and the runtime's catalog of databases and roles) is a Raft group over the nodes: a commit is answered once most voters hold it in their logs, and every node applies it. Shard *s* of a node speaks to shard *s* of the others on the node port plus *s*, so every node runs the same **--shards**. The links are TLS when the file gives a **ca=**, presenting **--cert** and **--key**; cleartext links go only to addresses that are not public. A node that does not lead a database answers reads from what it has applied, as a hot standby, and refuses writes with 25006 and the leader's address; **SHOW transaction_read_only** and the **in_hot_standby** parameter tell **target_session_attrs=read-write**. **SET socketley.read = 'leader'** makes a session's reads wait for a read round of the leader (Raft's ReadIndex), so they see every commit answered before them; a node that cannot reach the leader within two seconds refuses such a read with 40001. A node that fell behind the leader's last checkpoint copies its page file and control from the leader, ending the sessions on that database for the moment the files are swapped; the catalog's log is kept whole, so a node behind it catches up by its entries. **CREATE DATABASE** with a **TEMPLATE** other than template0 or template1 is refused with 0A000, since its files would be copied on one node alone. **VACUUM FULL** is refused with 0A000 on a node, as with **--archive**: its new trees are page loads, which a database that logs every row does not take; VACUUM without FULL frees the room for reuse. **--nodes** takes **--fsync always** and does not go with **--archive**.
+
+### `--web port`
+
+**/_changes** on HTTP at 127.0.0.1, which the entrance reaches by **--domain**: each committed row change of a database as a server-sent event, as the db runtime's **/_feed** sends documents. **GET /_changes?db=***name***&tables=***schema.table*[,...] follows one database (postgres unless named), all its tables or those listed. An event is named by its op: **c** insert, **u** update, **d** delete, **t** truncate, **r** a row of a copy; its data is one JSON line {**op**, **pos**, **xid**, **ts**, **db**, **schema**, **table**, **key**, **before**, **after**, **columns**}, numbers and booleans typed, the columns with their types sent with a table's first change on the stream. Its **id** is the commit's position, written on a transaction's last change only, so a reader cut inside one reads it again. Without **since** the stream starts now; **?since=** or **Last-Event-ID** resumes after that position while it is kept (32 MiB of changes per database while a reader was seen within two minutes, 1 MiB otherwise), and otherwise the stream says **reset**, copies the tables as **r** events, says **synced** with the copy's position and goes on from there. As Postgres' REPLICA IDENTITY DEFAULT, a delete's **before** is its key and an update's only when the key changed; **?before=1** gives the whole old row, as FULL does. Rows a DDL statement writes itself (a rewrite, a materialized view's refresh) and temporary tables are not in it. The runtime keeps changes from its start on; stream's and search's **sql://** sources read the same feed inside the daemon without this flag.
+
+### `--keys file`
+
+The keys a reader of **/_changes** sends as **Authorization: Bearer**, one *name secret* a line as the db runtime's; without it only **--anonymous** lets this machine's readers in.
+
 **The console** is the database **socketley** on the same port, for an account **--users** marks admin or a local connection: psql to it and **SHOW SESSIONS**, **STATS**, **STATEMENTS**, **SLOW**, **VERSION** and **CONFIG** answer for the shard the connection reached; **KILL_SESSION** *id* and **RELOAD** act as the verbs below do.
 
 **The rules file** (**--rules**) holds a rule a line, a selection and its actions, the first that matches a statement deciding: **fingerprint** *hex***,** **statement** *"normalized text"***,** **regex** *re***,** **table** *name***,** **kind** **select**|**insert**|**update**|**delete**|**ddl**|**copy**|**other**, **user** *name***,** **db** *name***,** **app** *name***,** **client** *network***;** then **refuse**[**="text"**], **timeout=***duration* and **log=**slow**|**all**|**full**|**none**.** A fingerprint rule takes only **log=** and **timeout=**: a fingerprint is a hash anyone can make two statements share, so what is refused is decided by the text. **profile strict** refuses several statements in one query, COPY to or from a file or a program, pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD and functions in untrusted languages. **on_hook_error refuse** refuses a statement the script's on_query gave no answer for. A refused statement gets SQLSTATE 42501 and the rule's text, before the database sees it; a prepared statement is judged when it is parsed. The file is read again within a second of a change; one that cannot be read keeps the rules before it, and **stats** says why.
@@ -79,17 +111,17 @@ Any runtime's script runs statements in a sql runtime with **socketley.sql.query
 
 Verbs, each answered by every shard together:
 
-### `socketley sql passwd file user [--admin] [--delete]`
+### `socketley sql passwd file user [--admin] [--ed25519] | --delete`
 
-A **--users** line written without a daemon, the password from stdin or a terminal: its scrypt hash, which a cleartext password is checked against, and its SCRAM-SHA-256 credential, which psql and the drivers sign in with; the line **socketley mqtt passwd** writes.
+A **--users** line written without a daemon, the password from stdin or a terminal: its scrypt hash, which a cleartext password is checked against, and its SCRAM-SHA-256 credential, which psql and the drivers sign in with; the line **socketley mqtt passwd** writes. **--admin** makes the account a superuser; one without it makes tables in the schema **public** of a database it owns, and elsewhere after **GRANT CREATE ON SCHEMA public**, as since Postgres 15. **--ed25519** adds the field **ed25519=**, MariaDB's **client_ed25519** key of the same password in base64 (as its **authentication_string** holds it, which may be pasted there instead): a client of **--protocol mysql** is then switched to that plugin and signs a 32-byte nonce, as MariaDB's **ed25519** accounts sign in; the password never crosses the connection, with or without TLS.
 
 ### `socketley name query 'statement' [--db database] [--user user] [--json]`
 
 One statement as socketley.sql runs it, printed as a table or as its JSON.
 
-### `socketley name psql [database] [user]`
+### `socketley name psql|mysql [database] [user]`
 
-psql at the runtime's own address: its unix socket's directory when it has one, else its port on loopback.
+The client of the runtime's protocol at its own address, by either word: psql, or the mysql client for **--protocol mysql**, which asks for the password unless **MYSQL_PWD** gives it. The address is the **--listen** socket (psql takes its directory, and a socket of another name than **.s.PGSQL.***port* is refused for psql, which cannot find it), else the **--bind** address, 127.0.0.1 for 0.0.0.0 and none.
 
 ### `socketley name sessions`
 
@@ -118,5 +150,17 @@ Every lock held or waited for, as pg_locks has them: the database, the session a
 ### `socketley name checkpoint [database]`
 
 Starts a checkpoint of every database, or of the one named; **CHECKPOINT** through **query** waits for it.
+
+### `socketley name backup [database]`
+
+Starts a base backup of every database, or of the one named, into **--archive**.
+
+### `socketley name backups [database]`
+
+Each database's archive: its newest whole base, the state of the one being taken (**done**, **running**, **failed**), the log position archived and the one durable, and the last refusal. A restore under way is the row **restore**.
+
+### `socketley name restore url [--at time]`
+
+Fills the sql runtime *name*, which must hold no databases yet, from the archive at *url*: each database from its newest whole base and the log after it, or with **--at** (2026-12-05T10:30:00Z, 10:30 or 15m ago) as it was at that time. The runtime is started for it and answers 57P03 until the restore ends. A point in time needs a runtime whose own **--archive** is another one, so the log after that time stays where it is.
 
 The common flags **--bind**, **--shards**, **--tls**, **--cert**, **--key**, **--ca**, **--max-connections**, **--idle-timeout**, **--rate-limit**, **--read-buffer**, **--write-buffer**, **--drain**, **--lua**, **--log**, **--cpus** and **--domain** mean what they mean everywhere. With **--tls** and **--domain** the entrance on 443 passes a ClientHello offering ALPN **postgresql** for that name to the runtime (libpq 17's **sslnegotiation=direct**).
