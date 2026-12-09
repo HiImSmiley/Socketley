@@ -229,10 +229,15 @@ table.mt td:first-child{font-family:var(--mono);font-size:12.5px;color:var(--fg)
 /* ─── search results ────────────────────────────────────────────────────────────────────────────────────────── */
 #sres{position:absolute;top:44px;right:0;width:min(580px,92vw);max-height:min(70vh,560px);overflow:auto;z-index:70;padding:6px;border-radius:14px;
   background:rgba(18,20,30,.98);border:1px solid var(--line2);box-shadow:var(--sh);backdrop-filter:blur(18px)}
-#sres a{display:grid;grid-template-columns:70px minmax(0,1fr);column-gap:10px;padding:8px 10px;border-radius:9px;text-decoration:none;color:var(--fg)}
+#sres a.hit{display:block;padding:8px 10px;border-radius:9px;text-decoration:none;color:var(--fg)}
 #sres a:hover,#sres a.cur{background:rgba(var(--glow),.16)}
-#sres .k{grid-row:span 2;font:600 10.5px/1.9 var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--a1)}
-#sres .t{font-family:var(--mono);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sres .sg{padding:10px 10px 4px;font-size:10.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--dim)}
+#sres .sg:first-child{padding-top:4px}
+#sres .l1{display:flex;align-items:center;gap:8px;min-width:0}
+#sres .ws{display:flex;gap:4px;flex:none}
+#sres .w{flex:none;font-size:11px;font-weight:600;padding:1px 7px;border-radius:6px;background:rgba(var(--glow),.14);color:var(--a1)}
+#sres .ws .w:hover{background:rgba(var(--glow),.3);color:#fff}
+#sres .t{font-family:var(--mono);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #sres .d{font-size:12.5px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #sres .none{padding:14px;color:var(--mut)}
 
@@ -352,3 +357,39 @@ pre.code{white-space:pre-wrap;overflow-wrap:anywhere}
 .man .ent.c.open>.eb :is(p,ul,pre,div,details):last-child{margin-bottom:0}
 .man .ent.c.open>.er{padding-bottom:4px}
 @media (max-width:400px){.tabs a{padding:11px 7px 9px;font-size:13px}}
+
+/* the sidebar: a link keeps no ring after a click; the keyboard's focus is a soft one inside it */
+#side .nav{outline:none}
+#side .nav:focus-visible{box-shadow:inset 0 0 0 2px rgba(var(--glow),.55)}
+#side .nav.on:focus-visible{box-shadow:inset 3px 0 0 var(--a1),inset 0 0 0 2px rgba(var(--glow),.55)}
+.tabs a:focus{outline:none}.tabs a:focus-visible{box-shadow:inset 0 0 0 2px rgba(var(--glow),.55);border-radius:8px}
+/* a runtime's commands */
+.clitab .h2{margin-top:34px}
+.clitab>.sub:first-child{margin-bottom:6px}
+.cmds{display:flex;flex-direction:column}
+.cmdr{padding:14px 0 14px;border-bottom:1px solid var(--line)}
+.cmdr:first-of-type{border-top:1px solid var(--line)}
+.cmds .cmdr:first-child{border-top:1px solid var(--line)}
+.cmdr .cl{overflow-x:auto}
+code.cmd{display:inline-block;font:13.5px/1.55 var(--mono);color:#e8eaf3;background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:8px;padding:5px 10px;white-space:pre-wrap;word-break:break-word}
+code.cmd .pg{color:var(--dim)}
+code.cmd .ty{color:var(--a1);font-weight:600}
+code.cmd .nm,.sub .ph{color:var(--a2);font-style:italic}
+code.cmd .ph{color:#9fb4ff;font-style:italic}
+code.cmd .op{color:var(--dim)}
+code.cmd.lua{color:var(--a1);font-weight:600}
+.cmdr .ab{margin:8px 0 0;color:#c9cede;font-size:14.5px;line-height:1.6;max-width:780px}
+.cmdr .ab code{font-family:var(--mono);font-size:.86em;background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:6px;padding:1px 5px}
+.more2{display:inline-flex;align-items:center;gap:3px;font-size:12.5px;font-weight:600;color:var(--a1);text-decoration:none;vertical-align:baseline;white-space:nowrap}
+.more2 .i{width:13px;height:13px;transition:transform .15s}
+.more2.on .i{transform:rotate(90deg)}
+.more2:hover{text-decoration:underline}
+.cmdr .cx{margin:12px 0 2px;padding:6px 16px 10px;border-left:2px solid rgba(var(--glow),.5);background:rgba(0,0,0,.2);border-radius:0 10px 10px 0}
+.cmdr .cx .man{max-width:760px}
+.cmdr .ab .nw2{font-family:var(--mono);font-size:.86em;color:#e8eaf3;background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:6px;padding:1px 5px}
+.sub code{font-family:var(--mono);font-size:.9em;color:#e3e6f0;background:rgba(255,255,255,.06);border:1px solid var(--line);border-radius:6px;padding:1px 5px}
+.next{margin:26px 0 0}.next .btn{text-decoration:none}
+.bset.own .ownl{display:flex;flex-direction:column;margin:6px 0 4px}
+.bset.own .or{display:flex;align-items:baseline;gap:16px;padding:10px 0;border-bottom:1px solid var(--line)}
+.bset.own .or .n{flex:1;color:#cdd2e1}
+.bset.own .or .v{font-weight:700;font-variant-numeric:tabular-nums;color:var(--fg)}

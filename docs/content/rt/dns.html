@@ -1,10 +1,21 @@
 <p class="lead">A <b>dns</b> runtime is an authoritative name server for the zones you give it, and with <code>--recursion</code> a validating resolver for the clients you name: your home network's, a VPS's own, or a phone's over DoT and DoH. It is never an open resolver.</p>
-<pre class="code">socketley create dns ns --zone example.com --publish 203.0.113.7 -s   <i># writes a zone file to start from</i>
-dig @127.0.0.1 example.com SOA
-socketley create dns ns2 --zone /etc/socketley/example.com.zone \
-    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s
-socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s   <i># the LAN's resolver</i>
-socketley home lookup ads.example --trace</pre>
+
+<section class="start">
+<h2>Your own name server</h2>
+<ol class="steps">
+<li><p>Create it for your zone. It writes a zone file to start from, answering with your public address.</p>
+<pre class="code">socketley create dns ns --zone example.com --publish 203.0.113.7 -s</pre></li>
+<li><p>Ask it.</p>
+<pre class="code">dig @127.0.0.1 example.com SOA</pre></li>
+<li><p>For a real domain: a zone file of your own, a secondary server that gets copies, and DNSSEC. <code>socketley ns dnssec</code> then prints the DS records for your registrar.</p>
+<pre class="code">socketley create dns ns2 --zone /etc/socketley/example.com.zone \
+    --publish 203.0.113.7 --transfer 203.0.113.53 --notify 203.0.113.53 --dnssec -s</pre></li>
+</ol>
+<h2>A resolver for your network</h2>
+<p>With <code>--recursion</code> it resolves names for the clients you name, validates DNSSEC and blocks what your lists block. It is never open to the whole internet.</p>
+<pre class="code">socketley create dns home --recursion lan --blocklist https://big.oisd.nl/domainswild -s
+socketley home lookup ads.example --trace     <i># what a client is answered, and why</i></pre>
+</section>
 
 <h2>Good to know first</h2>
 <table class="kv">

@@ -1,7 +1,16 @@
 <p class="lead">A <b>client</b> dials a TCP or UDP peer and keeps the connection. What arrives is printed, saved or handled in Lua.</p>
-<pre class="code">socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s   <i># print what arrives, reconnect for ever</i>
-socketley send feed "subscribe prices"
-socketley create client probe -t unix:/run/app.sock --lua probe.lua -s</pre>
+
+<section class="start">
+<h2>Connect to something</h2>
+<ol class="steps">
+<li><p>Dial a TCP server, print what arrives (<code>-b</code>) and reconnect for ever if the connection drops (<code>--reconnect 0</code>).</p>
+<pre class="code">socketley create client feed -t 10.0.0.5:9000 --reconnect 0 -b -s</pre></li>
+<li><p>Send it something from the shell.</p>
+<pre class="code">socketley send feed "subscribe prices"</pre></li>
+<li><p>Or let a script handle what arrives, here over a Unix socket. The socket must exist when the client starts: unlike a TCP target, a missing one is not waited for.</p>
+<pre class="code">socketley create client probe -t unix:/run/app.sock --lua probe.lua -s</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

@@ -1,9 +1,19 @@
 <p class="lead">A <b>mail</b> runtime is a mail server: it receives mail for your domains, sends your users' mail, and keeps their mailboxes. Other runtimes, the CLI and the daemon's alerts can send through it.</p>
-<pre class="code">socketley create mail m -p 25 --dns ns --no-reply -s            <i># only sends: alerts, notices</i>
-socketley send m --to ops@example.com --subject "Backup done" --text ok
 
-socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
-    --submission 587 --imap 143 --tls -s</pre>
+<section class="start">
+<h2>Only sending</h2>
+<p>For alerts and notices. The domains are the zones of your <a href="#/rt/dns">dns</a> runtime <code>ns</code>, which gets their MX, SPF, DKIM and DMARC records; <code>--no-reply</code> sends as no-reply@ when no sender is given.</p>
+<pre class="code">socketley create mail m -p 25 --dns ns --no-reply -s
+socketley m send --to ops@example.com --subject "Backup done" --text ok</pre>
+<h2>A full mail server</h2>
+<ol class="steps">
+<li><p>Users come from an <a href="#/rt/idp">idp</a>, mailboxes live in a <a href="#/rt/storage">storage</a> bucket, and mail apps connect over submission (587) and IMAP (143).</p>
+<pre class="code">socketley create mail m -p 25 --dns ns --idp auth --storage files/mail \
+    --submission 587 --imap 143 --tls -s</pre></li>
+<li><p>Check the DNS records your domains need, and add any that are missing.</p>
+<pre class="code">socketley m dns --check</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

@@ -1,17 +1,25 @@
 <p class="lead">A <b>server</b> is one port for long-lived connections: TCP lines, WebSocket, HTTP and RESP on the same port, or UDP datagrams. Without a script it relays messages between clients; with Lua it answers them, as a chat room, a game server, a line protocol or an API.</p>
-<pre class="code">socketley create server chat -p 9000 -s                    <i># every line reaches every other client</i>
-socketley create server echo -p 9001 --send-to sender -s   <i># answers whoever spoke</i>
-socketley create server room -p 9003 --lua room.lua -s     <i># the script decides who hears what</i>
-socketley create server site -p 8080 --http /srv/site --http-cache -s
-socketley create server api -p 9002 --lua api.lua --cache store -s</pre>
 
-<pre class="code"><i>-- room.lua: whoever sends "join" hears everything said in the room</i>
+<section class="start">
+<h2>Try it</h2>
+<ol class="steps">
+<li><p>A chat: every line one client sends reaches every other client.</p>
+<pre class="code">socketley create server chat -p 9000 -s</pre></li>
+<li><p>Connect in two terminals with <code>nc 127.0.0.1 9000</code> and type.</p></li>
+</ol>
+<h2>Common setups</h2>
+<pre class="code">socketley create server echo -p 9001 --send-to sender -s   <i># answers whoever spoke</i>
+socketley create server room -p 9003 --lua room.lua -s     <i># the script decides who hears what</i>
+socketley create server site -p 8000 --http /srv/site --http-cache -s
+socketley create server api -p 9002 --lua api.lua --cache store -s</pre>
+<p>A script for a room: whoever sends "join" hears everything said in it.</p>
+<pre class="code"><i>-- room.lua</i>
 function on_client_message(id, msg)
   if msg == "join" then self.join_group(id, "room") else self.group_send("room", msg) end
   return true   <i>-- handled, so nothing is relayed on its own</i>
 end</pre>
-
 <div class="callout warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/></svg><div><code>--cache</code> also stores every ordinary message in the cache, under keys <code>1</code>, <code>2</code>, <code>3</code>… And <code>--http</code> injects a WebSocket script into every HTML page.</div></div>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

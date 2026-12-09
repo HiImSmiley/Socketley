@@ -1,7 +1,16 @@
 <p class="lead">A <b>db</b> keeps JSON documents for applications, such as a game's characters or a shop's orders. Each document belongs to an <a href="#/rt/idp">idp</a> account. Nobody writes another account's documents; who may read them is set per collection.</p>
+
+<section class="start">
+<h2>Set one up</h2>
+<p>A db needs an <a href="#/rt/idp">idp</a> for its users (here <code>auth</code>), a schema that says which collections exist and who may read them, and keys for your own backends.</p>
+<ol class="steps">
+<li><p>Create the runtime behind the entrance at <code>data.&lt;your domain&gt;</code>.</p>
 <pre class="code">socketley create db data -p 9500 --domain data --idp auth \
-    --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s
-socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'</pre>
+    --schema /etc/socketley/db.schema --keys /etc/socketley/db.keys -s</pre></li>
+<li><p>Applications read and write over HTTP with the user's token; from the shell you can query a collection directly.</p>
+<pre class="code">socketley data query characters '{"where":{"level":{"gte":5}},"limit":10}'</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

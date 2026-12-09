@@ -1,7 +1,12 @@
 <p class="lead">A <b>web</b> runtime serves a site of files to browsers: a documentation site, a blog from a static site generator or a single-page app's build. With <code>--lua-pages</code> its <code>.lua</code> files answer their own addresses, and with <code>--backend</code> php-fpm runs its <code>.php</code> files.</p>
-<pre class="code">socketley create web docs -p 9500 --root /srv/docs/current --domain docs -s
+
+<section class="start">
+<h2>Set one up</h2>
+<p>Serve a folder at <code>docs.&lt;your domain&gt;</code>, and another at your main domain:</p>
+<pre class="code">socketley create web docs -p 9510 --root /srv/docs/current --domain docs -s
 socketley create web www  -p 9501 --root /var/www/html --domain example.com -s</pre>
 <div class="callout"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></svg><div>It speaks plain HTTP and binds <code>127.0.0.1</code> unless <code>--bind</code> says otherwise. Visitors reach it through the entrance, which adds TLS and HTTP/2 for its <code>--domain</code> names. No WebSocket, no raw TCP; <code>--tls</code> and <code>--lua</code> are refused, since a script of a web runtime is a page.</div></div>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">
@@ -17,7 +22,7 @@ socketley create web www  -p 9501 --root /var/www/html --domain example.com -s</
 
 <h2>A page in Lua</h2>
 <p>A page has the <code>socketley</code> functions a script has, and <code>req</code>, <code>echo</code>, <code>header</code>, <code>status</code>, <code>redirect</code>, <code>json</code>, <code>render</code> for <code>.tpl</code> templates, and sessions kept in a <a href="#/rt/cache">cache</a>. It is compiled once and again only when its file changes, so an edit is answered by the next request.</p>
-<pre class="code">socketley create web site -p 8080 --root /srv/site --lua-pages -s</pre>
+<pre class="code">socketley create web site -p 8002 --root /srv/site --lua-pages -s</pre>
 <p>A program of your own can also take a path of the site, before any file: see <a href="#/sdk">the SDK</a>.</p>
 
 <h2>Works with</h2>

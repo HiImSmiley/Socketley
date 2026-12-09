@@ -1,9 +1,15 @@
 <p class="lead">A <b>tunnel</b> makes a machine with no address of its own reachable, such as one at home behind a router. An <b>agent</b> there dials out to an <b>edge</b> the internet reaches; nothing is opened on the router.</p>
-<pre class="code"><i># on the machine with the address</i>
-socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s
-<i># on the machine at home, signed in as an admin of auth</i>
-socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
-    --tcp mc:25565=127.0.0.1:25565</pre>
+
+<section class="start">
+<h2>Set one up</h2>
+<ol class="steps">
+<li><p>On a machine the internet reaches, create the edge behind the entrance; admins of your <a href="#/rt/idp">idp</a> approve agents.</p>
+<pre class="code">socketley create tunnel edge --mode edge -p 9450 --domain edge --idp auth -s</pre></li>
+<li><p>On the machine at home, join and name what it offers: a website (served under the edge's domain as <code>home</code>) and a TCP port, here a Minecraft server.</p>
+<pre class="code">socketley tunnel join https://edge.example.com --http home=127.0.0.1:8123 \
+    --tcp mc:25565=127.0.0.1:25565</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

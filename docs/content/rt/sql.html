@@ -1,24 +1,45 @@
-<p class="lead">A <b>sql</b> runtime is a SQL database of its own that speaks Postgres' protocol, or MySQL's. psql, pg_dump, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres; it runs no Postgres.</p>
-<pre class="code">socketley sql passwd /etc/socketley/pg.users alice --admin
-socketley create sql pg --users /etc/socketley/pg.users \
-    --listen unix:/run/socketley -s
-psql -h /run/socketley -U alice postgres</pre>
-<p>The first account wants <code>--admin</code>, as Postgres' first role is its superuser: an account without it may not create a database, nor a table in <code>postgres</code> or any database it does not own, and is answered "permission denied".</p>
+<p class="lead">A <b>sql</b> runtime is a SQL database inside socketley. Anything that talks to PostgreSQL talks to it: <code>psql</code>, pgAdmin, DBeaver, your app's driver (psycopg, pgx, node-postgres, JDBC, ...) and the ORMs on top of them. With <code>--protocol mysql</code> it speaks MySQL instead. There is no Postgres installed or running: the database is socketley's own.</p>
 
-<h2>What it does</h2>
+<section class="start">
+<h2>In three steps</h2>
+<ol class="steps">
+<li><p>Make an account. You are asked for its password; <code>--admin</code> makes it the superuser, like Postgres' first role.</p>
+<pre class="code">sudo socketley sql passwd /etc/socketley/pg.users alice --admin</pre></li>
+<li><p>Create the runtime and start it (<code>-s</code>). It listens on a Unix socket in <code>/run/socketley</code>, the way Postgres does.</p>
+<pre class="code">socketley create sql pg --users /etc/socketley/pg.users --listen unix:/run/socketley -s</pre></li>
+<li><p>Connect, and use it like any Postgres.</p>
+<pre class="code">psql -h /run/socketley -U alice postgres
+postgres=# CREATE TABLE notes (id serial PRIMARY KEY, body text, at timestamptz DEFAULT now());
+postgres=# INSERT INTO notes (body) VALUES ('hello');</pre></li>
+</ol>
+<div class="callout"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></svg><div>An account without <code>--admin</code> may not create databases, nor tables in a database it does not own: it gets "permission denied", exactly as in Postgres. Give the first account <code>--admin</code>, and other accounts only what they need with <code>GRANT</code>.</div></div>
+
+<h2>Work with it in the browser</h2>
+<p>Add <code>--web &lt;port&gt;</code> (and <code>--domain db</code> behind the entrance) and the runtime serves the <b>studio</b>: sign in with an account of <code>--users</code>, browse and edit rows, design tables, keys and indexes, run SQL, and see how your tables connect. Every change is shown as the SQL it runs, before it runs.</p>
+<pre class="code">socketley edit pg --web 9520 --domain db --restart</pre>
+
+<h2>Day to day</h2>
+<p>The CLI tab lists every command. The ones you need most:</p>
+<pre class="code">socketley pg query 'SELECT count(*) FROM notes'   <i># one statement, from the shell</i>
+socketley pg sessions                            <i># who is connected</i>
+socketley pg top                                 <i># which statements cost the most</i>
+socketley pg backup                              <i># a base backup into --archive</i></pre>
+
+<div class="callout"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></svg><div>Without <code>--tls</code> a TCP port answers on 127.0.0.1 only, because passwords would cross the network in the clear; <code>--bind</code> opens it to other machines. Where it does something differently from Postgres, it refuses with an error rather than answering differently: the <a href="#/rt/sql/more">In depth</a> tab and the manual list each case.</div></div>
+
+</section>
+
+<h2>What it can do</h2>
 <div class="feats">
-<div><b>Transactions as Postgres runs them</b><p>READ COMMITTED, REPEATABLE READ and SERIALIZABLE (serializable snapshot isolation, 40001 on a cycle), over a write-ahead log.</p></div>
-<div><b>MySQL too</b><p><code>--protocol mysql</code> speaks MySQL 8.4 to the mysql client, PHP's mysqlnd and the connectors, with AUTO_INCREMENT, ON DUPLICATE KEY UPDATE and _ci collations.</p></div>
-<div><b>Indexes</b><p>B-tree and hash, GIN over jsonb and arrays, GiST over ranges, points and boxes with EXCLUDE constraints, and pgvector's hnsw.</p></div>
-<div><b>Types</b><p>jsonb and jsonpath, ranges and multiranges, pgvector's vector types, citext, ICU collations, enums, composites and domains.</p></div>
-<div><b>Your own types in Lua</b><p>CREATE TYPE with INPUT and OUTPUT in Lua, a btree or GiST operator class for it, CREATE OPERATOR and CREATE CAST.</p></div>
-<div><b>Code in the database</b><p>PL/pgSQL and sql functions, procedures and triggers; <code>LANGUAGE lua</code> functions run in a sandbox of the runtime's own.</p></div>
-<div><b>Scales out</b><p><code>--shards</code> spreads a partitioned table's partitions over cores with a two-phase commit; <code>--nodes</code> makes each database a Raft group.</p></div>
-<div><b>Backups and changes</b><p><code>--archive</code> copies each database's log and base backups to an S3 bucket; <code>--web</code> sends every committed row change as a server-sent event.</p></div>
-<div><b>Studio</b><p><code>--web</code> also serves the studio at <code>/</code>: browse and edit rows, design tables, keys and indexes, run SQL and see the tables' diagram in the browser, signed in with an account of <code>--users</code>. Every change is shown as its SQL first.</p></div>
+<div><b>Real transactions</b><p>Read committed, repeatable read and serializable, with a write-ahead log: a committed row survives a crash or a power cut.</p></div>
+<div><b>Postgres' SQL</b><p>Joins, CTEs, window functions, JSON and <code>jsonb</code>, arrays, ranges, enums, full-text search, PL/pgSQL functions and triggers.</p></div>
+<div><b>Indexes</b><p>B-tree and hash, GIN for JSON and arrays, GiST for ranges and geometry, and HNSW for vectors (pgvector's types).</p></div>
+<div><b>MySQL too</b><p><code>--protocol mysql</code> speaks MySQL 8.4 to the mysql client, PHP and the MySQL connectors.</p></div>
+<div><b>Backups</b><p><code>--archive</code> copies every database to an S3 bucket as it changes; <code>restore</code> brings it back, also as it was at a point in time.</p></div>
+<div><b>More cores, more machines</b><p><code>--shards</code> spreads partitioned tables over cores; <code>--nodes</code> keeps every database on several machines with Raft.</p></div>
+<div><b>Live changes</b><p><code>--web</code> also streams every committed row change as server-sent events, at <code>/_changes</code>.</p></div>
+<div><b>Lua</b><p>A script can check or refuse statements and sign-ins, and any runtime's script can run SQL here: see the Lua tab.</p></div>
 </div>
 
-<div class="callout"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></svg><div>Without <code>--tls</code> the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; <code>--bind</code> opens it to other machines. Where it differs from Postgres it refuses with a SQLSTATE rather than answering differently: the <a href="#/rt/sql/more">manual</a> lists each case.</div></div>
-
 <h2>Works with</h2>
-<p>An <a href="#/rt/idp">idp</a> signs users in (<code>--idp</code>), <code>--audit</code> keeps every statement as a record in a <a href="#/rt/stream">stream</a> topic, and the <code>--archive</code> bucket may be a <a href="#/rt/storage">storage</a> runtime of the same daemon.</p>
+<p>An <a href="#/rt/idp">idp</a> can sign people in (<code>--idp</code>), <code>--audit</code> writes every statement to a <a href="#/rt/stream">stream</a> topic, and the <code>--archive</code> bucket can be a <a href="#/rt/storage">storage</a> runtime of the same daemon.</p>

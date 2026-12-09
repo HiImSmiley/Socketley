@@ -1,8 +1,16 @@
 <p class="lead">A <b>storage</b> runtime serves the S3 API over one directory, so boto3, the AWS CLI, rclone and other S3 clients keep objects on this machine's disk. It adds a web drive with share links and media.</p>
-<pre class="code">socketley create storage files -p 9000 --dir /srv/objects \
-    --credentials /etc/socketley/storage.creds -s
-aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://photos
-aws --endpoint-url http://127.0.0.1:9000 s3 cp beach.jpg s3://photos/</pre>
+
+<section class="start">
+<h2>Set one up</h2>
+<ol class="steps">
+<li><p>Create it over a directory, with a credentials file of access keys.</p>
+<pre class="code">socketley create storage files -p 9100 --dir /srv/objects \
+    --credentials /etc/socketley/storage.creds -s</pre></li>
+<li><p>Use it with any S3 client, here the AWS CLI.</p>
+<pre class="code">aws --endpoint-url http://127.0.0.1:9100 s3 mb s3://photos
+aws --endpoint-url http://127.0.0.1:9100 s3 cp beach.jpg s3://photos/</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

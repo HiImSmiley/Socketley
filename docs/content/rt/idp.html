@@ -1,7 +1,16 @@
 <p class="lead">An <b>idp</b> is an OpenID Connect provider with its own accounts. A user signs in once, and your applications, <a href="#/rt/proxy">proxy</a> routes, <a href="#/rt/storage">storage</a>, <a href="#/rt/db">db</a>, <a href="#/rt/mail">mail</a> and the dashboard know who they are.</p>
+
+<section class="start">
+<h2>Set one up</h2>
+<ol class="steps">
+<li><p>Create the provider at its own domain. The clients file lists the applications that may sign people in; the cookie domain lets one sign-in cover every subdomain.</p>
 <pre class="code">socketley create idp auth -p 9400 --domain auth.example.com \
-    --clients /etc/socketley/idp.clients --cookie-domain example.com -s
-socketley auth user add smiley --password - --groups admins</pre>
+    --clients /etc/socketley/idp.clients --cookie-domain example.com -s</pre></li>
+<li><p>Make your first account, an admin. <code>--password -</code> asks for the password instead of taking it on the command line.</p>
+<pre class="code">socketley auth user add smiley --password - --groups admins</pre></li>
+<li><p>Point other runtimes at it with <code>--idp auth</code>: they then know who is signed in.</p></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

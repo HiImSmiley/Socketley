@@ -1,7 +1,15 @@
 <p class="lead">A <b>metrics</b> runtime keeps years of what socketley and nearby machines measure. It answers PromQL over the Prometheus HTTP API, so Grafana reads it as a Prometheus.</p>
-<pre class="code">socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s
-socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
-socketley metrics query_range 'up' --start -6h --step 5m</pre>
+
+<section class="start">
+<h2>Set one up</h2>
+<ol class="steps">
+<li><p>Create it on Prometheus' port with a file of targets to scrape.</p>
+<pre class="code">socketley create metrics metrics -p 9090 --scrape /etc/socketley/targets -s</pre></li>
+<li><p>Ask it, from the shell or from Grafana (add it as a Prometheus data source).</p>
+<pre class="code">socketley metrics query 'rate(socketley_runtime_messages_total[5m])'
+socketley metrics query_range 'up' --start -6h --step 5m</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

@@ -1,17 +1,26 @@
 <p class="lead">An <b>mcp</b> runtime is a Model Context Protocol server: an AI client such as Claude Code gets the tools, resources and prompts its Lua script declares.</p>
-<pre class="code">printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" &gt; /etc/socketley/mcp.keys
-socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
-    --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s
-claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
-    --header "Authorization: Bearer &lt;claude's secret&gt;"</pre>
-<p>The script declares what is offered:</p>
+
+<section class="start">
+<h2>Give an AI client your tools</h2>
+<ol class="steps">
+<li><p>Make keys: one for the AI client, one admin key for you.</p>
+<pre class="code">printf 'claude %s\nops %s admin\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" &gt; /etc/socketley/mcp.keys</pre></li>
+<li><p>Write a script that declares a tool.</p>
 <pre class="code">mcp.tool{
     name = "order_status",
     description = "The state of one order: paid, sent or unknown.",
     read_only = true,
     input = { type = "object", properties = { id = { type = "string" } }, required = { "id" } },
     -- the handler and the rest: examples/mcp/shop.lua in the repository
-}</pre>
+}</pre></li>
+<li><p>Create the server with the script; <code>--tools daemon</code> also offers this daemon's runtimes as tools.</p>
+<pre class="code">socketley create mcp shop -p 9600 --keys /etc/socketley/mcp.keys \
+    --lua shop.lua --tools daemon --instructions "Ask about the shop's orders." -s</pre></li>
+<li><p>Add it to the AI client, here Claude Code, with the client's secret from step 1.</p>
+<pre class="code">claude mcp add --transport http shop http://127.0.0.1:9600/mcp \
+    --header "Authorization: Bearer &lt;claude's secret&gt;"</pre></li>
+</ol>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

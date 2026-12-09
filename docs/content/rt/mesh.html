@@ -1,21 +1,41 @@
-<p class="lead">A <b>mesh</b> runtime makes your machines and devices one private network over WireGuard. Each member has a fixed address and reaches every other by it, through NAT and wherever it is. A <b>coordination</b> keeps the network; each Linux machine is a <b>node</b> that programs the kernel's WireGuard itself; phones, PCs and routers join as static members with WireGuard's own app, and unchanged Tailscale clients join as well.</p>
-<pre class="code"><i># on the VPS, behind the entrance at https://mesh.example.com</i>
-socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s
-<i># on a machine at home, as a person of auth</i>
-socketley mesh join mesh.example.com
-<i># a phone, from the VPS: a QR code its WireGuard app scans</i>
-socketley home member add phone --format qr</pre>
+<p class="lead">A <b>mesh</b> runtime turns your machines and devices into one private network, like Tailscale. Every member gets a fixed address and reaches every other member by it, through NAT, from anywhere, encrypted with WireGuard. You run the whole thing yourself.</p>
 
-<h2>What it does</h2>
+<section class="start">
+<h2>In three steps</h2>
+<ol class="steps">
+<li><p>On the server, create the coordination behind the entrance at <code>https://mesh.example.com</code>; people sign in through your <a href="#/rt/idp">idp</a> <code>auth</code>.</p>
+<pre class="code">socketley create mesh home --mode control -p 9460 --domain mesh.example.com --idp auth -s</pre></li>
+<li><p>On each machine, join. You approve a code in the browser, signed in as yourself.</p>
+<pre class="code">sudo socketley mesh join mesh.example.com</pre></li>
+<li><p>Add a phone: scan the QR code with the WireGuard app.</p>
+<pre class="code">socketley home member add phone --format qr</pre></li>
+</ol>
+<p>Now <code>socketley mesh status</code> on a machine shows its address and its peers, and every member can reach every other by its address.</p>
+
+<h2>Day to day</h2>
+<pre class="code">socketley home nodes                 <i># every machine of the network and its state</i>
+socketley home approve laptop        <i># let a waiting machine in</i>
+socketley mesh status                <i># on a machine: its address and peers</i>
+socketley mesh netcheck              <i># on a machine: what its network allows</i></pre>
+
+</section>
+
+<h2>The parts</h2>
 <div class="feats">
-<div><b>Kernel WireGuard</b><p>A node makes its interface, routes and peers over netlink, no <code>wg</code> or <code>ip</code>; a worker that dies takes the interface over again.</p></div>
-<div><b>Through NAT</b><p>STUN, disco pings, port mapping over PCP, NAT-PMP and UPnP, the birthday method through a hard NAT, and relays of its own with DERP and UDP.</p></div>
-<div><b>Rules</b><p>Tailscale's HuJSON policy (<code>--acl</code>), enforced by each node in nftables before Docker's DNAT, down to a port behind a router.</p></div>
-<div><b>Routes and exit nodes</b><p><code>--advertise-routes</code>, <code>--advertise-exit-node</code>, approved by an admin or the policy's autoApprovers; a standby router takes over.</p></div>
-<div><b>Names</b><p>A stub DNS on each node with split DNS, extra records and services with an address of their own; HTTPS certificates for members over DNS-01.</p></div>
-<div><b>Highly available</b><p>Several coordinations keep the network in a Raft log of their own; a node whose coordination is gone dials the next.</p></div>
-<div><b>Tailscale clients</b><p><code>tailscale up --login-server</code> with a key of the coordination; tested with 1.80 and 1.104.</p></div>
+<div><b>Coordination</b><p>One mesh runtime with <code>--mode control</code>, usually on a server with a public address. It keeps the list of members and their keys and decides who may talk to whom.</p></div>
+<div><b>Nodes</b><p>Each Linux machine you join becomes a node: it gets an address in the network and connects directly to the others where it can.</p></div>
+<div><b>Members</b><p>Phones, laptops and routers join with the normal WireGuard app (a QR code), and unchanged Tailscale clients can join too.</p></div>
+</div>
+
+<h2>What it can do</h2>
+<div class="feats">
+<div><b>Through any NAT</b><p>Direct connections wherever possible (STUN, port mapping, hole punching), and relays of your own where not.</p></div>
+<div><b>Access rules</b><p>Tailscale's policy format (<code>--acl</code>): who may reach which machine and port, enforced on each node.</p></div>
+<div><b>Subnets and exit nodes</b><p>A node can carry a whole LAN for the others, or all their internet traffic, once an admin approves it.</p></div>
+<div><b>Names</b><p>Members reach each other by name; extra DNS records and named services; HTTPS certificates for member names.</p></div>
+<div><b>Highly available</b><p>Several coordinations keep the network together; a node whose coordination is gone uses the next.</p></div>
+<div><b>Kernel WireGuard</b><p>Nodes use the kernel's WireGuard (or socketley's own), set up directly, with no wg or ip tools needed.</p></div>
 </div>
 
 <h2>Works with</h2>
-<p>The coordination stands behind the entrance <a href="#/rt/proxy">proxy</a>, which terminates TLS, and signs people in through an <a href="#/rt/idp">idp</a> runtime. Other runtimes bind to a node's addresses with <code>--bind mesh:&lt;node&gt;</code>; a <a href="#/rt/proxy">proxy</a> or an <a href="#/rt/mqtt">mqtt</a> broker lets in members with <code>--auth mesh:&lt;node&gt;</code>; a <a href="#/rt/cache">cache</a> replicates with TLS turned on over a mesh address; a <a href="#/rt/metrics">metrics</a> runtime scrapes <code>mesh:&lt;node&gt;/&lt;selector&gt;</code>; a <a href="#/rt/dns">dns</a> resolver with <code>--health</code> becomes an anycast address with <code>--anycast</code>, and one with <code>--recursion mesh</code> the members' server with the coordination's <code>--dns</code>; and the daemon's Raft runs inside the network with <code>--raft-listen mesh:&lt;node&gt;:&lt;port&gt;</code>.</p>
+<p>The coordination stands behind the entrance <a href="#/rt/proxy">proxy</a>, which does TLS, and signs people in through an <a href="#/rt/idp">idp</a>. Other runtimes can listen only inside the network (<code>--bind mesh:&lt;node&gt;</code>) or let in only its members (<code>--auth mesh:&lt;node&gt;</code> on a proxy or mqtt broker); a <a href="#/rt/dns">dns</a> resolver can serve the members; a <a href="#/rt/metrics">metrics</a> runtime can scrape the machines over it.</p>

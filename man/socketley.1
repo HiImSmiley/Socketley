@@ -599,7 +599,7 @@ socketley daemon --name new-name   # rename while cluster is active
 .BI "create " "type name " "[flags]"
 Create a new runtime instance.
 .I type
-is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, or any registered type (see
+is one of: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or any registered type (see
 .BR "REGISTERED TYPES" ).
 .I name
 is a unique identifier for the runtime.
@@ -2951,7 +2951,7 @@ id	T{
 T}
 type	T{
 .ad l
-Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web (read-only; a document that names another type is refused)
+Runtime type: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql (read-only; a document that names another type is refused)
 T}
 was_running	T{
 .ad l

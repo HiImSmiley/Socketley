@@ -1,13 +1,22 @@
 <p class="lead">A <b>cache</b> is an in-memory data store that speaks the Redis protocol, so <code>redis-cli</code> and Redis libraries work unchanged. <code>nc</code> works too, in plain text.</p>
-<pre class="code">socketley create cache store -p 6379 -s
-redis-cli -p 6379 SET greeting hello
-redis-cli -p 6379 GET greeting
 
-socketley create cache sessions -p 6380 --maxmemory 512M --eviction allkeys-lru \
-    --persistent /var/lib/socketley/sessions.bin -s
-socketley create cache copy -p 6381 --replicate 10.0.0.5:6380 -s</pre>
-
+<section class="start">
+<h2>A cache in one command</h2>
+<ol class="steps">
+<li><p>Create a cache on Redis' port and start it.</p>
+<pre class="code">socketley create cache store -p 6379 -s</pre></li>
+<li><p>Use it with <code>redis-cli</code> or any Redis library.</p>
+<pre class="code">redis-cli -p 6379 SET greeting hello
+redis-cli -p 6379 GET greeting</pre></li>
+</ol>
+<h2>Common setups</h2>
+<p>A cache for sessions that never takes more than 512 MB (dropping the least recently used keys when full) and keeps its data across restarts:</p>
+<pre class="code">socketley create cache sessions -p 6380 --maxmemory 512M --eviction allkeys-lru \
+    --persistent /var/lib/socketley/sessions.bin -s</pre>
+<p>A read-only copy of another cache, kept in step:</p>
+<pre class="code">socketley create cache copy -p 6381 --replicate 10.0.0.5:6380 -s</pre>
 <div class="callout warn"><svg class="i" viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/></svg><div>A cache has no password: whoever reaches it reads and writes everything. So it serves this machine only, unless created with <code>--public</code> or mutual TLS (<code>--tls --cert --key --ca</code>), where the client certificate is the credential. <code>--public</code> opens it to every machine that reaches its address; keep it on a private one with <code>--bind</code> and a firewall.</div></div>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">

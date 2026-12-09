@@ -1,13 +1,19 @@
 <p class="lead">A <b>sync</b> runtime is one job that carries files between a directory and a <a href="#/rt/storage">storage</a>. Each job has its own line in <code>socketley ls</code>, its own log lines and alert.</p>
-<pre class="code">socketley create sync photos --dir /srv/photos --storage ui/photos \
-    --credentials /etc/socketley/sync.creds --mode out -s
-socketley create sync offsite --dir /srv/photos \
+
+<section class="start">
+<h2>Set one up</h2>
+<p>Copy a folder into a bucket of a <a href="#/rt/storage">storage</a> runtime of this daemon, as files change:</p>
+<pre class="code">socketley create sync photos --dir /srv/photos --storage files/photos \
+    --credentials /etc/socketley/sync.creds --mode out -s</pre>
+<p>Or to a storage elsewhere, once an hour, leaving out temporary files and git:</p>
+<pre class="code">socketley create sync offsite --dir /srv/photos \
     --storage https://files.example.com/photos --credentials /etc/socketley/offsite.creds \
     --every 1h --exclude '*.tmp,.git/*' -s</pre>
+</section>
 
 <h2>What it does</h2>
 <div class="feats">
-<div><b>Where</b><p><code>--storage</code>: a storage runtime (<code>ui/photos</code>), a host and port, or a URL, bucket last.</p></div>
+<div><b>Where</b><p><code>--storage</code>: a storage runtime (<code>files/photos</code>), a host and port, or a URL, bucket last.</p></div>
 <div><b>Which way</b><p><code>--mode</code> <code>out</code>, <code>in</code> or <code>inout</code>. Several targets only with <code>out</code>.</p></div>
 <div><b>When</b><p>On every change the kernel reports, plus a full walk every <code>--every</code>.</p></div>
 <div><b>What</b><p>All of <code>--dir</code> but the <code>--exclude</code> patterns, under <code>--prefix</code> in the bucket.</p></div>

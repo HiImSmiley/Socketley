@@ -4944,7 +4944,7 @@
    "note": "A node is cut off with 100 % loss both ways (tc on its tap), not killed. The node row is until the one replica of a service answers on another node, at the default timing (a node is down after 4 s without a lease request); the leader row is until another node leads.",
    "rows": [
     {
-     "name": "F1 a node lost, until its replica answers elsewhere",
+     "name": "A node lost, until its replica answers elsewhere",
      "v": [
       4.062
      ],
@@ -4953,7 +4953,7 @@
      "better": "lower"
     },
     {
-     "name": "F8 the leader lost, until another leads",
+     "name": "The leader lost, until another leads",
      "v": [
       1.25
      ],
@@ -4978,10 +4978,10 @@
    "title": "What the fleet costs on each node",
    "unit": "MB",
    "better": "lower",
-   "note": "Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (F1).",
+   "note": "Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (after a node was lost).",
    "rows": [
     {
-     "name": "F3 the daemon without Raft",
+     "name": "The daemon without Raft",
      "v": [
       1.7
      ],
@@ -4990,7 +4990,7 @@
      "better": "lower"
     },
     {
-     "name": "F3 a node of an empty fleet",
+     "name": "A node of an empty fleet",
      "v": [
       1.8
      ],
@@ -4999,7 +4999,7 @@
      "better": "lower"
     },
     {
-     "name": "F3 a node of a fleet with 50 replicas",
+     "name": "A node of a fleet with 50 replicas",
      "v": [
       4.6
      ],
@@ -5008,7 +5008,7 @@
      "better": "lower"
     },
     {
-     "name": "F4 CPU of a node, idle",
+     "name": "CPU of a node, idle",
      "v": [
       2.3
      ],
@@ -5017,7 +5017,7 @@
      "better": "lower"
     },
     {
-     "name": "F4 CPU of the node planning a move",
+     "name": "CPU of the node planning a move",
      "v": [
       2.0
      ],
@@ -5045,7 +5045,7 @@
    "note": "Three nodes with 15 replicas, a service of two among them. `cluster update --binary` to a copy that says the next version, gate 5 s; a client asks every 50 ms, trying the three nodes' addresses in turn, 0.3 s each, and a request is lost when none answers.",
    "rows": [
     {
-     "name": "F2 time to update all three",
+     "name": "Time to update all three",
      "v": [
       22.381
      ],
@@ -5054,7 +5054,7 @@
      "better": "lower"
     },
     {
-     "name": "F2 requests lost",
+     "name": "Requests lost",
      "v": [
       0.0
      ],
@@ -5083,7 +5083,7 @@
    "note": "On one node, a runtime held to 1 core and 256 MB is flooded (wrk, 256 connections; then hping3, 10,000 SYN a second from random sources, the taps without netem) while a neighbour on the same node is measured: its throughput beside the HTTP flood as a share of its throughput alone, its p99 there, and its failed connections out of 1000 during the SYN flood. Ports go straight to the machine, no NAT, no conntrack.",
    "rows": [
     {
-     "name": "F5 neighbour's throughput kept beside a flood",
+     "name": "Neighbour's throughput kept beside a flood",
      "v": [
       83.5
      ],
@@ -5092,7 +5092,7 @@
      "better": "higher"
     },
     {
-     "name": "F5 neighbour's p99 beside the flood",
+     "name": "Neighbour's p99 beside the flood",
      "v": [
       1.94
      ],
@@ -5101,7 +5101,7 @@
      "better": "lower"
     },
     {
-     "name": "F6 neighbour's failed connections in a SYN flood",
+     "name": "Neighbour's failed connections in a SYN flood",
      "v": [
       0.0
      ],
@@ -5129,7 +5129,7 @@
    "note": "30 runtimes, 51 replicas at most one a node, demands of 0.04-0.4 cores and 64-192 MB each, 9.4 cores and 5.9 GB in all, on three nodes that give 3.5 cores and 2.2 GB each; placed is what runs after 90 s, the fullest node in cores of what was placed.",
    "rows": [
     {
-     "name": "F7 replicas placed of 51",
+     "name": "Replicas placed of 51",
      "v": [
       51.0
      ],
@@ -5138,7 +5138,7 @@
      "better": "higher"
     },
     {
-     "name": "F7 the fullest node",
+     "name": "The fullest node",
      "v": [
       3.28
      ],
