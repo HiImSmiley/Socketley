@@ -222,8 +222,15 @@ private:
 };
 
 // Suspends until `arm` has registered its callback and the callback ran; the env resumes the coroutine then.
+//
+// The constructor is load-bearing. G++ 12, which builds the release packages, destroys a brace-initialized aggregate
+// temporary inside a co_await expression twice: as an aggregate, `co_await wait_awaiter{e, f}` freed `arm` twice
+// after the resume, and the worker aborted with "double free" on the first wait (an INSERT drawing a SERIAL's
+// nextval). G++ 13 and later are correct, so no local build showed it. The same holds for any aggregate with a
+// member that has a destructor, built with braces inside a co_await: give it a constructor or name it first.
 struct wait_awaiter
 {
+    wait_awaiter(env& e_, std::function<void(std::function<void()>)> arm_) : e(e_), arm(std::move(arm_)) {}
     env& e;
     std::function<void(std::function<void()>)> arm;
     bool await_ready() const noexcept { return false; }
@@ -231,6 +238,7 @@ struct wait_awaiter
     bool await_suspend(std::coroutine_handle<> h);
     void await_resume() const noexcept {}
 };
+static_assert(!std::is_aggregate_v<wait_awaiter>, "an aggregate wait_awaiter is freed twice by G++ 12, see above");
 
 // Suspends after handing the coroutine to a sublink stream that is to give its value to it.
 struct hand_awaiter
