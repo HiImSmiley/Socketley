@@ -61,9 +61,6 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "mqtt-sessions") return "mqtt-sessions <mqtt>";
     if (verb == "mqtt-kick")     return "mqtt-kick <mqtt> <client> [--end]";
     if (verb == "mqtt-retained") return "mqtt-retained <mqtt> [filter] | --clear <topic>";
-    if (verb == "mqtt-passwd")   return "mqtt-passwd <file> <user> [--admin|--delete]";
-    if (verb == "stream-passwd") return "stream passwd <file> <user> [--admin|--delete]";
-    if (verb == "sql-passwd") return "sql passwd <file> <user> [--admin] [--ed25519] | --delete";
     if (verb == "sql-query") return "<sql> query '<statement>' [--db <database>] [--user <user>] [--json]";
     if (verb == "sql-restore") return "<sql> restore <archive url> [--at <time>]";
     if (verb == "dnssec")        return "dnssec <dns>";
@@ -135,6 +132,64 @@ inline std::string line(std::string_view verb)
     if (const std::string_view s = second_line(verb); !s.empty())
         out += std::string(s) + "\n";
     return out;
+}
+
+// ─── `socketley <type> <word> ...`: a type's own commands ───────────────────
+// What a runtime type offers besides its runtimes' verbs, run without a
+// runtime's name.  One table for the three that say it: the command's own
+// usage line when its arguments are wrong, `socketley <name> help`, and the
+// docs' CLI tab (gen.py reads this table).  A second copy for `help`, written
+// before this table, lacked mesh join's --tags and --idp, sql passwd's
+// --ed25519 and tunnel ssh altogether by the time it was read against these.
+struct type_command
+{
+    std::string_view type, word, args, about;
+};
+
+inline constexpr type_command type_commands[] = {
+    {"sql", "passwd", "<file> <user> [--admin] [--ed25519] | --delete",
+     "Writes an account into a --users file (made if missing), asking for the password; --admin makes it a superuser, --ed25519 adds the key MariaDB clients sign in with, --delete removes it. The runtime reads the file again by itself."},
+    {"mqtt", "passwd", "<file> <user> [--admin|--delete]",
+     "Writes an account into a --users file for the broker, asking for the password; --delete removes it."},
+    {"stream", "passwd", "<file> <user> [--admin|--delete]",
+     "Writes an account into a --users file (the same format mqtt and mail read), asking for the password."},
+    {"stream", "dump", "<segment file> [--records]",
+     "Reads a segment file without a daemon and prints each batch, or each record with --records; exits 2 on a damaged batch."},
+    {"mesh", "join", "<coordination address> [--name <runtime>] [--hostname <name>] [--hub <host:port>] [--tags <tags>] [--key <pre-auth key>] [--idp <idp address>]",
+     "Makes this machine a node of a mesh network: you sign in through the coordination's idp (or use a pre-auth --key), and the node runtime is created and links."},
+    {"mesh", "login", "[<node runtime>] [--idp <idp address>]",
+     "Signs a node whose key expired in again at the coordination's idp; it keeps its address and name."},
+    {"mesh", "status", "[--node <runtime>]",
+     "Asks this machine's node (mesh, unless --node names another) for its peers, rules, firewall, DNS stub and NAT."},
+    {"mesh", "netcheck", "[--node <runtime>]",
+     "Asks this machine's node what its network allows: UDP, the address the internet sees, the kind of NAT, each peer's path."},
+    {"mesh", "whois", "<address or name> [--node <runtime>]",
+     "Asks this machine's node which node and user an address or name of the network belongs to."},
+    {"mesh", "ping", "<peer> [--node <runtime>]",
+     "Pings a peer from this machine's node and says which way the answer came (direct or relayed)."},
+    {"tunnel", "join", "<edge address> [--name <agent>] [--http <service>=<host>:<port>,...] [--tcp <service>:<edge port>=<host>:<port>,...] [--udp <service>:<edge port>=<host>:<port>,...] [--replace] [--idp <idp address>]",
+     "Makes this machine an agent of a tunnel edge, offering the services named, authorized by an admin of the edge's idp."},
+    {"tunnel", "connect", "<edge address> <host>:<port>|<agent>/<service> [--idp <idp address>]",
+     "Connects stdin and stdout to a service behind an edge, for ssh's ProxyCommand and the like."},
+    {"tunnel", "ssh", "<edge address> [--agent <agent>] [--idp <idp address>]",
+     "Connects stdin and stdout to ssh on the edge's own machine, or on an agent with --agent: ssh's ProxyCommand, through port 443."},
+    {"tunnel", "share", "<edge address> <port>|<address>:<port> [--public] [--for <1m to 24h>] [--idp <idp address>]",
+     "Shares a local port through an edge under a short random name, for people you choose or, with --public, for anyone, until it ends."},
+};
+
+inline constexpr const type_command* for_type(std::string_view type, std::string_view word)
+{
+    for (const type_command& c : type_commands)
+        if (c.type == type && c.word == word)
+            return &c;
+    return nullptr;
+}
+
+// `socketley <type> <word> <args>`, the line a usage answer and `help` print.
+inline std::string type_line(std::string_view type, std::string_view word)
+{
+    const type_command* c = for_type(type, word);
+    return c ? "socketley " + std::string(type) + " " + std::string(word) + " " + std::string(c->args) : std::string();
 }
 
 }  // namespace command_usage

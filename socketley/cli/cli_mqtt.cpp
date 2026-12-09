@@ -189,7 +189,18 @@ int cli_mqtt_sub(int argc, char** argv)
 // A users file as --users reads it, changed here without a daemon: the password from stdin or a terminal, hashed.
 int cli_mqtt_passwd(int argc, char** argv)
 {
-    const bool sql = std::string_view(argv[1]) == "sql-passwd";
+    const std::string_view verb = argv[1];
+    const bool sql = verb == "sql-passwd";
+    // The usage line is the type's, `socketley sql passwd ...`, from the one table `help` and the docs read too.
+    const auto usage = [&] {
+        return "usage: " + command_usage::type_line(verb.substr(0, verb.find('-')), "passwd") + "\n" +
+               std::string(command_usage::second_line(verb)) + "\n";
+    };
+    if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h"))
+    {
+        std::cout << usage();
+        return 0;
+    }
     bool remove = false, make_admin = false, ed25519 = false, bad = argc < 4;
     for (int i = 4; i < argc; ++i)
     {
@@ -205,9 +216,7 @@ int cli_mqtt_passwd(int argc, char** argv)
     }
     if (bad || (remove && (make_admin || ed25519)))
     {
-        std::cerr << command_usage::line(std::string_view(argv[1]) == "stream-passwd" ? "stream-passwd"
-                                         : std::string_view(argv[1]) == "sql-passwd"  ? "sql-passwd"
-                                                                                      : "mqtt-passwd");
+        std::cerr << usage();
         return 1;
     }
     const std::string path = cli_caller_path("--users", argv[2]);

@@ -12,6 +12,7 @@
 #include "../shared/json/json_doc.h"
 #include "../shared/persist/paths.h"
 #include "../shared/persist/read_file.h"
+#include "../shared/runtime/command_usage.h"
 #include "../shared/util/ascii.h"
 
 namespace
@@ -62,8 +63,7 @@ int join_main(int argc, char** argv)
 {
     std::string to, name, hostname, hub, key, idp, tags;
     const auto usage = [] {
-        std::cout << "usage: socketley mesh join <coordination address> [--name <runtime>] [--hostname <name>] "
-                     "[--hub <host:port>] [--tags <tags>] [--key <pre-auth key>] [--idp <idp address>]\n";
+        std::cout << "usage: " << command_usage::type_line("mesh", "join") << "\n";
         return 1;
     };
     for (int i = 3; i < argc; ++i)
@@ -130,7 +130,7 @@ int login_main(int argc, char** argv)
             name = argv[i];
         else
         {
-            std::cout << "usage: socketley mesh login [<node runtime>] [--idp <idp address>]\n";
+            std::cout << "usage: " << command_usage::type_line("mesh", "login") << "\n";
             return 1;
         }
     }
@@ -188,9 +188,13 @@ int cli_mesh(int argc, char** argv)
                       std::string_view(argv[2]) == "whois" ||
                       std::string_view(argv[2]) == "ping"))
         return node_verb(argc, argv);
-    std::cout << "usage: socketley mesh join <coordination address> [...], socketley mesh login [<node>], socketley mesh "
-                 "status|netcheck|whois <address>|ping "
-                 "<peer> [--node <runtime>], or socketley <mesh> <verb> for a mesh runtime: nodes, show, approve, "
-                 "expire, forget, rename, tag, address, key, member, policy, audit, peers, status, whois\n";
+    const char* lead = "usage: ";
+    for (const command_usage::type_command& c : command_usage::type_commands)
+        if (c.type == "mesh")
+        {
+            std::cout << lead << command_usage::type_line("mesh", c.word) << "\n";
+            lead = "       ";
+        }
+    std::cout << "       or socketley <mesh> <verb> for a mesh runtime; socketley <mesh> help lists them\n";
     return 1;
 }

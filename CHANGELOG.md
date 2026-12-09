@@ -122,6 +122,9 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- `socketley <name> help` says what each of a runtime's commands does, in a sentence under its usage, and lists the
+  commands of its type that need no runtime (`sql passwd`, `stream dump`, `mesh join`, `tunnel share`, ...). The
+  docs' runtime pages show the same as a CLI tab, read from the same tables.
 - A `sql` runtime: a SQL database of its own that speaks Postgres 18's protocol, so psql, libpq, pgjdbc, psycopg,
   asyncpg, pgx, node-postgres and the ORMs on them (Django, Rails, Prisma, SQLAlchemy) connect to it as to Postgres.
   It runs no Postgres: tables and indexes are its own copy-on-write B+-trees under a write-ahead log (`--dir`,
@@ -223,6 +226,8 @@ Three more come with the fleet:
   now" (`-s`) for a sync; each took and ran them from the command line, but the form left the fields out.
 - sdk: a stream or a mesh embedded with `--lua` runs its script, as under the daemon; `any_runtime` refused it with
   "runs no script of its own", a sentence true before each gained its callbacks.
+- cli: `socketley sql passwd --help` (and mqtt's, stream's) prints its usage and exits 0, where it answered 1 as if
+  the arguments were wrong; `mqtt passwd`'s usage names `socketley mqtt passwd`, not the older `mqtt-passwd`.
 - search: `search repair` ends once the task log written again without the deleted documents is in place; under load
   it said `succeeded` while a deleted document's text was still in `tasks.log` for a moment.
 - search: with `--shards`, a change of the keys (`/keys`) is answered once `keys.json` holds it, which the other shards

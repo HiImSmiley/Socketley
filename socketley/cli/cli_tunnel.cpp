@@ -32,6 +32,7 @@
 #include "../shared/net/socket_tuning.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/paths.h"
+#include "../shared/runtime/command_usage.h"
 #include "../shared/util/ascii.h"
 #include "../shared/util/text_list.h"
 #include "../shared/net/peer_address.h"
@@ -703,9 +704,7 @@ int join_main(int argc, char** argv)
     std::string edge, name, http, tcp, udp, offers, idp;
     bool replace = false;
     const auto usage = [] {
-        std::cout << "usage: socketley tunnel join <edge address> [--name <agent>] [--http <service>=<host>:<port>,...] "
-                     "[--tcp <service>:<edge port>=<host>:<port>,...] [--udp <service>:<edge port>=<host>:<port>,...] "
-                     "[--replace] [--idp <idp address>]\n";
+        std::cout << "usage: " << command_usage::type_line("tunnel", "join") << "\n";
         return 1;
     };
     for (int i = 3; i < argc; ++i)
@@ -837,8 +836,7 @@ int cli_tunnel(int argc, char** argv)
         }
         if (bad || edge.empty() || target.empty())
         {
-            std::cout << "usage: socketley tunnel share <edge address> <port>|<address>:<port> [--public] "
-                         "[--for <1m to 24h>] [--idp <idp address>]\n";
+            std::cout << "usage: " << command_usage::type_line("tunnel", "share") << "\n";
             return 1;
         }
         return share_main(edge, target, open, seconds, idp);
@@ -867,8 +865,8 @@ int cli_tunnel(int argc, char** argv)
     // Said on stderr, since stdout is the stream itself.
     if (extra || edge.empty() || target.empty())
     {
-        std::cerr << "usage: socketley tunnel connect <edge address> <host>:<port>|<agent>/<service> [--idp <idp address>]\n"
-                     "       socketley tunnel ssh <edge address> [--agent <agent>] [--idp <idp address>]\n";
+        std::cerr << "usage: " << command_usage::type_line("tunnel", "connect") << "\n"
+                  << "       " << command_usage::type_line("tunnel", "ssh") << "\n";
         return 1;
     }
     return connect_main(edge, target, idp);

@@ -67,7 +67,7 @@ int cli_stream_dump(int argc, char** argv)
     namespace sl = socketley::seglog;
     if (argc < 4 || argc > 5 || (argc == 5 && std::string_view(argv[4]) != "--records"))
     {
-        std::cout << "usage: socketley stream dump <segment file> [--records]\n";
+        std::cout << "usage: " << command_usage::type_line("stream", "dump") << "\n";
         return 1;
     }
     const bool records = argc == 5;
