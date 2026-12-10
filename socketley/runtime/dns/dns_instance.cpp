@@ -675,8 +675,6 @@ private:
 
 bool dns_run::start(std::string& why)
 {
-    // Questions come at any rate: the loop spins between them only while that pays (event_loop::set_spin_adaptive).
-    m_loop.set_spin_adaptive(true);
     // The key of this process's server cookies; without randomness, none at all rather than guessable ones.
     if (uint64_t k[2]; socketley::random_bytes(k, sizeof k))
     {

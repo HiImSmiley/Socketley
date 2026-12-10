@@ -113,8 +113,6 @@ void metrics_instance::on_cqe(struct io_uring_cqe*)
 bool metrics_instance::setup(event_loop& loop)
 {
     m_graveyard.reap();
-    // A store waits on its tick and the disk, so a spin finds nothing and only spends CPU.
-    loop.set_busy_spin(false);
     auto run = std::make_unique<socketley::metrics::metrics_run>(*this, loop);
     std::string why;
     if (!run->start(why))

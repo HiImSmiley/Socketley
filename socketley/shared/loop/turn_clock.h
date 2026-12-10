@@ -28,6 +28,12 @@ inline uint64_t stamp() noexcept
     return t_turn_ns = read_ns();
 }
 
+// The same with a clock the loop has just read for its own wait.
+inline void stamp_at(uint64_t ns) noexcept
+{
+    t_turn_ns = ns;
+}
+
 // The current turn's start, 0 on a thread whose loop has not turned yet.
 inline uint64_t now_ns() noexcept
 {

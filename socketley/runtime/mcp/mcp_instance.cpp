@@ -46,8 +46,6 @@ void mcp_instance::on_cqe(struct io_uring_cqe*)
 
 bool mcp_instance::setup(event_loop& loop)
 {
-    // Requests come at any rate: the loop spins between them only while that pays, as dns does.
-    loop.set_spin_adaptive(true);
     auto run = std::make_unique<socketley::mcp::mcp_run>(*this, loop);
     std::string why;
     if (!run->start(why))

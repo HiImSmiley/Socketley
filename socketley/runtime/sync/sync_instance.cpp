@@ -146,8 +146,6 @@ void sync_instance::on_cqe(struct io_uring_cqe*)
 
 bool sync_instance::setup(event_loop& loop)
 {
-    // A job waits on the disk and the storage most of the time: the loop spins only while that pays, as dns does.
-    loop.set_spin_adaptive(true);
     if (!m_repositories.empty())
     {
         auto repos = std::make_unique<socketley::sync::repo_runner>(*this, loop);

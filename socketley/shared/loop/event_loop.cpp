@@ -44,6 +44,7 @@ event_loop::~event_loop()
     m_closer = nullptr;
 
     if (const int fd = m_eventfd.load(std::memory_order_relaxed); fd >= 0) close(fd);
+    if (m_schedstat_fd >= 0) close(m_schedstat_fd);
 
     free(m_fd_armed);
     free(m_fd_cancels);
@@ -1160,6 +1161,10 @@ bool event_loop::init()
         return false;
     }
     m_ring_setup_flags = RING_SETUP_TIERS[tier];
+    m_taskrun_flag = (m_ring_setup_flags & IORING_SETUP_TASKRUN_FLAG) != 0;
+    // Opened by the thread that turns the loop, since thread-self names the thread that opens it.
+    if (m_schedstat_fd < 0)
+        m_schedstat_fd = ::open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
 
     // The ring exists from here on, and only from here: everything below and
     // every submission afterwards may reach into it.
@@ -1508,6 +1513,58 @@ inline int event_loop::enter_wait_timeout(struct io_uring_cqe** cqe,
     return rc;
 }
 
+void event_loop::settle_window(uint64_t now)
+{
+    if (m_window_at)
+    {
+        const uint64_t span = now - m_window_at;
+        m_spin_over_budget = m_spun_ns > span - std::min(span, m_spun_ns + m_slept_ns);
+    }
+    m_spun_ns = m_slept_ns = 0;
+    // The file is "<run ns> <wait ns> <slices>", the wait being time spent runnable on a queue without the CPU.
+    char buf[96];
+    const ssize_t n = m_schedstat_fd >= 0 ? ::pread(m_schedstat_fd, buf, sizeof buf - 1, 0) : -1;
+    const char* p = n > 0 ? static_cast<const char*>(std::memchr(buf, ' ', static_cast<size_t>(n))) : nullptr;
+    if (p)
+    {
+        buf[n] = '\0';
+        uint64_t delay = 0;
+        for (++p; *p >= '0' && *p <= '9'; ++p)
+            delay = delay * 10 + static_cast<uint64_t>(*p - '0');
+        m_cpu_contended = m_window_at && (delay - m_run_delay) * 32 > now - m_window_at;
+        m_run_delay = delay;
+    }
+    m_window_at = now;
+}
+
+bool event_loop::spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& cqe, uint64_t& end)
+{
+    const uint64_t until = from + ns;
+    for (uint32_t i = 1;; ++i)
+    {
+        if (IO_URING_READ_ONCE(*m_ring.sq.kflags) & IORING_SQ_TASKRUN)
+        {
+            // Work is queued, so this entry runs it and posts what it completes: the one entry a spin pays for.
+            const bool entered = enter_get_events() >= 0;
+            end = socketley::turn_clock::read_ns();
+            return entered && io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe;
+        }
+        if (io_uring_cq_ready(&m_ring) && io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe)
+        {
+            end = socketley::turn_clock::read_ns();
+            return true;
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+        // The clock every 4th look, a few pauses apart, so the spin ends within a tenth of its length.
+        if ((i & 3) == 0 && (end = socketley::turn_clock::read_ns()) >= until)
+            return false;
+    }
+}
+
 uint32_t event_loop::poll_completions(int timeout_ms)
 {
     if (!m_ring_open)
@@ -1516,18 +1573,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
     struct io_uring_cqe* cqe = nullptr;
     if (io_uring_peek_cqe(&m_ring, &cqe) != 0)
         cqe = nullptr;
-
-    // A turn that will spin makes its first entry before the credit is
-    // settled, because that entry also carries the queued submissions and one
-    // of them completing inline is a hit the credit is not charged for.
-    uint32_t spun = 0;
-    if (!cqe && m_spin && m_pending_submissions > 0 && timeout_ms > 0
-        && credit_after_turn(m_last_batch, m_busy_credit) > 0)
-    {
-        if (enter_get_events() < 0 || io_uring_peek_cqe(&m_ring, &cqe) != 0)
-            cqe = nullptr;
-        spun = 1;
-    }
+    uint64_t stamped = 0;
 
     if (cqe)
     {
@@ -1543,52 +1589,37 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         // kernel only runs the task work that posts completions when the
         // ring is entered.
         if (enter_get_events() < 0)
-        { m_last_batch = 0; return 0; }
+            return 0;
         if (io_uring_peek_cqe(&m_ring, &cqe) != 0 || !cqe)
-        { m_last_batch = 0; return 0; }
+            return 0;
     }
     else
     {
-        // A turn that drained more than one completion is mid-batch and
-        // its next one is due in well under the sleep it would otherwise
-        // take, so it enters the ring again instead; one completion per
-        // turn is an idle loop and must sleep at once, or a runtime with
-        // no traffic burns a core.
-        // A turn is asked whether the loop is busy exactly when it is
-        // about to sleep, which is the one moment the previous turn is a
-        // poor witness; a credit that a batch refills and every quiet turn
-        // spends answers for the phase instead of the instant.
-        m_busy_credit = m_spin ? credit_after_turn(m_last_batch, m_busy_credit) : 0;
-
-        const bool spin = m_busy_credit && (!m_spin_adaptive || m_spin_score > 0);
-        const uint64_t stream_until = m_stream_spin && spin
-                                          ? socketley::turn_clock::read_ns() + STREAM_SPIN_NS : 0;
-        const uint64_t spin_from = m_spin_adaptive && spin ? socketley::turn_clock::read_ns() : 0;
-        bool found = false;
-        for (uint32_t s = spin ? SPIN_BUDGET - spun : 0;
-             s > 0 || (stream_until && socketley::turn_clock::read_ns() < stream_until); s -= (s > 0))
+        // A quiet turn spins only while spinning pays, which the score says, and only on a ring that flags queued
+        // work in shared memory, since a spin that entered the ring for each look would pay the syscall it exists to
+        // save; a core another task waited for, or one this loop spun on longer than it worked, is not spun on.
+        bool spin = m_taskrun_flag && m_spin_score > 0;
+        if (spin && socketley::turn_clock::now_ns() - m_window_at >= WINDOW_NS)
+            settle_window(socketley::turn_clock::now_ns());
+        spin = spin && !m_cpu_contended && !m_spin_over_budget;
+        // The queued answers go out before the spin, since a completion the entry carrying them brings back (a send
+        // done inline) is no spin's catch and must not keep the score up.
+        if (spin && m_pending_submissions > 0
+            && (enter_get_events() < 0 || (io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe)))
+            spin = false;
+        spin = spin && !cqe;
+        // The clock is read where a spin or a sleep starts and ends, and the last read is the turn's own.
+        uint64_t spin_end = 0;
+        if (spin)
         {
-            // Entering the ring is what runs the task work that posts
-            // completions under DEFER_TASKRUN, so this is a syscall and
-            // not a userspace read of the completion queue.
-            if (enter_get_events() < 0)
-                break;
-            if (io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe)
-            {
-                // A spin that found work is the phase still being busy, even
-                // when every turn of it drains one completion.
-                m_busy_credit = BUSY_CREDIT;
-                found = true;
-                break;
-            }
-            cqe = nullptr;
-        }
-        if (spin_from)
-        {
+            const uint64_t spin_from = socketley::turn_clock::read_ns();
+            const bool found = spin_on_flag(spin_from, SPIN_NS, cqe, spin_end);
+            const uint64_t spun = spin_end - spin_from;
+            m_spun_ns += spun;
             if (!found)
-                m_spin_ns += (static_cast<int64_t>(socketley::turn_clock::read_ns() - spin_from) -
-                              static_cast<int64_t>(m_spin_ns)) / 8;
-            m_spin_score = std::clamp(m_spin_score + (found ? 1 : -1), -8, 8);
+                m_spin_ns += (static_cast<int64_t>(spun) - static_cast<int64_t>(m_spin_ns)) / 8;
+            m_spin_score = std::clamp(m_spin_score + (found ? 1 : -SPIN_MISS), -SPIN_SCORE_MAX, SPIN_SCORE_MAX);
+            stamped = spin_end;
         }
 
         if (!cqe)
@@ -1596,21 +1627,30 @@ uint32_t event_loop::poll_completions(int timeout_ms)
             struct __kernel_timespec ts{
                 timeout_ms / 1000,
                 static_cast<long long>(timeout_ms % 1000) * 1000000LL };
-            const uint64_t slept_from = m_spin_adaptive && !spin_from ? socketley::turn_clock::read_ns() : 0;
-            if (enter_wait_timeout(&cqe, &ts) < 0 || !cqe)
-            { m_last_batch = 0; return 0; }
+            // A sleep after a spin starts where the spin ended; of the others every SLEEP_SAMPLE-th is timed, since
+            // the clock read before it is a vDSO call a loop that sleeps on every request would pay each time.
+            const uint64_t slept_from = spin_end ? spin_end
+                                        : ++m_sleeps % SLEEP_SAMPLE == 0 ? socketley::turn_clock::read_ns() : 0;
+            const int rc = enter_wait_timeout(&cqe, &ts);
+            stamped = socketley::turn_clock::read_ns();
+            const uint64_t slept = slept_from ? stamped - slept_from : 0;
+            m_slept_ns += spin_end ? slept : slept * SLEEP_SAMPLE;
+            if (rc < 0 || !cqe)
+                return 0;
             // A sleep a spin would have caught counts for spinning, a longer one against.
-            if (slept_from)
-                m_spin_score = std::clamp(
-                    m_spin_score + (socketley::turn_clock::read_ns() - slept_from < m_spin_ns ? 1 : -1), -8, 8);
+            if (!spin_end && slept_from)
+                m_spin_score = std::clamp(m_spin_score + (slept < m_spin_ns ? 1 : -SPIN_MISS), -SPIN_SCORE_MAX,
+                                          SPIN_SCORE_MAX);
         }
     }
 
     // The turn's one clock read, which the worker paces itself by and a latency histogram subtracts from.
-    socketley::turn_clock::stamp();
+    if (stamped)
+        socketley::turn_clock::stamp_at(stamped);
+    else
+        socketley::turn_clock::stamp();
     bool got_signal = false;
-    m_last_batch = dispatch_ready(got_signal);
-    return m_last_batch;
+    return dispatch_ready(got_signal);
 }
 
 void event_loop::run()

@@ -104,8 +104,6 @@ bool user_path::open_tun(const std::string& ifname, std::string& why)
     if (m_tun < 0)
         return false;
     m_tun_buf.resize(tun::max_segment);
-    // A tunnel's traffic is a stream: between its packets the loop spins a while rather than sleeping into the next.
-    m_loop.spin_for_stream();
     arm_tun();
     return true;
 }

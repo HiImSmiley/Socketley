@@ -60,23 +60,15 @@ public:
     void keep_helpers_wide() { m_helpers_wide = true; }
     // How many CPUs a helper thread of this process runs on, which the I/O thread's own set no longer says.
     static unsigned helper_cpu_count();
-    // Whether a quiet turn enters the ring again before it sleeps; on unless a runtime says otherwise.
-    void set_busy_spin(bool on) { m_spin = on; m_stream_spin = false; }
-    // Spinning on, with the credit a batch would have earned and for STREAM_SPIN_NS at least, for an owner that knows
-    // its traffic is a stream.
-    void spin_for_stream() { m_spin = true; m_stream_spin = true; m_busy_credit = BUSY_CREDIT; }
-    // A quiet turn spins only while spinning pays: a spin that found work, or a sleep shorter than a spin lasts, counts
-    // for it, and a spin that found nothing or a longer sleep against. Off unless a runtime asks (the resolver: a
-    // question every 40 us spun 32 ring entries for nothing between them, a fifth of its CPU).
-    void set_spin_adaptive(bool on) { m_spin_adaptive = on; }
 
     bool init();
 
     // ── Ring setup tiers ────────────────────────────────────────────────────
     // What init() asks io_uring_queue_init_params for, best first: DEFER_TASKRUN and SINGLE_ISSUER need 6.1,
-    // NO_SQARRAY 6.6, and SUBMIT_ALL, COOP_TASKRUN and CQSIZE 5.19, which the middle tiers keep on 5.19 and 6.0.
+    // NO_SQARRAY 6.6, and SUBMIT_ALL, COOP_TASKRUN, TASKRUN_FLAG and CQSIZE 5.19, which the middle tiers keep on 5.19
+    // and 6.0. TASKRUN_FLAG is what lets a quiet turn spin on memory and enter the ring only once work is queued.
     static constexpr unsigned RING_SETUP_BASE = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
-                                              | IORING_SETUP_CQSIZE;
+                                              | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
     static constexpr unsigned RING_SETUP_DEFER = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
     static constexpr unsigned RING_SETUP_TIERS[] = {
         RING_SETUP_DEFER | RING_SETUP_BASE | IORING_SETUP_NO_SQARRAY,
@@ -482,35 +474,45 @@ private:
     std::atomic<bool> m_running;
     uint32_t m_queue_depth;
     uint32_t m_pending_submissions{0};
-    // What the previous turn drained, which is the only evidence available
-    // here for whether this loop is mid-batch or idle.
-    uint32_t m_last_batch{0};
     // after_batch(): what runs at the end of the dispatch under way, and whether one is.
     std::vector<std::function<void()>> m_after_batch;
     bool m_dispatching{false};
     void run_after_batch();
-    // Ring entries to try before sleeping; 32 covers the 92% of eligible
-    // turns whose completion arrives within 2.2 of them.
-    static constexpr uint32_t SPIN_BUDGET = 32;
-    // Turns of spinning a batch or a successful spin buys; bounded so traffic
-    // that stops leaves at most this many extra ring entries behind it.
-    static constexpr uint32_t BUSY_CREDIT = 64;
-    uint32_t m_busy_credit{0};
-    bool     m_spin{true};
-    // A stream's spin lasts a time and not a count of entries, because the gap it must cover is the sender's next
-    // write, and one that was woken for every write writes slower than 32 entries last.
-    static constexpr uint64_t STREAM_SPIN_NS = 50000;
-    bool     m_stream_spin{false};
-    bool     m_spin_adaptive{false};
-    // Spins and sleeps that would have been caught by one, less those that were not (set_spin_adaptive).
+    // The longest a quiet turn spins, about what a sleep and the wake after it cost the loop, so a spin costs no more
+    // CPU than the sleep it saves.
+    static constexpr uint64_t SPIN_NS = 500;
+    // Whether the kernel sets IORING_SQ_TASKRUN for this ring, known at init().
+    bool m_taskrun_flag{false};
+    // The window a spin is judged over: whether another task waited for this core, and whether the loop spun longer
+    // than it worked, since a spin holds a core and pays only while neither is so.
+    static constexpr uint64_t WINDOW_NS = 10'000'000;
+    // The loop thread's /proc schedstat, -1 where the kernel keeps none.
+    int      m_schedstat_fd{-1};
+    uint64_t m_window_at{0};
+    uint64_t m_run_delay{0};
+    // Time spun and slept since m_window_at; the rest of the window is work.
+    uint64_t m_spun_ns{0};
+    uint64_t m_slept_ns{0};
+    bool     m_cpu_contended{false};
+    bool     m_spin_over_budget{false};
+    // Closes the window at `now`: the core is contended when this thread waited for it more than a 32nd of the
+    // window, and the spin is over its budget when it took longer than the work did.
+    void settle_window(uint64_t now);
+    // Waits in user space from `from` until the kernel flags queued work or a completion is posted, entering the ring
+    // only then, up to `ns`; true with `cqe` set when it found one, and `end` the clock when it stopped.
+    bool spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& cqe, uint64_t& end);
+    // Spins that found work and sleeps a spin would have caught, less spins that found nothing and longer sleeps; a
+    // quiet turn spins only while it is positive, so spinning ends within SPIN_SCORE_MAX / SPIN_MISS spins of the last
+    // message.
+    static constexpr int SPIN_SCORE_MAX = 8;
+    // A miss costs a whole spin and a catch saves about one sleep, so spinning goes on only where two of three catch.
+    static constexpr int SPIN_MISS = 2;
     int      m_spin_score{1};
+    // Sleeps with no spin before them, of which every SLEEP_SAMPLE-th is timed for the score and the window.
+    static constexpr uint32_t SLEEP_SAMPLE = 8;
+    uint32_t m_sleeps{0};
     // How long a spin that found nothing lasted, its moving mean: the sleep a spin would have caught.
-    uint64_t m_spin_ns{15000};
-    // The credit after a turn that found nothing: a batch refills it and a
-    // quiet turn spends one, written once so a turn can read what the
-    // settlement will say before it makes the entry the answer depends on.
-    static constexpr uint32_t credit_after_turn(uint32_t last_batch, uint32_t credit)
-    { return last_batch > 1 ? BUSY_CREDIT : credit > 0 ? credit - 1 : 0; }
+    uint64_t m_spin_ns{SPIN_NS};
     bool     m_warned_ownerless{false};
     // Atomic with m_stop_pending, as request_stop() comes from any thread and may come before init() made it.
     std::atomic<int> m_eventfd{-1};
