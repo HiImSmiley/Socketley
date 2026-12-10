@@ -68,7 +68,7 @@ void connection_layer::flush(uint32_t id, channel& ch)
     if (ch.closed_sent)
         return;
     // stderr first: it is short (a refusal), and says why before the end.
-    for (std::string* buf : {&ch.waiting_err, &ch.waiting})
+    for (in_buffer* buf : {&ch.waiting_err, &ch.waiting})
     {
         const bool err = buf == &ch.waiting_err;
         size_t at = 0;
@@ -80,12 +80,13 @@ void connection_layer::flush(uint32_t id, channel& ch)
             w.u32(ch.remote);
             if (err)
                 w.u32(1);
-            w.string(std::string_view(*buf).substr(at, n));
+            w.string(buf->view(at, n));
             m_t.send(w.out());
             ch.remote_window -= static_cast<uint32_t>(n);
             at += n;
         }
-        buf->erase(0, at);
+        // Taken by an offset: a program's MiB backlog sent a window at a time was moved down once per window.
+        buf->consume(at);
     }
     if (ch.exit_pending && ch.waiting.empty() && ch.waiting_err.empty() && !ch.eof_sent)
     {

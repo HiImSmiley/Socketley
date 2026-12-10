@@ -40,6 +40,9 @@ public:
     // Whole seconds until `key` may try again, at least one, and 0 while it may now.
     int64_t barred_for(const std::string& key, clock::time_point now)
     {
+        // Nothing remembered is the usual case, and hashing the key costs more than this test.
+        if (m_misses.empty())
+            return 0;
         const auto it = m_misses.find(key);
         if (it == m_misses.end())
             return 0;

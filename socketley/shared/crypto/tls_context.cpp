@@ -1460,10 +1460,20 @@ int tls_context::do_handshake(SSL* ssl)
 #endif
 }
 
+#if SOCKETLEY_HAS_TLS
+// The queue emptied before a record's SSL call, as SSL_get_error needs it, only when it holds anything: clearing
+// walks all sixteen of its slots, and it is empty before nearly every record.
+static inline void clear_stale_errors()
+{
+    if (__builtin_expect(ERR_peek_error() != 0, 0))
+        ERR_clear_error();
+}
+#endif
+
 int tls_context::ssl_read(SSL* ssl, char* buf, int len)
 {
 #if SOCKETLEY_HAS_TLS
-    ERR_clear_error();
+    clear_stale_errors();
     int ret = SSL_read(ssl, buf, len);
     if (ret > 0)
         return ret;
@@ -1509,7 +1519,7 @@ namespace
 // One SSL_write: the bytes written, 0 for a retry of the same buffer, -1 for a failure.
 int write_once(SSL* ssl, const char* buf, int len)
 {
-    ERR_clear_error();
+    clear_stale_errors();
     const int ret = SSL_write(ssl, buf, len);
     if (ret > 0)
         return ret;

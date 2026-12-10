@@ -27,4 +27,7 @@ bool derive(std::string_view password, std::string_view salt, uint64_t N, uint32
 // Up to max_batch jobs under the same N and r, p = 1, at once where the CPU can; false as derive() would be.
 bool derive_many(std::span<const job> jobs, uint64_t N, uint32_t r, uint64_t max_mem);
 
+// Whether the memory kept between hashes for the next one holds nothing of the last; `bytes` is how much is kept.
+bool kept_memory_clear(size_t& bytes);
+
 }   // namespace socketley::crypto::scrypt

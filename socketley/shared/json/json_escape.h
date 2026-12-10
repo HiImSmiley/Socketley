@@ -1,25 +1,59 @@
 #pragma once
 // A JSON string, written: the quote, the backslash and every byte below 0x20 escaped -- \n, \r and \t by name, the
 // rest as \u00xx -- and every other byte as it is, so whatever is handed in comes out a valid string of the same bytes.
+#include <cstddef>
 #include <string>
 #include <string_view>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace socketley::json
 {
+
+// Where in [p, p + n) the first byte JSON needs escaped is -- a quote, a backslash or one below 0x20 -- or n,
+// sixteen bytes a test where SSE2 is there.
+inline size_t first_to_escape(const char* p, size_t n)
+{
+    size_t i = 0;
+#if defined(__SSE2__)
+    const __m128i quote = _mm_set1_epi8('"');
+    const __m128i bslash = _mm_set1_epi8('\\');
+    const __m128i ctl = _mm_set1_epi8(0x1f);
+    for (; i + 16 <= n; i += 16)
+    {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        // Unsigned x <= 0x1f is max(x, 0x1f) == 0x1f.
+        const __m128i hit = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(x, quote), _mm_cmpeq_epi8(x, bslash)),
+                                         _mm_cmpeq_epi8(_mm_max_epu8(x, ctl), ctl));
+        if (const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(hit)))
+            return i + static_cast<size_t>(__builtin_ctz(m));
+    }
+#endif
+    for (; i < n; ++i)
+    {
+        const auto u = static_cast<unsigned char>(p[i]);
+        if (u < 0x20 || u == '"' || u == '\\')
+            return i;
+    }
+    return n;
+}
 
 // The string's body, without its quotes, appended to `out`.
 inline void escape_into(std::string& out, std::string_view s)
 {
     static constexpr char hex[] = "0123456789abcdef";
     size_t from = 0;
-    for (size_t i = 0; i < s.size(); ++i)
+    for (;;)
     {
-        const auto u = static_cast<unsigned char>(s[i]);
-        if (u >= 0x20 && u != '"' && u != '\\')
-            continue;
+        const size_t i = from + first_to_escape(s.data() + from, s.size() - from);
         // The run before it as it is, then the byte escaped.
         out.append(s.data() + from, i - from);
+        if (i == s.size())
+            return;
         from = i + 1;
+        const auto u = static_cast<unsigned char>(s[i]);
         if (u == '"' || u == '\\')
         {
             out += '\\';
@@ -37,7 +71,6 @@ inline void escape_into(std::string& out, std::string_view s)
             out.append(esc, sizeof esc);
         }
     }
-    out.append(s.data() + from, s.size() - from);
 }
 
 inline std::string escape(std::string_view s)

@@ -542,3 +542,55 @@ TEST_CASE("an SFTP SETSTAT of a size makes no file where there is none")
     CHECK(setsize(31, "/files/there", 4) == 0);
     CHECK(a.store.objects["there"] == "0123");
 }
+
+TEST_CASE("a backlog sent through windows of odd sizes arrives whole and in order")
+{
+    rig a;
+    const size_t file = 2u << 20;
+    std::string body(file, '\0');
+    for (size_t i = 0; i < file; ++i)
+        body[i] = static_cast<char>((i * 131 + i / 251) & 0xFF);
+    a.store.objects["big"] = body;
+    a.signed_in_sftp(64u << 10);
+    wire_writer o;
+    o.u32(20);
+    o.string("/files/big");
+    o.u32(1);
+    o.u32(0);
+    a.fx(3, o.out());
+    uint8_t type = 0;
+    std::string rest;
+    REQUIRE(a.answer(type, rest));
+    REQUIRE(type == 102);
+    wire_reader hr(rest);
+    hr.u32();
+    const std::string handle(hr.string());
+    const uint32_t chunk = storage::sftp::session::max_io;
+    const int reads = static_cast<int>(file / chunk);
+    for (int i = 0; i < reads; ++i)
+    {
+        wire_writer r;
+        r.u32(100 + static_cast<uint32_t>(i));
+        r.string(handle);
+        r.u64(static_cast<uint64_t>(i) * chunk);
+        r.u32(chunk);
+        a.fx(5, r.out());
+    }
+    REQUIRE(a.out != nullptr);
+    // Windows that end in the middle of packets, so every flush leaves a tail behind.
+    for (int round = 0; round < 600 && !a.t->closed(); ++round)
+        a.window(4999 + static_cast<uint32_t>(round % 7) * 1013);
+    CHECK(a.out->pending() == 0);
+    std::string got;
+    int n = 0;
+    while (a.answer(type, rest))
+    {
+        REQUIRE(type == 103);
+        wire_reader r(rest);
+        CHECK(r.u32() == 100 + static_cast<uint32_t>(n));
+        got.append(r.string());
+        ++n;
+    }
+    CHECK(n == reads);
+    CHECK(got == body.substr(0, static_cast<size_t>(reads) * chunk));
+}

@@ -14,6 +14,10 @@
 #include <string_view>
 #include <system_error>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "../util/ascii.h"
 #include "../util/text_list.h"
 
@@ -272,20 +276,42 @@ inline bool http_status_code(std::string_view line, uint16_t& out)
 // `from` the length an earlier call passed, whose last byte alone is read again.
 inline bool http_eol_framing_ok(std::string_view bytes, bool complete, size_t from = 0)
 {
-    for (size_t i = from > 0 ? std::min(from, bytes.size()) - 1 : 0; i < bytes.size(); i++)
+    const char* const p = bytes.data();
+    const size_t      n = bytes.size();
+    const auto ok_at = [&](size_t i) {
+        if (p[i] == '\n')
+            return i != 0 && p[i - 1] == '\r';   // else a bare LF
+        if (p[i] == '\r')
+            return i + 1 < n ? p[i + 1] == '\n' : !complete;   // else a bare CR
+        return true;
+    };
+    size_t i = from > 0 ? std::min(from, n) - 1 : 0;
+#if defined(__SSE2__)
+    // Sixteen bytes a test, with each byte's neighbours read as the same block one byte back and one ahead.
+    if (i == 0 && n > 0)
     {
-        if (bytes[i] == '\n')
-        {
-            if (i == 0 || bytes[i - 1] != '\r')
-                return false;   // bare LF
-        }
-        else if (bytes[i] == '\r')
-        {
-            const bool have_next = (i + 1 < bytes.size());
-            if (have_next ? (bytes[i + 1] != '\n') : complete)
-                return false;   // bare CR
-        }
+        if (!ok_at(0))
+            return false;
+        i = 1;
     }
+    const __m128i cr = _mm_set1_epi8('\r');
+    const __m128i lf = _mm_set1_epi8('\n');
+    for (; i + 17 <= n; i += 16)
+    {
+        const __m128i cur   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i is_cr = _mm_cmpeq_epi8(cur, cr);
+        const __m128i is_lf = _mm_cmpeq_epi8(cur, lf);
+        if (!_mm_movemask_epi8(_mm_or_si128(is_cr, is_lf)))
+            continue;
+        const __m128i cr_before = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i - 1)), cr);
+        const __m128i lf_after  = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 1)), lf);
+        if (_mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(cr_before, is_lf), _mm_andnot_si128(lf_after, is_cr))))
+            return false;
+    }
+#endif
+    for (; i < n; ++i)
+        if (!ok_at(i))
+            return false;
     return true;
 }
 

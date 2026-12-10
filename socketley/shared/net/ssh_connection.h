@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include "../loop/in_buffer.h"
 #include "ssh_transport.h"
 
 namespace socketley::ssh
@@ -91,8 +92,8 @@ private:
         std::unique_ptr<channel_out> out;
         std::unique_ptr<channel_app> app;
         // Bytes (stdout, or stderr with the flag) waiting for the client's window.
-        std::string waiting;
-        std::string waiting_err;
+        socketley::in_buffer waiting;
+        socketley::in_buffer waiting_err;
         bool exit_pending{false};
         // The program ended (channel_out::exit): nothing more of the client's is handed to it.
         bool ended{false};

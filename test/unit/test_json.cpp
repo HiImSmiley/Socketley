@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <cstdint>
 #include <string>
 
 #include "shared/json/json_doc.h"
@@ -23,6 +24,44 @@ TEST_CASE("a string is quoted with its quote, backslash and control bytes escape
     std::string out = "{\"k\":";
     quote_into(out, "v");
     CHECK(out == "{\"k\":\"v\"");
+}
+
+// Every byte value at every place in strings across several 16-byte blocks, against the escape written a byte at a
+// time.
+TEST_CASE("a string is escaped byte for byte alike wherever its special bytes fall")
+{
+    const auto by_byte = [](std::string_view s) {
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string o;
+        for (const char c : s)
+        {
+            const auto u = static_cast<unsigned char>(c);
+            if (u == '"' || u == '\\') { o += '\\'; o += c; }
+            else if (u == '\n') o += "\\n";
+            else if (u == '\t') o += "\\t";
+            else if (u == '\r') o += "\\r";
+            else if (u < 0x20) { o += "\\u00"; o += hex[u >> 4]; o += hex[u & 15]; }
+            else o += c;
+        }
+        return o;
+    };
+    uint32_t x = 777;
+    const auto next = [&] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    for (int round = 0; round < 20000; ++round)
+    {
+        std::string s(next() % 60, 'a');
+        for (char& c : s)
+            if (next() % 8 == 0)
+                c = static_cast<char>(next() & 0xff);
+        CHECK(escape(s) == by_byte(s));
+    }
+    for (int c = 0; c < 256; ++c)
+        for (size_t at = 0; at < 40; ++at)
+        {
+            std::string s(40, 'x');
+            s[at] = static_cast<char>(c);
+            CHECK(escape(s) == by_byte(s));
+        }
 }
 
 TEST_CASE("every byte comes back from the reader as it was written")

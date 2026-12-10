@@ -148,3 +148,18 @@ TEST_CASE("idp: the hash an unknown user's password is checked against is read a
     CHECK(std::chrono::steady_clock::now() - began > std::chrono::milliseconds(2));
     CHECK_FALSE(password_matches("$scrypt$ln=14,r=8,p=1$x$y", "z"));
 }
+
+TEST_CASE("the memory kept for the next hash holds nothing of the last password")
+{
+    CHECK(ours("pleaseletmein", "SodiumChloride", 16384, 8, 1, 64) ==
+          "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887");
+    std::vector<unsigned char> out(4 * 32);
+    const scrypt::job jobs[4] = {{"a", "s1", out.data(), 32}, {"b", "s2", out.data() + 32, 32},
+                                 {"c", "s3", out.data() + 64, 32}, {"d", "s4", out.data() + 96, 32}};
+    REQUIRE(scrypt::derive_many(jobs, 16384, 8, mem));
+    size_t bytes = 0;
+    CHECK(scrypt::kept_memory_clear(bytes));
+#if defined(__x86_64__)
+    CHECK(bytes >= (16u << 20));
+#endif
+}

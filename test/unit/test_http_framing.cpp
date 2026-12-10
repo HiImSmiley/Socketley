@@ -13,6 +13,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <algorithm>
+#include <cstdint>
 
 TEST_CASE("a field name matches a literal in any letter case")
 {
@@ -90,6 +92,49 @@ TEST_CASE("a head checked a byte at a time from where the last check stopped is 
             }
             CHECK(ok == http_eol_framing_ok(whole, complete));
         }
+}
+
+// Every placement of CR and LF, the scalar rule beside the 16-byte blocks: lengths across several blocks, a check
+// started from each offset, and a buffer ending in CR complete and not.
+TEST_CASE("CRLF framing is judged byte for byte alike at every length, start and end")
+{
+    const auto rule = [](std::string_view b, bool complete, size_t from) {
+        for (size_t i = from > 0 ? std::min(from, b.size()) - 1 : 0; i < b.size(); ++i)
+        {
+            if (b[i] == '\n' && (i == 0 || b[i - 1] != '\r'))
+                return false;
+            if (b[i] == '\r' && (i + 1 < b.size() ? b[i + 1] != '\n' : complete))
+                return false;
+        }
+        return true;
+    };
+    uint32_t x = 12345;
+    const auto next = [&] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    size_t checked = 0, refused = 0;
+    for (int round = 0; round < 20000; ++round)
+    {
+        std::string b;
+        const size_t len = next() % 70;
+        for (size_t i = 0; i < len; ++i)
+        {
+            const uint32_t r = next() % 40;
+            // Mostly well-framed lines, so the blocks with an end in them are the usual case and not only refusals.
+            if (r == 0) b += '\r';
+            else if (r == 1) b += '\n';
+            else if (r < 5) b += "\r\n";
+            else b += static_cast<char>('a' + r % 26);
+        }
+        const size_t from = next() % (b.size() + 2);
+        for (const bool complete : {false, true})
+        {
+            const bool want = rule(b, complete, from);
+            CHECK(http_eol_framing_ok(b, complete, from) == want);
+            ++checked;
+            refused += !want;
+        }
+    }
+    CHECK(refused > checked / 10);
+    CHECK(refused < checked * 9 / 10);
 }
 
 TEST_CASE("an Authorization scheme is matched in any case and its credentials trimmed")

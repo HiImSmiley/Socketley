@@ -3,6 +3,8 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <sys/mman.h>
 
 #include <openssl/crypto.h>
@@ -72,20 +74,82 @@ struct cleansed
 };
 using secret_bytes = std::unique_ptr<unsigned char[], cleansed>;
 
-// Memory of its own mapping, in huge pages where the kernel gives them: a V is read at random across 16 MiB, which
-// 4 KiB pages make a TLB miss nearly every block, and taken fresh each time, which they make 4096 faults.
+// Mappings a hash gave back, kept for the next one: a fresh 16 MiB of huge pages per hash cost the kernel's compaction
+// a fifth of the cycles of a sign-in.
+struct kept_mappings
+{
+    struct item
+    {
+        unsigned char* p;
+        size_t n;
+    };
+    std::mutex m;
+    std::vector<item> free;
+    size_t bytes{0};
+};
+
+kept_mappings& kept()
+{
+    static kept_mappings k;
+    return k;
+}
+
+// Four single hashes' tables, which as many sign-ins at once take anyway.
+constexpr size_t keep_max = size_t(72) << 20;
+
+// Memory in huge pages where the kernel gives them, since a V is read at random across 16 MiB, which 4 KiB pages
+// make a TLB miss nearly every block; a kept one is taken from what an earlier hash gave back where one fits.
 class block_memory
 {
 public:
-    explicit block_memory(size_t n) : m_n((n + huge - 1) & ~(huge - 1))
+    block_memory(size_t n, bool keep) : m_used(n), m_n((n + huge - 1) & ~(huge - 1)), m_keep(keep)
     {
+        if (m_keep)
+        {
+            kept_mappings& k = kept();
+            std::lock_guard lock(k.m);
+            size_t best = k.free.size();
+            for (size_t i = 0; i < k.free.size(); ++i)
+                if (k.free[i].n >= m_n && (best == k.free.size() || k.free[i].n < k.free[best].n))
+                    best = i;
+            if (best != k.free.size())
+            {
+                m_p = k.free[best].p;
+                m_n = k.free[best].n;
+                k.bytes -= m_n;
+                k.free[best] = k.free.back();
+                k.free.pop_back();
+                return;
+            }
+        }
         void* p = ::mmap(nullptr, m_n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         m_p = p == MAP_FAILED ? nullptr : static_cast<unsigned char*>(p);
         if (m_p && ::madvise(m_p, m_n, MADV_HUGEPAGE) != 0) {}
     }
     ~block_memory()
     {
-        if (m_p && ::munmap(m_p, m_n) != 0) {}
+        if (!m_p)
+            return;
+        if (!m_keep)
+        {
+            if (::munmap(m_p, m_n) != 0) {}
+            return;
+        }
+        // Cleared before it is kept: V[0] is PBKDF2 of the password at one round, a guess per HMAC without scrypt's cost.
+        explicit_bzero(m_p, m_used);
+        // Kept as memory the kernel may take back under pressure, and then it reads as zero.
+        if (::madvise(m_p, m_n, MADV_FREE) != 0) {}
+        {
+            kept_mappings& k = kept();
+            std::lock_guard lock(k.m);
+            if (k.bytes + m_n <= keep_max)
+            {
+                k.free.push_back({m_p, m_n});
+                k.bytes += m_n;
+                return;
+            }
+        }
+        if (::munmap(m_p, m_n) != 0) {}
     }
     block_memory(const block_memory&) = delete;
     block_memory& operator=(const block_memory&) = delete;
@@ -98,8 +162,10 @@ public:
 
 private:
     static constexpr size_t huge = size_t(2) << 20;
+    size_t m_used;
     size_t m_n;
-    unsigned char* m_p;
+    bool m_keep;
+    unsigned char* m_p{nullptr};
 };
 
 // Salsa20/8 with each block's words in the order (5i mod 16), which puts the columns, then the rows, in the lanes.
@@ -192,7 +258,7 @@ bool derive_sse(std::string_view password, std::string_view salt, uint64_t N, ui
     secret_bytes B(new unsigned char[blen], cleansed{blen});
     if (!pbkdf2(password, salt, B.get(), blen))
         return false;
-    block_memory V(size_t(128) * r * N + size_t(256) * r);
+    block_memory V(size_t(128) * r * N + size_t(256) * r, true);
     if (!V.ok())
         return false;
     __m128i* XY = V.as<__m128i>() + size_t(8) * r * N;
@@ -340,7 +406,8 @@ SKL_AVX2 bool derive_avx2(const job* jobs, uint64_t N, uint32_t r)
     constexpr int H = 2 * C;
     const size_t blen = size_t(128) * r;
     secret_bytes B(new unsigned char[blen * H], cleansed{blen * H});
-    block_memory V(size_t(128) * r * N * H + size_t(512) * r * C);
+    // A batch's table is mapped fresh: clearing its 64 MiB here cost IMAP more than pages the kernel clears just before use.
+    block_memory V(size_t(128) * r * N * H + size_t(512) * r * C, false);
     if (!V.ok())
         return false;
     __m256i* XY = reinterpret_cast<__m256i*>(V.as<unsigned char>() + size_t(128) * r * N * H);
@@ -414,6 +481,22 @@ bool derive_many(std::span<const job> jobs, uint64_t N, uint32_t r, uint64_t max
     for (const job& j : jobs)
         if (!derive(j.password, j.salt, N, r, 1, max_mem, j.out, j.out_len))
             return false;
+    return true;
+}
+
+bool kept_memory_clear(size_t& bytes)
+{
+#if defined(__x86_64__)
+    kept_mappings& k = kept();
+    std::lock_guard lock(k.m);
+    bytes = k.bytes;
+    for (const kept_mappings::item& it : k.free)
+        for (size_t i = 0; i < it.n; ++i)
+            if (it.p[i])
+                return false;
+#else
+    bytes = 0;
+#endif
     return true;
 }
 
