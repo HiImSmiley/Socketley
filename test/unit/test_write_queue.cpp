@@ -273,6 +273,43 @@ TEST_CASE("the newline is the last byte of each line and not of the batch")
     CHECK(drain(q) == "xaa\n\nbbb\n");
 }
 
+// The newline is counted as the line is, in a queue of chunks and in the client's queue of strings.
+TEST_CASE("a line's newline is counted in the queue's bytes")
+{
+    queue_t q;
+    q.push(socketley::write_chunk(std::string("x")));
+    q.push_coalesced_line("aa", LIMIT);
+    q.push_coalesced_line("", LIMIT);
+    CHECK(q.size() == 1);
+    CHECK(q.bytes() == 5 + socketley::write_queue_entry_overhead);
+
+    socketley::byte_counted_queue<std::string> s;
+    s.push(std::string("x"));
+    s.push_coalesced_line("aa", LIMIT);
+    s.push_coalesced_line("", LIMIT);
+    CHECK(s.size() == 1);
+    CHECK(s.bytes() == 5 + socketley::write_queue_entry_overhead);
+}
+
+// A websocket frame's header and payload go in as two pieces, head first, joining the tail as a line does.
+TEST_CASE("two parts join the tail head first, and queue together when it is full")
+{
+    queue_t q;
+    q.push(socketley::write_chunk(std::string("s")));
+    q.push_coalesced_parts("H1", "body", LIMIT);
+    q.push_coalesced_parts("H2", "", LIMIT);
+    CHECK(q.size() == 1);
+    CHECK(q.bytes() == 1 + 6 + 2 + socketley::write_queue_entry_overhead);
+
+    q.push(socketley::write_chunk(std::string(LIMIT, 'T')));
+    q.push_coalesced_parts("HH", "tail", LIMIT);
+    CHECK(q.size() == 3);
+    const std::string out = drain(q);
+    CHECK(out.compare(0, 9, "sH1bodyH2") == 0);
+    CHECK(out.size() == 9 + LIMIT + 6);
+    CHECK(out.compare(9 + LIMIT, 6, "HHtail") == 0);
+}
+
 TEST_CASE("a line the tail cannot take queues as its own entry, newline included")
 {
     queue_t q;

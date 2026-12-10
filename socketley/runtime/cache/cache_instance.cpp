@@ -10196,8 +10196,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // forces: EXEC answers ONE array holding every reply, so the replies are
     // built into a scratch buffer and counted before the header can be
     // written.
+    // The command's hash, taken once for the transaction verbs below and the dispatch after them.
+    const uint32_t mh = fnv1a_lower(args[0]);
     {
-        const uint32_t mh = fnv1a_lower(args[0]);
         if (mh == fnv1a("multi"))
         {
             if (conn->in_multi) { resp::encode_error_into(rb, "MULTI calls can not be nested"); return; }
@@ -10366,7 +10367,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // A command added here must be classified in cache_shard_map.h, because an
     // unnamed hash reads `unknown` and is served where it was asked -- right
     // for a command that does not exist and wrong for a real one.
-    const uint32_t cmd_hash = fnv1a_lower(args[0]);
+    const uint32_t cmd_hash = mh;
 
     // The Redis Query Engine (FT.*), its indexes over this cache's hashes; one shard's keys alone are not the whole
     // keyspace a search means, so it is served unsharded.
@@ -12977,7 +12978,7 @@ void cache_instance::ft_note_write(uint32_t h, std::string_view* args, int argc)
         m_ft->touched(k);
 }
 
-void cache_instance::note_write_for_watch(uint32_t h, std::string_view* args, int argc)
+void cache_instance::note_write_watched(uint32_t h, std::string_view* args, int argc)
 {
     // The FT.* indexes note the keys a write may change, to take them up before they answer next.
     if (SOCKETLEY_UNLIKELY(m_ft != nullptr) && m_ft->any())

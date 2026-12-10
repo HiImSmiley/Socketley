@@ -291,7 +291,16 @@ public:
     // end was not reached, and the next call goes on from there.
     std::vector<std::string> sweep_some_expired(bool& more);
     // The keyspace's tables rebuilt for what they hold once mostly empty, between commands, where no iterator is held.
-    void settle_tables();
+    // Inline and one compare while nothing was erased since the last, since every command asks.
+    void settle_tables()
+    {
+        const uint64_t e = key_table_erasures.load(std::memory_order_relaxed);
+        if (__builtin_expect(e == m_settled_at, 1))
+            return;
+        m_settled_at = e;
+        settle_tables_now();
+    }
+    void settle_tables_now();
     bool has_expiry_keys() const { return !m_expiry.empty(); }
 
     // --- Millisecond-precision TTL ---
@@ -970,6 +979,8 @@ private:
     zset_map m_zsets;
     stream_map m_streams;
     expiry_map m_expiry;
+    // key_table_erasures when the tables were last settled; none yet, so the first command settles.
+    uint64_t m_settled_at{~uint64_t{0}};
     // Where the sweep goes on, and the table layout it is a position in: a rebuild moves entries, and the sweep starts
     // over then.
     size_t   m_sweep_at{0};

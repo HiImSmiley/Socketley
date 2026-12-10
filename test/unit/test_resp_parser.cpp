@@ -235,6 +235,39 @@ TEST_CASE("RESP parsing — parse_message_views, the parser the runtimes call")
         CHECK(argc == 3);
     }
 
+    // A length of several digits takes the one-pass read, so it is checked here against the reference at every cut.
+    SUBCASE("lengths of several digits: every cut, the bulk limit and malformed digits")
+    {
+        const std::string key(16, 'k'), val(100, 'v');
+        const std::string buf = "*3\r\n$3\r\nSET\r\n$16\r\n" + key + "\r\n$100\r\n" + val + "\r\n";
+        REQUIRE(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed) == resp::parse_result::ok);
+        REQUIRE(argc == 3);
+        CHECK(views[1] == key);
+        CHECK(views[2] == val);
+        CHECK(consumed == buf.size());
+        for (size_t cut = 0; cut < buf.size(); ++cut)
+            CHECK(resp::parse_message_views(std::string_view(buf).substr(0, cut), views, MAX_ARGS, argc, consumed)
+                  == resp::parse_result::incomplete);
+        CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed, 100) == resp::parse_result::ok);
+        CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed, 99) == resp::parse_result::value_too_large);
+        CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed, 15) == resp::parse_result::value_too_large);
+        CHECK(resp::parse_message_views("*1\r\n$0016\r\nkkkkkkkkkkkkkkkk\r\n", views, MAX_ARGS, argc, consumed)
+              == resp::parse_result::ok);
+        CHECK(views[0].size() == 16);
+        CHECK(resp::parse_message_views("*1\r\n$1x\r\nab\r\n", views, MAX_ARGS, argc, consumed) == resp::parse_result::error);
+        CHECK(resp::parse_message_views("*1\r\n$12\rX\r\n", views, MAX_ARGS, argc, consumed) == resp::parse_result::error);
+        CHECK(resp::parse_message_views("*1\r\n$-12\r\n", views, MAX_ARGS, argc, consumed) == resp::parse_result::error);
+        CHECK(resp::parse_message_views("*1\r\n$1000000000\r\n", views, MAX_ARGS, argc, consumed)
+              == resp::parse_result::value_too_large);
+        CHECK(resp::parse_message_views("*1\r\n$99999999999\r\n", views, MAX_ARGS, argc, consumed)
+              == resp::parse_result::value_too_large);
+        CHECK(resp::parse_message_views("*1\r\n$12\r\nshort\r\n", views, MAX_ARGS, argc, consumed)
+              == resp::parse_result::incomplete);
+        CHECK(resp::parse_message_views("*1\r\n$5\r\nhelloXY", views, MAX_ARGS, argc, consumed) == resp::parse_result::error);
+        CHECK(resp::parse_message_views("*1\r\n$15\r\nhellohellohelloXY", views, MAX_ARGS, argc, consumed)
+              == resp::parse_result::error);
+    }
+
     // The array ceiling, which is this parser's and not the reference's: an
     // array declaring more elements than the caller offered room for is refused
     // rather than truncated.  fuzz_resp.cpp skips its differential comparison

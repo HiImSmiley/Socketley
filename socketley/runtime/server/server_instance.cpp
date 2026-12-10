@@ -1990,21 +1990,37 @@ void server_instance::queue_http_response(server_connection* conn,
         if (hdr_end != std::string::npos && hdr_end + 4 < resp->size())
             resp = std::make_shared<const std::string>(resp->data(), hdr_end + 4);
     }
+    queue_http_chunk(conn, socketley::write_chunk(std::move(resp)), ends_exchange);
+}
+
+void server_instance::queue_http_response(server_connection* conn, std::string&& resp, bool ends_exchange)
+{
+    if (SOCKETLEY_UNLIKELY(conn->http_head))
+    {
+        const auto hdr_end = resp.find("\r\n\r\n");
+        if (hdr_end != std::string::npos && hdr_end + 4 < resp.size())
+            resp.resize(hdr_end + 4);
+    }
+    queue_http_chunk(conn, socketley::write_chunk(std::move(resp)), ends_exchange);
+}
+
+void server_instance::queue_http_chunk(server_connection* conn, socketley::write_chunk&& resp, bool ends_exchange)
+{
     // Through admit_send like every other write, because a client pipelining
     // requests and reading nothing was answered into a queue with no bound --
     // and allowed while closing, since a refusal marks that after queueing.
-    if (!admit_send(conn, resp->size(), true))
+    if (!admit_send(conn, resp.size(), true))
         return;
     if (ends_exchange)
         http_answered(conn);
-    if (ends_exchange && !conn->http_keep_alive && send_final_and_fin(conn, *resp))
+    if (ends_exchange && !conn->http_keep_alive && send_final_and_fin(conn, std::string_view(resp.data(), resp.size())))
         return;
     // Nothing ahead of it, so it goes straight into the batch that
     // flush_write_queue() would have moved it to from the queue.
     if (SOCKETLEY_LIKELY(conn->ssl == nullptr && conn->write_queue.empty()
                          && !conn->write_pending && conn->write_batch_count == 0))
     {
-        conn->write_batch[0] = socketley::write_chunk(std::move(resp));
+        conn->write_batch[0] = std::move(resp);
         conn->write_iovs[0] = { const_cast<char*>(conn->write_batch[0].data()),
                                 conn->write_batch[0].size() };
         conn->write_batch_count = 1;
@@ -2153,23 +2169,31 @@ void server_instance::handle_http_request(server_connection* conn, const http_re
     // documented as declining.
     if (lua() && lua()->has_on_http_request())
     {
-        // The request table, sized for its seven fields and the headers' for
-        // their count, so neither is rehashed while it is filled.
-        sol::table lua_req = lua()->state().create_table(0, 7);
-        lua_req["method"] = req.method;
-        lua_req["path"] = req.path;
-        lua_req["query"] = req.query;
-        lua_req["body"] = req.body;
-        lua_req["client_id"] = req.client_id;
-        lua_req["version"] = req.version;
-
-        sol::table lua_headers =
-            lua()->state().create_table(0, static_cast<int>(req.headers.size()));
-        // The views go straight through, because sol2 copies the bytes into the
-        // Lua heap itself and the std::string between them was read by nobody.
+        // The request table built on the stack, sized for its seven fields and the headers' for their count, with
+        // no registry reference taken for it or for anything read back; the stack is put back however this ends.
+        lua_State* const L = lua()->state().lua_state();
+        struct restore { lua_State* L; int top; ~restore() { lua_settop(L, top); } } const keep{L, lua_gettop(L)};
+        const auto field = [L](const char* k, std::string_view v) {
+            lua_pushlstring(L, v.data(), v.size());
+            lua_setfield(L, -2, k);
+        };
+        lua_createtable(L, 0, 7);
+        field("method", req.method);
+        field("path", req.path);
+        field("query", req.query);
+        field("body", req.body);
+        lua_pushinteger(L, req.client_id);
+        lua_setfield(L, -2, "client_id");
+        field("version", req.version);
+        lua_createtable(L, 0, static_cast<int>(req.headers.size()));
         for (const auto& [k, v] : req.headers)
-            lua_headers[k] = v;
-        lua_req["headers"] = lua_headers;
+        {
+            lua_pushlstring(L, k.data(), k.size());
+            lua_pushlstring(L, v.data(), v.size());
+            lua_settable(L, -3);
+        }
+        lua_setfield(L, -2, "headers");
+        const sol::stack_table lua_req(L, lua_gettop(L));
 
         const bool keep_alive = conn->http_keep_alive;
 
@@ -2179,7 +2203,7 @@ void server_instance::handle_http_request(server_connection* conn, const http_re
         auto answer = [&](std::string response) {
             // Through queue_http_response and not the write queue directly,
             // because that is where a HEAD is cut to its header block.
-            queue_http_response(conn, std::make_shared<const std::string>(std::move(response)));
+            queue_http_response(conn, std::move(response));
 
             conn->partial.erase(0, total_consumed);
 
@@ -2213,7 +2237,7 @@ void server_instance::handle_http_request(server_connection* conn, const http_re
         {
             // A table is the response, and a value that is not one falls through to the static file or the 404.
             socketley::lua_pages::reply out;
-            if (socketley::lua_pages::reply_from_lua(*lua(), get_name(), "on_http_request", sol::object(r), out))
+            if (socketley::lua_pages::reply_from_lua_at(*lua(), get_name(), "on_http_request", r.stack_index(), out))
             {
                 answer(build_http_response_full(out.status, socketley::http::status_text(out.status), out.headers,
                                                 out.body, keep_alive));
@@ -5902,13 +5926,10 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                         flush_write_queue(peer);
                 }
             }
-            else
+            else if (admit_send(peer, msg.size() + 1, false))
             {
-                std::string buf;
-                buf.reserve(msg.size() + 1);
-                buf.append(msg);
-                buf.push_back('\n');
-                queue_send(peer, std::move(buf), false, kind);
+                push_ws_frame(peer, msg, kind);
+                kick_write(peer);
             }
         }
         return;
@@ -6057,13 +6078,11 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                             kick_write(sender);
                         }
                     }
-                    else
+                    else if (admit_send(sender, msg.size() + 1, false))
                     {
-                        std::string buf;
-                        buf.reserve(msg.size() + 1);
-                        buf.append(msg);
-                        buf.push_back('\n');
-                        queue_send(sender, std::move(buf), false, kind);
+                        // The frame straight from the message, as queue_send() would build it from the line.
+                        push_ws_frame(sender, msg, kind);
+                        kick_write(sender);
                     }
                 }
                 else
@@ -6593,16 +6612,7 @@ bool server_instance::queue_send(server_connection* conn, std::string&& msg,
         std::string_view payload(msg);
         if (!payload.empty() && payload.back() == '\n')
             payload.remove_suffix(1);
-
-        // 14 is what ws_write_header() writes at most: two bytes of header and
-        // an eight-byte length, plus the four a masked frame would carry.
-        std::string frame;
-        frame.reserve(14 + payload.size());
-        ws_frame_data_into(frame, static_cast<uint8_t>(0x80 | ws_data_opcode(kind, payload)),
-                           payload);
-
-        conn->write_queue.push_coalesced(std::move(frame),
-            server_connection::WRITE_COALESCE_LIMIT);
+        push_ws_frame(conn, payload, kind);
     }
     else
     {
@@ -6612,6 +6622,14 @@ bool server_instance::queue_send(server_connection* conn, std::string&& msg,
 
     kick_write(conn);
     return true;
+}
+
+void server_instance::push_ws_frame(server_connection* conn, std::string_view payload, ws_kind kind)
+{
+    char hdr[10];
+    const int n = ws_write_header(hdr, static_cast<uint8_t>(0x80 | ws_data_opcode(kind, payload)), payload.size());
+    conn->write_queue.push_coalesced_parts(std::string_view(hdr, static_cast<size_t>(n)), payload,
+                                           server_connection::WRITE_COALESCE_LIMIT);
 }
 
 void server_instance::relay_hold_push(server_connection* conn,

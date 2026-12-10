@@ -348,16 +348,6 @@ return function(factory, req, load, tload)
 end
 )lua";
 
-bool field_present(const sol::object& v)
-{
-    return v.valid() && v != sol::nil;
-}
-
-const char* type_name(lua_context& ctx, const sol::object& v)
-{
-    return lua_typename(ctx.state().lua_state(), static_cast<int>(v.get_type()));
-}
-
 reply server_error()
 {
     reply r;
@@ -400,106 +390,114 @@ bool page_name(std::string_view site_path, std::string& rel)
 bool reply_from_lua(lua_context& ctx, std::string_view owner, std::string_view hook, const sol::object& result,
                     reply& out)
 {
-    if (result.is<sol::table>())
+    lua_State* const L = ctx.state().lua_state();
+    result.push(L);
+    const bool r = reply_from_lua_at(ctx, owner, hook, lua_gettop(L), out);
+    lua_pop(L, 1);
+    return r;
+}
+
+bool reply_from_lua_at(lua_context& ctx, std::string_view owner, std::string_view hook, int idx, reply& out)
+{
+    lua_State* const L = ctx.state().lua_state();
+    if (idx < 0)
+        idx = lua_gettop(L) + idx + 1;
+    const int top = lua_gettop(L);
+    // Everything read below is pushed after `top` and anchored there until the reply holds its own copies.
+    struct restore { lua_State* L; int top; ~restore() { lua_settop(L, top); } } const keep{L, top};
+    const auto present = [L](int i) { const int t = lua_type(L, i); return t != LUA_TNIL && t != LUA_TNONE; };
+    const auto tname = [L](int i) { return lua_typename(L, lua_type(L, i)); };
+
+    if (lua_type(L, idx) == LUA_TTABLE)
     {
-        sol::table resp_tbl = result.as<sol::table>();
+        // Absent and unreadable are different answers: a field the script never set takes the documented default,
+        // one of the wrong type is a response this end cannot build.
+        lua_getfield(L, idx, "status");
+        const int status_at = lua_gettop(L);
+        lua_getfield(L, idx, "body");
+        const int body_at = lua_gettop(L);
 
-        // Absent and unreadable are different answers: a field the
-        // script never set takes the documented default, one of the
-        // wrong type is a response this end cannot build -- and
-        // get_or() cannot tell them apart, so it substituted the
-        // default for both and said nothing.
-        sol::object status_obj = resp_tbl["status"];
-        sol::object body_obj   = resp_tbl["body"];
-
-        if (SOCKETLEY_UNLIKELY(field_present(status_obj) &&
-                               status_obj.get_type() != sol::type::number))
+        if (SOCKETLEY_UNLIKELY(present(status_at) && lua_type(L, status_at) != LUA_TNUMBER))
         {
-            std::cerr << lua_diag::tag(owner)
-                      << " " << hook << " returned a table whose `status` is a "
-                      << type_name(ctx, status_obj)
-                      << "; expected a number — answering 500" << std::endl;
+            std::cerr << lua_diag::tag(owner) << " " << hook << " returned a table whose `status` is a "
+                      << tname(status_at) << "; expected a number — answering 500" << std::endl;
+            out = server_error();
+            return true;
+        }
+        if (SOCKETLEY_UNLIKELY(present(body_at) && lua_type(L, body_at) != LUA_TSTRING))
+        {
+            std::cerr << lua_diag::tag(owner) << " " << hook << " returned a table whose `body` is a "
+                      << tname(body_at) << "; expected a string — answering 500" << std::endl;
             out = server_error();
             return true;
         }
 
-        if (SOCKETLEY_UNLIKELY(field_present(body_obj) &&
-                               body_obj.get_type() != sol::type::string))
-        {
-            std::cerr << lua_diag::tag(owner)
-                      << " " << hook << " returned a table whose `body` is a "
-                      << type_name(ctx, body_obj)
-                      << "; expected a string — answering 500" << std::endl;
-            out = server_error();
-            return true;
-        }
-
-        int status = resp_tbl.get_or("status", 200);
+        int status = present(status_at) ? static_cast<int>(lua_tointeger(L, status_at)) : 200;
         // Clamped before the reason is looked up, so "500" is not sent with the text of a code that does not exist.
         if (status < 100 || status > 999)
             status = 500;
-        // Read out of the string body_obj anchors in the registry, so
-        // the response below is the only copy of it.
-        const std::string_view body = field_present(body_obj)
-            ? body_obj.as<std::string_view>() : std::string_view();
 
-        // A header this end cannot read costs the client that header,
-        // while a status or body it cannot read costs the whole
-        // answer, which is why only these are named and skipped.
+        // A header this end cannot read costs the client that header, while a status or body it cannot read costs
+        // the whole answer, which is why only these are named and skipped.
         std::vector<std::pair<std::string, std::string>> resp_headers;
-        sol::object headers_obj = resp_tbl["headers"];
-        if (SOCKETLEY_UNLIKELY(field_present(headers_obj) &&
-                               !headers_obj.is<sol::table>()))
+        lua_getfield(L, idx, "headers");
+        const int headers_at = lua_gettop(L);
+        if (SOCKETLEY_UNLIKELY(present(headers_at) && lua_type(L, headers_at) != LUA_TTABLE))
         {
-            std::cerr << lua_diag::tag(owner)
-                      << " " << hook << " returned a table whose `headers` is a "
-                      << type_name(ctx, headers_obj)
-                      << "; expected a table — sending none" << std::endl;
+            std::cerr << lua_diag::tag(owner) << " " << hook << " returned a table whose `headers` is a "
+                      << tname(headers_at) << "; expected a table — sending none" << std::endl;
         }
-        else if (headers_obj.is<sol::table>())
+        else if (lua_type(L, headers_at) == LUA_TTABLE)
         {
-            headers_obj.as<sol::table>().for_each([&](sol::object key, sol::object val) {
-                if (key.is<std::string>() && val.is<std::string>())
-                {
-                    resp_headers.emplace_back(key.as<std::string>(), val.as<std::string>());
-                    return;
-                }
+            const auto str = [L](int i) { size_t n = 0; const char* p = lua_tolstring(L, i, &n); return std::string(p, n); };
+            lua_pushnil(L);
+            while (lua_next(L, headers_at) != 0)
+            {
+                const int k = lua_gettop(L) - 1, v = lua_gettop(L);
+                if (lua_type(L, k) == LUA_TSTRING && lua_type(L, v) == LUA_TSTRING)
+                    resp_headers.emplace_back(str(k), str(v));
                 // A list is a line each, for the header that cannot be joined with commas: Set-Cookie.
-                if (key.is<std::string>() && val.is<sol::table>())
+                else if (lua_type(L, k) == LUA_TSTRING && lua_type(L, v) == LUA_TTABLE)
                 {
-                    const sol::table list = val.as<sol::table>();
-                    for (size_t i = 1; i <= list.size(); ++i)
-                        if (const sol::object one = list[i]; one.is<std::string>())
-                            resp_headers.emplace_back(key.as<std::string>(), one.as<std::string>());
-                    return;
+                    const size_t n = lua_objlen(L, v);
+                    for (size_t i = 1; i <= n; ++i)
+                    {
+                        lua_pushinteger(L, static_cast<lua_Integer>(i));
+                        lua_gettable(L, v);
+                        if (lua_type(L, -1) == LUA_TSTRING)
+                            resp_headers.emplace_back(str(k), str(-1));
+                        lua_pop(L, 1);
+                    }
                 }
-                std::cerr << lua_diag::tag(owner)
-                          << " " << hook << " headers: a name and its value must both be"
-                             " strings, and one pair was a "
-                          << type_name(ctx, key) << " and a "
-                          << type_name(ctx, val)
-                          << " — dropped it" << std::endl;
-            });
+                else
+                    std::cerr << lua_diag::tag(owner) << " " << hook
+                              << " headers: a name and its value must both be strings, and one pair was a "
+                              << tname(k) << " and a " << tname(v) << " — dropped it" << std::endl;
+                lua_pop(L, 1);
+            }
         }
 
         out.status = status;
         out.headers = std::move(resp_headers);
-        out.body.assign(body);
+        if (present(body_at))
+        {
+            size_t n = 0;
+            const char* p = lua_tolstring(L, body_at, &n);
+            out.body.assign(p, n);
+        }
+        else
+            out.body.clear();
         return true;
     }
 
-    // Falling through to the static file or the 404 is what the manual
-    // promises for this, so the client's answer does not change; said
-    // out loud because only nil declines, and a script that returned a
-    // string meant to answer with something this end cannot read.
-    if (SOCKETLEY_UNLIKELY(field_present(result)))
+    // Falling through to the static file or the 404 is what the manual promises for this, so the client's answer
+    // does not change; said out loud because only nil declines, and a script that returned a string meant to
+    // answer with something this end cannot read.
+    if (SOCKETLEY_UNLIKELY(present(idx)))
     {
-        std::cerr << lua_diag::tag(owner) << " " << hook << " returned a "
-                  << type_name(ctx, result)
-                  << "; expected a table or nil — falling through to the static file or"
-                     " the 404" << std::endl;
+        std::cerr << lua_diag::tag(owner) << " " << hook << " returned a " << tname(idx)
+                  << "; expected a table or nil — falling through to the static file or the 404" << std::endl;
     }
-    return false;
     return false;
 }
 

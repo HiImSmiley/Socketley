@@ -1219,7 +1219,13 @@ private:
     void drop_watches(int fd);
     // A command that is not a read has run: whoever is watching what it may
     // have touched cannot commit any more.
-    void note_write_for_watch(uint32_t h, std::string_view* args, int argc);
+    // Inline for the usual state, no index and nobody watching, since every command passes here.
+    void note_write_for_watch(uint32_t h, std::string_view* args, int argc)
+    {
+        if (SOCKETLEY_UNLIKELY(m_ft != nullptr || !m_watching.empty()))
+            note_write_watched(h, args, argc);
+    }
+    void note_write_watched(uint32_t h, std::string_view* args, int argc);
     // The same for a line of the text protocol, and for one key a runtime's own script wrote.
     void note_text_write(uint32_t h, std::string_view args);
     void note_key_written(std::string_view key);

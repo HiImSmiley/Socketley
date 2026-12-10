@@ -88,6 +88,8 @@ using done_fn = std::function<void(reply)>;
 // end cannot read included -- and false when the value declines, which only nil does quietly.
 bool reply_from_lua(lua_context& ctx, std::string_view owner, std::string_view hook, const sol::object& result,
                     reply& out);
+// The same for the value at stack index `idx` of the context's state, read with no registry reference taken.
+bool reply_from_lua_at(lua_context& ctx, std::string_view owner, std::string_view hook, int idx, reply& out);
 
 // Runs the page at `rel` beneath `root_fd` for `req` on a coroutine, so it may wait, opened with RESOLVE_BENEATH and
 // compiled again only when its file changed.

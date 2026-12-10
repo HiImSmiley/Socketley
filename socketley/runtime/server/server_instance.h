@@ -1164,6 +1164,9 @@ private:
     // `ends_exchange` false when bytes still follow or a refusal owns the teardown.
     void queue_http_response(server_connection* conn, std::shared_ptr<const std::string> resp,
                              bool ends_exchange = true);
+    // The same for a response only this connection sends, which needs no shared block.
+    void queue_http_response(server_connection* conn, std::string&& resp, bool ends_exchange = true);
+    void queue_http_chunk(server_connection* conn, socketley::write_chunk&& resp, bool ends_exchange);
     bool send_final_and_fin(server_connection* conn, std::string_view data);
     // A cached response, the keep-alive one whole or the close header over the same body, so the body is kept once.
     void queue_cached_response(server_connection* conn, const std::shared_ptr<const std::string>& ka,
@@ -1248,6 +1251,8 @@ private:
     // for them.  See write_queue.h on the three kinds of entry.
     bool queue_send(server_connection* conn, std::string&& msg,
                  bool even_when_closing = false, ws_kind kind = ws_kind::by_payload);
+    // One payload as one data frame into the connection's queue, the header and the bytes appended where they go.
+    void push_ws_frame(server_connection* conn, std::string_view payload, ws_kind kind);
 
     // Whether this connection will take `bytes` more, and the two flags that
     // follow from the answer.  Extracted because both queue_send forms have to

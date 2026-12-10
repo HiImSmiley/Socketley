@@ -173,12 +173,25 @@ inline constexpr size_t k_long_line = 256;
 // lines again without searching for them.
 inline size_t index_lines(const char* data, size_t len, line_ends& ends)
 {
-    ends.size = 0;
-    size_t lines = 0;
-    size_t start = 0;
+    // The count and the array held in locals, since a store through ends would be read back after every '\r' test,
+    // a char that may alias it.
+    uint32_t* out   = ends.at.get();
+    size_t    n     = 0;
+    size_t    room  = ends.cap;
+    size_t    lines = 0;
+    size_t    start = 0;
+    const auto reserve = [&](size_t more) {
+        if (__builtin_expect(room - n < more, 0))
+        {
+            ends.size = n;
+            ends.reserve_more(more);
+            out  = ends.at.get();
+            room = ends.cap;
+        }
+    };
     // A line is empty when it ends where it starts, or one past it on a '\r'.
     const auto add = [&](size_t end) {
-        ends.at[ends.size++] = static_cast<uint32_t>(end);
+        out[n++] = static_cast<uint32_t>(end);
         lines += end != start && !(end == start + 1 && data[start] == '\r');
         start = end + 1;
     };
@@ -189,21 +202,42 @@ inline size_t index_lines(const char* data, size_t len, line_ends& ends)
     {
         while (const void* next = std::memchr(data + i, '\n', len - i))
         {
-            ends.reserve_more(1);
+            reserve(1);
             add(static_cast<size_t>(static_cast<const char*>(next) - data));
             i = start;
         }
+        ends.size = n;
         return lines;
     }
 #if defined(__SSE2__)
     const __m128i nl = _mm_set1_epi8('\n');
+    // Sixty-four bytes a step with one test, since a short line's block of sixteen mostly holds no end.
+    for (; len - i >= 64; i += 64)
+    {
+        const __m128i a = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), nl);
+        const __m128i b = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 16)), nl);
+        const __m128i c = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 32)), nl);
+        const __m128i d = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 48)), nl);
+        if (!_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))))
+            continue;
+        uint64_t hit = static_cast<uint64_t>(static_cast<uint32_t>(_mm_movemask_epi8(a)))
+                     | static_cast<uint64_t>(static_cast<uint32_t>(_mm_movemask_epi8(b))) << 16
+                     | static_cast<uint64_t>(static_cast<uint32_t>(_mm_movemask_epi8(c))) << 32
+                     | static_cast<uint64_t>(static_cast<uint32_t>(_mm_movemask_epi8(d))) << 48;
+        reserve(64);
+        do
+        {
+            add(i + static_cast<size_t>(__builtin_ctzll(hit)));
+            hit &= hit - 1;
+        } while (hit);
+    }
     for (; len - i >= 16; i += 16)
     {
         unsigned hit = static_cast<unsigned>(
             _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i)), nl)));
         if (!hit)
             continue;
-        ends.reserve_more(16);
+        reserve(16);
         do
         {
             add(i + static_cast<size_t>(__builtin_ctz(hit)));
@@ -215,9 +249,10 @@ inline size_t index_lines(const char* data, size_t len, line_ends& ends)
     {
         if (data[i] != '\n')
             continue;
-        ends.reserve_more(1);
+        reserve(1);
         add(i);
     }
+    ends.size = n;
     return lines;
 }
 

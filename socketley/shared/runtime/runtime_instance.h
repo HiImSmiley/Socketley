@@ -1083,8 +1083,9 @@ public:
 #endif
 protected:
 
-    // Global rate limit check (token bucket, shared across all connections)
-    bool check_global_rate_limit();
+    // Global rate limit check (token bucket, shared across all connections); the unlimited case inline, as it is per message.
+    bool check_global_rate_limit() { return m_global_rate_limit <= 0.0 || spend_global_token(); }
+    bool spend_global_token();
 
     // Bash output helper
     void print_bash_message(std::string_view msg) const;

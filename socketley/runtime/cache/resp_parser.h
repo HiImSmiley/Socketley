@@ -508,13 +508,19 @@ inline parse_result parse_message_views(std::string_view buf,
         if (__builtin_expect(data[offset] != '$', 0))
             return parse_result::error;
 
-        // Fast path for single-digit bulk lengths, which covers SET/GET/DEL
-        // arguments up to 9 bytes.
-        char d = data[offset + 1];
-        if (__builtin_expect(d >= '0' && d <= '9' && data[offset + 2] == '\r' && data[offset + 3] == '\n', 1))
+        // Fast path for a length of one to nine digits and its CRLF, read in one pass without a search for the CRLF.
+        const char* q = data + offset + 1;
+        const char* const lim = data + sz;
+        uint32_t ulen = 0;
+        const char* const digits = q;
+        while (q < lim && q - digits < 10 && static_cast<unsigned char>(*q - '0') < 10)
+            ulen = ulen * 10 + static_cast<uint32_t>(*q++ - '0');
+        if (__builtin_expect(q > digits && q - digits < 10 && q + 1 < lim && q[0] == '\r' && q[1] == '\n', 1))
         {
-            int len = d - '0';
-            offset += 4;  // skip "$N\r\n"
+            const int len = static_cast<int>(ulen);
+            if (__builtin_expect(len > max_bulk, 0))
+                return parse_result::value_too_large;
+            offset = static_cast<size_t>(q - data) + 2;
             if (__builtin_expect(offset + static_cast<size_t>(len) + 2 > sz, 0))
                 return parse_result::incomplete;
             // Frame terminator check — same rule as parse_message above.

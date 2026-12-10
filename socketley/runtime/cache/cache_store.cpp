@@ -1276,7 +1276,7 @@ std::vector<std::string> cache_store::sweep_expired()
     return all;
 }
 
-void cache_store::settle_tables()
+void cache_store::settle_tables_now()
 {
     m_data.shrink_if_sparse();
     m_lists.shrink_if_sparse();

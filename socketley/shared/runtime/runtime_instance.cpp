@@ -1532,9 +1532,8 @@ void runtime_instance::connection_closed(int fd)
     m_conn_networks.erase(it);
 }
 
-bool runtime_instance::check_global_rate_limit()
+bool runtime_instance::spend_global_token()
 {
-    if (m_global_rate_limit <= 0.0) return true;
     // The rate is the runtime's, and a sharded one refills each shard's bucket with its share, at least one, as
     // --rrl does: a share under one would never fill to a whole token.
     const double rate = m_shards > 1 ? std::max(1.0, m_global_rate_limit / m_shards) : m_global_rate_limit;

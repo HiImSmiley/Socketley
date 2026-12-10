@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <memory>
 #include <deque>
 #include <string>
@@ -260,6 +261,16 @@ public:
         m_bytes += extra.size();
     }
 
+    // One byte onto the tail: a string's push_back is inline where its append is a call.
+    void append_back(char c)
+    {
+        if constexpr (std::is_same_v<T, std::string>)
+            m_queue->back().push_back(c);
+        else
+            m_queue->back().append(std::string_view(&c, 1));
+        ++m_bytes;
+    }
+
     // Grow the tail while that keeps it under `limit`, and queue a new entry
     // otherwise.
     //
@@ -367,11 +378,25 @@ public:
         if (fits_in_tail(value.size() + 1, limit))
         {
             append_back(value);
-            append_back(std::string_view("\n", 1));
+            append_back('\n');
             return;
         }
         std::string built = seed(value, limit, 1);
         built.push_back('\n');
+        push(T(std::move(built)));
+    }
+
+    // Two pieces sent as one, a frame's header and its payload, appended where they go without a string built first.
+    void push_coalesced_parts(std::string_view head, std::string_view body, size_t limit)
+    {
+        if (fits_in_tail(head.size() + body.size(), limit))
+        {
+            append_back(head);
+            append_back(body);
+            return;
+        }
+        std::string built = seed(head, limit, body.size());
+        built.append(body);
         push(T(std::move(built)));
     }
 

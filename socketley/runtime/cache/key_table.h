@@ -34,6 +34,14 @@
 
 #include "../../shared/util/transparent_string.h"
 
+// Every key_table erase in this process, so an owner of several tables asks in one compare whether any may now be sparse.
+inline std::atomic<uint64_t> key_table_erasures{0};
+
+inline void key_table_note_erase() noexcept
+{
+    key_table_erasures.store(key_table_erasures.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
 template <class V>
 class key_table
 {
@@ -398,7 +406,7 @@ public:
     }
 
     // Back to no table at all, so a FLUSHALL returns the slots as well.
-    void clear() { release(); ++m_epoch; }
+    void clear() { release(); ++m_epoch; key_table_note_erase(); }
 
     // Rebuilt for what it holds once seven eighths of its slots stand empty, so a walk, a random draw and the memory
     // follow what is held now and not the most it ever held. Entries keep their addresses; iterators do not, so this
@@ -462,6 +470,7 @@ private:
     {
         drop_entry(m_slots[i].e());
         --m_size;
+        key_table_note_erase();
         const size_t mask = m_cap - 1;
         // A tombstone is only needed where a probe might have to pass it, so
         // one followed by an empty slot is empty, and so are the tombstones
