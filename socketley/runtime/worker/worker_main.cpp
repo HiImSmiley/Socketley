@@ -23,6 +23,7 @@
 #include "../server/server_instance.h"
 #include "../client/client_instance.h"
 #include "../../shared/crypto/cert_keeper.h"
+#include "../../shared/crypto/scrypt.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/crypto/ticket_keys.h"
 #include "../../shared/ipc/request_channel.h"
@@ -533,6 +534,8 @@ public:
                 cert_keeper::tick();
                 // What a burst freed, handed back once it has been idle a while, so the figure shows what is used.
                 heap_trim::tick(now);
+                // The scrypt tables a sign-in burst kept, given back once sign-ins stop.
+                socketley::crypto::scrypt::tick(now);
                 // Strangers' failed handshakes, as one line a minute rather than one each.
                 tls_context::report_inbound_failures();
                 // Session ticket keys past their two periods, wiped although no handshake came to do it.

@@ -4,6 +4,8 @@
 #include "doctest.h"
 
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "shared/crypto/smb_kdf.h"
 #include "shared/crypto/spnego.h"
@@ -90,6 +92,44 @@ TEST_CASE("AES-CCM and AES-GCM seal as SMB's transform does, and open only what 
     CHECK(tag.size() == 16);
     REQUIRE(c::aead_open(c::aead::ccm, seq(0, 16), n11, aad, tag, back));
     CHECK(back.empty());
+}
+
+TEST_CASE("signatures and seals under many keys at once are each the one a fresh thread makes")
+{
+    // More keys than a thread keeps contexts for, so slots are taken over and taken back, each kind under each key.
+    std::vector<std::string> keys;
+    for (int i = 0; i < 40; ++i)
+        keys.push_back(seq(i, i + (i % 2 ? 32 : 16)));
+    const std::string aad = "SMB2 transform header";
+    struct one { std::string gmac, cmac, hmac, gcm; };
+    auto make = [&](const std::string& k, int m)
+    {
+        const std::string nonce = seq(m, m + 12), msg = "message " + std::to_string(m);
+        return one{c::aes_gmac(k, nonce, {msg, "-", aad}), k.size() == 16 ? c::aes_cmac(k, {msg, aad}) : std::string(),
+                   c::hmac_sha256(k, {msg, aad}), c::aead_seal(c::aead::gcm, k, nonce, aad, msg)};
+    };
+    // Each made alone in a thread of its own, whose kept contexts start empty.
+    std::vector<one> want;
+    for (size_t i = 0; i < keys.size(); ++i)
+        for (int m = 0; m < 3; ++m)
+            std::thread([&] { want.push_back(make(keys[i], m)); }).join();
+    for (int round = 0; round < 2; ++round)
+        for (size_t i = 0; i < keys.size(); ++i)
+            for (int m = 0; m < 3; ++m)
+            {
+                const one got = make(keys[i], m), &w = want[i * 3 + static_cast<size_t>(m)];
+                REQUIRE(w.gmac.size() == 16);
+                CHECK(got.gmac == w.gmac);
+                CHECK(got.cmac == w.cmac);
+                CHECK(got.hmac == w.hmac);
+                CHECK(got.gcm == w.gcm);
+                // A seal that does not open under its key leaves the next one to open.
+                std::string back, bent = w.gcm;
+                bent.back() ^= 1;
+                CHECK_FALSE(c::aead_open(c::aead::gcm, keys[i], seq(m, m + 12), aad, bent, back));
+                REQUIRE(c::aead_open(c::aead::gcm, keys[i], seq(m, m + 12), aad, w.gcm, back));
+                CHECK(back == "message " + std::to_string(m));
+            }
 }
 
 TEST_CASE("SPNEGO: the server's offer, a client's NegTokenInit around NTLMSSP and the answers between them")

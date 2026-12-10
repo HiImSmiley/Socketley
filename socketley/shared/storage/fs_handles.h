@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "fs_types.h"
+#include "../util/transparent_string.h"
 
 namespace socketley::fs
 {
@@ -310,6 +311,10 @@ public:
     std::vector<open_entry> opens_of(std::string_view key) const;
     const std::vector<range_lock>& ranges_of(std::string_view key) const;
     std::vector<lease_entry> leases_of(std::string_view key) const;
+    // The same written over the front of `out`, never shrunk so its strings keep their room, and how many there are.
+    size_t leases_into(std::string_view key, std::vector<lease_entry>& out) const;
+    // Whether the leases of `key` are the first `n` of `v`, compared where they lie.
+    bool leases_are(std::string_view key, const std::vector<lease_entry>& v, size_t n) const;
     // Every key that has locks or leases, for a shard that starts and must hear all of them.
     std::vector<std::string> locked_keys() const;
 
@@ -319,7 +324,7 @@ private:
 
     std::unordered_map<std::string, std::vector<open_entry>> m_opens;
     std::unordered_map<uint64_t, std::string> m_keys;
-    std::unordered_map<std::string, std::vector<range_lock>> m_ranges;
+    std::unordered_map<std::string, std::vector<range_lock>, string_hash, string_equal> m_ranges;
     struct lease
     {
         std::string key;
@@ -345,7 +350,7 @@ private:
     void break_to(lease& l, uint32_t to, int64_t now_ms, std::vector<lease_break>& breaks, bool next = false);
     // The lease `lease` of `key` given up by open `id`, gone with its last holder.
     bool let_go_lease(const std::string& key, std::string_view lease, uint64_t id);
-    std::unordered_map<std::string, std::vector<lease>> m_leases;
+    std::unordered_map<std::string, std::vector<lease>, string_hash, string_equal> m_leases;
     bool m_grant_handles{true};
     // The files to be removed once their last open closes.
     std::unordered_set<std::string> m_delete_pending;

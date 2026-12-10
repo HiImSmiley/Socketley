@@ -981,3 +981,39 @@ TEST_CASE("a child's change leaves the folder's lease its ParentLeaseKey names u
     REQUIRE(broke.size() == 1);
     CHECK(broke[0].to == 0);
 }
+
+TEST_CASE("a snapshot of a key's leases is written over a kept vector and compared where the leases lie")
+{
+    handle_table t;
+    t.grant_handles(true);
+    open_got got;
+    std::vector<lease_break> br;
+    std::vector<lease_entry> snap(3, lease_entry{std::string(40, 'x'), 7, true});
+    // No lease: none written, the kept entries left for their room, and an empty table the same as none.
+    CHECK(t.leases_into("b/k", snap) == 0);
+    CHECK(snap.size() == 3);
+    CHECK(t.leases_are("b/k", snap, 0));
+    REQUIRE(t.admit("b/k", 1, asking(use_read, use_all, "L1-a-lease-key-past-the-short-string", R | H), 0, got, br) == fs_err::ok);
+    CHECK_FALSE(t.leases_are("b/k", snap, 0));
+    REQUIRE(t.leases_into("b/k", snap) == 1);
+    CHECK(snap[0] == lease_entry{"L1-a-lease-key-past-the-short-string", R | H, false});
+    CHECK(snap.size() == 3);
+    CHECK(t.leases_are("b/k", snap, 1));
+    // A state broken, a lease added or one given up is told apart from the snapshot.
+    REQUIRE(t.admit("b/k", 2, asking(use_read, use_all, "L2", R), 0, got, br) == fs_err::ok);
+    CHECK_FALSE(t.leases_are("b/k", snap, 1));
+    REQUIRE(t.leases_into("b/k", snap) == 2);
+    CHECK(t.leases_are("b/k", snap, 2));
+    // A break changes nothing until it is acknowledged, and then the state differs.
+    br = t.written("b/k", "L2", 0);
+    REQUIRE(br.size() == 1);
+    CHECK(t.leases_are("b/k", snap, 2));
+    std::string key;
+    std::vector<lease_break> acked;
+    REQUIRE(t.ack(1, "L1-a-lease-key-past-the-short-string", br[0].to, key, 0, acked) == fs_err::ok);
+    CHECK_FALSE(t.leases_are("b/k", snap, 2));
+    CHECK(t.leases_of("b/k").size() == 2);
+    // The copy leases_of answers is the snapshot's first entries.
+    REQUIRE(t.leases_into("b/k", snap) == 2);
+    CHECK(t.leases_of("b/k") == std::vector<lease_entry>(snap.begin(), snap.begin() + 2));
+}

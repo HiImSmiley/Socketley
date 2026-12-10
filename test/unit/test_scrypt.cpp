@@ -4,7 +4,10 @@
 #include "doctest.h"
 
 #include <chrono>
+#include <span>
 #include <string>
+#include <latch>
+#include <thread>
 #include <vector>
 
 #include <openssl/evp.h>
@@ -161,5 +164,63 @@ TEST_CASE("the memory kept for the next hash holds nothing of the last password"
     CHECK(scrypt::kept_memory_clear(bytes));
 #if defined(__x86_64__)
     CHECK(bytes >= (16u << 20));
+#endif
+}
+
+TEST_CASE("the tables kept are as many as were held at once, a batch's too, and go back once hashing stops")
+{
+#if defined(__x86_64__)
+    const auto later = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(31); };
+    size_t bytes = 0;
+    scrypt::tick(later());
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    REQUIRE(bytes == 0);
+    // A batch of four, kept whole for the next.
+    std::vector<unsigned char> out(4 * 32);
+    const scrypt::job jobs[4] = {{"a", "s1", out.data(), 32}, {"b", "s2", out.data() + 32, 32},
+                                 {"c", "s3", out.data() + 64, 32}, {"d", "s4", out.data() + 96, 32}};
+    REQUIRE(scrypt::derive_many(jobs, 16384, 8, mem));
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    // Four at once only where AVX2 runs them side by side; elsewhere they are four single hashes.
+    CHECK(bytes >= (__builtin_cpu_supports("avx2") ? (64u << 20) : (16u << 20)));
+    scrypt::tick(later());
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    CHECK(bytes == 0);
+    // A batch of two, then one of four: the larger table takes the smaller one's place rather than being let go.
+    if (__builtin_cpu_supports("avx2"))
+    {
+        REQUIRE(scrypt::derive_many(std::span(jobs, 2), 16384, 8, mem));
+        REQUIRE(scrypt::derive_many(jobs, 16384, 8, mem));
+        REQUIRE(scrypt::kept_memory_clear(bytes));
+        CHECK(bytes >= (64u << 20));
+        scrypt::tick(later());
+    }
+    // Three at once keep three tables, one after another one; each table is 16 MiB and 2 KiB in 2 MiB pages.
+    const size_t table = size_t(18) << 20;
+    std::vector<std::thread> ts;
+    std::vector<unsigned char> h(3 * 32);
+    bool made[3] = {};
+    std::latch start(3);
+    for (int i = 0; i < 3; ++i)
+        ts.emplace_back([&, i]
+        {
+            start.arrive_and_wait();
+            made[i] = scrypt::derive("p", "s" + std::to_string(i), 16384, 8, 1, mem, h.data() + 32 * i, 32);
+        });
+    for (std::thread& t : ts)
+        t.join();
+    CHECK((made[0] && made[1] && made[2]));
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    CHECK(bytes == 3 * table);
+    REQUIRE(scrypt::derive("p", "s", 16384, 8, 1, mem, h.data(), 32));
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    CHECK(bytes == 3 * table);
+    // A hash between ticks keeps them; idle, they go.
+    scrypt::tick(std::chrono::steady_clock::now());
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    CHECK(bytes == 3 * table);
+    scrypt::tick(later());
+    REQUIRE(scrypt::kept_memory_clear(bytes));
+    CHECK(bytes == 0);
 #endif
 }

@@ -460,7 +460,7 @@ fs_err handle_table::relock(uint64_t id, const std::vector<range_req>& give_up, 
 
 const std::vector<range_lock>& handle_table::ranges_of(std::string_view key) const
 {
-    const auto it = m_ranges.find(std::string(key));
+    const auto it = m_ranges.find(key);
     return it == m_ranges.end() ? no_ranges : it->second;
 }
 
@@ -479,10 +479,40 @@ std::vector<std::string> handle_table::locked_keys() const
 std::vector<lease_entry> handle_table::leases_of(std::string_view key) const
 {
     std::vector<lease_entry> out;
-    if (const auto it = m_leases.find(std::string(key)); it != m_leases.end())
-        for (const lease& l : it->second)
-            out.push_back({l.key, l.state, l.level_only});
+    out.resize(leases_into(key, out));
     return out;
+}
+
+size_t handle_table::leases_into(std::string_view key, std::vector<lease_entry>& out) const
+{
+    const auto it = m_leases.find(key);
+    const size_t n = it == m_leases.end() ? 0 : it->second.size();
+    if (out.size() < n)
+        out.resize(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const lease& l = it->second[i];
+        out[i].key.assign(l.key);
+        out[i].state = l.state;
+        out[i].level_only = l.level_only;
+    }
+    return n;
+}
+
+bool handle_table::leases_are(std::string_view key, const std::vector<lease_entry>& v, size_t n) const
+{
+    const auto it = m_leases.find(key);
+    if (it == m_leases.end())
+        return n == 0;
+    if (it->second.size() != n)
+        return false;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const lease& l = it->second[i];
+        if (l.key != v[i].key || l.state != v[i].state || l.level_only != v[i].level_only)
+            return false;
+    }
+    return true;
 }
 
 bool handle_table::let_go_lease(const std::string& key, std::string_view name, uint64_t id)
@@ -817,7 +847,7 @@ fs_err handle_table::ack(uint64_t id, std::string_view name, uint32_t state, std
 std::vector<lease_break> handle_table::written(std::string_view key, std::string_view mine, int64_t now_ms)
 {
     std::vector<lease_break> out;
-    const auto ls = m_leases.find(std::string(key));
+    const auto ls = m_leases.find(key);
     if (ls == m_leases.end())
         return out;
     // MS-FSA 2.1.4.12's WRITE, end-of-file, allocation and LOCK_CONTROL: READ and WRITE caching of every other lease
@@ -845,7 +875,7 @@ std::vector<lease_break> handle_table::written(std::string_view key, std::string
 std::vector<lease_break> handle_table::child_changed(std::string_view folder, int64_t now_ms, std::string_view spared)
 {
     std::vector<lease_break> out;
-    const auto ls = m_leases.find(std::string(folder));
+    const auto ls = m_leases.find(folder);
     if (ls == m_leases.end())
         return out;
     for (lease& l : ls->second)
@@ -934,7 +964,7 @@ fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64
         if (const auto op = m_opens.find(std::string(onto)); op != m_opens.end() && !op->second.empty())
         {
             bool wait = false;
-            if (const auto ls = m_leases.find(std::string(onto)); ls != m_leases.end())
+            if (const auto ls = m_leases.find(onto); ls != m_leases.end())
                 for (lease& l : ls->second)
                 {
                     if (l.key == mine || l.level_only)
@@ -967,7 +997,7 @@ fs_err handle_table::renaming(std::string_view key, std::string_view mine, int64
                 if (e.uses != 0 && ((e.uses & use_delete) || !(e.shares & use_write)))
                     return fs_err::sharing;
     }
-    const auto ls = m_leases.find(std::string(key));
+    const auto ls = m_leases.find(key);
     if (ls == m_leases.end())
         return fs_err::ok;
     bool wait = false;

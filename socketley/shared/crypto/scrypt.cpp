@@ -1,10 +1,14 @@
 #include "scrypt.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
+#include <sched.h>
 #include <sys/mman.h>
 
 #include <openssl/crypto.h>
@@ -74,8 +78,8 @@ struct cleansed
 };
 using secret_bytes = std::unique_ptr<unsigned char[], cleansed>;
 
-// Mappings a hash gave back, kept for the next one: a fresh 16 MiB of huge pages per hash cost the kernel's compaction
-// a fifth of the cycles of a sign-in.
+// Mappings a hash gave back, kept for the next one: a fresh 16 MiB of huge pages per hash cost the kernel's faults and
+// compaction a fifth of the cycles of a sign-in, and MADV_FREE on a kept one split its huge pages for the next to fault.
 struct kept_mappings
 {
     struct item
@@ -85,7 +89,12 @@ struct kept_mappings
     };
     std::mutex m;
     std::vector<item> free;
-    size_t bytes{0};
+    size_t bytes{0};      // kept
+    size_t in_use{0};     // held by hashes now
+    size_t peak{0};       // the most held at once since the pool was last given back
+    size_t largest{0};
+    std::atomic<bool> any{false};
+    std::atomic<int64_t> last_ms{0};
 };
 
 kept_mappings& kept()
@@ -94,17 +103,35 @@ kept_mappings& kept()
     return k;
 }
 
-// Four single hashes' tables, which as many sign-ins at once take anyway.
-constexpr size_t keep_max = size_t(72) << 20;
+// Idle this long, the kept tables go back to the kernel.
+constexpr int64_t idle_ms = 30'000;
+
+int64_t steady_ms(std::chrono::steady_clock::time_point t)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+}
+
+// At most one of the largest tables per core this process may run on: a bound on a burst, where the peak is the bound
+// a steady load sets.
+size_t keep_cap(size_t largest)
+{
+    static const size_t cores = []
+    {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        const int n = sched_getaffinity(0, sizeof set, &set) == 0 ? CPU_COUNT(&set) : 1;
+        return static_cast<size_t>(n > 0 ? n : 1);
+    }();
+    return cores * largest;
+}
 
 // Memory in huge pages where the kernel gives them, since a V is read at random across 16 MiB, which 4 KiB pages
 // make a TLB miss nearly every block; a kept one is taken from what an earlier hash gave back where one fits.
 class block_memory
 {
 public:
-    block_memory(size_t n, bool keep) : m_used(n), m_n((n + huge - 1) & ~(huge - 1)), m_keep(keep)
+    explicit block_memory(size_t n) : m_used(n), m_n((n + huge - 1) & ~(huge - 1))
     {
-        if (m_keep)
         {
             kept_mappings& k = kept();
             std::lock_guard lock(k.m);
@@ -119,37 +146,56 @@ public:
                 k.bytes -= m_n;
                 k.free[best] = k.free.back();
                 k.free.pop_back();
-                return;
             }
+            k.in_use += m_n;
+            k.peak = std::max(k.peak, k.in_use);
+            k.largest = std::max(k.largest, m_n);
         }
+        if (m_p)
+            return;
         void* p = ::mmap(nullptr, m_n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         m_p = p == MAP_FAILED ? nullptr : static_cast<unsigned char*>(p);
         if (m_p && ::madvise(m_p, m_n, MADV_HUGEPAGE) != 0) {}
     }
     ~block_memory()
     {
-        if (!m_p)
-            return;
-        if (!m_keep)
-        {
-            if (::munmap(m_p, m_n) != 0) {}
-            return;
-        }
+        kept_mappings& k = kept();
         // Cleared before it is kept: V[0] is PBKDF2 of the password at one round, a guess per HMAC without scrypt's cost.
-        explicit_bzero(m_p, m_used);
-        // Kept as memory the kernel may take back under pressure, and then it reads as zero.
-        if (::madvise(m_p, m_n, MADV_FREE) != 0) {}
+        if (m_p)
+            explicit_bzero(m_p, m_used);
+        std::vector<kept_mappings::item> back;
         {
-            kept_mappings& k = kept();
             std::lock_guard lock(k.m);
-            if (k.bytes + m_n <= keep_max)
+            k.in_use -= m_n;
+            k.last_ms.store(steady_ms(std::chrono::steady_clock::now()), std::memory_order_relaxed);
+            // As many bytes as were held at once lately, so the next burst of that size takes them all; smaller ones
+            // make room for this one, since a larger table serves a smaller hash and a batch of four takes 64 MiB.
+            const size_t limit = std::min(k.peak, keep_cap(k.largest));
+            if (m_p && m_n <= limit)
             {
-                k.free.push_back({m_p, m_n});
-                k.bytes += m_n;
-                return;
+                while (k.bytes + m_n > limit)
+                {
+                    const auto least = std::min_element(k.free.begin(), k.free.end(),
+                                                        [](const auto& a, const auto& b) { return a.n < b.n; });
+                    if (least == k.free.end() || least->n >= m_n)
+                        break;
+                    back.push_back(*least);
+                    k.bytes -= least->n;
+                    *least = k.free.back();
+                    k.free.pop_back();
+                }
+                if (k.bytes + m_n <= limit)
+                {
+                    k.free.push_back({m_p, m_n});
+                    k.bytes += m_n;
+                    m_p = nullptr;
+                }
             }
+            k.any.store(!k.free.empty(), std::memory_order_relaxed);
         }
-        if (::munmap(m_p, m_n) != 0) {}
+        for (const kept_mappings::item& it : back)
+            if (::munmap(it.p, it.n) != 0) {}
+        if (m_p && ::munmap(m_p, m_n) != 0) {}
     }
     block_memory(const block_memory&) = delete;
     block_memory& operator=(const block_memory&) = delete;
@@ -164,7 +210,6 @@ private:
     static constexpr size_t huge = size_t(2) << 20;
     size_t m_used;
     size_t m_n;
-    bool m_keep;
     unsigned char* m_p{nullptr};
 };
 
@@ -258,7 +303,7 @@ bool derive_sse(std::string_view password, std::string_view salt, uint64_t N, ui
     secret_bytes B(new unsigned char[blen], cleansed{blen});
     if (!pbkdf2(password, salt, B.get(), blen))
         return false;
-    block_memory V(size_t(128) * r * N + size_t(256) * r, true);
+    block_memory V(size_t(128) * r * N + size_t(256) * r);
     if (!V.ok())
         return false;
     __m128i* XY = V.as<__m128i>() + size_t(8) * r * N;
@@ -407,7 +452,7 @@ SKL_AVX2 bool derive_avx2(const job* jobs, uint64_t N, uint32_t r)
     const size_t blen = size_t(128) * r;
     secret_bytes B(new unsigned char[blen * H], cleansed{blen * H});
     // A batch's table is mapped fresh: clearing its 64 MiB here cost IMAP more than pages the kernel clears just before use.
-    block_memory V(size_t(128) * r * N * H + size_t(512) * r * C, false);
+    block_memory V(size_t(128) * r * N * H + size_t(512) * r * C);
     if (!V.ok())
         return false;
     __m256i* XY = reinterpret_cast<__m256i*>(V.as<unsigned char>() + size_t(128) * r * N * H);
@@ -498,6 +543,27 @@ bool kept_memory_clear(size_t& bytes)
     bytes = 0;
 #endif
     return true;
+}
+
+void tick(std::chrono::steady_clock::time_point now)
+{
+#if defined(__x86_64__)
+    kept_mappings& k = kept();
+    if (!k.any.load(std::memory_order_relaxed) || steady_ms(now) - k.last_ms.load(std::memory_order_relaxed) < idle_ms)
+        return;
+    std::vector<kept_mappings::item> back;
+    {
+        std::lock_guard lock(k.m);
+        back.swap(k.free);
+        k.bytes = 0;
+        k.peak = k.in_use;
+        k.any.store(false, std::memory_order_relaxed);
+    }
+    for (const kept_mappings::item& it : back)
+        if (::munmap(it.p, it.n) != 0) {}
+#else
+    (void)now;
+#endif
 }
 
 }   // namespace socketley::crypto::scrypt

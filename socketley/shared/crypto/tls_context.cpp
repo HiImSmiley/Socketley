@@ -800,6 +800,12 @@ static void apply_ctx_performance_options(SSL_CTX* ctx)
     // 16 KB records, the TLS maximum, which amortises the record header and
     // still splits automatically on partial writes.
     SSL_CTX_set_max_send_fragment(ctx, 16384);
+
+    // TLS 1.3's suites with AES-128-GCM first, as quic_endpoint offers them: OpenSSL's default puts AES-256 first.
+    if (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") != 1)
+        ERR_clear_error();
+    // One ticket a handshake, not OpenSSL's two: a client resumes with one, and each costs a seal and a record.
+    if (SSL_CTX_set_num_tickets(ctx, 1) != 1) {}
 }
 #endif
 

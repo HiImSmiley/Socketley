@@ -1057,7 +1057,15 @@ void storage_run::open_decide(std::string key, uint64_t id, const fs::open_ask& 
     const int64_t now = static_cast<int64_t>(m_store.now_ms());
     fs::open_got got;
     std::vector<fs::lease_break> breaks;
-    const auto before = m_handles.leases_of(key);
+    // The leases before, in a vector of a per-thread pool, one for each open decided at once, so none is copied anew.
+    static thread_local std::vector<std::vector<fs::lease_entry>> spare_snaps;
+    std::vector<fs::lease_entry> before;
+    if (!spare_snaps.empty())
+    {
+        before = std::move(spare_snaps.back());
+        spare_snaps.pop_back();
+    }
+    const size_t had = m_handles.leases_into(key, before);
     const fs::fs_err s = m_handles.admit(key, id, ask, now, got, breaks);
     // An open that removes its file at its close breaks as a delete does.
     caused(breaks, ask.delete_on_close ? fs::break_cause::remove : fs::break_cause::open, ask.proto);
@@ -1084,7 +1092,9 @@ void storage_run::open_decide(std::string key, uint64_t id, const fs::open_ask& 
         else
             ++it;
     breaks_sent(std::move(breaks));
-    const bool changed = !forced.empty() || m_handles.leases_of(key) != before;
+    const bool changed = !forced.empty() || !m_handles.leases_are(key, before, had);
+    if (spare_snaps.size() < 8)
+        spare_snaps.push_back(std::move(before));
     // What other shards' opens wrote is committed first, so the open reads it.
     // With nothing of other shards' to commit first, as an open on one shard is, answered here.
     if (got.flush.empty())

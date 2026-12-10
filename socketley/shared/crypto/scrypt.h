@@ -1,6 +1,7 @@
 #pragma once
 // scrypt (RFC 7914), the same bytes as OpenSSL's EVP_PBE_scrypt and refused where it refuses, made faster: Salsa20/8
 // on SSE2 for one hash, and on AVX2 for up to four at once, whose dependent chains one core then runs side by side.
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -29,5 +30,8 @@ bool derive_many(std::span<const job> jobs, uint64_t N, uint32_t r, uint64_t max
 
 // Whether the memory kept between hashes for the next one holds nothing of the last; `bytes` is how much is kept.
 bool kept_memory_clear(size_t& bytes);
+
+// The kept memory given back once no hash has run for a while; called each loop turn, a load and a compare otherwise.
+void tick(std::chrono::steady_clock::time_point now);
 
 }   // namespace socketley::crypto::scrypt
