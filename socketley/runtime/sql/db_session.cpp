@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "db_bind_internal.h"
+#include "db_exec_internal.h"
 #include "db_plpgsql.h"
 #include "db_pgcatalog.h"
 #include "db_ruleutils.h"
@@ -8598,6 +8599,28 @@ void pl_loop_slots(std::shared_ptr<pl_frame>& frame, std::unordered_map<const pl
 
 }   // namespace
 
+struct db_session::pl_fast
+{
+    struct op
+    {
+        enum class kind : uint8_t { assign, test, jump, exit_, continue_ } k{kind::assign};
+        const program* prog{nullptr};   // assign: the value; test, exit_, continue_: the condition (none: always)
+        uint32_t to{0};                 // assign: the slot set; test: the op after a false condition; jump: the next op
+        bool not_null{false};
+        const pl_stmt* st{nullptr};     // the statement an error names
+        const scalar_program* sp{nullptr};   // `prog` over one row, where it runs so
+    };
+    std::vector<op> ops;
+    const program* cond{nullptr};                 // WHILE's
+    const scalar_program* cond_sp{nullptr};
+    std::vector<std::unique_ptr<scalar_program>> scalars;
+    std::vector<std::pair<datum, bool>> slots;    // the frame as values, those in `used` set
+    std::vector<uint32_t> used, written;
+    arena a[2];                                   // the values' bytes, moved to the other one as they pile up
+    uint8_t cur{0};
+    simple_evaluator ev;
+};
+
 struct db_session::pl_loop_state
 {
     const pl_stmt* st{nullptr};
@@ -8608,6 +8631,8 @@ struct db_session::pl_loop_state
     size_t k{0};
     bool any{false};
     std::function<void(db_error, bool)> done;                    // the loop's caller
+    std::unique_ptr<pl_fast> fast;
+    uint8_t tries{0};                                            // turns pl_fast_start looked at
 };
 
 // A LANGUAGE lua run that may ask: its task, and the context and arena every resume of it reads.
@@ -9666,9 +9691,22 @@ void db_session::pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_stat
                          std::function<void(db_error, bool)> done)
 {
     using K = pl_stmt::kind;
-    if (done)
+    const bool first = static_cast<bool>(done);
+    if (first)
         l->done = std::move(done);
     const pl_stmt* st = l->st;
+    switch (st->k)
+    {
+    case K::loop:
+    case K::while_:
+    case K::for_int:
+        // A later turn, once the first planned the body's expressions.
+        if (!first && (l->fast || (l->tries < 16 && pl_fast_start(*r, *l))))
+            return pl_fast_run(r, l);
+        break;
+    default:
+        break;
+    }
     switch (st->k)
     {
     case K::loop:
@@ -9714,6 +9752,269 @@ void db_session::pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_stat
         l->any = true;
         return pl_body(r, l);
     }
+    }
+}
+
+bool db_session::pl_fast_ops(pl_run& r, const pl_loop_state& l, const std::vector<pl_stmt>& steps, pl_fast& f)
+{
+    using K = pl_stmt::kind;
+    using O = pl_fast::op::kind;
+    for (const pl_stmt& st : steps)
+        switch (st.k)
+        {
+        case K::assign:
+        {
+            const prepared* p = pl_simple_at(r, &st.text);
+            const int at = p && !st.targets.empty() ? pl_target(*r.frame, st.targets[0]) : -1;
+            if (at < 0 || static_cast<size_t>(at) >= r.values.size())
+                return false;
+            const size_t slot = static_cast<size_t>(at);
+            const pl_var* var = slot >= r.vars_first && slot - r.vars_first < r.block->vars.size()
+                                    ? &r.block->vars[slot - r.vars_first]
+                                    : nullptr;
+            if (var && var->constant)
+                return false;
+            f.ops.push_back({O::assign, p->simple, static_cast<uint32_t>(slot), var && var->not_null, &st});
+            break;
+        }
+        case K::if_:
+        {
+            std::vector<size_t> ends;
+            for (const auto& [cond, body] : st.branches)
+            {
+                const prepared* p = pl_simple_at(r, &cond);
+                if (!p)
+                    return false;
+                const size_t test = f.ops.size();
+                f.ops.push_back({O::test, p->simple, 0, false, &st});
+                if (!pl_fast_ops(r, l, body, f))
+                    return false;
+                ends.push_back(f.ops.size());
+                f.ops.push_back({O::jump, nullptr, 0, false, &st});
+                f.ops[test].to = static_cast<uint32_t>(f.ops.size());
+            }
+            if (!pl_fast_ops(r, l, st.otherwise, f))
+                return false;
+            for (const size_t e : ends)
+                f.ops[e].to = static_cast<uint32_t>(f.ops.size());
+            break;
+        }
+        case K::exit_:
+        case K::continue_:
+        {
+            if (!st.label.empty() && st.label != l.st->label)
+                return false;
+            const prepared* p = st.text.empty() ? nullptr : pl_simple_at(r, &st.text);
+            if (!st.text.empty() && !p)
+                return false;
+            f.ops.push_back({st.k == K::exit_ ? O::exit_ : O::continue_, p ? p->simple : nullptr, 0, false, &st});
+            break;
+        }
+        default:
+            return false;
+        }
+    return true;
+}
+
+bool db_session::pl_fast_start(pl_run& r, pl_loop_state& l)
+{
+    ++l.tries;
+    auto f = std::make_unique<pl_fast>();
+    if (l.st->k == pl_stmt::kind::while_)
+    {
+        const prepared* p = pl_simple_at(r, &l.st->text);
+        if (!p)
+            return false;
+        f->cond = p->simple;
+    }
+    if (!pl_fast_ops(r, l, l.st->body, *f))
+        return false;
+    // The slots the programs read and the assignments set, made their types once.
+    std::vector<uint8_t> use(r.values.size(), 0);
+    const auto reads = [&](const program* p) {
+        if (p)
+            for (const instruction& in : p->code)
+                if (in.op == opcode::param && in.b < use.size())
+                    use[in.b] |= 1;
+    };
+    reads(f->cond);
+    for (const pl_fast::op& o : f->ops)
+    {
+        reads(o.prog);
+        if (o.k == pl_fast::op::kind::assign)
+            use[o.to] |= 2;
+    }
+    if (l.st->k == pl_stmt::kind::for_int)
+        use[l.slot] |= 2;
+    const auto scalar = [&](const program* p) -> const scalar_program* {
+        auto sp = p ? scalar_program::make(*p) : nullptr;
+        if (!sp)
+            return nullptr;
+        f->scalars.push_back(std::move(sp));
+        return f->scalars.back().get();
+    };
+    f->cond_sp = scalar(f->cond);
+    for (pl_fast::op& o : f->ops)
+        o.sp = scalar(o.prog);
+    f->slots.assign(r.values.size(), {datum{}, true});
+    db_error e;
+    for (size_t i = 0; i < use.size(); ++i)
+    {
+        if (!use[i])
+            continue;
+        f->used.push_back(static_cast<uint32_t>(i));
+        if (use[i] & 2)
+            f->written.push_back(static_cast<uint32_t>(i));
+        if (r.values[i])
+        {
+            if (!pl_from_text(r.frame->slots[i].type, *r.values[i], f->a[0], f->slots[i].first, e))
+                return false;
+            f->slots[i].second = false;
+        }
+    }
+    l.fast = std::move(f);
+    return true;
+}
+
+void db_session::pl_fast_run(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l)
+{
+    using K = pl_stmt::kind;
+    using O = pl_fast::op::kind;
+    pl_fast& f = *l->fast;
+    const pl_stmt& st = *l->st;
+    static const std::function<uint64_t()> clock = [] { return mono_us(); };
+    eval_context cx{&f.a[f.cur], &m_zone, m_xact_start, m_id};
+    cx.statement_ts = pg_now_us();
+    cx.mysql = m_mysql;
+    cx.host = this;
+    if (r->timeout_us > 0)
+    {
+        cx.deadline_us = r->started_us + static_cast<uint64_t>(r->timeout_us);
+        cx.now_us = &clock;
+    }
+    const uint64_t from = mono_us();
+    db_error e;
+    const pl_stmt* failed_at = nullptr;
+    datum v{};
+    bool null = true;
+    const auto run = [&](const program& p, const scalar_program* sp) {
+        return sp ? sp->run(f.slots, nullptr, nullptr, cx, v, null, e) : f.ev.eval(p, f.slots, cx, v, null, e);
+    };
+    // The loop's end: the values set written back as the frame's text.
+    const auto end = [&]() {
+        for (const uint32_t s : f.written)
+        {
+            if (f.slots[s].second)
+                r->values[s].reset();
+            else
+                to_text(r->frame->slots[s].type, f.slots[s].first, r->values[s].emplace(), &m_zone);
+        }
+        if (failed_at)
+            pl_place(*r, *failed_at, e);
+        auto hold = std::move(l->fast);
+        pl_end(*r, *l, std::move(e), false);
+    };
+    for (uint32_t turns = 1;; ++turns)
+    {
+        if (st.k == K::while_)
+        {
+            if (!run(*f.cond, f.cond_sp))
+                return end();
+            if (null || !v.b)
+                return end();
+        }
+        else if (st.k == K::for_int)
+        {
+            if (st.strict ? l->i < l->upper : l->i > l->upper)
+                return end();
+            f.slots[l->slot].first.i32 = static_cast<int32_t>(l->i);
+            f.slots[l->slot].second = false;
+            l->any = true;
+        }
+        bool exit = false;
+        for (size_t pc = 0; pc < f.ops.size();)
+        {
+            const pl_fast::op& o = f.ops[pc];
+            if (o.k == O::jump)
+            {
+                pc = o.to;
+                continue;
+            }
+            if (o.prog && !run(*o.prog, o.sp))
+            {
+                failed_at = o.st;
+                return end();
+            }
+            switch (o.k)
+            {
+            case O::assign:
+                if (null && o.not_null)
+                {
+                    e = db_error{"22004", "null value cannot be assigned to variable \"" +
+                                          r->block->vars[o.to - r->vars_first].name + "\" declared NOT NULL"};
+                    failed_at = o.st;
+                    return end();
+                }
+                f.slots[o.to] = {v, null};
+                ++pc;
+                break;
+            case O::test:
+                pc = !null && v.b ? pc + 1 : o.to;
+                break;
+            default:
+                if (o.prog && (null || !v.b))
+                {
+                    ++pc;
+                    break;
+                }
+                exit = o.k == O::exit_;
+                pc = f.ops.size();
+                break;
+            }
+        }
+        if (exit)
+            return end();
+        if (st.k == K::for_int)
+        {
+            if (st.strict ? l->i - l->step < INT32_MIN : l->i + l->step > INT32_MAX)
+                return end();
+            l->i += st.strict ? -l->step : l->step;
+        }
+        // The values' bytes into the other arena once they pile up.
+        if (f.a[f.cur].bytes() > (256u << 10))
+        {
+            arena& to = f.a[f.cur ^ 1];
+            to.clear();
+            for (const uint32_t s : f.used)
+                if (!f.slots[s].second)
+                {
+                    const datum d = f.slots[s].first;
+                    exec::copy_value(r->frame->slots[s].type, d, to, f.slots[s].first);
+                }
+            f.a[f.cur].clear();
+            f.cur ^= 1;
+            cx.out = &f.a[f.cur];
+        }
+        // A cancel or the timeout every 256 turns; the worker's other sessions after a millisecond.
+        if (!(turns & 255))
+        {
+            if (pl_late(*r))
+            {
+                e = cancelled();
+                if (!st.body.empty())
+                    failed_at = &st.body[0];
+                return end();
+            }
+            if (mono_us() - from > 1000)
+            {
+                std::weak_ptr<bool> alive = m_alive;
+                m_engine.later([this, alive, r, l] {
+                    if (!alive.expired())
+                        pl_turn(r, l, {});
+                });
+                return;
+            }
+        }
     }
 }
 

@@ -2246,6 +2246,169 @@ task<bool> loop_turn(env& e, const pl_body& t, pl_place f, const pl_step& loop, 
 // A PL/pgSQL body's steps over its frame; `ret` 1 NEW, 2 OLD, 3 NULL, 4 a value (in the frame's last slot) once a
 // RETURN ran, 5 and 6 while an EXIT or a CONTINUE leaves the loops and blocks up to its label.
 // `at` is the step running, left at the innermost one that failed for its CONTEXT.
+// A loop whose body only assigns, tests, exits and continues over programs scalar_program runs: its turns run here
+// without a coroutine or an evaluator per step.
+struct fast_loop
+{
+    struct op
+    {
+        enum class kind : uint8_t { assign, test, jump, exit_, continue_ } k{kind::assign};
+        const scalar_program* sp{nullptr};   // the value or the condition (none: always)
+        uint32_t to{0};                      // assign: the slot; test: the op after a false condition; jump: the next
+        const pl_step* st{nullptr};
+    };
+    std::vector<op> ops;
+    std::vector<std::unique_ptr<scalar_program>> progs;
+    const scalar_program* cond{nullptr};   // WHILE's
+    arena scratch;
+    eval_context cx;
+
+    // WHILE's condition: 1 true, 0 false or NULL, -1 failed.
+    int holds(env& e, pl_place f)
+    {
+        datum d{};
+        bool null = false;
+        db_error err;
+        if (!cond->run({}, f.outer ? &f.outer->values : nullptr, f.outer ? &f.outer->nulls : nullptr, cx, d, null, err))
+        {
+            e.fail(std::move(err));
+            return -1;
+        }
+        return !null && d.b ? 1 : 0;
+    }
+
+    const scalar_program* make(const program& p)
+    {
+        // A trigger's body reads its frame as the statement's parameters: those runs keep the general form.
+        for (const instruction& in : p.code)
+            if (in.op == opcode::param)
+                return nullptr;
+        auto sp = scalar_program::make(p);
+        if (!sp)
+            return nullptr;
+        progs.push_back(std::move(sp));
+        return progs.back().get();
+    }
+
+    bool build(const pl_step& loop, const std::vector<pl_step>& steps)
+    {
+        using K = pl_step::kind;
+        using O = op::kind;
+        for (const pl_step& st : steps)
+            switch (st.k)
+            {
+            case K::assign:
+            {
+                const scalar_program* sp = make(st.value);
+                if (!sp)
+                    return false;
+                ops.push_back({O::assign, sp, st.slot, &st});
+                break;
+            }
+            case K::if_:
+            {
+                std::vector<size_t> ends;
+                for (const auto& [cond, body] : st.branches)
+                {
+                    const scalar_program* sp = make(cond);
+                    if (!sp)
+                        return false;
+                    const size_t test = ops.size();
+                    ops.push_back({O::test, sp, 0, &st});
+                    if (!build(loop, body))
+                        return false;
+                    ends.push_back(ops.size());
+                    ops.push_back({O::jump, nullptr, 0, &st});
+                    ops[test].to = static_cast<uint32_t>(ops.size());
+                }
+                if (!build(loop, st.otherwise))
+                    return false;
+                for (const size_t end : ends)
+                    ops[end].to = static_cast<uint32_t>(ops.size());
+                break;
+            }
+            case K::exit_:
+            case K::continue_:
+            {
+                if (!st.label.empty() && st.label != loop.label)
+                    return false;
+                const scalar_program* sp = st.cond ? make(*st.cond) : nullptr;
+                if (st.cond && !sp)
+                    return false;
+                ops.push_back({st.k == K::exit_ ? O::exit_ : O::continue_, sp, 0, &st});
+                break;
+            }
+            default:
+                return false;
+            }
+        return true;
+    }
+
+    // One turn: 0 the next, 1 an EXIT of this loop, -1 failed with `at` at the step.
+    int turn(env& e, const pl_body& t, pl_place f, arena& a, const pl_step*& at)
+    {
+        using O = op::kind;
+        if (scratch.bytes() > (64u << 10))
+            scratch.clear();
+        for (size_t pc = 0; pc < ops.size();)
+        {
+            const op& o = ops[pc];
+            if (o.k == O::jump)
+            {
+                pc = o.to;
+                continue;
+            }
+            datum d{};
+            bool null = false;
+            if (o.sp)
+            {
+                db_error err;
+                if (!o.sp->run({}, f.outer ? &f.outer->values : nullptr, f.outer ? &f.outer->nulls : nullptr, cx, d, null, err))
+                {
+                    at = o.st;
+                    e.fail(std::move(err));
+                    return -1;
+                }
+            }
+            switch (o.k)
+            {
+            case O::assign:
+                if (!set_slot(e, t, f, o.to, d, null, a))
+                {
+                    at = o.st;
+                    return -1;
+                }
+                ++pc;
+                break;
+            case O::test:
+                pc = !null && d.b ? pc + 1 : o.to;
+                break;
+            default:
+                if (o.sp && (null || !d.b))
+                {
+                    ++pc;
+                    break;
+                }
+                return o.k == O::exit_ ? 1 : 0;
+            }
+        }
+        return 0;
+    }
+};
+
+// The loop's fast form, or none when a step needs the general one.
+std::unique_ptr<fast_loop> fast_loop_of(env& e, const pl_step& loop)
+{
+    auto fl = std::make_unique<fast_loop>();
+    if (!fl->build(loop, loop.body))
+        return nullptr;
+    if (loop.k == pl_step::kind::while_ && !(loop.cond && (fl->cond = fl->make(*loop.cond))))
+        return nullptr;
+    fl->cx = e.cx;
+    fl->cx.out = &fl->scratch;
+    return fl;
+}
+
 task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret,
                      const pl_step*& at)
 {
@@ -2283,6 +2446,38 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
         case K::while_:
         {
             size_t live = a.bytes();
+            if (auto fl = fast_loop_of(e, st))
+            {
+                const pl_step* first = st.body.empty() ? &st : &st.body.front();
+                for (uint32_t turns = 1;; ++turns)
+                {
+                    if (st.k == K::while_)
+                    {
+                        const int h = fl->holds(e, f);
+                        if (h < 0)
+                            co_return false;
+                        if (!h)
+                            break;
+                    }
+                    const int r = fl->turn(e, t, f, a, at);
+                    if (r < 0)
+                        co_return false;
+                    if (r)
+                        break;
+                    if (!(turns & 255))
+                    {
+                        if (e.interrupted())
+                        {
+                            at = first;
+                            co_return false;
+                        }
+                        compact_frame(t, f, a, live);
+                        co_await checkpoint_awaiter{e};
+                    }
+                }
+                at = &st;
+                break;
+            }
             for (;;)
             {
                 if (st.k == K::while_)
@@ -2332,6 +2527,8 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
             }
             bool any = false;
             size_t live = a.bytes();
+            auto fl = fast_loop_of(e, st);
+            uint32_t turns = 0;
             for (int64_t i = b[0]; st.reverse ? i >= b[1] : i <= b[1]; i += st.reverse ? -b[2] : b[2])
             {
                 any = true;
@@ -2339,6 +2536,26 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
                 d.i32 = static_cast<int32_t>(i);
                 f.slots.values[st.slot] = d;
                 f.slots.nulls[st.slot] = false;
+                if (fl)
+                {
+                    const int r = fl->turn(e, t, f, a, at);
+                    if (r < 0)
+                        co_return false;
+                    if (r || (st.reverse ? i - b[2] < INT32_MIN : i + b[2] > INT32_MAX))
+                        break;
+                    if (!(++turns & 255))
+                    {
+                        if (e.interrupted())
+                        {
+                            at = st.body.empty() ? &st : &st.body.front();
+                            co_return false;
+                        }
+                        compact_frame(t, f, a, live);
+                        co_await checkpoint_awaiter{e};
+                    }
+                    at = &st;
+                    continue;
+                }
                 bool stop = false;
                 if (!co_await loop_turn(e, t, f, st, a, ret, at, stop, live))
                     co_return false;

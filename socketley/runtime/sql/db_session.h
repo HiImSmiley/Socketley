@@ -409,6 +409,12 @@ private:
     // `done` given on the first turn only: the loop holds it for all of them.
     void pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l, std::function<void(db_error, bool)> done);
     void pl_body(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l);
+    // A loop whose body only assigns, tests, exits and continues over expressions pl_eval runs, after its first turn
+    // planned them: its turns run here over the frame as typed values, written back as text when it ends.
+    struct pl_fast;
+    bool pl_fast_start(pl_run& r, pl_loop_state& l);
+    bool pl_fast_ops(pl_run& r, const pl_loop_state& l, const std::vector<pl_stmt>& steps, pl_fast& f);
+    void pl_fast_run(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l);
     // The loop's end: its variable hidden again, FOUND set by a FOR, its caller told.
     static void pl_end(pl_run& r, pl_loop_state& l, db_error e, bool returned);
     // EXECUTE's command string and USING values, then the statement run with them as $1 ...: its rows in a run of its

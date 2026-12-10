@@ -180,6 +180,96 @@ SELECT string_agg(v::text, ',' ORDER BY v) FROM tr_log;
 SQL
 )" '338350 6,8' 'a procedure and an AFTER ROW trigger compute their loops'
 
+# A loop whose body only assigns, tests, exits and continues runs its later turns over typed values: IF/ELSIF/ELSE,
+# CONTINUE WHEN, a labelled EXIT WHEN, numerics, and the values set seen after the loop.
+ok "$(e <<'SQL'
+DO $$
+DECLARE s numeric := 0; a int := 0; b int := 0; c int := 0; last int;
+BEGIN
+  <<outer>>
+  FOR i IN 1..200000 LOOP
+    CONTINUE WHEN i % 5 = 0;
+    IF i % 3 = 0 THEN a := a + 1; ELSIF i % 3 = 1 THEN b := b + 1; ELSE c := c + 1; END IF;
+    s := s + i * 0.5;
+    last := i;
+    EXIT outer WHEN i >= 150001;
+  END LOOP;
+  RAISE NOTICE '% % % % %', a, b, c, s, last;
+END $$;
+DO $$
+DECLARE t text := ''; k int := 0;
+BEGIN
+  WHILE k < 20000 LOOP k := k + 1; t := t || chr(65 + k % 26); END LOOP;
+  RAISE NOTICE '% % %', length(t), left(t, 5), right(t, 5);
+END $$;
+SQL
+)" 'NOTICE:  40000 40001 40000 4500075000.5 150001 NOTICE:  20000 BCDEF CDEFG' 'a loop of in-place steps over typed values: branches, CONTINUE, a labelled EXIT, a text that grows'
+
+# An error on a later turn of such a loop reads as the same error on its first turn.
+ec() { timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 |
+       grep -E '^(ERROR|CONTEXT)' | tr '\n' ' ' | sed 's/ $//'; }
+late=$(ec <<'SQL'
+DO $$ DECLARE x int := 0; BEGIN FOR i IN 1..10000 LOOP x := x + 100 / (5000 - i); END LOOP; END $$;
+DO $$ DECLARE x int NOT NULL := 0; y int; BEGIN FOR i IN 1..100 LOOP x := CASE WHEN i = 50 THEN y ELSE x END; END LOOP; END $$;
+DO $$ DECLARE x int := 0; BEGIN WHILE x < 100 LOOP x := x + 1; IF x = 70 THEN x := x / 0; END IF; END LOOP; END $$;
+SQL
+)
+first=$(ec <<'SQL'
+DO $$ DECLARE x int := 0; BEGIN FOR i IN 5000..10000 LOOP x := x + 100 / (5000 - i); END LOOP; END $$;
+DO $$ DECLARE x int NOT NULL := 0; y int; BEGIN FOR i IN 50..100 LOOP x := CASE WHEN i = 50 THEN y ELSE x END; END LOOP; END $$;
+DO $$ DECLARE x int := 69; BEGIN WHILE x < 100 LOOP x := x + 1; IF x = 70 THEN x := x / 0; END IF; END LOOP; END $$;
+SQL
+)
+ok "$(echo "$late" | grep -o ERROR | wc -l)/$([ "$late" = "$first" ] && echo same || echo "differs: $late | $first")" '3/same' \
+   'errors on a later turn: division by zero, NULL into NOT NULL, inside an IF, named as on the first turn'
+
+# The same loops compiled in a function a query calls: their turns run without a step's coroutine or evaluator.
+ok "$(s <<'SQL'
+CREATE FUNCTION fl_mix(n int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE s numeric := 0; a int := 0; b int := 0; c int := 0; last int; t text := ''; k int := 0;
+BEGIN
+  <<outer>>
+  FOR i IN 1..n LOOP
+    CONTINUE WHEN i % 5 = 0;
+    IF i % 3 = 0 THEN a := a + 1; ELSIF i % 3 = 1 THEN b := b + 1; ELSE c := c + 1; END IF;
+    s := s + i * 0.5;
+    last := i;
+    EXIT outer WHEN i >= 150001;
+  END LOOP;
+  WHILE k < 20000 LOOP k := k + 1; t := t || chr(65 + k % 26); END LOOP;
+  RETURN a || ' ' || b || ' ' || c || ' ' || s || ' ' || last || ' ' || length(t) || ' ' || left(t, 5) || ' ' || right(t, 5);
+END $$;
+SELECT fl_mix(200000);
+SQL
+)" '40000 40001 40000 4500075000.5 150001 20000 BCDEF CDEFG' 'a compiled loop of in-place steps: branches, CONTINUE, a labelled EXIT, a text that grows'
+
+# A call of a SQL function in such a loop, which may wait on the session, keeps the general way and its value.
+ok "$(s <<'SQL'
+CREATE FUNCTION sq(x int) RETURNS int LANGUAGE sql AS 'SELECT x * x';
+CREATE FUNCTION fl_sq(n int) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE s bigint := 0; BEGIN FOR i IN 1..n LOOP s := s + sq(i); END LOOP; RETURN s; END $$;
+SELECT fl_sq(100);
+DO $$ DECLARE s bigint := 0; BEGIN FOR i IN 1..100 LOOP s := s + sq(i); END LOOP; RAISE NOTICE '%', s; END $$;
+SQL
+)" '338350 NOTICE:  338350' 'a SQL function called on every turn of a compiled loop and of a block'
+
+late=$(ec <<'SQL'
+CREATE FUNCTION fl_div(lo int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE x int := 0; BEGIN FOR i IN lo..10000 LOOP x := x + 100 / (5000 - i); END LOOP; RETURN x; END $$;
+CREATE FUNCTION fl_nn(lo int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE x int NOT NULL := 0; y int; BEGIN FOR i IN lo..100 LOOP x := CASE WHEN i = 50 THEN y ELSE x END; END LOOP; RETURN x; END $$;
+CREATE FUNCTION fl_while(x int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN WHILE x < 100 LOOP x := x + 1; IF x = 70 THEN x := x / 0; END IF; END LOOP; RETURN x; END $$;
+SELECT fl_div(1); SELECT fl_nn(1); SELECT fl_while(0);
+SQL
+)
+first=$(ec <<'SQL'
+SELECT fl_div(5000); SELECT fl_nn(50); SELECT fl_while(69);
+SQL
+)
+ok "$(echo "$late" | grep -o ERROR | wc -l)/$([ "$late" = "$first" ] && echo same || echo "differs: $late | $first")" '3/same' \
+   'a compiled loop: errors on a later turn named as on the first'
+
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

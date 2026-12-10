@@ -210,6 +210,23 @@ private:
     std::unique_ptr<state> m;
 };
 
+// A simple program over one row with no batch around it: its registers on the stack, each step's function called
+// directly, the typed operators resolved once.  make() gives none for a step only the batch evaluator runs.
+class scalar_program
+{
+public:
+    static constexpr size_t max_regs = 48;
+    static std::unique_ptr<scalar_program> make(const program& p);
+    // `params` are what param steps read, `outer` what outer steps read; the value's bytes go to `cx.out`.
+    bool run(std::span<const std::pair<datum, bool>> params, const std::vector<datum>* outer_values,
+             const std::vector<bool>* outer_nulls, eval_context& cx, datum& out, bool& null, db_error& err) const;
+
+private:
+    const program* m_p{nullptr};
+    std::vector<resolved> m_ops;                  // the typed arithmetic's operator, by step
+    std::vector<std::vector<type_oid>> m_types;   // a call's argument types, by step
+};
+
 // Marks `once` on each step of a call, cast or typed operator whose inputs are constants, parameters, the outer row or
 // other such steps, and whose function is not volatile: stable `'...'::timestamptz + :m * interval` in a scan.
 void mark_row_free(program& p);

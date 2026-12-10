@@ -1808,6 +1808,307 @@ bool simple_evaluator::eval(const program& p, std::span<const std::pair<datum, b
     return true;
 }
 
+std::unique_ptr<scalar_program> scalar_program::make(const program& p)
+{
+    if (p.volatile_ || p.regs.size() > max_regs || !p.domains.empty())
+        return nullptr;
+    auto s = std::unique_ptr<scalar_program>(new scalar_program);
+    s->m_p = &p;
+    s->m_ops.resize(p.code.size());
+    s->m_types.resize(p.code.size());
+    unsigned depth = 0;
+    for (size_t pc = 0; pc < p.code.size(); ++pc)
+    {
+        const instruction& in = p.code[pc];
+        if (in.a >= p.regs.size() && in.op != opcode::mask_pop)
+            return nullptr;
+        switch (in.op)
+        {
+        case opcode::param:
+        case opcode::outer:
+        case opcode::constant:
+        case opcode::and_:
+        case opcode::or_:
+        case opcode::not_:
+        case opcode::is_null:
+        case opcode::is_not_null:
+        case opcode::is_true:
+        case opcode::is_not_true:
+        case opcode::is_false:
+        case opcode::is_not_false:
+        case opcode::is_unknown:
+        case opcode::is_not_unknown:
+        case opcode::eq:
+        case opcode::ne:
+        case opcode::lt:
+        case opcode::le:
+        case opcode::gt:
+        case opcode::ge:
+        case opcode::choose:
+        case opcode::copy:
+            break;
+        case opcode::cast:
+            if (in.b >= p.regs.size())
+                return nullptr;
+            break;
+        case opcode::mask_true:
+        case opcode::mask_not_true:
+        case opcode::mask_null:
+            if (++depth > 62)
+                return nullptr;
+            break;
+        case opcode::mask_pop:
+            if (depth)
+                --depth;
+            break;
+        case opcode::is_distinct:
+        case opcode::is_not_distinct:
+            // A routine may wait on the session, which only the batch evaluator parks for.
+            if (!in.func || !in.func->func || !in.func->func->fn)
+                return nullptr;
+            s->m_types[pc] = {p.regs[in.b].oid, p.regs[in.c].oid};
+            break;
+        case opcode::call:
+        {
+            const func_info* fi = in.func ? in.func->func : nullptr;
+            if (!fi || !fi->fn || (in.c == 1 && !in.args.empty()) || in.domains_to > in.domains_from || in.args.size() > 8 ||
+                fi->vol == volatility::volatile_ || fi->agg || fi->window || fi->set_returning)
+                return nullptr;
+            auto& t = s->m_types[pc];
+            for (const reg r : in.args)
+                t.push_back(p.regs[r].oid);
+            if (in.d && !t.empty())
+                t[0] = in.d;
+            break;
+        }
+        case opcode::add:
+        case opcode::sub:
+        case opcode::mul:
+        case opcode::div:
+        case opcode::mod:
+        case opcode::neg:
+        {
+            const char* name = in.op == opcode::add ? "+" : in.op == opcode::sub || in.op == opcode::neg ? "-"
+                             : in.op == opcode::mul ? "*" : in.op == opcode::div ? "/" : "%";
+            db_error re;
+            if (!resolve_operator(name, in.op == opcode::neg ? 0 : in.type.oid, in.type.oid, s->m_ops[pc], re) ||
+                !s->m_ops[pc].func || !s->m_ops[pc].func->fn)
+                return nullptr;
+            s->m_types[pc] = {in.type.oid, in.type.oid};
+            break;
+        }
+        default:
+            return nullptr;
+        }
+    }
+    return s;
+}
+
+bool scalar_program::run(std::span<const std::pair<datum, bool>> params, const std::vector<datum>* outer_values,
+                         const std::vector<bool>* outer_nulls, eval_context& cx, datum& out, bool& null,
+                         db_error& err) const
+{
+    const program& p = *m_p;
+    datum v[max_regs];
+    bool n[max_regs];
+    for (size_t r = 0; r < p.regs.size(); ++r)
+        n[r] = true;
+    // The mask stack for one row: bit k whether the row is on at depth k.
+    uint64_t stack = 1;
+    unsigned depth = 0;
+    bool live = true;
+    const auto truth = [&](reg r) { return n[r] ? -1 : v[r].b ? 1 : 0; };
+    const auto put = [&](reg r, int t) {
+        n[r] = t < 0;
+        v[r] = datum{};
+        v[r].b = t > 0;
+    };
+    const auto fail = [&]() {
+        if (err.sqlstate == "!wait")
+            err = db_error{"XX000", "an expression waited outside a statement"};
+        return false;
+    };
+    for (size_t pc = 0; pc < p.code.size(); ++pc)
+    {
+        const instruction& in = p.code[pc];
+        switch (in.op)
+        {
+        case opcode::mask_true:
+        case opcode::mask_not_true:
+        case opcode::mask_null:
+        {
+            const int t = truth(in.a);
+            const bool keep = live && (in.op == opcode::mask_true ? t == 1 : in.op == opcode::mask_not_true ? t != 1 : t < 0);
+            ++depth;
+            stack = keep ? stack | (uint64_t{1} << depth) : stack & ~(uint64_t{1} << depth);
+            live = keep;
+            continue;
+        }
+        case opcode::mask_pop:
+            if (depth)
+                --depth;
+            live = (stack >> depth) & 1;
+            continue;
+        default:
+            break;
+        }
+        if (!live)
+            continue;
+        const reg a = in.a;
+        switch (in.op)
+        {
+        case opcode::param:
+            n[a] = in.b >= params.size() || params[in.b].second;
+            v[a] = n[a] ? datum{} : params[in.b].first;
+            break;
+        case opcode::outer:
+            n[a] = !outer_values || in.b >= outer_values->size() || (*outer_nulls)[in.b];
+            v[a] = n[a] ? datum{} : (*outer_values)[in.b];
+            break;
+        case opcode::constant:
+            v[a] = p.constants[in.b].first;
+            n[a] = p.constants[in.b].second;
+            break;
+        case opcode::call:
+        {
+            datum av[8];
+            bool an[8];
+            const size_t k = in.args.size();
+            for (size_t i = 0; i < k; ++i)
+            {
+                av[i] = v[in.args[i]];
+                an[i] = n[in.args[i]];
+            }
+            cx.coll = in.coll;
+            datum r{};
+            bool rn = false;
+            if (!exec::call_fn(in.func, std::span<const datum>(av, k), std::span<const bool>(an, k), m_types[pc], cx, r,
+                               rn, err))
+                return fail();
+            v[a] = r;
+            n[a] = rn;
+            break;
+        }
+        case opcode::cast:
+        {
+            if (n[in.b])
+            {
+                n[a] = true;
+                break;
+            }
+            datum d = v[in.b];
+            bool rn = false;
+            cx.coll = in.coll;
+            if (!exec::cast_value(in, p.regs[in.b].oid, d, cx, err, &rn))
+                return fail();
+            v[a] = rn ? datum{} : d;
+            n[a] = rn;
+            break;
+        }
+        case opcode::eq:
+        case opcode::ne:
+        case opcode::lt:
+        case opcode::le:
+        case opcode::gt:
+        case opcode::ge:
+        {
+            if (n[in.b] || n[in.c])
+            {
+                put(a, -1);
+                break;
+            }
+            const int c = compare(type_ref{in.type.oid, in.type.typmod, in.coll}, v[in.b], v[in.c]);
+            const bool r = in.op == opcode::eq ? c == 0 : in.op == opcode::ne ? c != 0 : in.op == opcode::lt ? c < 0
+                         : in.op == opcode::le ? c <= 0 : in.op == opcode::gt ? c > 0 : c >= 0;
+            put(a, r ? 1 : 0);
+            break;
+        }
+        case opcode::add:
+        case opcode::sub:
+        case opcode::mul:
+        case opcode::div:
+        case opcode::mod:
+        case opcode::neg:
+        {
+            const bool unary = in.op == opcode::neg;
+            const datum av[2] = {v[in.b], unary ? datum{} : v[in.c]};
+            const bool an[2] = {n[in.b], unary ? false : n[in.c]};
+            datum r{};
+            bool rn = false;
+            const size_t k = unary ? 1 : 2;
+            if (!exec::call_fn(&m_ops[pc], std::span<const datum>(av, k), std::span<const bool>(an, k),
+                               std::span<const type_oid>(m_types[pc].data(), k), cx, r, rn, err))
+                return fail();
+            v[a] = r;
+            n[a] = rn;
+            break;
+        }
+        case opcode::and_:
+        case opcode::or_:
+        {
+            const int x = truth(in.b), y = truth(in.c);
+            if (in.op == opcode::and_)
+                put(a, (x == 0 || y == 0) ? 0 : (x < 0 || y < 0) ? -1 : 1);
+            else
+                put(a, (x == 1 || y == 1) ? 1 : (x < 0 || y < 0) ? -1 : 0);
+            break;
+        }
+        case opcode::not_:
+        {
+            const int x = truth(in.b);
+            put(a, x < 0 ? -1 : 1 - x);
+            break;
+        }
+        case opcode::is_null:
+        case opcode::is_unknown:
+            put(a, n[in.b] ? 1 : 0);
+            break;
+        case opcode::is_not_null:
+        case opcode::is_not_unknown:
+            put(a, n[in.b] ? 0 : 1);
+            break;
+        case opcode::is_true:
+            put(a, truth(in.b) == 1 ? 1 : 0);
+            break;
+        case opcode::is_not_true:
+            put(a, truth(in.b) != 1 ? 1 : 0);
+            break;
+        case opcode::is_false:
+            put(a, truth(in.b) == 0 ? 1 : 0);
+            break;
+        case opcode::is_not_false:
+            put(a, truth(in.b) != 0 ? 1 : 0);
+            break;
+        case opcode::is_distinct:
+        case opcode::is_not_distinct:
+        {
+            bool distinct;
+            if (n[in.b] || n[in.c])
+                distinct = n[in.b] != n[in.c];
+            else
+            {
+                const datum av[2] = {v[in.b], v[in.c]};
+                const bool an[2] = {false, false};
+                datum r{};
+                bool rn = false;
+                if (!exec::call_fn(in.func, av, an, m_types[pc], cx, r, rn, err))
+                    return fail();
+                distinct = rn || !r.b;
+            }
+            put(a, (in.op == opcode::is_distinct) == distinct ? 1 : 0);
+            break;
+        }
+        default:   // choose, copy
+            v[a] = v[in.b];
+            n[a] = n[in.b];
+            break;
+        }
+    }
+    out = v[p.result];
+    null = n[p.result];
+    return true;
+}
+
 void mark_row_free(program& p)
 {
     if (p.code.size() < 2)
