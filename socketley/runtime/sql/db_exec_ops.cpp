@@ -1264,6 +1264,9 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
         std::make_heap(heap.begin(), heap.end(), later);
         std::unordered_set<std::string> taken;
         std::string from, to, trow;
+        // A cell's index keys end to end, each one's end in got_end: kept from cell to cell.
+        std::string got_keys;
+        std::vector<uint32_t> got_end;
         arena scratch;
         const uint16_t want_col[1] = {n.column};
         uint32_t want = n.yield_at ? n.yield_at : 8;
@@ -1417,7 +1420,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
             }
             // A cell: its entries once they are few, else its four quarters.
             gist::knn_range(n.gist_cls, n.part, it.cell, from, to);
-            std::vector<std::string> got_keys;
+            got_keys.clear();
+            got_end.clear();
             bool more = false;
             {
                 auto cur = e.t->scan(n.index, from, false, to, true);
@@ -1437,12 +1441,13 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (st == step::end || k >= std::string_view(to))
                         break;
-                    if (got_keys.size() == cell_cap && it.cell.size > 0)
+                    if (got_end.size() == cell_cap && it.cell.size > 0)
                     {
                         more = true;
                         break;
                     }
-                    got_keys.emplace_back(k);
+                    got_keys += k;
+                    got_end.push_back(static_cast<uint32_t>(got_keys.size()));
                 }
             }
             if (more)
@@ -1457,8 +1462,9 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 }
                 continue;
             }
-            for (const std::string& k : got_keys)
+            for (size_t g = 0, at = 0; g < got_end.size(); at = got_end[g++])
             {
+                const std::string_view k(got_keys.data() + at, got_end[g] - at);
                 std::string_view table_key;
                 const double d = gist::knn_entry(n.gist_cls, k, q.x, q.y, table_key);
                 heap.push_back({d, 1, {}, std::string(table_key), {}});
