@@ -100,8 +100,12 @@ check "the one-shard runtime keeps the whole set" "${SINGLE# }" "0-3"
 [ "$HELPERS" -gt 0 ] || bad "a worker has helper threads to look at"
 check "every helper thread of a worker keeps the whole set" "$HELPERS_WIDE of $HELPERS" "$((HELPERS - SANITIZER_THREADS)) of $HELPERS"
 check "and the idp's two shards start four hashing threads between them" "$HASHERS" "4"
-check "stats names each shard's CPU" "$("$BIN" stats pa 2>&1 | awk -F: '/^cpus:/ {print $2}' | sort | tr '\n' ' ')" \
-      "$(printf '%s\n' "${LOOPS[@]}" | sort | head -2 | tr '\n' ' ')"
+# Two of the four loops' CPUs, each its own: which two follows the topology (one thread of every core first), so on a
+# machine whose siblings are numbered side by side the first set takes 0 and 2.
+PA_CPUS=$("$BIN" stats pa 2>&1 | awk -F: '/^cpus:/ {gsub(/ /, "", $2); print $2}' | sort -u)
+PA_IN=0
+for c in $PA_CPUS; do printf '%s\n' "${LOOPS[@]}" | grep -qx "$c" && PA_IN=$((PA_IN + 1)); done
+check "stats names each shard's CPU" "$(echo $PA_CPUS | wc -w) of them loops: $PA_IN" "2 of them loops: 2"
 
 echo
 echo "shard cpus: PASS=$PASS FAIL=$FAIL"

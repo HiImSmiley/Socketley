@@ -46,7 +46,9 @@ s3 "$ANN" -o /dev/null -X PUT --data-binary @"$T/three.bin" "$U/fotos/three.bin"
 
 # ── the well-known names, through Samba's NDR ──
 if command -v rpcclient >/dev/null 2>&1; then
-    rpc() { rpcclient 127.0.0.1 -p "$PS" -U "$KA%$SA" -c "$1" 2>&1; }
+    # A configuration of its own, empty, so a host without /etc/samba/smb.conf does not add its complaint to the answer.
+    : > "$T/rpc-smb.conf"
+    rpc() { rpcclient -s "$T/rpc-smb.conf" 127.0.0.1 -p "$PS" -U "$KA%$SA" -c "$1" 2>&1; }
     check "rpcclient lookupsids3 reads the answer" "$(rpc 'lookupsids3 S-1-5-32-544 S-1-1-0' | tr '\n' '|')" \
         'S-1-5-32-544 Administrators (4)|S-1-1-0 Everyone (5)|'
     check "rpcclient lookupnames4 likewise" "$(rpc 'lookupnames4 Administrators' | awk '{print $1, $2}')" \

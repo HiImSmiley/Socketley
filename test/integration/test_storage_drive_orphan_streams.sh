@@ -27,6 +27,7 @@ trap daemon_stop EXIT
 SOCKETLEY_STORAGE_ORPHAN_SWEEP=20:4 daemon_start "$BIN"
 drive_start orphans --shards 2
 S=$(date +%s.%N)
+S_NS=$(date +%s%N)
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 for i in 1 2 3 4; do s3 "$ANN" -o /dev/null -X PUT --data-binary "file $i" "$U/fotos/live$i.txt"; done
 echo kept > "$T/k"
@@ -41,7 +42,7 @@ mkdir -p "$SD/01" "$SD/0f"
 orphan="$SD/01/0123456789abcdef.$(basename "$one" | cut -d. -f2)"
 cp "$one" "$orphan"
 young="$SD/0f/0fedcba987654321.$(basename "$one" | cut -d. -f2)"
-while [ "$(echo "$(date +%s.%N) < $S + 19" | bc)" = 1 ]; do sleep 0.1; done
+while [ "$(date +%s%N)" -lt $((S_NS + 19000000000)) ]; do sleep 0.1; done
 cp "$one" "$young"
 for _ in $(seq 1 30); do [ -e "$orphan" ] || break; sleep 0.5; done
 check "the stream of a file no shard has is swept" "$([ -e "$orphan" ] && echo kept || echo gone)" gone

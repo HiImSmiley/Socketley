@@ -20,6 +20,8 @@
 #   * FTP's MFMT (test_storage_drive_ftp.sh)
 # suite: isolated
 set -uo pipefail
+# stat prints %.9Y with the locale's decimal mark, a comma under de_DE.
+export LC_ALL=C
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE="$(cd "$(dirname "$0")" && pwd)"
