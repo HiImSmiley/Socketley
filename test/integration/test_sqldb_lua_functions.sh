@@ -210,6 +210,13 @@ ok "$(q "SELECT l.oid, l.lanplcallfoid, l.laninline, l.lanvalidator, e.oid, p.pr
 ok "$(q "SELECT p.provolatile, l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'add_l'")" \
    "i|lua" "pg_proc names the language and the volatility"
 
+# Negative integers reach Lua as themselves, an OID as its unsigned value: a literal, a column over a batch, a parameter.
+q "CREATE FUNCTION oid_l(o oid) RETURNS text LANGUAGE lua IMMUTABLE AS 'return string.format(\"%d\", o)'" >/dev/null
+ok "$(q "SELECT add_l(-1, 0), add_l(-40, -2), add_l(-2147483647, -1), oid_l(4294967295::oid)")" \
+   "-1|-42|-2147483648|4294967295" "negative int arguments, the largest OID"
+ok "$(q "SELECT sum(add_l(-a, 0)) FROM generate_series(1, 600) a")" "-180300" "negative int arguments over a batch"
+ok "$(q "PREPARE ng(int) AS SELECT add_l(\$1, 0); EXECUTE ng(-7)")" "-7" "a negative int parameter"
+
 # ── after a restart ─────────────────────────────────────────────────────────
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" || echo "  FAIL: the runtime does not answer after its restart"

@@ -80,8 +80,8 @@ void push_value(lua_State* L, type_oid t, const datum& d, const zone* tz, int de
     {
     case types::bool_: lua_pushboolean(L, d.b); return;
     case types::int2: lua_pushnumber(L, d.i16); return;
-    case types::int4:
-    case types::oid: lua_pushnumber(L, t == types::oid ? static_cast<uint32_t>(d.i32) : d.i32); return;
+    case types::int4: lua_pushnumber(L, d.i32); return;
+    case types::oid: lua_pushnumber(L, static_cast<uint32_t>(d.i32)); return;
     case types::int8:
         if (d.i64 >= -(int64_t{1} << 53) && d.i64 <= (int64_t{1} << 53))
         {
