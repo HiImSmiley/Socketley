@@ -10,6 +10,7 @@
 #   * a step computed on the first row of the batch rather than the first row of its mask
 #   * the outer row's value kept from one run of a correlated sub-select to the next
 #   * a parameter's value kept from one EXECUTE of a prepared statement to the next
+#   * a stored range check's other side kept from one rescan of a LATERAL scan to the next
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -72,6 +73,8 @@ ok "$(q "SELECT (SELECT count(*) FROM rr WHERE r && int8range(100, 150)), (SELEC
    "50|5|78|730|120|773|78|25|0" "a stored range column against a range no row changes, compared on its stored bytes: each relation, NULL rows, inside an AND, a NULL side"
 ok "$(q "SELECT string_agg((SELECT count(*) FROM rr WHERE r && int8range(o * 100, o * 100 + 50))::text, ' ' ORDER BY o) FROM generate_series(1, 3) o")" \
    "50 51 51" "a stored range check whose other side reads the outer row is computed again for each outer row"
+ok "$(q "SELECT string_agg(o::text || ':' || c::text, ' ' ORDER BY o) FROM generate_series(1, 3) o, LATERAL (SELECT count(*) c FROM rr WHERE rr.r && int8range(o * 100, o * 100 + 50)) l")" \
+   "1:50 2:51 3:51" "a LATERAL scan run again for each outer row checks its stored ranges against that row's range"
 echo ""
 echo "row-free: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

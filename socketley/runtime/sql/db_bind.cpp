@@ -1472,12 +1472,20 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     // The windows of this level are its own; an outer level's pending ones wait until this one is done.
     std::vector<const ast::window_def*> saved_windows;
     saved_windows.swap(m_pending_windows);
+    // An aggregate around a sub-select does not hold the sub-select's own calls: Postgres binds it as a level of its own.
     struct restore
     {
         binder& b;
         std::vector<const ast::window_def*>& saved;
-        ~restore() { b.m_pending_windows.swap(saved); }
-    } r{*this, saved_windows};
+        uint32_t srfs;
+        bool in_aggregate;
+        ~restore()
+        {
+            b.m_pending_windows.swap(saved);
+            b.m_srfs = srfs;
+            b.m_in_aggregate = in_aggregate;
+        }
+    } r{*this, saved_windows, m_srfs, std::exchange(m_in_aggregate, false)};
 
     // WITH: each query bound in order, later ones seeing earlier ones.
     if (s.with)

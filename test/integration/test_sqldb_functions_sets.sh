@@ -8,6 +8,7 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a set-returning function refused, giving one row, losing its order, or a select list not unnesting it
+#   * a sub-select inside an aggregate refused for the set-returning call or aggregate of its own level
 #   * FROM's column names: the function's, an alias's, OUT's or TABLE's, a row type's fields; WITH ORDINALITY
 #   * LATERAL arguments read from the wrong row, a STRICT set of NULL giving a row
 #   * a function calling itself refused, reusing the run of another depth, or crashing past the stack: 54001
@@ -825,6 +826,14 @@ ok "$(deepest frm 1920 1844160)|$(deep frm 1921)" "1844160|54001" "with a call i
 ok "$(q "SELECT pfact(1), forever(1)" | sed -n 's/^\(ERROR:  stack depth limit exceeded\).*/\1/p')" \
    "ERROR:  stack depth limit exceeded" "an endless one: 54001"
 ok "$(q "SELECT fib(10), pfib(10)")" "55|55" "and the session answers after it"
+
+# A sub-select inside an aggregate's arguments, FILTER or ORDER BY is a query level of its own, as on Postgres.
+ok "$(q "SELECT string_agg((SELECT sum(a) FROM generate_series(1, o) a)::text, ' ' ORDER BY o), sum((SELECT count(*) FROM generate_series(1, o)))  FROM generate_series(1, 3) o")" \
+   "1 3 6|6" "a sub-select with a set-returning call in FROM, inside an aggregate's argument"
+ok "$(q "SELECT count(*) FILTER (WHERE o > (SELECT max(x) FROM generate_series(1, 2) x)), string_agg(o::text, ',' ORDER BY (SELECT count(*) FROM generate_series(1, 6 - o))) FROM generate_series(1, 5) o")" \
+   "3|5,4,3,2,1" "an aggregate inside a sub-select in FILTER and in the aggregate's ORDER BY"
+ok "$(q "SELECT sum(generate_series(1, 3))" | grep -o 'ERROR:  aggregate function calls cannot contain set-returning function calls')" \
+   "ERROR:  aggregate function calls cannot contain set-returning function calls" "a set-returning call in the aggregate's own argument is still refused"
 
 echo
 echo "  $PASS/$TOTAL passed, $FAIL failed"
