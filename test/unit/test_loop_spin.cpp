@@ -124,14 +124,33 @@ uint64_t thread_cpu_us()
     return static_cast<uint64_t>(ts.tv_sec) * 1000000u + static_cast<uint64_t>(ts.tv_nsec) / 1000u;
 }
 
-// Turns the loop with `timeout_ms` a turn until `seconds` have passed, and answers the CPU it took meanwhile.
-uint64_t turn_for(event_loop& loop, double seconds, int timeout_ms)
+// Turns the loop with `timeout_ms` a turn until `seconds` have passed, and answers the CPU it took meanwhile; `spinning`
+// counts the turns that began with the score saying spin, each of which spins when it finds nothing.
+uint64_t turn_for(event_loop& loop, double seconds, int timeout_ms, uint64_t* spinning = nullptr)
 {
     const uint64_t from = thread_cpu_us();
     const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     while (std::chrono::steady_clock::now() < until)
+    {
+        if (spinning && loop.m_taskrun_flag && loop.m_spin_score > 0)
+            ++*spinning;
         loop.poll_completions(timeout_ms);
+    }
     return thread_cpu_us() - from;
+}
+
+// What the same turns cost a loop that cannot spin, before and after `measure`, the larger of the two: the wakes
+// themselves, which a VM charges several times what bare metal does (1000 waits of 1 ms took 8-10 ms of CPU on one).
+template <class Measure>
+uint64_t against_baseline(double seconds, int timeout_ms, uint64_t& baseline, Measure&& measure)
+{
+    fixture quiet;
+    quiet.loop.m_taskrun_flag = false;
+    const uint64_t before = turn_for(quiet.loop, seconds, timeout_ms);
+    const uint64_t used = measure();
+    const uint64_t after = turn_for(quiet.loop, seconds, timeout_ms);
+    baseline = std::max(before, after);
+    return used;
 }
 
 // Writes 64 bytes to each of `fds` every `gap` until `stop`, busy-waiting between them so the gap is the gap and not a
@@ -162,10 +181,14 @@ bool two_cpus()
 TEST_CASE("a loop nobody writes to takes no CPU")
 {
     fixture f;
-    // A second of turns that each wait up to 20 ms, as a worker does when a link has no notification it trusts.
-    const uint64_t used = turn_for(f.loop, 1.0, 20);
-    INFO("the loop thread took " << used << " us of CPU in 1 s with nothing to read");
-    CHECK(used < 5000);
+    // A second of turns that each wait up to 20 ms, as a worker does when a link has no notification it trusts: at
+    // most the spins the score allows before it turns, and no more CPU than the waits cost a loop that cannot spin.
+    uint64_t spinning = 0, baseline = 0;
+    const uint64_t used = against_baseline(1.0, 20, baseline, [&] { return turn_for(f.loop, 1.0, 20, &spinning); });
+    INFO("the loop thread took " << used << " us of CPU in 1 s with nothing to read, " << baseline
+                                 << " us without a spin; " << spinning << " turns began spinning");
+    CHECK(spinning <= static_cast<uint64_t>(event_loop::SPIN_SCORE_MAX));
+    CHECK(used < 2 * baseline + 1000);
 }
 
 TEST_CASE("the spin ends within milliseconds of the last message")
@@ -187,10 +210,14 @@ TEST_CASE("the spin ends within milliseconds of the last message")
         f.loop.poll_completions(1);
     REQUIRE(f.bytes() == sent);
     // The second after it with turns of 1 ms, the shortest wait a worker uses, so every wake is a chance to spin: the
-    // wakes themselves cost under a millisecond, and a spin each wake that nothing ended would cost five.
-    const uint64_t used = turn_for(f.loop, 1.0, 1);
-    INFO("the loop thread took " << used << " us of CPU in the second after the last message");
-    CHECK(used < 3000);
+    // score turns within SPIN_SCORE_MAX / SPIN_MISS spins, where a spin that nothing ended would begin all 1000 turns,
+    // and the CPU stays that of the same wakes on a loop that cannot spin.
+    uint64_t spinning = 0, baseline = 0;
+    const uint64_t used = against_baseline(1.0, 1, baseline, [&] { return turn_for(f.loop, 1.0, 1, &spinning); });
+    INFO("the loop thread took " << used << " us of CPU in the second after the last message, " << baseline
+                                 << " us without a spin; " << spinning << " turns began spinning");
+    CHECK(spinning <= static_cast<uint64_t>(event_loop::SPIN_SCORE_MAX));
+    CHECK(used < 2 * baseline + 1000);
 }
 
 // Serves a message on each of the fixture's connections every `gap` for a second, and answers the loop thread's CPU
