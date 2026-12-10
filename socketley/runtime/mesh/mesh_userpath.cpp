@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <thread>
 #include <cstring>
 
 #include <netinet/in.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include "../../shared/net/socket_tuning.h"
@@ -81,9 +81,9 @@ user_path::user_path(event_loop& loop, io_handler* owner)
           if (m_tun >= 0 && ::write(m_tun, buf, len) < 0) {}
       })
 {
-    // A quarter of the machine's threads, at most four: what tailscaled's crypto takes of it, and no more.
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    m_pool = std::make_unique<parallel_batch>(std::clamp(hw / 4, 1u, 4u));
+    // A quarter of the CPUs this process may run on, at most four: what tailscaled's crypto takes, and no lane that
+    // would only take turns with the loop on the same core.
+    m_pool = std::make_unique<parallel_batch>(std::clamp(event_loop::helper_cpu_count() / 4, 1u, 4u));
     m_rxbufs.resize(8);
     for (rx_buf& b : m_rxbufs)
         b.buf.resize(65536);
@@ -104,6 +104,8 @@ bool user_path::open_tun(const std::string& ifname, std::string& why)
     if (m_tun < 0)
         return false;
     m_tun_buf.resize(tun::max_segment);
+    // A tunnel's traffic is a stream: between its packets the loop spins a while rather than sleeping into the next.
+    m_loop.spin_for_stream();
     arm_tun();
     return true;
 }
@@ -202,9 +204,10 @@ void user_path::arm_tun()
 {
     if (m_closing || m_tun < 0)
         return;
-    m_tun_req = io_request{m_owner, reinterpret_cast<char*>(this), m_tun, 0, op_read};
-    m_tun_req_pending = m_loop.submit_read(m_tun, reinterpret_cast<char*>(m_tun_buf.data()),
-                                           static_cast<uint32_t>(m_tun_buf.size()), &m_tun_req, true);
+    // The ring's read is a recv, which a TUN (no socket) answers ENOTSOCK at once: its readiness is waited for, the
+    // packets read after.
+    m_tun_req = io_request{m_owner, reinterpret_cast<char*>(this), m_tun, 0, op_poll};
+    m_tun_req_pending = m_loop.submit_poll_add(m_tun, POLLIN, &m_tun_req);
 }
 
 void user_path::arm_udp(rx_socket& s, bool& pending)
@@ -372,16 +375,15 @@ bool user_path::on_cqe(io_request* req, struct io_uring_cqe* cqe)
     const int64_t now = wall::now_ms();
     if (tun)
     {
-        // The first read the ring made, then what else is there without it.
+        // What is there, read until none is left; before a device, read and dropped, or the poll would answer again.
         const uint64_t t0 = mono_ns();
-        if (res > 0 && m_dev)
-            from_tun(m_tun_buf.data(), static_cast<size_t>(res), now);
-        for (int round = 0; round < tun_rounds && m_dev; ++round)
+        for (int round = 0; round < tun_rounds && res >= 0; ++round)
         {
             const ssize_t r = ::read(m_tun, m_tun_buf.data(), m_tun_buf.size());
             if (r <= 0)
                 break;
-            from_tun(m_tun_buf.data(), static_cast<size_t>(r), now);
+            if (m_dev)
+                from_tun(m_tun_buf.data(), static_cast<size_t>(r), now);
         }
         const uint64_t t1 = mono_ns();
         flush_out();

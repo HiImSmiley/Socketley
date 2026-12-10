@@ -598,6 +598,12 @@ struct conn
     std::string peer;
     // Who the authenticator said made the request, for the script.
     std::string principal;
+    // The Basic credentials this connection was last let in with by a key, its verdict and the authenticator's
+    // generation then: the same header under the same keys is that key again, not decoded and checked again.
+    std::string basic_cred;
+    std::string basic_principal;
+    std::shared_ptr<const user_identity> basic_user;
+    uint64_t    basic_gen{0};
     // The user its key signs for, null for a request with no credentials.
     std::shared_ptr<const user_identity> user;
     // The CORS header lines every answer to this request carries, empty unless a rule allows its origin.

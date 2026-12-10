@@ -919,8 +919,6 @@ bool stream_run::metadata(const std::shared_ptr<kconn>& c, int16_t v, int32_t co
 
 // ─── produce ────────────────────────────────────────────────────────────────
 
-namespace
-{
 struct produce_op
 {
     std::weak_ptr<kconn> conn;
@@ -931,7 +929,24 @@ struct produce_op
     // Answers of the shards leading partitions of it under --no-cluster, which `resp` points into.
     std::vector<std::shared_ptr<std::string>> keep;
 };
-}   // namespace
+
+std::shared_ptr<produce_op> stream_run::take_produce_op()
+{
+    // An op whose answer went out (the ring holds its only reference) is taken again with its answer's room.
+    auto& slot = m_produce_ops[m_produce_op_at];
+    m_produce_op_at = (m_produce_op_at + 1) % m_produce_ops.size();
+    if (!slot || slot.use_count() != 1)
+    {
+        slot = std::make_shared<produce_op>();
+        return slot;
+    }
+    produce_op& o = *slot;
+    o.pending = 0;
+    o.keep.clear();
+    o.resp.throttle_time_ms = 0;
+    o.resp.node_endpoints.clear();
+    return slot;
+}
 
 int16_t stream_run::check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup)
 {
@@ -1135,7 +1150,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
         may(*c, acl_op::write, acl_resource::transactional_id, q.transactional_id) &&
         add_implicitly(c, v, corr, body, q))
         return false;
-    auto op = std::make_shared<produce_op>();
+    auto op = take_produce_op();
     op->conn = c;
     op->version = v;
     op->correlation = corr;
@@ -1167,6 +1182,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
         {
             const auto& pq = tq.partition_data[pi];
             auto& pr = tr.partition_responses[pi];
+            pr = {};
             pr.index = pq.index;
             pr.base_offset = -1;
             pr.log_append_time_ms = -1;

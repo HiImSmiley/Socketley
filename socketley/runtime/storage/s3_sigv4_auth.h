@@ -119,6 +119,11 @@ public:
     std::string display_name(std::string_view id) const override;
     uint64_t max_bytes_of(std::string_view id) const override;
     void keep_current() override { maybe_reload(); }
+    uint64_t generation() override
+    {
+        maybe_reload();
+        return m_generation;
+    }
     bool issue_session(std::string_view access_key, int64_t expires, std::string_view policy, std::string_view role,
                        session_credentials& out) override;
     bool issue_session_as(std::string_view user_id, int64_t expires, std::string_view policy, std::string_view role,
@@ -161,6 +166,7 @@ private:
 
     sigv4_config m_cfg;
     credential_set m_creds;
+    uint64_t m_generation{1};
     s3::verify_options m_opts;
     std::vector<s3::header_field> m_fields;
 

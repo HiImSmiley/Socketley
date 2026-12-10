@@ -155,6 +155,9 @@ class authenticator
 {
 public:
     virtual ~authenticator() = default;
+    // Moves on whenever the keys or the users change, so a verdict kept under one is asked again after; 0 where none
+    // may be kept.
+    virtual uint64_t generation() { return 0; }
     virtual auth_verdict authorize(const request_view& req) = 0;
     // A signed form's verdict; an authenticator that holds no credentials can verify none.
     virtual auth_verdict authorize_post(const post_signature& /*sig*/)

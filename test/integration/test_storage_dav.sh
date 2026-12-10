@@ -3,6 +3,8 @@
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
+#   * a connection let in by a key still let in by it after the key left the
+#     credentials file
 #   * a drive that takes no credentials, takes wrong ones, or asks a browser
 #     for them when the web interface signs in itself
 #   * a folder, a file or a bucket a WebDAV client makes, lists, copies, moves
@@ -128,6 +130,30 @@ except Exception:
 PY
 )" "401 207"
 check "a wrong secret is 401" "$(code -u "AKIADAVANN0000000000:nope" -X PROPFIND "$U/~dav/")" 401
+# A connection let in once by a key is let in again by the same header without checking it: a key taken out of the
+# credentials file must end that, on the connection that still sends it.
+check "a key taken out of the credentials file no longer lets in a connection it let in before" "$(python3 - "$P1" "$T/creds" <<'PY'
+import base64, http.client, shutil, sys, time
+port, creds = int(sys.argv[1]), sys.argv[2]
+shutil.copy(creds, creds + ".keep")
+with open(creds, "a") as f:
+    f.write("[cara]\nAKIADAVCARA000000000:davcarasecretdavcarasecretdavcarasecret00\n")
+time.sleep(1.5)
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+h = {"Depth": "0", "Authorization": "Basic " + base64.b64encode(
+    b"AKIADAVCARA000000000:davcarasecretdavcarasecretdavcarasecret00").decode()}
+out = []
+for _ in range(2):
+    c.request("PROPFIND", "/~dav/", headers=h); r = c.getresponse(); r.read(); out.append(r.status)
+shutil.move(creds + ".keep", creds)
+time.sleep(1.5)
+try:
+    c.request("PROPFIND", "/~dav/", headers=h); r = c.getresponse(); r.read(); out.append(r.status)
+except Exception:
+    out.append("closed")
+print(*out)
+PY
+)" "207 207 401"
 
 # Folders and files.
 check "MKCOL at the root makes a bucket" "$(code -u "$A" -X MKCOL "$U/~dav/docs/")" 201

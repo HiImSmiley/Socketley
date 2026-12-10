@@ -17,6 +17,7 @@
 #include "../../shared/util/hex.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/xml_doc.h"
+#include "../../shared/loop/coarse_clock.h"
 
 namespace socketley::storage
 {
@@ -1021,7 +1022,8 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(fs::fs_err::ok));
                 return;
             }
-            const auto t = failure_bar::clock::now();
+            // The bar counts in minutes: the kernel's tick is clock enough, here as in storage_dav.cpp.
+            const auto t = socketley::coarse_now();
             const int64_t wait = m_misses.barred_for(who, t);
             if (!wait)
                 m_misses.missed(who, t);

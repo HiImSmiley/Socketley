@@ -412,6 +412,9 @@ inline constexpr size_t max_fetch_sessions = 1000;
 // broker.session.timeout.ms) less 2 s, counted from when the heartbeat was sent.
 inline constexpr int64_t lease_ms = 7000;
 
+// A produce request's answer while its partitions' records become durable (stream_kafka.cpp).
+struct produce_op;
+
 class stream_run : public io_handler, public socketley::http::conn_hooks, public request_origin
 {
     friend class web_front;
@@ -505,6 +508,10 @@ private:
     static constexpr size_t reply_room_kept = 1u << 20;
     // A produce request decoded into the room of the one before (produce is not entered again while it decodes).
     socketley::kafka::ProduceRequest m_produce_req;
+    // The ops of the last produce requests, each taken again once answered, so an answer's vectors keep their room.
+    std::vector<std::shared_ptr<produce_op>> m_produce_ops{std::vector<std::shared_ptr<produce_op>>(64)};
+    size_t m_produce_op_at{0};
+    std::shared_ptr<produce_op> take_produce_op();
     // Quotas: `amount` of `kind` metered against the bound that applies to the connection, and the throttle it asks.
     int64_t quota_record(const kconn& c, quota_kind kind, double amount);
     // No request of the connection is read for `ms` once its answer has gone (KIP-219).

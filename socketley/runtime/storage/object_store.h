@@ -48,6 +48,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1034,6 +1035,12 @@ public:
     // Keeps a copy of `fd`, the file `read` came from, when it is a large plain object this shard indexes as it is.
     void keep_open(std::string_view bucket, std::string_view key, const object_meta& read, int fd, uint64_t data_off);
 
+    // Whether the key names a file, where this shard tells at once (its own key, none waiting to be made durable);
+    // nothing where stat_object has to ask.
+    // What stat_object would answer, when that is known now without a wait or a read (a key of this shard and no
+    // durable write pending): false otherwise. A missing bucket leaves `m` null.
+    bool stat_known(std::string_view bucket, std::string_view key, st& r, const object_meta*& m) const;
+    std::optional<bool> file_known(std::string_view bucket, std::string_view key) const;
     // The metadata of any object, from memory when this shard owns the key and
     // from the object's own header otherwise.
     void stat_object(std::string_view bucket, std::string_view key,
@@ -1553,6 +1560,10 @@ private:
     void apply_delete(bucket& b, const std::string& key);
     // Opens the object file at `rel` below `dir_fd` and reads its header, which must be `key`'s.
     void open_file(int dir_fd, std::string rel, std::string key, size_t prefetch, std::function<void(open_result)> cb);
+    // An open_file's key, answer and header buffer, held once by its reads.
+    struct open_file_state;
+    // The header read of an open file, `want` bytes; again, longer, when the header is longer than that.
+    void open_file_read(const std::shared_ptr<open_file_state>& s, size_t want);
 
     // The versioned halves of a commit and a delete, run under the key's lane by its owner.
     struct vop;

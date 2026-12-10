@@ -841,6 +841,35 @@ void object_store::stat_object(std::string_view bucket_name, std::string_view ke
     stat_object_now(bucket_name, key, std::move(cb));
 }
 
+bool object_store::stat_known(std::string_view bucket_name, std::string_view key, st& r, const object_meta*& m) const
+{
+    if (!m_durable.empty())
+        return false;
+    const bucket* b = find_bucket(bucket_name);
+    if (!b || b->closing)
+    {
+        r = st::no_such_bucket;
+        m = nullptr;
+        return true;
+    }
+    if (!owns(bucket_name, key))
+        return false;
+    m = find(bucket_name, key);
+    if (!m)
+        m = latest_marker(bucket_name, key);
+    r = m && !is_delete_marker(*m) ? st::ok : st::no_such_key;
+    return true;
+}
+
+std::optional<bool> object_store::file_known(std::string_view bucket_name, std::string_view key) const
+{
+    st r;
+    const object_meta* m;
+    if (!stat_known(bucket_name, key, r, m) || r == st::no_such_bucket)
+        return std::nullopt;
+    return r == st::ok;
+}
+
 void object_store::stat_object_own(std::string_view bucket_name, std::string_view key,
                                    std::function<void(st, const object_meta&)> cb)
 {
@@ -3772,98 +3801,103 @@ void object_store::open_object_now(std::string_view bucket_name, std::string_vie
     open_file(b->data_fd, object_rel_path(key_sv), std::string(key_sv), prefetch, std::move(cb));
 }
 
+struct object_store::open_file_state
+{
+    std::string key;
+    std::function<void(open_result)> cb;
+    std::string buf;
+    size_t prefetch{0};
+    int fd{-1};
+};
+
 void object_store::open_file(int dir_fd, std::string rel, std::string key, size_t prefetch,
                              std::function<void(open_result)> cb)
 {
+    auto s = std::make_shared<open_file_state>();
+    s->key = std::move(key);
+    s->cb = std::move(cb);
+    s->prefetch = prefetch;
     auto alive = m_alive;
-    const bool q = m_io->openat(dir_fd, std::move(rel), O_RDONLY, 0,
-        [this, alive, key, prefetch, cb](int64_t r)
+    const bool q = m_io->openat(dir_fd, std::move(rel), O_RDONLY, 0, [this, alive, s](int64_t r)
+    {
+        if (!*alive)
+            return;
+        if (r < 0)
         {
-            if (!*alive)
-                return;
-            if (r < 0)
-            {
-                cb({r == -ENOENT ? st::no_such_key : st::io_error, -1, {}, 0, {}});
-                return;
-            }
-            const int fd = static_cast<int>(r);
-            auto buf = std::make_shared<std::string>();
-            buf->resize(object_header_align + prefetch);
-
-            // The header's own read, repeated with a longer one when the
-            // header turns out to be longer than the first guess.
-            auto step = std::make_shared<std::function<void(size_t)>>();
-            std::weak_ptr<std::function<void(size_t)>> weak = step;
-            *step = [this, alive, fd, key, prefetch, cb, buf, weak](size_t want)
-            {
-                auto self = weak.lock();
-                const bool q2 = m_io->pread(fd, buf->data(), static_cast<uint32_t>(want), 0,
-                    [this, alive, fd, key, prefetch, cb, buf, self](int64_t n)
-                    {
-                        if (!*alive)
-                            return;
-                        if (n < 0)
-                        {
-                            m_loop->close_fd(fd);
-                            cb({st::io_error, -1, {}, 0, {}});
-                            return;
-                        }
-                        const std::string_view got(buf->data(), static_cast<size_t>(n));
-                        decoded_header d = decode_object_header(got);
-                        if (d.status == header_status::need_more && d.need > got.size() &&
-                            d.need <= 64 * 1024 && self)
-                        {
-                            buf->resize(d.need);
-                            (*self)(d.need);
-                            return;
-                        }
-                        if (d.status != header_status::ok)
-                        {
-                            LOG_WARN(("storage: the header of the object \"" + key +
-                                      "\" cannot be read").c_str());
-                            m_loop->close_fd(fd);
-                            cb({st::io_error, -1, {}, 0, {}});
-                            return;
-                        }
-                        // A file being renamed away is still the old key's until the rename removes that.
-                        if (d.key != key && d.moved_from != key)
-                        {
-                            // Two keys of one hash, which is the case the key in
-                            // the header is there to tell apart.
-                            m_loop->close_fd(fd);
-                            cb({st::no_such_key, -1, {}, 0, {}});
-                            return;
-                        }
-                        if (is_delete_marker(d.meta))
-                        {
-                            m_loop->close_fd(fd);
-                            cb({st::no_such_key, -1, std::move(d.meta), 0, {}, true});
-                            return;
-                        }
-                        open_result out;
-                        out.status   = st::ok;
-                        out.fd       = fd;
-                        out.meta     = d.meta;
-                        out.data_off = d.header_len;
-                        out.fs       = std::move(d.fs);
-                        if (got.size() > d.header_len && prefetch)
-                        {
-                            const size_t have = got.size() - d.header_len;
-                            out.prefetch = std::string(got.substr(d.header_len,
-                                std::min<uint64_t>({have, prefetch, stored_size(d.meta)})));
-                        }
-                        cb(std::move(out));
-                    });
-                if (!q2)
-                {
-                    m_loop->close_fd(fd);
-                    cb({st::io_error, -1, {}, 0, {}});
-                }
-            };
-            (*step)(buf->size());
-        });
+            s->cb({r == -ENOENT ? st::no_such_key : st::io_error, -1, {}, 0, {}});
+            return;
+        }
+        s->fd = static_cast<int>(r);
+        s->buf.resize(object_header_align + s->prefetch);
+        open_file_read(s, s->buf.size());
+    });
     if (!q)
-        cb({st::io_error, -1, {}, 0, {}});
+        s->cb({st::io_error, -1, {}, 0, {}});
+}
+
+void object_store::open_file_read(const std::shared_ptr<open_file_state>& s, size_t want)
+{
+    auto alive = m_alive;
+    const int fd = s->fd;
+    const bool q = m_io->pread(fd, s->buf.data(), static_cast<uint32_t>(want), 0, [this, alive, s](int64_t n)
+    {
+        if (!*alive)
+            return;
+        const int fd = s->fd;
+        if (n < 0)
+        {
+            m_loop->close_fd(fd);
+            s->cb({st::io_error, -1, {}, 0, {}});
+            return;
+        }
+        const std::string_view got(s->buf.data(), static_cast<size_t>(n));
+        decoded_header d = decode_object_header(got);
+        if (d.status == header_status::need_more && d.need > got.size() && d.need <= 64 * 1024)
+        {
+            s->buf.resize(d.need);
+            open_file_read(s, d.need);
+            return;
+        }
+        if (d.status != header_status::ok)
+        {
+            LOG_WARN(("storage: the header of the object \"" + s->key + "\" cannot be read").c_str());
+            m_loop->close_fd(fd);
+            s->cb({st::io_error, -1, {}, 0, {}});
+            return;
+        }
+        // A file being renamed away is still the old key's until the rename removes that.
+        if (d.key != s->key && d.moved_from != s->key)
+        {
+            // Two keys of one hash, which is the case the key in the header is there to tell apart.
+            m_loop->close_fd(fd);
+            s->cb({st::no_such_key, -1, {}, 0, {}});
+            return;
+        }
+        if (is_delete_marker(d.meta))
+        {
+            m_loop->close_fd(fd);
+            s->cb({st::no_such_key, -1, std::move(d.meta), 0, {}, true});
+            return;
+        }
+        open_result out;
+        out.status   = st::ok;
+        out.fd       = fd;
+        out.data_off = d.header_len;
+        out.fs       = std::move(d.fs);
+        if (got.size() > d.header_len && s->prefetch)
+        {
+            const size_t have = got.size() - d.header_len;
+            out.prefetch = std::string(got.substr(d.header_len,
+                std::min<uint64_t>({have, s->prefetch, stored_size(d.meta)})));
+        }
+        out.meta = std::move(d.meta);
+        s->cb(std::move(out));
+    });
+    if (!q)
+    {
+        m_loop->close_fd(fd);
+        s->cb({st::io_error, -1, {}, 0, {}});
+    }
 }
 
 // ─── Starting a write ───────────────────────────────────────────────────────

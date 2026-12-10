@@ -14,6 +14,7 @@
 #include "s3_sigv4_auth.h"
 #include "s3_xml.h"
 #include "../../shared/util/text_list.h"
+#include "../../shared/util/wall_clock.h"
 
 namespace socketley::storage
 {
@@ -71,8 +72,8 @@ bool within_share(const conn& c, std::string_view bucket, std::string_view key, 
 class request_context final : public policy_context
 {
 public:
-    request_context(const conn& c, const user_identity* u, bool anonymous, int64_t now_ms)
-        : m_c(c), m_u(u), m_anonymous(anonymous), m_now_ms(now_ms) {}
+    request_context(const conn& c, const user_identity* u, bool anonymous)
+        : m_c(c), m_u(u), m_anonymous(anonymous) {}
 
     bool values(std::string_view key, std::vector<std::string>& out) const override
     {
@@ -98,9 +99,9 @@ public:
         if (key == "aws:securetransport")
             return out.emplace_back(m_c.tls() ? "true" : "false"), true;
         if (key == "aws:currenttime")
-            return out.emplace_back(iso8601(m_now_ms)), true;
+            return out.emplace_back(iso8601(now_ms())), true;
         if (key == "aws:epochtime")
-            return out.emplace_back(std::to_string(m_now_ms / 1000)), true;
+            return out.emplace_back(std::to_string(now_ms() / 1000)), true;
         if (key == "aws:username" || key == "aws:userid")
         {
             if (m_anonymous || !m_u)
@@ -184,7 +185,9 @@ private:
     const conn& m_c;
     const user_identity*     m_u;
     bool                     m_anonymous;
-    int64_t                  m_now_ms;
+    // Read when a condition asks for it, the first time, so a policy without a time condition reads no clock.
+    mutable int64_t          m_now_ms{-1};
+    int64_t now_ms() const { return m_now_ms >= 0 ? m_now_ms : (m_now_ms = wall::now_ms()); }
 };
 
 }   // namespace
@@ -278,7 +281,7 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
         if (!u || u->unrestricted() || r.method != "GET")
             return;
         client_address(*c);
-        const request_context ctx(*c, u, false, static_cast<int64_t>(m_store.now_ms()));
+        const request_context ctx(*c, u, false);
         policy_request pr;
         pr.ctx       = &ctx;
         pr.action    = s3_action::list_all_my_buckets;
@@ -319,7 +322,7 @@ void storage_run::apply_policy(const std::shared_ptr<conn>& c, const request_vie
     if (as_replica == s3_action::none)
         c->replica = false;
 
-    const request_context ctx(*c, u, v.anonymous, static_cast<int64_t>(m_store.now_ms()));
+    const request_context ctx(*c, u, v.anonymous);
     policy_request pr;
     pr.ctx       = &ctx;
     pr.action    = action;
@@ -628,7 +631,7 @@ policy_effect storage_run::iam_access(const std::shared_ptr<conn>& c, const user
 {
     if ((u.has_policy && u.policy.needs_ip()) || (u.iam_policy && u.iam_policy->needs_ip()))
         client_address(*c);
-    const request_context ctx(*c, &u, false, static_cast<int64_t>(m_store.now_ms()));
+    const request_context ctx(*c, &u, false);
     policy_request q;
     q.ctx          = &ctx;
     q.iam_action   = action;
@@ -653,7 +656,7 @@ bool storage_run::policy_allows(const std::shared_ptr<conn>& c, s3_action action
     const user_identity* u = c->anonymous ? nullptr : c->user.get();
     if (!needs_judging(u))
         return true;
-    const request_context ctx(*c, u, c->anonymous, static_cast<int64_t>(m_store.now_ms()));
+    const request_context ctx(*c, u, c->anonymous);
     policy_request q;
     q.ctx       = &ctx;
     q.action    = action;

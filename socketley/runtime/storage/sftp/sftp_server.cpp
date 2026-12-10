@@ -570,7 +570,9 @@ void session::do_open(const req_ptr& q)
         return;
     }
     auto alive = m_alive;
-    m_store.stat(m_who, t.share, t.key, [this, alive, q, t, pflags, writable, readable](fs::node n)
+    // Held once by the steps below, not copied into each of their closures with its share.
+    const auto tp = std::make_shared<const target>(std::move(t));
+    m_store.stat(m_who, tp->share, tp->key, [this, alive, q, tp, pflags, writable, readable](fs::node n)
     {
         if (!*alive)
             return;
@@ -596,15 +598,15 @@ void session::do_open(const req_ptr& q)
             return;
         }
         const bool fresh = !exists || (pflags & pf_trunc);
-        const auto open_it = [this, alive, q, t, writable, readable, exists, pflags](std::shared_ptr<fs::staging> st)
+        const auto open_it = [this, alive, q, tp, writable, readable, exists, pflags](std::shared_ptr<fs::staging> st)
         {
             fs::open_ask ask;
             ask.uses = (readable ? fs::use_read : 0) | (writable ? fs::use_write : 0);
             ask.shares = fs::use_all;
             ask.may_wait = false;
             ask.overwrite = st && exists;
-            m_store.open(m_who, t.share, t.key, ask,
-                         [this, alive, q, t, writable, readable, exists, pflags, st](
+            m_store.open(m_who, tp->share, tp->key, ask,
+                         [this, alive, q, tp, writable, readable, exists, pflags, st](
                              fs::fs_err e, std::shared_ptr<fs::handle> h, fs::open_got)
             {
                 if (!*alive)
@@ -615,9 +617,9 @@ void session::do_open(const req_ptr& q)
                     return;
                 }
                 handle_state s;
-                s.share = t.share;
-                s.key = t.key;
-                s.path = t.path;
+                s.share = tp->share;
+                s.key = tp->key;
+                s.path = tp->path;
                 s.h = std::move(h);
                 s.st = st;
                 s.readable = readable;
@@ -640,7 +642,7 @@ void session::do_open(const req_ptr& q)
         }
         // Made empty (or emptied); a new file is shown at once (show_open: the drives' stat and listings see it as it
         // grows, S3 once its close commits it), so it is there before its first write, as sftp-server makes it.
-        m_store.stage(m_who, t.share, t.key, false, [this, alive, q, exists, open_it](fs::fs_err e,
+        m_store.stage(m_who, tp->share, tp->key, false, [this, alive, q, exists, open_it](fs::fs_err e,
                                                                                     std::shared_ptr<fs::staging> st)
         {
             if (!*alive)

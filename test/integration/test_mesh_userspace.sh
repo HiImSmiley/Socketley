@@ -13,6 +13,7 @@
 #   * a TSO segment cut wrong, or a GRO join the kernel's TCP refuses: 4 MB of TCP not echoed whole
 #   * disco not reaching the node through the shared socket: the path stays on the relay
 #   * the peers verb blind to the userspace sessions: no handshake age and no bytes
+#   * a TUN read that never waits (the ring's recv on a TUN): the idle node takes a core
 #   * an interface of the node's name left by the kernel's WireGuard keeping the TUN from being opened
 #   * wireguard-go (an unchanged tailscaled, where TAILSCALE_DIRS names one) refusing what this side sends
 set -u
@@ -37,6 +38,22 @@ ok()  { PASS=$((PASS+1)); }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
 check() { if eval "$2"; then ok; else bad "$1" "${3:-$2}"; fi; }
 until_ok() { local n=$1; shift; for _ in $(seq 1 "$n"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+# tree_ticks <pid>: the clock ticks (user + system) of a process and every process below it.
+tree_ticks() {
+    python3 - "$1" <<'PY'
+import os, sys
+kids, ticks = {}, {}
+for p in os.listdir('/proc'):
+    if not p.isdigit(): continue
+    try: f = open('/proc/%s/stat' % p).read().rsplit(')', 1)[1].split()
+    except OSError: continue
+    kids.setdefault(int(f[1]), []).append(int(p)); ticks[int(p)] = int(f[11]) + int(f[12])
+todo, n = [int(sys.argv[1])], 0
+while todo:
+    q = todo.pop(); n += ticks.get(q, 0); todo += kids.get(q, [])
+print(n)
+PY
+}
 
 echo "=== Integration: WireGuard in the process against the kernel's ==="
 ip link set lo up
@@ -110,6 +127,11 @@ pair() {   # pair <label> <b's datapath>
         "a: $(cli a a peers 2>&1 | tail -1); b: $(cli b b peers 2>&1 | tail -1); $(cli a stats a | grep -E 'handshake|disco' | tr '\n' ' ')"
     check "$label: the path between them is direct, found by disco on the shared socket" \
         'until_ok 150 "cli a a peers | grep -P \"^b\t.*\tdirect\t\" >/dev/null"' "$(cli a a peers 2>&1)"
+    # A TUN read the ring answers at once (its read is a recv, ENOTSOCK on a TUN) spins the node: idle, it sleeps.
+    local t0 t1
+    t0=$(tree_ticks "${DP[a]}"); sleep 2; t1=$(tree_ticks "${DP[a]}")
+    check "$label: a node in the process idles without spinning" '[ $((t1 - t0)) -lt $(( $(getconf CLK_TCK) / 2 )) ]' \
+        "a's daemon took $((t1 - t0)) ticks in 2 s of no traffic"
     check "$label: a's peers verb has the handshake and the bytes" \
         'cli a a peers | grep -P "^b\t" | awk -F"\t" "{exit !(\$5 ~ /s$/ && \$6 > 0 && \$7 > 0)}"' "$(cli a a peers 2>&1)"
     in_ b python3 -c '

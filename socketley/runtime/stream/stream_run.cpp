@@ -1228,7 +1228,7 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         {
             // Answered at once (an error, a duplicate) into its place behind the waiting ones, or by nothing at all
             // (acks=0), which leaves no place to wait for.
-            if (!c->answers_in_order.back().ready)
+            if (!c->answers_in_order.empty() && !c->answers_in_order.back().ready)
                 c->answers_in_order.pop_back();
             pos += 4 + static_cast<size_t>(n);
             c->held_frame = static_cast<uint32_t>(pos);
@@ -1491,14 +1491,23 @@ void stream_run::send_frame(const std::shared_ptr<kconn>& c, int16_t, int16_t, i
     seglog::store_be32(head, static_cast<int32_t>(head_len - 4 + body.size()));
     seglog::store_be32(head + 4, correlation);
     head[8] = 0;
-    // A produce's answer while produce requests wait in order goes into its place, out only after those before it.
+    // A produce's answer while produce requests wait in order goes into its place, out only after those before it;
+    // the first of them goes out at once, with no copy kept.
     for (auto& a : c->answers_in_order)
         if (!a.ready && a.correlation == correlation && body.splices().empty())
         {
+            m_c.bytes_out += head_len + body.out().size();
+            if (&a == &c->answers_in_order.front())
+            {
+                c->out.append(head, head_len);
+                c->out.append(body.out());
+                c->answers_in_order.pop_front();
+                send_ready_answers(*c);
+                return;
+            }
             a.frame.assign(head, head_len);
             a.frame.append(body.out());
             a.ready = true;
-            m_c.bytes_out += head_len + body.out().size();
             return;
         }
     c->out.append(head, head_len);

@@ -2011,8 +2011,8 @@ private:
         auto prior_part = std::make_shared<uint64_t>(m_prior_known ? m_prior_part : 0);
         const bool load = m_under >= 0 && !m_prior_known;
         const int dirfd = load ? m_run.m_store.bucket_dir_fd(m_bucket) : -1;
-        const std::string rel = part_digests_rel_path(m_key);
-        const object_meta under = m_under_meta;
+        // The object below by its size only: its whole meta is copied for the read of its digests alone.
+        const uint64_t under_meta_size = m_under_meta.size;
         const uint64_t usize = m_under_size, size = m_size;
         // The part whose first bytes the last commit hashed is read on from there; the last part, when short, keeps
         // its own for the next commit.
@@ -2029,7 +2029,7 @@ private:
         auto self = shared_from_this();
         // The parts' digests kept beside the object, read first when they are not known; then every part neither
         // streamed nor kept is hashed on a lane of its own, all at once, and the answer comes when the last is done.
-        auto hash_rest = [=, this]()
+        auto hash_rest = [=, this, touched = std::move(touched)]()
         {
             if (!*m_alive)
                 return;
@@ -2050,7 +2050,7 @@ private:
             {
                 const uint64_t a = uint64_t{i} * part, b = std::min(size, a + part);
                 const bool kept = base && *prior_part == part && i < prior->size() && !touched[i] && b <= usize &&
-                                  (b - a == part || under.size == b);
+                                  (b - a == part || under_meta_size == b);
                 if (const auto& st = (*streamed)[i])
                     (*out)[i] = {st->md5, st->crc};
                 else if (kept)
@@ -2090,7 +2090,8 @@ private:
             hash_rest();
             return;
         }
-        m_run.m_hash.submit(m_lane, [dirfd, rel, under, prior, prior_part, loaded]()
+        m_run.m_hash.submit(m_lane, [dirfd, rel = part_digests_rel_path(m_key), under = m_under_meta, prior, prior_part,
+                                     loaded]()
         {
             const int fd = ::openat(dirfd, rel.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0)
@@ -2166,7 +2167,8 @@ private:
                        std::function<void(fs::fs_err)> cb)
     {
         auto self = shared_from_this();
-        materialize([this, self, meta, parts, part, cb](fs::fs_err me) mutable
+        // The meta and the callback move from step to step, each taken once.
+        materialize([this, self, meta = std::move(meta), parts, part, cb = std::move(cb)](fs::fs_err me) mutable
         {
             if (me != fs::fs_err::ok)
             {
@@ -2176,8 +2178,8 @@ private:
             // The key as it is now: another client's version since this staging began from it (an S3 PUT over an open
             // file) is kept, and this one goes beside it as a conflict copy (share_P76 6.4): nothing is lost.
             // Its own key, which a durable journal of this staging may hold: not waited for.
-            m_run.m_store.stat_object_own(m_bucket, m_key, [this, self, meta, parts, part, cb](st sr,
-                                                                                         const object_meta& now) mutable
+            m_run.m_store.stat_object_own(m_bucket, m_key, [this, self, meta = std::move(meta), parts, part,
+                                                            cb = std::move(cb)](st sr, const object_meta& now) mutable
             {
                 if (!*m_alive)
                     return;
@@ -2836,7 +2838,7 @@ private:
                     *failed = true;
                     return;
                 }
-        }, [this, self, failed, then]()
+        }, [this, self, failed, then = std::move(then)]()
         {
             if (*failed)
             {
@@ -3226,40 +3228,21 @@ public:
             live->read_into(off, len, dst, std::move(cb));
             return;
         }
+        // The store's answer known now (a key of this shard) is acted on now, with no closure kept for it.
+        st r;
+        const object_meta* m;
+        if (m_run.m_store.stat_known(m_bucket, m_key, r, m))
+        {
+            static const object_meta none;
+            read_stated(r, m ? *m : none, off, len, dst, std::move(cb));
+            return;
+        }
         auto alive = m_alive;
-        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, dst, cb](st r, const object_meta& m)
+        m_run.m_store.stat_object(m_bucket, m_key, [this, alive, off, len, dst, cb = std::move(cb)](st r, const object_meta& m) mutable
         {
             if (!*alive)
                 return;
-            const bool there = r == st::ok && !is_delete_marker(m);
-            if (!there || ((m_fd >= 0 || m_borrowed || m_coded) && same_version(m, m_meta)))
-            {
-                read_held(off, len, dst, cb);
-                return;
-            }
-            // Another file under the key (deleted and made again, or put over S3): never this handle's. What it holds
-            // of its own file is read, as when the key is gone; with nothing held, the handle is stale (SMB's
-            // FILE_CLOSED), not the other file's.
-            if (another_file(m))
-            {
-                if (m_fd >= 0 || m_borrowed)
-                    read_held(off, len, dst, cb);
-                else
-                    cb(fs::fs_err::stale, 0);
-                return;
-            }
-            // Another client wrote the key since: its bytes are the file's now.
-            m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, dst, cb](open_result o)
-            {
-                if (!*alive)
-                {
-                    if (o.fd >= 0)
-                        ::close(o.fd);
-                    return;
-                }
-                pin(std::move(o));
-                read_held(off, len, dst, cb);
-            });
+            read_stated(r, m, off, len, dst, std::move(cb));
         });
     }
 
@@ -3536,11 +3519,47 @@ public:
     void spoken(fs::break_proto p) { m_proto = p; }
 
 private:
+    // A read of the version the store has for the key now.
+    void read_stated(st r, const object_meta& m, uint64_t off, uint32_t len, char* dst,
+                     std::function<void(fs::fs_err, uint32_t)> cb)
+    {
+        const bool there = r == st::ok && !is_delete_marker(m);
+        if (!there || ((m_fd >= 0 || m_borrowed || m_coded) && same_version(m, m_meta)))
+        {
+            read_held(off, len, dst, std::move(cb));
+            return;
+        }
+        // Another file under the key (deleted and made again, or put over S3): never this handle's. What it holds
+        // of its own file is read, as when the key is gone; with nothing held, the handle is stale (SMB's
+        // FILE_CLOSED), not the other file's.
+        if (another_file(m))
+        {
+            if (m_fd >= 0 || m_borrowed)
+                read_held(off, len, dst, std::move(cb));
+            else
+                cb(fs::fs_err::stale, 0);
+            return;
+        }
+        // Another client wrote the key since: its bytes are the file's now.
+        auto alive = m_alive;
+        m_run.m_store.open_object(m_bucket, m_key, 0, [this, alive, off, len, dst, cb = std::move(cb)](open_result o) mutable
+        {
+            if (!*alive)
+            {
+                if (o.fd >= 0)
+                    ::close(o.fd);
+                return;
+            }
+            pin(std::move(o));
+            read_held(off, len, dst, std::move(cb));
+        });
+    }
+
     // The version this handle has: from its descriptor, or through the staging that holds the file when it keeps none.
-    void read_held(uint64_t off, uint32_t len, char* dst, const std::function<void(fs::fs_err, uint32_t)>& cb)
+    void read_held(uint64_t off, uint32_t len, char* dst, std::function<void(fs::fs_err, uint32_t)> cb)
     {
         if (m_fd < 0 && m_borrowed)
-            m_borrowed->read_into(off, len, dst, cb);
+            m_borrowed->read_into(off, len, dst, std::move(cb));
         else if (m_fd < 0 && m_coded)
             read_coded(off, len, dst, cb);
         else
@@ -6069,23 +6088,39 @@ bool storage_backing::live_ctime(const fs::share& s, const std::string& key, int
     return live && !live->settled() && live->ctime_ft(ft);
 }
 
-void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key, std::function<void(fs::node)> cb)
+void storage_backing::stat(const fs::who& w_in, const fs::share& s_in, std::string key_in,
+                           std::function<void(fs::node)> cb_in)
 {
-    if (!key.empty() && key.back() == '/')
-        key.pop_back();
+    if (!key_in.empty() && key_in.back() == '/')
+        key_in.pop_back();
     // A name under a folder being renamed is found once the rename is over, where it is then; one asked while a
     // rename of it was told is asked again.
-    if (m_run.after_tree_rename(s.bucket, key, false, [this, w, s, key, cb]() { stat(w, s, key, cb); }))
+    if (m_run.after_tree_rename(s_in.bucket, key_in, false,
+                                [this, w_in, s_in, key_in, cb_in]() { stat(w_in, s_in, key_in, cb_in); }))
         return;
-    cb = [this, w, s, key, since = m_run.m_tree_told_count, alive = std::weak_ptr<bool>(m_run.m_store.alive_token()),
-          cb = std::move(cb)](fs::node n)
+    // What the steps below share, held once and not copied into each of their closures.
+    struct stat_ctx
     {
-        if (!alive.expired() && *alive.lock() && m_run.tree_crossed(since, s.bucket, key, false))
+        fs::who w;
+        fs::share s;
+        std::string key;
+        std::function<void(fs::node)> cb;
+        uint64_t since;
+        std::weak_ptr<bool> alive;
+    };
+    const auto x = std::make_shared<const stat_ctx>(stat_ctx{w_in, s_in, std::move(key_in), std::move(cb_in),
+                                                             m_run.m_tree_told_count, m_run.m_store.alive_token()});
+    const fs::who& w = x->w;
+    const fs::share& s = x->s;
+    const std::string& key = x->key;
+    const auto cb = [this, x](fs::node n)
+    {
+        if (!x->alive.expired() && *x->alive.lock() && m_run.tree_crossed(x->since, x->s.bucket, x->key, false))
         {
-            stat(w, s, key, cb);
+            stat(x->w, x->s, x->key, x->cb);
             return;
         }
-        cb(std::move(n));
+        x->cb(std::move(n));
     };
     // A name the share's veto hides is not there.
     if (fs::vetoed(s, key))
@@ -6108,8 +6143,10 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         return;
     }
     auto c = judge(w, s);
-    m_run.m_store.stat_object(s.bucket, key, [this, c, s, key, cb](st r, const object_meta& m)
+    m_run.m_store.stat_object(s.bucket, key, [this, c, x, cb](st r, const object_meta& m)
     {
+        const fs::share& s = x->s;
+        const std::string& key = x->key;
         if (r == st::ok && !is_delete_marker(m))
         {
             fs::node n = file_node(s.bucket, key, m);
@@ -6150,8 +6187,10 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             return;
         }
         // A file a drive is writing with no object yet (show_open): this shard's, or any shard's by a listing of it.
-        const auto uploaded = [this, c, s, key](const object_meta& u)
+        const auto uploaded = [this, c, x](const object_meta& u)
         {
+            const fs::share& s = x->s;
+            const std::string& key = x->key;
             fs::node n = file_node(s.bucket, key, u);
             if (!m_run.app_allowed(c, "GET", s.bucket, key, {}, &u))
                 n.err = fs::fs_err::access;
@@ -6169,14 +6208,18 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
             cb(fs::node{});
             return;
         }
-        const auto as_folder = [this, s, key, cb]()
+        const auto as_folder = [this, x, cb]()
         {
+            const fs::share& s = x->s;
+            const std::string& key = x->key;
             list_query q;
             q.prefix   = key + "/";
             q.max_keys = 1;
             q.with_uploads = true;
-            m_run.m_node.list(s.bucket, q, [this, s, key, cb](st r2, list_page p)
+            m_run.m_node.list(s.bucket, q, [this, x, cb](st r2, list_page p)
             {
+                const fs::share& s = x->s;
+                const std::string& key = x->key;
                 fs::node n;
                 if (r2 == st::ok && (!p.objects.empty() || !p.prefixes.empty()))
                 {
@@ -6215,9 +6258,9 @@ void storage_backing::stat(const fs::who& w, const fs::share& s, std::string key
         q.prefix       = key;
         q.max_keys     = 1;
         q.with_uploads = true;
-        m_run.m_node.list(s.bucket, q, [uploaded, key, cb, as_folder](st r2, list_page p)
+        m_run.m_node.list(s.bucket, q, [uploaded, x, cb, as_folder](st r2, list_page p)
         {
-            if (r2 == st::ok && !p.objects.empty() && p.objects.front().key == key)
+            if (r2 == st::ok && !p.objects.empty() && p.objects.front().key == x->key)
                 cb(uploaded(p.objects.front().meta));
             else
                 as_folder();
@@ -6692,27 +6735,40 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
         cb(fs::fs_err::access, nullptr);
         return;
     }
+    // What the steps below share, kept once and not copied into each of their closures.
+    struct ctx
+    {
+        std::shared_ptr<conn> c;
+        fs::share s;
+        fs::who w;
+        std::string key;
+        bool keep;
+        std::function<void(fs::fs_err, std::shared_ptr<fs::staging>)> cb;
+    };
+    const auto x = std::make_shared<const ctx>(ctx{std::move(c), s, w, std::move(key), keep, std::move(cb)});
     // Every open of a key on this shard writes one staging, so each reads what the others wrote before it is
     // committed, as opens of one file on a disk do; one that empties the file empties it for all of them.
-    const auto shared = [this, s, key, keep, cb, parent = w.parent_lease](const std::shared_ptr<fs::staging>& live)
+    const auto shared = [x](const std::shared_ptr<fs::staging>& live)
     {
-        static_cast<storage_staging&>(*live).opened_by(parent, false);
-        if (keep)
+        static_cast<storage_staging&>(*live).opened_by(x->w.parent_lease, false);
+        if (x->keep)
         {
-            cb(fs::fs_err::ok, live);
+            x->cb(fs::fs_err::ok, live);
             return;
         }
-        live->truncate(0, [live, cb](fs::fs_err e) { cb(e, e == fs::fs_err::ok ? live : nullptr); });
+        live->truncate(0, [live, x](fs::fs_err e) { x->cb(e, e == fs::fs_err::ok ? live : nullptr); });
     };
-    if (const auto live = m_run.live_staging(s.bucket, key))
+    if (const auto live = m_run.live_staging(x->s.bucket, x->key))
     {
         shared(live);
         return;
     }
     std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    m_run.m_store.open_tmp(s.bucket, [this, alive, c, w, s, key, keep, cb, shared, writer = w.user,
-                                      parent = w.parent_lease](int fd, std::string name)
+    m_run.m_store.open_tmp(x->s.bucket, [this, alive, x, shared](int fd, std::string name)
     {
+        const fs::share& s = x->s;
+        const std::string& key = x->key;
+        const auto& cb = x->cb;
         if (fd < 0)
         {
             cb(fs::fs_err::io, nullptr);
@@ -6741,38 +6797,38 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
             in_place ? std::max<uint64_t>(object_header_len(key, sized), wide_header_len(key, sized)) : 0;
         auto stg = std::make_shared<storage_staging>(m_run, s.bucket, key, fd, std::move(name), hdr, std::move(base),
                                                      versioned);
-        stg->set_writer(writer);
-        stg->set_share(w, s);
+        stg->set_writer(x->w.user);
+        stg->set_share(x->w, s);
         stg->set_versions(s.versions_ms);
-        stg->opened_by(parent, true);
+        stg->opened_by(x->w.parent_lease, true);
         // One made meanwhile by another open is the one, and this one goes unused.
-        const auto made = [this, s, key, stg, cb, shared]()
+        const auto made = [this, x, stg, shared]()
         {
-            if (const auto live = m_run.live_staging(s.bucket, key))
+            if (const auto live = m_run.live_staging(x->s.bucket, x->key))
             {
                 shared(live);
                 return;
             }
-            m_run.m_live_stagings[s.bucket + '\0' + key] = stg;
-            cb(fs::fs_err::ok, stg);
+            m_run.m_live_stagings[x->s.bucket + '\0' + x->key] = stg;
+            x->cb(fs::fs_err::ok, stg);
         };
-        const auto go = [this, alive, c, s, key, keep, stg, cb, made]()
+        const auto go = [this, alive, x, stg, made]()
         {
-            if (!keep)
+            if (!x->keep)
             {
                 made();
                 return;
             }
-            const auto may_read = [this, c, s, key](const object_meta& m)
+            const auto may_read = [this, x](const object_meta& m)
             {
-                return m_run.app_allowed(c, "GET", s.bucket, key, {}, &m);
+                return m_run.app_allowed(x->c, "GET", x->s.bucket, x->key, {}, &m);
             };
-            stg->fill(may_read, [alive, stg, cb, made](fs::fs_err e)
+            stg->fill(may_read, [alive, stg, x, made](fs::fs_err e)
             {
                 if (alive.expired() || !*alive.lock())
                     return;
                 if (e != fs::fs_err::ok)
-                    cb(e, nullptr);
+                    x->cb(e, nullptr);
                 else
                     made();
             });
@@ -6780,6 +6836,7 @@ void storage_backing::stage_as(std::shared_ptr<conn> c, const fs::share& s, cons
         // Whether the key had a file: the file this one is (its id and generation; a staging that keeps the bytes takes
         // them as it reads them), which the audit tells a create from a write by, and, for a share's quota, how large the
         // one an overwrite replaces is.
+        const bool keep = x->keep;
         const bool replaces = s.quota_bytes && !keep;
         if (keep && !s.audit)
         {

@@ -29,6 +29,16 @@ namespace socketley::storage::smb
 namespace
 {
 
+// One request's view of what its many closures keep unchanged (the share, who asks): copied as a pointer, not as the
+// strings it holds.
+template <class T>
+struct held
+{
+    std::shared_ptr<const T> p;
+    operator const T&() const { return *p; }
+    const T* operator->() const { return p.get(); }
+};
+
 // What a share lets a user do, as MaximalAccess and the create context MxAc report it.
 constexpr uint32_t access_all  = 0x001F01FF;
 constexpr uint32_t access_read = 0x001200A9;
@@ -1907,8 +1917,8 @@ void connection::release(fs::backing& m_store, open& o, const fs::share& share_r
         const auto hd = o.handle;
         const bool doc = o.delete_on_close;
         auto& store = m_store;
-        const fs::who who = who_of(o);
-        const fs::share share = *sh;
+        const held<fs::who> who{std::make_shared<const fs::who>(who_ref)};
+        const held<fs::share> share{std::make_shared<const fs::share>(*sh)};
         const std::string key = o.key;
         const auto close_it = [hd, doc, &store, who, share, key]()
         {
@@ -4348,8 +4358,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             create_at_time(w, sid, tid, std::move(q), std::move(key), at_ms, std::move(r));
             return;
         }
-    const fs::share share = t.share;
-    const fs::who who = s.who;
+    const held<fs::share> share{std::make_shared<const fs::share>(t.share)};
+    const held<fs::who> who{std::make_shared<const fs::who>(s.who)};
     auto alive = m_alive;
     // What the CREATE does once it knows the key and what is there; the key may be another spelling of the one asked
     // for, when the name was not there as written and the share ignores case.
@@ -4357,7 +4367,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     {
         if (!*alive)
             return;
-        const bool root = key == share.prefix;
+        const bool root = key == share->prefix;
         if (root)
         {
             n.err = fs::fs_err::ok;
@@ -4609,8 +4619,8 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             o.cached = got.lease_state;
             o.channel_seq = m_dialect >= dialect_300 ? static_cast<uint16_t>(h.status & 0xFFFF) : 0;
             o.client_guid = app.client_guid;
-            o.persist_user = who.user;
-            o.persist_share = share.name;
+            o.persist_user = who->user;
+            o.persist_share = share->name;
             o.app_id = app.app_id;
             o.app_versioned = app.app_versioned;
             o.app_high = app.app_high;
@@ -4628,7 +4638,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                 o.n.file_id = m_store.new_file_id(share, o.key, o.n.created_ft);
             }
             if (!o.n.file_id)
-                o.n.file_id = stable_id(share.bucket, o.key);
+                o.n.file_id = stable_id(share->bucket, o.key);
             // Durable (MS-SMB2 3.3.5.9.6, 3.3.5.9.10): a file whose client caches its handle (a lease with H, a batch
             // oplock) is kept through a lost connection when asked, under a persistent id no other open shares.
             std::string durable_ctx_name, durable_ctx;
@@ -4636,7 +4646,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             // the client caches.
             bool persistent = false;
             for (const create_context& c : q.contexts)
-                if (c.name == "DH2Q" && c.data.size() >= 32 && (le32(c.data, 4) & 2) && share.persistent)
+                if (c.name == "DH2Q" && c.data.size() >= 32 && (le32(c.data, 4) & 2) && share->persistent)
                     persistent = true;
             if (m_cfg.durable && !dir && !o.stream.size() &&
                 (persistent || (leased && (got.lease_state & fs::cache_handle)) ||
@@ -4897,7 +4907,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
     {
         if (!*alive)
             return;
-        if (n.err != fs::fs_err::not_found || share.case_sensitive || posix || key == share.prefix)
+        if (n.err != fs::fs_err::not_found || share->case_sensitive || posix || key == share->prefix)
         {
             decide(key, std::move(n));
             return;

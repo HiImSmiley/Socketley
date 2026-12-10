@@ -1,6 +1,7 @@
 #include "s3_sigv4_auth.h"
 
 #include "../../shared/crypto/password_hash.h"
+#include "../../shared/loop/coarse_clock.h"
 
 #include <cerrno>
 #include <charconv>
@@ -652,6 +653,7 @@ bool sigv4_authenticator::rebuild(std::string& err)
         return false;
     }
     m_creds = std::move(set);
+    ++m_generation;
     return true;
 }
 
@@ -913,7 +915,7 @@ std::string_view sigv4_authenticator::session_secret(std::string_view token, std
 
 bool sigv4_authenticator::load(std::string& err)
 {
-    m_last_check = std::chrono::steady_clock::now();
+    m_last_check = socketley::coarse_now();
     return rebuild(err);
 }
 
@@ -921,7 +923,8 @@ void sigv4_authenticator::maybe_reload()
 {
     if (m_cfg.credentials_file.empty() && m_cfg.iam_file.empty())
         return;
-    const auto now = std::chrono::steady_clock::now();
+    // Compared against a second and 50 ms, so the kernel's tick is clock enough.
+    const auto now = socketley::coarse_now();
     // A change another shard's IAM call wrote is taken within 50 ms, which costs a stat at that rate.
     if (!m_cfg.iam_file.empty() && now - m_last_iam_probe >= std::chrono::milliseconds(50))
     {

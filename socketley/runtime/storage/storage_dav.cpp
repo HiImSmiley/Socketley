@@ -26,6 +26,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/loop/coarse_clock.h"
 
 namespace socketley::storage
 {
@@ -572,9 +573,10 @@ std::string storage_run::miss_key_of(const client_ip& ip)
            std::string(reinterpret_cast<const char*>(ip.addr), ip.family == 4 ? 4 : ip.family == 6 ? 8 : 0);
 }
 
+// The bar counts in minutes: every read of its clock, here and in storage_dav_locks.cpp, is the kernel's tick.
 bool storage_run::login_barred(const std::shared_ptr<conn>& c)
 {
-    const int64_t left = m_misses.barred_for(miss_key(*c), std::chrono::steady_clock::now());
+    const int64_t left = m_misses.barred_for(miss_key(*c), socketley::coarse_now());
     if (!left)
         return false;
     response r;
@@ -589,7 +591,7 @@ bool storage_run::login_barred(const std::shared_ptr<conn>& c)
 
 void storage_run::login_missed(conn& c)
 {
-    m_misses.missed(miss_key(c), std::chrono::steady_clock::now());
+    m_misses.missed(miss_key(c), socketley::coarse_now());
 }
 
 storage_run::idp_basic_verdict storage_run::idp_basic(const std::shared_ptr<conn>& c, std::string_view user,
@@ -683,6 +685,14 @@ bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view rea
         // An address that keeps guessing is refused even the right secret, so the answer tells it nothing.
         if (login_barred(c))
             return false;
+        if (const uint64_t gen = c->basic_gen; gen && cred == c->basic_cred && gen == m_auth->generation())
+        {
+            c->principal = c->basic_principal;
+            c->user      = c->basic_user;
+            c->anonymous = false;
+            return true;
+        }
+        c->basic_gen = 0;
         std::string pair;
         const size_t colon = base64::decode(cred, pair) ? pair.find(':') : std::string::npos;
         // An access key and its secret, or a user's name and the password of its login profile.
@@ -690,6 +700,12 @@ bool storage_run::app_login(const std::shared_ptr<conn>& c, std::string_view rea
         {
             const std::string_view name = std::string_view(pair).substr(0, colon), secret = std::string_view(pair).substr(colon + 1);
             v = m_auth->authorize_basic(name, secret);
+            if (v.allowed && (c->basic_gen = m_auth->generation()) != 0)
+            {
+                c->basic_cred.assign(cred);
+                c->basic_principal = v.principal;
+                c->basic_user      = v.user;
+            }
             if (!v.allowed && password_basic(c, name, secret, v) == idp_basic_verdict::pending)
                 return false;
             if (!v.allowed)
@@ -1623,6 +1639,11 @@ void storage_run::dav_body(const std::shared_ptr<conn>& c)
     if (folder_path)
     {
         proceed(c, std::move(bucket), std::move(key), true);
+        return;
+    }
+    if (m_store.file_known(bucket, key) == true)
+    {
+        proceed(c, std::move(bucket), std::move(key), false);
         return;
     }
     std::weak_ptr<conn> weak = c;
