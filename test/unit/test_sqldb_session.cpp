@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/sql/db_collation.h"
 #include "runtime/sql/db_engine.h"
 #include "runtime/sql/db_keys.h"
 #include "runtime/sql/db_session.h"
@@ -1974,6 +1975,9 @@ TEST_CASE("an array type written with more than one pair of brackets is the one 
 
 TEST_CASE("CREATE COLLATION makes a collation COLLATE and pg_collation find, as Django's and SQLAlchemy's suites use it")
 {
+    // A build without ICU's headers refuses an ICU collation, so there is nothing of it to hold down here.
+    if (!db::icu_available())
+        return;
     fixture f;
     db::db_session s(*f.e, "app", "app", true);
     REQUIRE(f.run(s, "CREATE COLLATION german (provider = icu, locale = 'de-DE')").state.empty());
