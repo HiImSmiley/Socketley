@@ -140,6 +140,19 @@ struct view
         std::vector<uint32_t> off, ids;
     };
     std::shared_ptr<const value_column> column_ref(std::string_view field) const;
+    // A field's values held by more than one document in 64 as rows of bits over the documents (value id k's at
+    // bits[at[k] * words], no_row for the rest), kept like column_ref(); none for a live field. A facet over many
+    // candidates is counted from them: a popcount a row, the other values' few documents looked up in the candidates.
+    struct value_rows
+    {
+        static constexpr uint32_t no_row = 0xffffffffu;
+        size_t words{0};
+        uint32_t dense{0};
+        uint64_t sparse_docs{0};
+        std::vector<uint32_t> at;
+        std::vector<uint64_t> bits;
+    };
+    std::shared_ptr<const value_rows> rows_ref(std::string_view field) const;
 
     // What values_ref() made; a copy of the view, which is then changed into the next one, starts with none.
     struct values_memo
@@ -151,11 +164,13 @@ struct view
             std::lock_guard lock(mu);
             made.clear();
             columns.clear();
+            rows.clear();
             return *this;
         }
         std::mutex mu;
         std::map<std::pair<std::string, bool>, std::shared_ptr<const field_values>> made;
         std::map<std::string, std::shared_ptr<const value_column>> columns;
+        std::map<std::string, std::shared_ptr<const value_rows>> rows;
     };
     mutable values_memo values_kept;
 

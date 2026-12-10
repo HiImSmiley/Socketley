@@ -371,3 +371,44 @@ TEST_CASE("and_size counts what the meet holds, arrays against bitsets and array
                 CHECK(b.and_size(a) == both);
             }
 }
+
+TEST_CASE("a set's flat words count what the meet counts, below the words' end only")
+{
+    std::mt19937 rng(9);
+    for (int round = 0; round < 60; ++round)
+    {
+        std::vector<uint32_t> va, vb;
+        const uint32_t span = round % 3 == 0 ? 200000u : round % 3 == 1 ? 40000u : 70000u;
+        const int na = round % 4 == 0 ? 0 : static_cast<int>(rng() % 12000), nb = static_cast<int>(rng() % 12000);
+        for (int i = 0; i < na; ++i)
+            va.push_back(rng() % span);
+        for (int i = 0; i < nb; ++i)
+            vb.push_back(rng() % span);
+        std::sort(va.begin(), va.end());
+        std::sort(vb.begin(), vb.end());
+        const bitmap a = bitmap::from_sorted(va), b = bitmap::from_sorted(vb);
+        // Words that reach past the sets, to the end of a key, and short of both.
+        for (const size_t n : {size_t{4000}, size_t{1024}, size_t{1500}, size_t{3}, size_t{0}})
+        {
+            std::vector<uint64_t> wa(n + 1, ~0ull), wb(n + 1, ~0ull);
+            a.to_words(wa.data(), n);
+            b.to_words(wb.data(), n);
+            INFO("round " << round << " words " << n);
+            CHECK(wa[n] == ~0ull);
+            const uint64_t below = n * 64;
+            uint64_t both = 0, in_a = 0;
+            a.each([&](uint32_t x) {
+                in_a += x < below;
+                both += x < below && b.contains(x);
+                return true;
+            });
+            CHECK(bitmap::and_count_words(wa.data(), wb.data(), n) == both);
+            CHECK(a.count_in(wb.data(), n) == both);
+            CHECK(b.count_in(wa.data(), n) == both);
+            std::vector<uint64_t> all(n, ~0ull);
+            CHECK(a.count_in(all.data(), n) == in_a);
+            if (n >= 4000)
+                CHECK(a.count_in(wb.data(), n) == a.and_size(b));
+        }
+    }
+}

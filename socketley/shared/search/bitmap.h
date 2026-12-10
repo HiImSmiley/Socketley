@@ -66,6 +66,12 @@ public:
         }
     }
     std::vector<uint32_t> to_vector() const;
+    // The numbers below n * 64 as bits of `words` (number k at bit k % 64 of word k / 64), the rest of them zero.
+    void to_words(uint64_t* words, size_t n) const;
+    // How many of the numbers below n * 64 have their bit set in `words`.
+    uint64_t count_in(const uint64_t* words, size_t n) const;
+    // The bits two runs of n words share.
+    static uint64_t and_count_words(const uint64_t* a, const uint64_t* b, size_t n);
 
     // Roaring's portable serialization, and back; false for bytes that are not one, `out` then empty.
     void write(std::string& out) const;

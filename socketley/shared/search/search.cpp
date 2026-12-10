@@ -2078,6 +2078,8 @@ private:
     void emit(std::span<ordinal> docs, std::vector<score_part>& stack);
     std::string render(ordinal o, const std::vector<score_part>& parts);
     void facets(search_result& out);
+    // The candidates' bits a facet counts against, kept between fields.
+    std::vector<uint64_t> m_words_buf;
 
     const view& m_v;
     const search_request& m_r;
@@ -5437,11 +5439,16 @@ void searcher::facets(search_result& out)
         std::vector<std::pair<std::string, uint64_t>> nums, strs;
         double lo = 0, hi = 0;
         bool have = false;
-        // Fewer candidates than values (an author among 100,000): counted a candidate at a time from the field's
-        // column, not by meeting every value's documents with the candidates.
+        // Counted a candidate at a time from the field's column (about 34 instructions a candidate), or from the
+        // candidates' bits: a popcount over each dense value's row (4 a word) and the rest's documents looked up (6
+        // each), whichever costs less; meeting each value with the candidates was twice the column on the genres.
         std::vector<uint64_t> counted;
         const size_t nvals = vals.numbers.size() + vals.strings.size();
-        if (cand.size() < nvals)
+        const auto rows = m_v.rows_ref(name);
+        const uint64_t by_column = cand.size() * 34;
+        const uint64_t by_rows = rows ? (uint64_t{rows->dense} + 1) * rows->words * 4 + rows->sparse_docs * 6 : 0;
+        // A live field has no rows: its values are met with the candidates unless they are fewer than the values.
+        if (cand.size() < nvals || (rows && by_column <= by_rows))
         {
             counted.assign(nvals, 0);
             const auto col = m_v.column_ref(name);
@@ -5451,6 +5458,23 @@ void searcher::facets(search_result& out)
                         ++counted[col->ids[k]];
                 return true;
             });
+        }
+        else if (rows)
+        {
+            counted.assign(nvals, 0);
+            m_words_buf.resize(rows->words);
+            cand.to_words(m_words_buf.data(), rows->words);
+            const uint64_t* cw = m_words_buf.data();
+            const auto row_count = [&](const bitmap& docs, size_t id) {
+                const uint32_t at = rows->at[id];
+                return at == view::value_rows::no_row
+                           ? docs.count_in(cw, rows->words)
+                           : bitmap::and_count_words(rows->bits.data() + size_t{at} * rows->words, cw, rows->words);
+            };
+            for (size_t i = 0; i < vals.numbers.size(); ++i)
+                counted[i] = row_count(vals.number_docs[i], i);
+            for (size_t i = 0; i < vals.strings.size(); ++i)
+                counted[vals.numbers.size() + i] = row_count(vals.string_docs[i], vals.numbers.size() + i);
         }
         const auto count_of = [&](const bitmap& docs, size_t id) {
             return counted.empty() ? docs.and_size(cand) : counted[id];
@@ -5749,9 +5773,9 @@ bool searcher::run(search_result& out, search_error& err)
         m_distinct_col = m_v.column_ref(*distinct);
         m_distinct_seen.assign(vals->numbers.size() + vals->strings.size(), 0);
     }
+    // As a set until a rule ranks its documents one by one: a query no rule tells apart takes its page off the set.
     std::vector<score_part> stack;
-    std::vector<ordinal> ranked = m_universe.to_vector();
-    bucket_sort(ranked, 0, stack);
+    bucket_sort_set(m_universe, 0, stack);
     out.total = m_universe.size() >= m_distinct_dropped ? m_universe.size() - m_distinct_dropped : 0;
     out.cut = m_cut;
     // Counted and faceted over what was checked, never over what was not.

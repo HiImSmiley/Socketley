@@ -600,6 +600,65 @@ bool bitmap::operator==(const bitmap& o) const
     return true;
 }
 
+uint64_t bitmap::and_count_words(const uint64_t* a, const uint64_t* b, size_t n)
+{
+    // Four sums, so each popcount waits on none of the others.
+    uint64_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    size_t w = 0;
+    for (; w + 4 <= n; w += 4)
+    {
+        n0 += static_cast<uint64_t>(__builtin_popcountll(a[w] & b[w]));
+        n1 += static_cast<uint64_t>(__builtin_popcountll(a[w + 1] & b[w + 1]));
+        n2 += static_cast<uint64_t>(__builtin_popcountll(a[w + 2] & b[w + 2]));
+        n3 += static_cast<uint64_t>(__builtin_popcountll(a[w + 3] & b[w + 3]));
+    }
+    for (; w < n; ++w)
+        n0 += static_cast<uint64_t>(__builtin_popcountll(a[w] & b[w]));
+    return n0 + n1 + n2 + n3;
+}
+
+void bitmap::to_words(uint64_t* words, size_t n) const
+{
+    std::memset(words, 0, n * sizeof(uint64_t));
+    for (const container& c : m_c)
+    {
+        const size_t base = size_t{c.key} * 1024;
+        if (base >= n)
+            break;
+        const size_t m = std::min<size_t>(1024, n - base);
+        if (!c.bits.empty())
+        {
+            std::memcpy(words + base, c.bits.data(), m * sizeof(uint64_t));
+            continue;
+        }
+        const auto end = m == 1024 ? c.arr.end() : std::lower_bound(c.arr.begin(), c.arr.end(), static_cast<uint32_t>(m * 64));
+        for (auto it = c.arr.begin(); it != end; ++it)
+            words[base + (*it >> 6)] |= uint64_t{1} << (*it & 63);
+    }
+}
+
+uint64_t bitmap::count_in(const uint64_t* words, size_t n) const
+{
+    uint64_t k = 0;
+    for (const container& c : m_c)
+    {
+        const size_t base = size_t{c.key} * 1024;
+        if (base >= n)
+            break;
+        const size_t m = std::min<size_t>(1024, n - base);
+        if (!c.bits.empty())
+        {
+            k += and_count_words(c.bits.data(), words + base, m);
+            continue;
+        }
+        const uint64_t* w = words + base;
+        const auto end = m == 1024 ? c.arr.end() : std::lower_bound(c.arr.begin(), c.arr.end(), static_cast<uint32_t>(m * 64));
+        for (auto it = c.arr.begin(); it != end; ++it)
+            k += (w[*it >> 6] >> (*it & 63)) & 1;
+    }
+    return k;
+}
+
 uint64_t bitmap::and_size(const bitmap& o) const
 {
     uint64_t n = 0;

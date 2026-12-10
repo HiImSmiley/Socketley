@@ -561,6 +561,50 @@ std::shared_ptr<const view::field_values> view::values_ref(std::string_view fiel
     return made;
 }
 
+// A field's dense values as rows of bits up to ordinal `n`: a row is smaller than its value's list of documents.
+std::shared_ptr<view::value_rows> rows_of(const view::field_values& vals, size_t n)
+{
+    auto r = std::make_shared<view::value_rows>();
+    r->words = (n + 63) / 64;
+    r->at.assign(vals.numbers.size() + vals.strings.size(), view::value_rows::no_row);
+    const auto add = [&](const bitmap& d, size_t id) {
+        const uint64_t k = d.size();
+        if (k <= r->words)
+        {
+            r->sparse_docs += k;
+            return;
+        }
+        r->at[id] = r->dense++;
+        r->bits.resize(r->bits.size() + r->words);
+        d.to_words(r->bits.data() + size_t{r->at[id]} * r->words, r->words);
+    };
+    for (size_t i = 0; i < vals.number_docs.size(); ++i)
+        add(vals.number_docs[i], i);
+    for (size_t i = 0; i < vals.string_docs.size(); ++i)
+        add(vals.string_docs[i], vals.numbers.size() + i);
+    return r;
+}
+
+std::shared_ptr<const view::value_rows> view::rows_ref(std::string_view field) const
+{
+    if (const auto lv = live_now(*this); lv && lv->fields.count(field))
+        return nullptr;
+    const bool keep = !cache_deferring_now();
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        if (const auto it = values_kept.rows.find(std::string(field)); it != values_kept.rows.end())
+            return it->second;
+    }
+    std::shared_ptr<const value_rows> r = rows_of(*values_ref(field, false), live.empty() ? 0 : size_t{live.max()} + 1);
+    if (keep)
+    {
+        std::lock_guard lock(values_kept.mu);
+        values_kept.rows.emplace(std::string(field), r);
+    }
+    return r;
+}
+
 std::shared_ptr<const view::value_column> view::column_ref(std::string_view field) const
 {
     const size_t n = live.empty() ? 0 : static_cast<size_t>(live.max()) + 1;
