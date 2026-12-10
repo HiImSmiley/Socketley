@@ -382,7 +382,7 @@ private:
             return outcome::failed;
         }
         if (SOCKETLEY_UNLIKELY(static_cast<bool>(mine)))
-            m_results[th] = std::move(mine);
+            keep_result(th, std::move(mine));
 
         // Built in place, because a temporary written field by field and then
         // copied in 16-byte halves stalled on store forwarding.
@@ -625,9 +625,27 @@ private:
         const auto it = m_results.find(th);
         if (it == m_results.end())
             return;
-        result_fn fn = std::move(it->second);
-        m_results.erase(it);
+        auto node = m_results.extract(it);
+        result_fn fn = std::move(node.mapped());
+        if (m_spare_results.size() < max_spare_results)
+            m_spare_results.push_back(std::move(node));
         fn(th, rc == 0 ? lua_gettop(th) : 0, error);
+    }
+
+    // A handler kept for its thread in a node an earlier one left, so a call that waits for its result allocates none.
+    void keep_result(lua_State* th, result_fn fn)
+    {
+        if (m_spare_results.empty())
+        {
+            m_results[th] = std::move(fn);
+            return;
+        }
+        auto node = std::move(m_spare_results.back());
+        m_spare_results.pop_back();
+        node.key() = th;
+        node.mapped() = std::move(fn);
+        if (auto r = m_results.insert(std::move(node)); !r.inserted)
+            r.position->second = std::move(r.node.mapped());
     }
 
     void report_overflow(const char* what)
@@ -659,6 +677,8 @@ private:
 
     result_fn                              m_next_result;
     std::unordered_map<lua_State*, result_fn> m_results;
+    static constexpr size_t max_spare_results = 64;
+    std::vector<decltype(m_results)::node_type> m_spare_results;
 
     uint64_t m_stat_started{0};
     uint64_t m_stat_suspended{0};

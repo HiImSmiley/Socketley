@@ -991,3 +991,35 @@ TEST_CASE("a write that fails takes the log offline: its waiters told so, nothin
     sl::span sp;
     CHECK(l->read(0, 1u << 20, sp) == sl::read_status::offline);
 }
+
+// The waiters a sync answers at once are called from a vector the thread keeps for the next sync: each is called
+// once, in order, round after round, with one, several and none due.
+TEST_CASE("waiters answered together are each called once, in order, sync after sync")
+{
+    tmpdir d;
+    harness h;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", {}, rec, why);
+    REQUIRE(l);
+    std::vector<int> calls;
+    int next = 0;
+    for (int batches : {3, 1, 5, 0, 2})
+    {
+        INFO("round of " << batches);
+        const size_t before = calls.size();
+        std::vector<int> want;
+        for (int i = 0; i < batches; ++i)
+        {
+            std::string b = batch_of({"v" + std::to_string(next)});
+            sl::log::appended out;
+            REQUIRE(l->append(b.data(), static_cast<uint32_t>(b.size()), 0, 0, false, nullptr, out));
+            const int id = next++;
+            want.push_back(id);
+            l->when_durable(out.last + 1, [&calls, id](bool ok) { calls.push_back(ok ? id : -1 - id); });
+        }
+        h.settle(*l);
+        CHECK(std::vector<int>(calls.begin() + static_cast<std::ptrdiff_t>(before), calls.end()) == want);
+    }
+    CHECK(calls.size() == 11);
+}

@@ -195,6 +195,8 @@ struct sign_input
 
 // The Authorization header's value that signs `in`.
 std::string sign(const sign_input& in);
+// The same appended to `out`, false and nothing appended for headers that cannot be signed.
+bool sign_to(std::string& out, const sign_input& in);
 
 // Incremental sha256 for a declared payload hash; one allocation at construction, none per byte.
 class payload_hasher

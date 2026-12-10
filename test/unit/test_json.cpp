@@ -99,3 +99,60 @@ TEST_CASE("a member is found by name, and a string or a whole number read from i
     CHECK_FALSE(member(list->items[0], "nope"));
     CHECK_FALSE(member(*list, "name"));
 }
+
+// The reader builds each level in room it keeps between documents: what a refused one left there is never part of the
+// next, and a document read inside nothing else's reading comes back whole.
+TEST_CASE("a document read after a refused one holds only its own members and items")
+{
+    jvalue doc;
+    CHECK_FALSE(json_reader(R"({"a":[1,2,{"b":1,"c":[4,5,)").document(doc));
+    CHECK_FALSE(json_reader(R"({"p":{"q":1,"r":)").document(doc));
+    REQUIRE(json_reader(R"({"x":[3],"y":{"z":true},"w":[[],[{}],[6,7,8]]})").document(doc));
+    REQUIRE(doc.members.size() == 3);
+    CHECK(doc.members[0].first == "x");
+    CHECK(doc.members[1].first == "y");
+    CHECK(doc.members[2].first == "w");
+    const jvalue* x = member(doc, "x");
+    REQUIRE(x);
+    REQUIRE(x->items.size() == 1);
+    CHECK(x->items[0].s == "3");
+    const jvalue* y = member(doc, "y");
+    REQUIRE(y);
+    REQUIRE(y->members.size() == 1);
+    CHECK(y->members[0].first == "z");
+    const jvalue* w = member(doc, "w");
+    REQUIRE(w);
+    REQUIRE(w->items.size() == 3);
+    CHECK(w->items[0].items.empty());
+    REQUIRE(w->items[1].items.size() == 1);
+    CHECK(w->items[1].items[0].members.empty());
+    REQUIRE(w->items[2].items.size() == 3);
+    CHECK(w->items[2].items[2].s == "8");
+}
+
+TEST_CASE("a name given twice is refused wherever the two fall, in a small object and a large one")
+{
+    for (int n : {2, 3, 8, 9, 20})
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < n; ++j)
+            {
+                std::string d = "{";
+                for (int k = 0; k < n; ++k)
+                {
+                    if (k)
+                        d += ',';
+                    d += "\"m" + std::to_string(k == j ? i : k) + "\":" + std::to_string(k);
+                }
+                d += '}';
+                INFO(d);
+                jvalue doc;
+                CHECK_FALSE(json_reader(d).document(doc));
+            }
+    jvalue doc;
+    std::string d = "{";
+    for (int k = 0; k < 9; ++k)
+        d += (k ? ",\"m" : "\"m") + std::to_string(k) + "\":0";
+    d += '}';
+    CHECK(json_reader(d).document(doc));
+    CHECK(doc.members.size() == 9);
+}

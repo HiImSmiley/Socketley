@@ -232,6 +232,18 @@ private:
     // body is decoded once rather than the whole of it again for every read that ends in an empty line.
     mutable size_t m_head_end = std::string::npos;
     mutable size_t m_head_scanned = 0;
+    // What the head says of the answer's framing, read in one pass when the head is found.
+    struct head_facts
+    {
+        int    status = 0;
+        bool   chunked = false;
+        bool   close = false;
+        bool   has_length = false;
+        size_t length = 0;
+    };
+    mutable head_facts m_facts{};
+    // Where the head ends, npos while it is not all in; finding it reads its facts.
+    size_t head_end() const;
     // Room made for the whole answer once its head said its length, so a body of MiBs does not grow by doubling.
     bool m_reserved = false;
     mutable http_chunked_decoder m_chunks{};

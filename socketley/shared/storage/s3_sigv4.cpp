@@ -274,28 +274,58 @@ void for_each_param(std::string_view q, F&& f)
     socketley::http::for_each_pair(q, std::forward<F>(f));
 }
 
+// A component with no escape and no plus decodes to itself.
+bool decodes_to_itself(std::string_view s)
+{
+    return s.find_first_of("%+") == std::string_view::npos;
+}
+
 void canonical_query(std::string& out, std::string_view raw_query, std::string_view drop)
 {
-    std::vector<std::pair<std::string, std::string>> items;
+    if (raw_query.empty())
+        return;
+    // The encoded pairs end to end in one buffer kept by the thread, sorted by where they lie in it.
+    struct item
+    {
+        size_t name_at, name_len, value_at, value_len;
+    };
+    thread_local std::string arena;
+    thread_local std::vector<item> items;
+    arena.clear();
+    items.clear();
+    std::string decoded;
     for_each_param(raw_query, [&](std::string_view n, std::string_view v) {
-        std::string name = decode_component(n, true);
+        std::string_view name = n;
+        if (!decodes_to_itself(n))
+        {
+            decoded = decode_component(n, true);
+            name = decoded;
+        }
         if (!drop.empty() && name == drop)
             return;
-        std::string en, ev;
-        uri_encode_append(en, name, false);
-        uri_encode_append(ev, decode_component(v, true), false);
-        items.emplace_back(std::move(en), std::move(ev));
+        const size_t name_at = arena.size();
+        uri_encode_append(arena, name, false);
+        const size_t value_at = arena.size();
+        if (decodes_to_itself(v))
+            uri_encode_append(arena, v, false);
+        else
+            uri_encode_append(arena, decode_component(v, true), false);
+        items.push_back({name_at, value_at - name_at, value_at, arena.size() - value_at});
     });
-    std::sort(items.begin(), items.end());
+    const std::string_view all = arena;
+    std::sort(items.begin(), items.end(), [all](const item& x, const item& y) {
+        const int c = all.substr(x.name_at, x.name_len).compare(all.substr(y.name_at, y.name_len));
+        return c != 0 ? c < 0 : all.substr(x.value_at, x.value_len) < all.substr(y.value_at, y.value_len);
+    });
     bool first = true;
-    for (auto& [n, v] : items)
+    for (const item& i : items)
     {
         if (!first)
             out.push_back('&');
         first = false;
-        out += n;
+        out.append(all.substr(i.name_at, i.name_len));
         out.push_back('=');
-        out += v;
+        out.append(all.substr(i.value_at, i.value_len));
     }
 }
 
@@ -820,7 +850,8 @@ verify_result verify(const request_view& req, const verify_options& opts, const 
         uri_encode_append(path_a, decode_component(path_b, false), true);
     std::string_view paths[2] = {path_a.empty() ? path_b : std::string_view(path_a), path_b};
 
-    std::string query;
+    thread_local std::string query;
+    query.clear();
     canonical_query(query, req.raw_query, a.form == auth_form::query ? std::string_view("X-Amz-Signature") : std::string_view{});
 
     bool matched  = false;
@@ -877,14 +908,16 @@ verify_result verify(const request_view& req, const verify_options& opts, const 
     return r;
 }
 
-std::string sign(const sign_input& in)
+bool sign_to(std::string& out, const sign_input& in)
 {
-    std::vector<std::string_view> names;
-    names.reserve(in.headers.size());
+    // The canonical request's pieces, built in buffers the thread keeps, so a signature costs no allocation of its own.
+    thread_local std::vector<std::string_view> names;
+    thread_local std::string signed_list, path, query, creq;
+    names.clear();
     for (const header_field& h : in.headers)
         names.push_back(h.name);
     std::sort(names.begin(), names.end());
-    std::string signed_list;
+    signed_list.clear();
     for (std::string_view n : names)
     {
         if (!signed_list.empty())
@@ -893,29 +926,37 @@ std::string sign(const sign_input& in)
     }
 
     const std::string_view raw = in.raw_path.empty() ? std::string_view("/") : in.raw_path;
-    std::string path;
-    if (canonical_already(raw))
-        path = std::string(raw);
-    else
+    std::string_view canon_path = raw;
+    if (!canonical_already(raw))
+    {
+        path.clear();
         uri_encode_append(path, decode_component(raw, false), true);
-    std::string query;
+        canon_path = path;
+    }
+    query.clear();
     canonical_query(query, in.raw_query, {});
 
-    std::string creq;
-    append(creq, {in.method, "\n", path, "\n", query, "\n"});
+    creq.clear();
+    append(creq, {in.method, "\n", canon_path, "\n", query, "\n"});
     if (!append_canonical_headers(creq, in.headers, signed_list))
-        return {};
+        return false;
     append(creq, {"\n", signed_list, "\n", in.payload_hash});
-
-    const std::string_view date = in.amz_date.substr(0, 8);
-    std::string scope;
-    append(scope, {date, "/", in.region, "/", in.service, "/aws4_request"});
     uint8_t creq_hash[32];
     char creq_hex[64];
     sha256_of(creq, creq_hash);
     hex_encode32(creq_hash, creq_hex);
-    std::string sts;
-    append(sts, {algorithm, "\n", in.amz_date, "\n", scope, "\n", std::string_view(creq_hex, 64)});
+
+    // The scope and the string to sign go in the canonical request's buffer, which is done with.
+    const std::string_view date = in.amz_date.substr(0, 8);
+    creq.clear();
+    append(creq, {date, "/", in.region, "/", in.service, "/aws4_request"});
+    const size_t scope_len = creq.size();
+    // Room first, since the string to sign copies the scope from the same buffer.
+    creq.reserve(2 * scope_len + algorithm.size() + in.amz_date.size() + 64 + 3);
+    append(creq, {algorithm, "\n", in.amz_date, "\n", std::string_view(creq).substr(0, scope_len), "\n",
+                  std::string_view(creq_hex, 64)});
+    const std::string_view scope = std::string_view(creq).substr(0, scope_len);
+    const std::string_view sts = std::string_view(creq).substr(scope_len);
 
     uint8_t key[32];
     derive_signing_key(in.secret, date, in.region, in.service, key);
@@ -925,9 +966,16 @@ std::string sign(const sign_input& in)
     char sig[64];
     hex_encode32(mac, sig);
 
-    std::string out;
     append(out, {algorithm, " Credential=", in.access_key, "/", scope, ", SignedHeaders=", signed_list,
                  ", Signature=", std::string_view(sig, 64)});
+    return true;
+}
+
+std::string sign(const sign_input& in)
+{
+    std::string out;
+    if (!sign_to(out, in))
+        return {};
     return out;
 }
 

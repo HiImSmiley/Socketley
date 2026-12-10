@@ -1794,3 +1794,27 @@ TEST_CASE("storage::signed_head: what it signs cannot be changed on the way")
     o.path = "/photos/other";
     CHECK(check_head(o, c.access_key, c.secret).status == s3::sigv4_status::signature_mismatch);
 }
+
+// Signing keeps its canonical pieces in buffers of the thread: each head signed after another is checked by the
+// storage's own verify, with a path that is encoded for the signature and a query whose names repeat out of order.
+TEST_CASE("storage::signed_head: heads signed one after another each carry their own path and query")
+{
+    socketley::http_target t;
+    t.host = "127.0.0.1";
+    t.port = 9000;
+    namespace st = socketley::storage;
+    st::storage_credentials c;
+    c.access_key = "AKIDCLIENT";
+    c.secret = "client-secret-of-forty-characters-long-xx";
+    const char* paths[] = {"/photos/a b", "/photos/c", "/photos/d%2Fe f", "/photos/long-name-of-an-object-past-sso"};
+    const char* queries[] = {"z=1&a=2&a=1", "", "partNumber=3&uploadId=x%2By+z", "b=&a&c=%41%42"};
+    for (int round = 0; round < 2; ++round)
+        for (const char* path : paths)
+            for (const char* q : queries)
+            {
+                INFO(path << "?" << q);
+                const parsed_head h = parse_head(st::signed_head(t, c, "GET", path, q, {}, -1, "ua"));
+                CHECK(h.query == q);
+                CHECK(check_head(h, c.access_key, c.secret).status == s3::sigv4_status::ok);
+            }
+}

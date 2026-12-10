@@ -864,10 +864,8 @@ void http_peer::got(const char* p, size_t n)
     if (!m_reserved && m_head_end != std::string::npos)
     {
         m_reserved = true;
-        size_t length = 0;
-        const std::string_view head(m_in.data(), m_head_end + 2);
-        if (http_whole_decimal(head_value(head, "content-length"), length))
-            m_in.reserve(std::min(m_head_end + 4 + length, m_req.max_answer ? m_req.max_answer : answer_cap));
+        if (m_facts.has_length)
+            m_in.reserve(std::min(m_head_end + 4 + m_facts.length, m_req.max_answer ? m_req.max_answer : answer_cap));
     }
     if (m_ssl && !m_sent && !m_write_failed)
     {
@@ -877,24 +875,60 @@ void http_peer::got(const char* p, size_t n)
     receive();
 }
 
+size_t http_peer::head_end() const
+{
+    if (m_head_end != std::string::npos)
+        return m_head_end;
+    m_head_end = m_in.find("\r\n\r\n", m_head_scanned > 3 ? m_head_scanned - 3 : 0);
+    m_head_scanned = m_in.size();
+    if (m_head_end == std::string::npos)
+        return m_head_end;
+    // Each name's first line counts, as head_value reads it.
+    const std::string_view head(m_in.data(), m_head_end + 2);
+    m_facts = head_facts{};
+    m_facts.status = status_of(head);
+    bool te = false, conn = false, cl = false;
+    size_t pos = head.find("\r\n");
+    while (pos != std::string_view::npos && pos + 2 < head.size())
+    {
+        const size_t start = pos + 2;
+        const size_t end   = head.find("\r\n", start);
+        const std::string_view line = head.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
+        pos = end;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        const std::string_view name = trim(line.substr(0, colon));
+        if (!te && ascii::iequals(name, "transfer-encoding"))
+        {
+            te = true;
+            m_facts.chunked = http_list_has_token(trim(line.substr(colon + 1)), "chunked", 7);
+        }
+        else if (!conn && ascii::iequals(name, "connection"))
+        {
+            conn = true;
+            m_facts.close = http_list_has_token(trim(line.substr(colon + 1)), "close", 5);
+        }
+        else if (!cl && ascii::iequals(name, "content-length"))
+        {
+            cl = true;
+            m_facts.has_length = http_whole_decimal(trim(line.substr(colon + 1)), m_facts.length);
+        }
+    }
+    return m_head_end;
+}
+
 bool http_peer::answer_complete(bool framed) const
 {
-    if (m_head_end == std::string::npos)
-    {
-        m_head_end = m_in.find("\r\n\r\n", m_head_scanned > 3 ? m_head_scanned - 3 : 0);
-        m_head_scanned = m_in.size();
-    }
-    const size_t end = m_head_end;
+    const size_t end = head_end();
     if (end == std::string::npos)
         return false;
     if (m_req.head_only && !framed)
-        return status_of(m_in) != 0;
-    const std::string_view head(m_in.data(), end + 2);
+        return m_facts.status != 0;
     const std::string_view body = std::string_view(m_in).substr(end + 4);
-    const int status = status_of(head);
-    if (status == 204 || status == 304)
+    if (m_facts.status == 204 || m_facts.status == 304)
         return true;
-    if (http_list_has_token(head_value(head, "transfer-encoding"), "chunked", 7))
+    if (m_facts.chunked)
     {
         // Decoded as it comes, from where the last read stopped.
         if (m_chunks_end)
@@ -910,9 +944,8 @@ bool http_peer::answer_complete(bool framed) const
                 return false;
         }
     }
-    size_t length = 0;
-    if (const std::string_view cl = head_value(head, "content-length"); http_whole_decimal(cl, length))
-        return body.size() >= length;
+    if (m_facts.has_length)
+        return body.size() >= m_facts.length;
     return false;
 }
 
@@ -920,13 +953,11 @@ bool http_peer::keepable() const
 {
     if (m_eof || m_write_failed || !m_sent || m_stopped || !answer_complete(true) || !m_in.starts_with("HTTP/1.1 "))
         return false;
-    const size_t end = m_in.find("\r\n\r\n");
-    const std::string_view head(m_in.data(), end + 2);
-    if (http_list_has_token(head_value(head, "connection"), "close", 5))
+    const size_t end = m_head_end;
+    if (m_facts.close)
         return false;
     // Bytes past the answer would be read as the next one's, so only an answer that ends where the bytes do is kept.
-    size_t length = 0;
-    if (http_list_has_token(head_value(head, "transfer-encoding"), "chunked", 7))
+    if (m_facts.chunked)
     {
         http_chunked_decoder d;
         std::string_view in = std::string_view(m_in).substr(end + 4), out;
@@ -934,10 +965,9 @@ bool http_peer::keepable() const
         while ((s = http_chunked_next(d, in, out)) == chunk_step::payload) {}
         return s == chunk_step::done && in.empty();
     }
-    if (http_whole_decimal(head_value(head, "content-length"), length))
-        return m_in.size() == end + 4 + length;
-    const int status = status_of(head);
-    return (status == 204 || status == 304) && m_in.size() == end + 4;
+    if (m_facts.has_length)
+        return m_in.size() == end + 4 + m_facts.length;
+    return (m_facts.status == 204 || m_facts.status == 304) && m_in.size() == end + 4;
 }
 
 bool http_peer::still_open()
@@ -969,17 +999,16 @@ void http_peer::finish(bool answered, std::string why)
     else
         close_socket();
     http_answer a;
-    if (const size_t end = m_in.find("\r\n\r\n"); answered && end != std::string::npos && status_of(m_in) != 0)
+    if (const size_t end = answered ? head_end() : std::string::npos; end != std::string::npos && m_facts.status != 0)
     {
-        a.status = status_of(m_in);
+        a.status = m_facts.status;
         a.head   = m_in.substr(0, end + 2);
         std::string_view body = std::string_view(m_in).substr(end + 4);
-        size_t length = 0;
         // An answer to HEAD, a 204 and a 304 have no body whatever their head says of one (RFC 9112 6.3).
         if (m_req.head_only || a.status == 204 || a.status == 304)
         {
         }
-        else if (http_list_has_token(a.header("transfer-encoding"), "chunked", 7))
+        else if (m_facts.chunked)
         {
             http_chunked_decoder d;
             std::string_view out;
@@ -997,8 +1026,9 @@ void http_peer::finish(bool answered, std::string why)
                 break;
             }
         }
-        else if (http_whole_decimal(a.header("content-length"), length))
+        else if (m_facts.has_length)
         {
+            const size_t length = m_facts.length;
             if (body.size() < length && !m_req.head_only)
             {
                 a.status = 0;

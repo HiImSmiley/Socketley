@@ -1643,7 +1643,14 @@ void log::answer_waiters()
         first(true);
         return;
     }
+    // Vectors the thread keeps, each taken for one answering, so a callback that answers another log takes its own.
+    thread_local std::vector<std::vector<std::function<void(bool)>>> spare;
     std::vector<std::function<void(bool)>> ready;
+    if (!spare.empty())
+    {
+        ready = std::move(spare.back());
+        spare.pop_back();
+    }
     ready.push_back(std::move(first));
     while (!m_waiters.empty() && m_waiters.front().first <= m_durable)
     {
@@ -1652,6 +1659,9 @@ void log::answer_waiters()
     }
     for (auto& fn : ready)
         fn(true);
+    ready.clear();
+    if (spare.size() < 4)
+        spare.push_back(std::move(ready));
 }
 
 void log::abandon()

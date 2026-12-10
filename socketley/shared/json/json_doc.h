@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,6 +58,19 @@ struct json_policy
     bool check_utf8{true};
 };
 
+// A level's values while it is read, kept by the thread, so each array and object is given its room once and whole.
+struct json_level
+{
+    std::vector<jvalue> items;
+    std::vector<std::pair<std::string, jvalue>> members;
+};
+
+inline std::vector<json_level>& json_levels()
+{
+    thread_local std::vector<json_level> levels;
+    return levels;
+}
+
 class json_reader
 {
 public:
@@ -66,11 +80,23 @@ public:
     {
         // A value read into before would otherwise keep its members, and each read again would be named twice.
         out = jvalue{};
+        auto& levels = json_levels();
+        if (levels.size() < static_cast<size_t>(std::max(m_policy.max_depth, 0)) + 1)
+            levels.resize(static_cast<size_t>(std::max(m_policy.max_depth, 0)) + 1);
+        m_levels = levels.data();
         ws();
         if (m_policy.object_root && (m_pos >= m_in.size() || m_in[m_pos] != '{'))
             return false;
         if (!value(out, 0))
+        {
+            // What a refused document left on the levels goes now, not with the next one read.
+            for (auto& l : levels)
+            {
+                l.items.clear();
+                l.members.clear();
+            }
             return false;
+        }
         ws();
         return m_pos == m_in.size();
     }
@@ -315,10 +341,12 @@ private:
             ++m_pos;
             return true;
         }
+        auto& items = m_levels[depth].items;
+        items.clear();
         for (;;)
         {
-            v.items.emplace_back();
-            if (!value(v.items.back(), depth + 1))
+            items.emplace_back();
+            if (!value(items.back(), depth + 1))
                 return false;
             ws();
             if (m_pos >= m_in.size())
@@ -326,6 +354,9 @@ private:
             if (m_in[m_pos] == ']')
             {
                 ++m_pos;
+                v.items.reserve(items.size());
+                std::move(items.begin(), items.end(), std::back_inserter(v.items));
+                items.clear();
                 return true;
             }
             // Not stepped past when it is wrong, so error_at() names the byte itself.
@@ -345,6 +376,8 @@ private:
             ++m_pos;
             return true;
         }
+        auto& members = m_levels[depth].members;
+        members.clear();
         for (;;)
         {
             ws();
@@ -357,8 +390,8 @@ private:
             if (m_pos >= m_in.size() || m_in[m_pos] != ':')
                 return false;
             ++m_pos;
-            v.members.emplace_back(std::move(name), jvalue{});
-            if (!value(v.members.back().second, depth + 1))
+            members.emplace_back(std::move(name), jvalue{});
+            if (!value(members.back().second, depth + 1))
                 return false;
             ws();
             if (m_pos >= m_in.size())
@@ -366,6 +399,9 @@ private:
             if (m_in[m_pos] == '}')
             {
                 ++m_pos;
+                v.members.reserve(members.size());
+                std::move(members.begin(), members.end(), std::back_inserter(v.members));
+                members.clear();
                 return !m_policy.unique_names || unique_names(v);
             }
             // Not stepped past when it is wrong, so error_at() names the byte itself.
@@ -378,6 +414,16 @@ private:
     // A field given twice would be read one way here and another way by whoever wrote it.
     static bool unique_names(const jvalue& v)
     {
+        // A few names are compared pair by pair, which needs no list of them.
+        const size_t n = v.members.size();
+        if (n <= 8)
+        {
+            for (size_t i = 1; i < n; ++i)
+                for (size_t j = 0; j < i; ++j)
+                    if (v.members[i].first == v.members[j].first)
+                        return false;
+            return true;
+        }
         std::vector<std::string_view> names;
         names.reserve(v.members.size());
         for (const auto& m : v.members)
@@ -389,6 +435,7 @@ private:
     std::string_view m_in;
     json_policy      m_policy;
     size_t m_pos{0};
+    json_level* m_levels{nullptr};
 };
 
 // The value of an object's member `name`, null when it has none or is no object; the reader admits no second.
