@@ -1467,24 +1467,25 @@ int tls_context::do_handshake(SSL* ssl)
 }
 
 #if SOCKETLEY_HAS_TLS
-// The queue emptied before a record's SSL call, as SSL_get_error needs it, only when it holds anything: clearing
-// walks all sixteen of its slots, and it is empty before nearly every record.
-static inline void clear_stale_errors()
+// A record call that returned nothing because its BIO has no more, or takes no more, wants that: asked of the record
+// layer before SSL_get_error, which reads the thread's error queue first and would take an entry another call left
+// there for a failure of this connection. Every failure drains the queue (take_ssl_failure), so no record call needs it
+// emptied before it.
+static inline bool record_layer_waits(SSL* ssl)
 {
-    if (__builtin_expect(ERR_peek_error() != 0, 0))
-        ERR_clear_error();
+    return SSL_want_read(ssl) || SSL_want_write(ssl);
 }
 #endif
 
 int tls_context::ssl_read(SSL* ssl, char* buf, int len)
 {
 #if SOCKETLEY_HAS_TLS
-    clear_stale_errors();
     int ret = SSL_read(ssl, buf, len);
     if (ret > 0)
         return ret;
 
-    int err = SSL_get_error(ssl, ret);
+    const bool waits = record_layer_waits(ssl);
+    int err = waits ? SSL_ERROR_WANT_READ : SSL_get_error(ssl, ret);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
     {
         // A peer that asks for key updates and takes none of the answers is ended at 64 KiB of them, asked once a
@@ -1525,10 +1526,11 @@ namespace
 // One SSL_write: the bytes written, 0 for a retry of the same buffer, -1 for a failure.
 int write_once(SSL* ssl, const char* buf, int len)
 {
-    clear_stale_errors();
     const int ret = SSL_write(ssl, buf, len);
     if (ret > 0)
         return ret;
+    if (record_layer_waits(ssl))
+        return 0;
     const int err = SSL_get_error(ssl, ret);
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
         return 0;
