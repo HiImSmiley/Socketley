@@ -3,7 +3,14 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-BINARY="$PROJECT_ROOT/bin/Release/socketley"
+# SOCKETLEY_PGO=1: the tree's make-pgo/ (premake5 gmake2 --pgo=use --pgo-dir=<profile>, run before this) builds the
+# binaries from a training run's profile into bin/Release-pgo/.
+MAKE_DIR="$PROJECT_ROOT/make"; BIN_DIR="$PROJECT_ROOT/bin/Release"
+if [ -n "${SOCKETLEY_PGO:-}" ]; then
+    MAKE_DIR="$PROJECT_ROOT/make-pgo"; BIN_DIR="$PROJECT_ROOT/bin/Release-pgo"
+    [ -f "$MAKE_DIR/Makefile" ] || { echo "error: SOCKETLEY_PGO set and no make-pgo/: run premake5 gmake2 --pgo=use first"; exit 1; }
+fi
+BINARY="$BIN_DIR/socketley"
 VERSION="${1:-$(sed -n 's/^#define SOCKETLEY_VERSION "\(.*\)"/\1/p' "$PROJECT_ROOT/socketley/shared/util/version.h")}"
 # The configuration premake5.lua made, and the Debian name of its architecture.
 CONFIG="$(sed -n 's/^  config=debug_/release_/p' "$PROJECT_ROOT/make/Makefile")"
@@ -16,8 +23,8 @@ PKG_DIR="$PROJECT_ROOT/socketley_${VERSION}_${ARCH}"
 
 # Built here from clean, since make keeps objects across a change of flags and a package must carry the -march it
 # names, not whatever the last build of this tree used.
-make -C "$PROJECT_ROOT/make" config="$CONFIG" clean >/dev/null
-make -C "$PROJECT_ROOT/make" config="$CONFIG" -j"$(nproc)" socketley socketley_bash socketley_shared
+make -C "$MAKE_DIR" config="$CONFIG" clean >/dev/null
+make -C "$MAKE_DIR" config="$CONFIG" -j"$(nproc)" socketley socketley_bash socketley_shared
 if [ ! -f "$BINARY" ]; then
     echo "error: release binary not found at $BINARY"
     exit 1
@@ -44,7 +51,7 @@ chmod 755 "$PKG_DIR/usr/bin/socketley"
 
 # The bash builtin, for `enable -f /usr/lib/socketley/socketley-bash.so socketley`
 mkdir -p "$PKG_DIR/usr/lib/socketley"
-cp "$PROJECT_ROOT/bin/Release/socketley-bash.so" "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
+cp "$BIN_DIR/socketley-bash.so" "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
 chmod 644 "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
 
 # Man page
@@ -260,7 +267,7 @@ echo "built: socketley_${VERSION}_${ARCH}.deb"
 DEV_DIR="$PROJECT_ROOT/socketley-dev_${VERSION}_${ARCH}"
 rm -rf "$DEV_DIR"
 mkdir -p "$DEV_DIR/DEBIAN" "$DEV_DIR/usr/lib/pkgconfig" "$DEV_DIR/usr/include/socketley" "$DEV_DIR/usr/share/doc/socketley-dev"
-install -m 644 "$PROJECT_ROOT/bin/Release/libsocketley.so" "$DEV_DIR/usr/lib/libsocketley.so"
+install -m 644 "$BIN_DIR/libsocketley.so" "$DEV_DIR/usr/lib/libsocketley.so"
 install -m 644 "$PROJECT_ROOT/sdk/include/linux/socketley/capi.h" "$DEV_DIR/usr/include/socketley/capi.h"
 install -m 644 "$PROJECT_ROOT/LICENSE" "$DEV_DIR/usr/share/doc/socketley-dev/copyright"
 cat > "$DEV_DIR/usr/lib/pkgconfig/socketley.pc" << EOF
