@@ -57,6 +57,12 @@ double knn_bound(gin::opclass c, const knn_cell& k, double qx, double qy);
 // An entry of the index (its B+-tree key): the least distance its cell allows, its table key after the cell.
 double knn_entry(gin::opclass c, std::string_view key, double qx, double qy, std::string_view& table_key);
 inline bool knn_serves(gin::opclass c) { return c == gin::opclass::point_ops || c == gin::opclass::box_ops; }
+// A point_ops walk started near `q`: the index key of q's own code (where the density probe reads), and, once the probe
+// read `n` entries over `span` codes, q's cell of about `per` entries with the three siblings of each cell on its path
+// to the root, which together cover the plane.
+void knn_probe_key(uint8_t part, double qx, double qy, std::string& out);
+uint64_t knn_code(std::string_view key);
+void knn_start(uint64_t span, size_t n, size_t per, double qx, double qy, std::vector<knn_cell>& out);
 
 // EXCLUDE's locks of a value on a part of class `c` (a range's, a point's or a box's): on a coarse grid every few
 // levels, the cells the value reaches at the finest level where they are at most two per axis in update mode and the

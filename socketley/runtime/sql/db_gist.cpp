@@ -578,6 +578,43 @@ double knn_entry(gin::opclass c, std::string_view key, double qx, double qy, std
     return knn_bound(c, k, qx, qy);
 }
 
+void knn_probe_key(uint8_t part, double qx, double qy, std::string& out)
+{
+    out = prefix(part, cell_key);
+    put_be64(out, morton(coord(qx), coord(qy)));
+}
+
+uint64_t knn_code(std::string_view key)
+{
+    return key.size() < 10 ? 0 : be64(key.substr(2, 8));
+}
+
+void knn_start(uint64_t span, size_t n, size_t per, double qx, double qy, std::vector<knn_cell>& out)
+{
+    out.clear();
+    // The cell side whose area in codes holds about `per` entries at the probe's density.
+    const double want = n ? static_cast<double>(span) * static_cast<double>(per) / static_cast<double>(n) : 0;
+    uint8_t s = 0;
+    while (s < 32 && std::ldexp(1.0, 2 * s) < want)
+        ++s;
+    const uint32_t x = coord(qx), y = coord(qy);
+    for (uint8_t size = s; size < 32; ++size)
+    {
+        const uint64_t px = (uint64_t{x} >> size) << size, py = (uint64_t{y} >> size) << size;
+        if (size == s)
+            out.push_back({0, size, px, py});
+        const uint64_t h = uint64_t{1} << size, ppx = px & ~h, ppy = py & ~h;
+        for (int q4 = 0; q4 < 4; ++q4)
+        {
+            const uint64_t cx = ppx + (q4 & 1 ? h : 0), cy = ppy + (q4 & 2 ? h : 0);
+            if (cx != px || cy != py)
+                out.push_back({0, size, cx, cy});
+        }
+    }
+    if (s == 32)
+        out.push_back({0, 32, 0, 0});
+}
+
 bool class_for(const std::string& named, type_oid t, const std::string& tname, bool btree_gist, gin::opclass& out,
                std::string& sqlstate, std::string& message)
 {

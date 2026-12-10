@@ -1379,11 +1379,13 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
         double d;
         uint8_t kind;   // 0 a row, 1 an index entry, 2 a cell: at one distance rows go first
         gist::knn_cell cell;
-        std::string key, row;
+        std::string_view key, row;   // in `held`
     };
     const auto later = [](const item& a, const item& b) { return a.d != b.d ? a.d > b.d : a.kind > b.kind; };
     scan_tally tally(e, n.table, n.index, true);
-    constexpr size_t cell_cap = 32;
+    // Points: a cell of more than 8 entries is split, which the walk's start near q keeps rare.
+    const size_t cell_cap = n.gist_cls == gin::opclass::point_ops ? 8 : 32;
+    constexpr size_t probe_n = 33;
     for (;;)
     {
         tally.open();
@@ -1397,6 +1399,7 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
         // A NULL point leaves every distance NULL: any order is the ORDER BY's.
         const geo_point q = qnull || lua ? geo_point{} : geo_point_of(qd.s);
         std::vector<item> heap;
+        arena held;   // the keys and rows the heap's items view
         std::vector<uint64_t> expanded;   // a Lua class's nodes read, each reached by more than one edge read once
         std::vector<gist::knn_cell> roots;
         if (lua)
@@ -1404,12 +1407,49 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
             if (!qnull)
                 heap.push_back({0, 2, gist::knn_cell{0, 0, gist_tree::root_id, 0}, {}, {}});
         }
+        else if (n.gist_cls == gin::opclass::point_ops && !qnull)
+        {
+            // The density at q from the entries at and after its code: the walk starts at a cell of a few entries,
+            // the siblings along its path to the root standing for the rest of the plane.
+            std::string pfrom, pto;
+            gist::knn_probe_key(n.part, q.x, q.y, pfrom);
+            pto = keys::prefix_end(pfrom.substr(0, 2));
+            auto cur = e.t->scan(n.index, pfrom, false, pto, true);
+            uint64_t first = 0, last = 0;
+            size_t seen = 0;
+            for (;;)
+            {
+                std::string_view k, row;
+                const step st = cur->next(k, row);
+                if (st == step::wait)
+                {
+                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    continue;
+                }
+                if (st == step::error)
+                {
+                    e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (st == step::end || k >= std::string_view(pto))
+                    break;
+                last = gist::knn_code(k);
+                if (!seen)
+                    first = last;
+                if (++seen == probe_n)
+                    break;
+            }
+            if (seen == probe_n)
+                gist::knn_start(last - first, seen - 1, 4, q.x, q.y, roots);
+            else
+                gist::knn_roots(n.gist_cls, roots);
+        }
         else
             gist::knn_roots(n.gist_cls, roots);
         for (const gist::knn_cell& c : roots)
             heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
         std::make_heap(heap.begin(), heap.end(), later);
-        std::unordered_set<std::string> taken;
+        std::unordered_set<std::string_view> taken;
         std::string from, to, trow;
         // A cell's index keys end to end, each one's end in got_end: kept from cell to cell.
         std::string got_keys;
@@ -1493,7 +1533,7 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                                                               : geo::distance(q, geo_box_of(v.s));
                 if (std::isnan(d))
                     d = INFINITY;
-                heap.push_back({d, 0, {}, std::move(it.key), std::move(trow)});
+                heap.push_back({d, 0, {}, it.key, held.copy(trow).view()});
                 std::push_heap(heap.begin(), heap.end(), later);
                 continue;
             }
@@ -1542,7 +1582,7 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (std::isnan(d))
                         d = INFINITY;
-                    heap.push_back({d, 1, {}, std::move(tk), {}});
+                    heap.push_back({d, 1, {}, held.copy(tk).view(), {}});
                     std::push_heap(heap.begin(), heap.end(), later);
                 }
                 for (const gist_tree::node_view::child& ch : nd.children)
@@ -1614,7 +1654,7 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 const std::string_view k(got_keys.data() + at, got_end[g] - at);
                 std::string_view table_key;
                 const double d = gist::knn_entry(n.gist_cls, k, q.x, q.y, table_key);
-                heap.push_back({d, 1, {}, std::string(table_key), {}});
+                heap.push_back({d, 1, {}, held.copy(table_key).view(), {}});
                 std::push_heap(heap.begin(), heap.end(), later);
             }
             co_await checkpoint_awaiter{e};

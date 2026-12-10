@@ -346,6 +346,44 @@ SQL
    '6642|0.3394112549695444 5971|0.4440720662234892 13529|0.4606517122512382 12858|0.8514693182963201 14200|0.896771988857815 18705|0.9998499887483115 7313|1.0667708282475665 3779,15842,3108,16513,10666,4450,11337,8955,15171,9995,8284,17184,2437,9626,18224,17553,12008,5121,2068,1397,14500,9324,18895,7613,16882 15116,14445,2382,7558,8229,1711,3053,15787,9269,9940,1040,8598,3724,10611,16458,16827,16156,17498,15485,11282,4395,18169,4093,4764,3422 11058,19287,5211,17274,13440,7224,4842,19656,2829,13071 20002 671 20002 20001 Limit   ->  Index Scan using kp_p on kp         Order By: (p <-> '\''(50,50)'\''::point)' \
    'KNN over points: the nearest by a gist index, beside the sort of every row'
 
+# Rows an index search finds, fetched in key order by one cursor: matches close together and far apart, rows this
+# transaction deleted or wrote, and an UPDATE through the index, each as a scan of every row counts them.
+gf_q="SELECT count(*), sum(id) FROM gf WHERE r && int4range(1000, 1100); SELECT count(*), sum(id) FROM gf WHERE r && int4range(0, 100000) AND id % 97 = 0; SELECT count(*), sum(id) FROM gf WHERE r @> 4321 OR r @> 77777;"
+gf_run() { s <<SQL
+$1
+BEGIN;
+DELETE FROM gf WHERE id % 5 = 0 AND id BETWEEN 900 AND 1200;
+INSERT INTO gf SELECT 100000 + g, int4range(1000 + g, 1001 + g) FROM generate_series(1, 50) g;
+$gf_q
+UPDATE gf SET r = int4range(lower(r) + 1, upper(r) + 1) WHERE r && int4range(1050, 1060);
+$gf_q
+ROLLBACK;
+SQL
+}
+s <<'SQL' >/dev/null
+CREATE TABLE gf (id int PRIMARY KEY, r int4range);
+INSERT INTO gf SELECT g, CASE WHEN g % 37 = 0 THEN int4range(g * 20, g * 20 + 5) ELSE int4range(g, g + 3) END FROM generate_series(1, 5000) g;
+CREATE INDEX gf_r ON gf USING gist (r);
+SQL
+gf_idx=$(gf_run "SET enable_seqscan = off;")
+gf_all=$(gf_run "SET enable_indexscan = off; SET enable_bitmapscan = off;")
+ok "$([ -n "$gf_idx" ] && [ "$gf_idx" = "$gf_all" ] && echo same || echo "differs: $gf_idx | $gf_all")" 'same' \
+   'rows a gist search finds, near and far apart, deleted and written in the transaction, as a scan of every row finds them'
+
+# The walk that starts near the point gives the distances a sort of every row gives, wherever the point lies.
+knn_pts="0,0 100,100 -5,50 50,1e6 12.3,45.6 99.99,0.01 50,50 0.5,99.5 33.3,66.6 1e-9,1e-9"
+for i in $(seq 1 20); do knn_pts="$knn_pts $(( (i * 3779) % 10500 / 100 )).$(( i * 37 % 100 )),$(( (i * 7121) % 10300 / 100 )).$(( i * 53 % 100 ))"; done
+knn_q=""
+for xy in $knn_pts; do
+  for lim in 1 10 60; do
+    knn_q="$knn_q SELECT string_agg(round((p <-> point($xy))::numeric, 9)::text, ',') FROM (SELECT p FROM kp ORDER BY p <-> point($xy) LIMIT $lim) s;"
+  done
+done
+knn_idx=$(echo "$knn_q" | s)
+knn_all=$( (echo "SET enable_indexscan = off; SET enable_bitmapscan = off;"; echo "$knn_q") | s)
+ok "$([ -n "$knn_idx" ] && [ "$knn_idx" = "$knn_all" ] && echo same || echo "differs: ${knn_idx:0:300} | ${knn_all:0:300}")" 'same' \
+   'KNN by the index gives the distances of a sort of every row, for 30 points inside, at the edge and far off'
+
 ok "$(s <<'SQL'
 BEGIN;
 INSERT INTO kp VALUES (30000, point(12.31, 45.61));
