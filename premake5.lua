@@ -292,6 +292,10 @@ workspace "Socketley"
             -- inlining makes -Warray-bounds see at link time, past the system-header exemption.
             buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
             linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
+            -- llvm-bolt reorders the linked binary next, which needs its symbols and relocations; it is stripped after.
+            symbols "On"
+            buildoptions { "-g0" }
+            linkoptions { "-g0", "-Wl,--emit-relocs" }
         filter {}
     end
     filter { "configurations:Release", "platforms:x64" }
