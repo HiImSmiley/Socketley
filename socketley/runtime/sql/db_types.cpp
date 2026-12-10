@@ -3517,8 +3517,30 @@ type_ref equality_type(type_ref t)
     return t;
 }
 
+namespace
+{
+
+// The built-in fixed types compare by their field: no user, extension or collated type takes one of these OIDs.
+inline bool compare_fixed(type_oid t, const datum& a, const datum& b, int& out)
+{
+    switch (t)
+    {
+    case types::int4: case types::date: out = cmp3(a.i32, b.i32); return true;
+    case types::int8: case types::timestamp: case types::timestamptz: case types::time: out = cmp3(a.i64, b.i64); return true;
+    case types::int2: out = cmp3(a.i16, b.i16); return true;
+    case types::bool_: out = cmp3(a.b, b.b); return true;
+    case types::float8: out = float_cmp(a.f64, b.f64); return true;
+    case types::float4: out = float_cmp(a.f32, b.f32); return true;
+    default: return false;
+    }
+}
+
+}   // namespace
+
 int compare(type_ref t, const datum& a, const datum& b)
 {
+    if (int r; compare_fixed(t.oid, a, b, r))
+        return r;
     if (const collator* c = collator_for(t))
     {
         const int r = c->compare(unpadded(t.oid, a.s.view()), unpadded(t.oid, b.s.view()));
@@ -3529,6 +3551,8 @@ int compare(type_ref t, const datum& a, const datum& b)
 
 int compare(type_oid t, const datum& a, const datum& b)
 {
+    if (int r; compare_fixed(t, a, b, r))
+        return r;
     if (is_row_type(t))
     {
         int c = 0;
