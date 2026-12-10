@@ -3988,15 +3988,29 @@ bool bind_body_expression(std::string_view sql, const pl_frame& frame, size_t pa
     range_entry re;
     re.t = range_entry::type::values;
     re.alias = std::string(fn);
+    // A record's fields are no variables of their own: each record is a relation of its fields beside the frame.
     for (const pl_frame::slot& sl : frame.slots)
     {
-        re.names.push_back(sl.name);
+        re.names.push_back(sl.record.empty() ? sl.name : std::string(pl_frame::hidden));
         re.types.push_back(sl.type);
     }
     fq.rtable.push_back(std::move(re));
     detail::scope fsc;
     fsc.q = &fq;
     fsc.names.push_back({0, true, true});
+    for (const pl_frame::record& r : frame.records)
+    {
+        range_entry rr;
+        rr.t = range_entry::type::values;
+        rr.alias = r.name;
+        for (size_t i = r.first; r.shaped && i < r.first + r.count; ++i)
+        {
+            rr.names.push_back(frame.slots[i].name);
+            rr.types.push_back(frame.slots[i].type);
+        }
+        fq.rtable.push_back(std::move(rr));
+        fsc.names.push_back({static_cast<uint16_t>(fq.rtable.size() - 1), true, false});
+    }
     query q;
     detail::scope sc;
     sc.q = &q;

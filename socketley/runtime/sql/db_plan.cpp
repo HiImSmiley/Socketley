@@ -1093,7 +1093,7 @@ private:
     // bodies compiled, its AFTER ROW ones' WHEN, the statement-level ones to the plan's lists.
     bool row_triggers(const relation_desc& r, const query* q, node_kind k, modify_node& m);
     // A PL/pgSQL body's steps, a trigger's (`returns` null: RETURN NEW, OLD or NULL) or a function's.
-    bool pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
+    bool pl_steps(const std::vector<pl_stmt>& in, pl_frame& frame, const bind_context& cx,
                   const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
                   std::vector<pl_step>& out, const std::string& where, const type_ref* returns = nullptr);
     // A PL/pgSQL function's call: `q` (its frame's row) below a routine node that runs the body.
@@ -2323,6 +2323,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         std::vector<const bound::expr*> exprs;   // what EXPLAIN shows as its Index Cond
         double rows{0};
         node_ptr tree;                            // a BitmapOr's arm read from a B-tree: the read planned for it
+        std::vector<size_t> implied;              // the conditions a partial index's predicate is, rechecked after
     };
     std::vector<gin_arm> gin_cands;
     struct gin_index
@@ -2330,16 +2331,29 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         const index_desc* idx{nullptr};
         std::vector<gin::opclass> classes;
         std::vector<bound::expr_ptr> exprs;   // an expression part's, bound for the comparison with a condition's side
+        std::vector<std::string> pred;        // a partial index's predicate, a conjunct each as EXPLAIN shows it
     };
     std::vector<gin_index> gin_indexes;
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
         {
-            if (remote || !gist::keyed_items(x.method) || !x.valid || x.where_sql)
+            if (remote || !gist::keyed_items(x.method) || !x.valid)
                 continue;
             gin_index gi;
             gi.idx = &x;
             bool usable = true;
+            // A partial index serves a query whose conditions hold each conjunct of its predicate, as they are.
+            if (x.where_sql)
+            {
+                bound::expr_ptr w;
+                if (!bind_text(*x.where_sql, r, type_ref{types::bool_, -1}, w))
+                    continue;
+                move_to_rte(*w, rte);
+                std::vector<const bound::expr*> parts;
+                conjuncts(w.get(), parts);
+                for (const bound::expr* c : parts)
+                    gi.pred.push_back(deparse(*c, q));
+            }
             for (size_t k = 0; k < x.columns.size() && usable; ++k)
             {
                 gin::opclass c{};
@@ -2365,7 +2379,16 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         }
     // The conditions of `es` one index serves, all of them or (`whole`) none.
     const auto arm_of = [&](const gin_index& gi, const std::vector<const bound::expr*>& es, bool whole, gin_arm& arm) {
-        arm = gin_arm{gi.idx, {}, {}, total, nullptr};
+        arm = gin_arm{gi.idx, {}, {}, total, nullptr, {}};
+        for (const std::string& p : gi.pred)
+        {
+            size_t i = 0;
+            while (i < es.size() && deparse(*es[i], q) != p)
+                ++i;
+            if (i == es.size())
+                return false;
+            arm.implied.push_back(i);
+        }
         for (size_t i = 0; i < es.size(); ++i)
         {
             gin_cond g;
@@ -2408,7 +2431,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (gin_arm& a : gin_cands)
     {
         // Only conditions no index before it serves: a second index over the same column narrows nothing more.
-        gin_arm fresh{a.idx, {}, {}, total, nullptr};
+        gin_arm fresh{a.idx, {}, {}, total, nullptr, a.implied};
         for (size_t c = 0; c < a.conds.size(); ++c)
             if (!covered.count(a.conds[c].pred))
             {
@@ -2452,7 +2475,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             conjuncts(b.get(), es);
             gin_arm best_arm;
             for (const gin_index& gi : gin_indexes)
-                if (gin_arm arm; arm_of(gi, es, true, arm) && (!best_arm.idx || arm.rows < best_arm.rows))
+                if (gin_arm arm; gi.pred.empty() && arm_of(gi, es, true, arm) && (!best_arm.idx || arm.rows < best_arm.rows))
                     best_arm = std::move(arm);
             if (rel_plan sub; keyed(es))
             {
@@ -2620,14 +2643,24 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             taken.insert(or_pred);
         else
             for (const gin_arm& a : gin_arms)
+            {
                 for (const gin_cond& g : a.conds)
                     taken.insert(g.pred);
+                taken.insert(a.implied.begin(), a.implied.end());
+            }
         if (gin_or)
             recheck.push_back(preds[or_pred]);
         else
+        {
             for (const gin_arm& a : gin_arms)
                 for (const gin_cond& g : a.conds)
                     recheck.push_back(preds[g.pred]);
+            // A partial index's predicate after the index conditions, as Postgres adds it to the Recheck Cond.
+            for (const gin_arm& a : gin_arms)
+                for (const size_t i : a.implied)
+                    if (std::find(recheck.begin(), recheck.end(), preds[i]) == recheck.end())
+                        recheck.push_back(preds[i]);
+        }
         for (size_t i = 0; i < preds.size(); ++i)
             if (!taken.count(i))
                 rest.push_back(preds[i]);
@@ -5377,7 +5410,10 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                     const std::string op = k < c.exclude_names.size() ? c.exclude_names[k] : std::string("=");
                     resolved res;
                     db_error err;
-                    if (!resolve_operator(op, ty.oid, ty.oid, res, err) || !res.func || !res.func->fn)
+                    // A class in Lua calls its own operator's function (base_type_hooks::gist_class::holds).
+                    if (ix.gin[k] == gin::opclass::lua_ops)
+                        res.func = nullptr;
+                    else if (!resolve_operator(op, ty.oid, ty.oid, res, err) || !res.func || !res.func->fn)
                         return fail("XX000", "the operator of exclusion constraint \"" + c.name + "\" is gone");
                     spec->types.push_back(type_ref{ty.oid, ty.typmod});
                     spec->ops.push_back(op);
@@ -5981,12 +6017,31 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
     return true;
 }
 
-bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
+bool planner::pl_steps(const std::vector<pl_stmt>& in, pl_frame& frame, const bind_context& cx,
                        const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
                        std::vector<pl_step>& out, const std::string& where, const type_ref* returns)
 {
     using K = pl_stmt::kind;
-    const type_ref text{types::text, -1}, boolean{types::bool_, -1}, int8{types::int8, -1};
+    const type_ref text{types::text, -1}, boolean{types::bool_, -1}, int8{types::int8, -1}, int4{types::int4, -1};
+    // A query's columns as the binder gives them, for a FOR over its rows or an INTO a record.
+    const auto columns_of = [&](const std::string& sql, std::vector<std::string>& names, std::vector<type_ref>& ts) {
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        std::unique_ptr<query> bq;
+        bind_error be;
+        if (!ast::parse(sql, stmts, pe) || stmts.size() != 1)
+            return fail(pe.sqlstate.empty() ? "42601" : pe.sqlstate, pe.message + where);
+        if (!db::bind(*stmts[0], cx, bq, be))
+            return fail(be.sqlstate, be.message + where);
+        for (const target_entry& te : bq->targets)
+            if (!te.junk)
+            {
+                names.push_back(te.name);
+                ts.push_back(te.e->type.oid == types::unknown ? text : te.e->type);
+            }
+        return true;
+    };
+    const auto type_name = [&](type_ref t) { return format_type(*cx.catalog, t.oid, t.typmod, cx.search_path); };
     const auto slot_of = [&](const std::string& target, uint32_t& at) {
         const size_t dot = target.find('.');
         const int s = dot == std::string::npos ? frame.find("", target)
@@ -6021,6 +6076,123 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             if (!slot_of(st.targets[0], x.slot) || !bind(st.text, frame.slots[x.slot].type, x.value))
                 return false;
             break;
+        case K::block:
+        case K::loop:
+            x.k = st.k == K::block ? pl_step::kind::block : pl_step::kind::loop;
+            x.label = st.label;
+            if (!pl_steps(st.body, frame, cx, bind, x.body, where, returns))
+                return false;
+            break;
+        case K::while_:
+            x.k = pl_step::kind::while_;
+            x.label = st.label;
+            if (!bind(st.text, boolean, x.cond.emplace()) || !pl_steps(st.body, frame, cx, bind, x.body, where, returns))
+                return false;
+            break;
+        case K::exit_:
+        case K::continue_:
+            x.k = st.k == K::exit_ ? pl_step::kind::exit_ : pl_step::kind::continue_;
+            x.label = st.label;
+            if (!st.text.empty() && !bind(st.text, boolean, x.cond.emplace()))
+                return false;
+            break;
+        case K::for_int:
+        {
+            // The bounds read outside the loop; its variable a slot of its own, seen by the steps inside alone.
+            x.k = pl_step::kind::for_int;
+            x.label = st.label;
+            x.reverse = st.strict;
+            if (!bind(st.text, int4, x.value) || !bind(st.upper, int4, x.args.emplace_back()) ||
+                (!st.by.empty() && !bind(st.by, int4, x.args.emplace_back())))
+                return false;
+            // A variable of the same name outside is shadowed inside, as Postgres' inner namespace does.
+            std::vector<size_t> shadowed;
+            for (size_t i = 0; i < frame.slots.size(); ++i)
+                if (frame.slots[i].record.empty() && frame.slots[i].name == st.targets[0])
+                {
+                    shadowed.push_back(i);
+                    frame.slots[i].record = pl_frame::hidden;
+                }
+            x.slot = static_cast<uint32_t>(frame.slots.size());
+            frame.slots.push_back({"", st.targets[0], int4});
+            const bool ok = pl_steps(st.body, frame, cx, bind, x.body, where, returns);
+            frame.slots[x.slot].record = pl_frame::hidden;
+            for (const size_t i : shadowed)
+                frame.slots[i].record.clear();
+            if (!ok)
+                return false;
+            break;
+        }
+        case K::for_query:
+        {
+            // The rows read once, as an array of records of the targets' types; each turn sets the targets.
+            x.k = pl_step::kind::for_rows;
+            x.label = st.label;
+            std::vector<std::string> names;
+            std::vector<type_ref> ts;
+            if (!columns_of(st.text, names, ts))
+                return false;
+            std::vector<size_t> slots;
+            const pl_frame::record* rec = nullptr;
+            bind_error be;
+            if (!pl_targets(frame, st.targets, slots, rec, be))
+                return fail("42601", "loop variable of loop over rows must be a record variable or list of scalar "
+                                     "variables" + where);
+            if (rec && !rec->row_type)
+            {
+                bool changed = false;
+                pl_shape(frame, rec->name, names, ts, changed);
+                rec = frame.record_of(st.targets[0]);
+                slots.clear();
+                for (size_t i = rec->first; i < rec->first + rec->count; ++i)
+                    slots.push_back(i);
+            }
+            std::string cols, row;
+            for (size_t i = 1; i <= names.size(); ++i)
+                cols += (i > 1 ? ", c" : "c") + std::to_string(i);
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                const std::string v = i < names.size() ? "pl_q.c" + std::to_string(i + 1) : std::string("NULL");
+                row += (i ? ", CAST(" : "CAST(") + v + " AS " + type_name(frame.slots[slots[i]].type) + ")";
+                x.slots.push_back(static_cast<uint32_t>(slots[i]));
+            }
+            if (slots.empty())
+                row = "NULL";
+            if (!bind("ARRAY(SELECT ROW(" + row + ") FROM (" + st.text + ") AS pl_q" +
+                          (names.empty() ? std::string() : "(" + cols + ")") + ")",
+                      std::nullopt, x.value) ||
+                !pl_steps(st.body, frame, cx, bind, x.body, where, returns))
+                return false;
+            break;
+        }
+        case K::foreach_:
+        {
+            x.k = pl_step::kind::foreach_;
+            x.label = st.label;
+            x.slice = st.slice;
+            if (!slot_of(st.targets[0], x.slot))
+                return false;
+            const type_ref var = frame.slots[x.slot].type;
+            const type_info* vi = type_of(var.oid);
+            program probe;
+            if (!bind(st.text, std::nullopt, probe))
+                return false;
+            const type_info* ai = type_of(probe.type.oid);
+            if (!ai || !ai->element)
+                return fail("42804", "FOREACH expression must yield an array, not type " + type_name(probe.type) + where);
+            const bool var_array = vi && vi->element;
+            if (st.slice == 0 && var_array)
+                return fail("42804", "FOREACH loop variable must not be of an array type" + where);
+            if (st.slice > 0 && !var_array)
+                return fail("42804", "FOREACH ... SLICE loop variable must be of an array type" + where);
+            const type_ref want = st.slice > 0 ? var : type_ref{vi && vi->array ? vi->array : ai->oid, -1};
+            if (!bind(st.text, want, x.value) || !pl_steps(st.body, frame, cx, bind, x.body, where, returns))
+                return false;
+            break;
+        }
+        case K::execute:
+        case K::for_execute:
+            return fail("0A000", "EXECUTE is not supported here" + where);
         case K::if_:
             x.k = pl_step::kind::if_;
             for (const auto& [cond, body] : st.branches)
@@ -6146,11 +6318,32 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             for (size_t i = 1; i <= n; ++i)
                 names += (i > 1 ? ", c" : "c") + std::to_string(i);
             x.k = pl_step::kind::into;
-            for (size_t i = 0; i < st.targets.size(); ++i)
+            // INTO a record: its fields, the query's columns for a RECORD variable.
+            std::vector<size_t> slots;
+            const pl_frame::record* rec = nullptr;
+            bind_error tbe;
+            if (!pl_targets(frame, st.targets, slots, rec, tbe))
+                return fail(tbe.sqlstate, tbe.message + where);
+            if (rec && !rec->row_type)
             {
-                uint32_t at = 0;
-                if (!slot_of(st.targets[i], at))
-                    return false;
+                std::vector<std::string> cn;
+                std::vector<type_ref> ct;
+                for (const target_entry& te : bq->targets)
+                    if (!te.junk)
+                    {
+                        cn.push_back(te.name);
+                        ct.push_back(te.e->type.oid == types::unknown ? text : te.e->type);
+                    }
+                bool changed = false;
+                pl_shape(frame, rec->name, cn, ct, changed);
+                rec = frame.record_of(st.targets[0]);
+                slots.clear();
+                for (size_t i = rec->first; i < rec->first + rec->count; ++i)
+                    slots.push_back(i);
+            }
+            for (size_t i = 0; i < slots.size(); ++i)
+            {
+                const uint32_t at = static_cast<uint32_t>(slots[i]);
                 const std::string col = i < n ? "pl_into.c" + std::to_string(i + 1) : std::string("NULL");
                 auto& [slot, p] = x.into.emplace_back(at, program{});
                 if (!bind("(SELECT " + col + " FROM (" + st.text + ") AS pl_into(" + names + ") LIMIT 1)",
@@ -6340,18 +6533,32 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
         if (a.mode != 'o' && a.mode != 't')
             n->pl.label += (n->pl.label.back() == '(' ? "" : ",") + format_type(a.type.oid, -1);
     n->pl.label += ")";
+    // The variables' slots as the call's frame declared them, then the fields of %ROWTYPE variables and of RECORD
+    // variables, and the loops' variables, which the frame's row leaves NULL.
     pl_frame frame;
-    layout l;
     const range_entry& re = q.rtable[0];
-    for (size_t i = 0; i < re.names.size(); ++i)
-    {
-        frame.slots.push_back({"", re.names[i], re.types[i]});
-        l.outer[{1, 0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
-    }
     const size_t vars = blk.vars.size();
-    n->pl.vars_first = static_cast<uint32_t>(frame.slots.size() - vars);
+    for (size_t i = 0; i + vars < re.names.size(); ++i)
+        frame.slots.push_back({"", re.names[i], re.types[i]});
+    n->pl.vars_first = static_cast<uint32_t>(frame.slots.size());
+    if (bind_error dbe; !declare_vars(blk, *m_o.bind, frame, dbe))
+        return fail(dbe.sqlstate, dbe.message);
     bind_context cx = *m_o.bind;
     cx.frame = &frame;
+    // Each slot a column of the outer row, a record's fields also of the relation the record is.
+    const auto frame_layout = [&frame] {
+        layout l;
+        for (size_t i = 0; i < frame.slots.size(); ++i)
+            l.outer[{1, 0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+        uint16_t rte = 1;
+        for (const pl_frame::record& r : frame.records)
+        {
+            for (size_t j = 0; r.shaped && j < r.count; ++j)
+                l.outer[{1, rte, static_cast<uint16_t>(j + 1)}] = static_cast<uint16_t>(r.first + j);
+            ++rte;
+        }
+        return l;
+    };
     m_routines[f.id] = n.get();
     const pl_scope body_scope(*this, n->pl.label);
     const type_ref* elem_was = std::exchange(m_pl.elem, f.returns_set ? &n->pl.elem : nullptr);
@@ -6374,7 +6581,7 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
             }
             return false;
         }
-        const bool ok = pl_compile(*e, l, text, p);
+        const bool ok = pl_compile(*e, frame_layout(), text, p);
         m_kept.push_back(std::move(e));
         return ok;
     };

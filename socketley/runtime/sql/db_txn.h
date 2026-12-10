@@ -497,6 +497,8 @@ public:
     std::unique_ptr<txn_cursor> scan_newest(tree_id t, std::string_view from, std::string_view stop);
     // A lock on a key of tree `t` that guards no row (EXCLUDE's cells), held to the transaction's end.
     void lock_key(tree_id t, std::string_view key, row_mode mode, std::function<void(db_error)> done);
+    // The same lock taken only where no other transaction holds or waits in a mode that conflicts: never waits.
+    bool try_lock_key(tree_id t, std::string_view key, row_mode mode);
     // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
     // made after a savepoint goes with a rollback to it.
     using deferred_check = std::function<void(std::function<void(db_error)>)>;

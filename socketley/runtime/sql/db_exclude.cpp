@@ -5,6 +5,7 @@
 #include <set>
 
 #include "db_gist.h"
+#include "db_gist_tree.h"
 #include "db_keys.h"
 #include "db_txn.h"
 
@@ -94,6 +95,16 @@ bool conflicts(check_state& s, std::string_view theirs, db_error& err)
         eval_context cx{&a, s.tz, 0, s.session};
         cx.types = x.args[k];
         const datum args[2] = {v[k], s.mine[k]};
+        if (!x.fns[k])
+        {
+            const auto lua = gist_tree::class_of(x.types[k].oid);
+            bool holds = false;
+            if (!lua)
+                err = db_error{"XX000", "the GiST class in Lua of exclusion constraint \"" + x.name + "\" is gone"};
+            if (!lua || !lua->holds(x.ops[k], args[0], args[1], holds, err) || !holds)
+                return false;
+            continue;
+        }
         const bool no[2] = {false, false};
         datum out{};
         bool null = false;
@@ -181,6 +192,74 @@ void verify(std::shared_ptr<check_state> s)
     lock(s);
 }
 
+// A class in Lua: its writers check one after another under one lock of the index, each walking the tree's newest
+// state down the keys the operator's strategy keeps; a deferred check first finds the row's own entry, as verify does.
+void lua_check(std::shared_ptr<check_state> s)
+{
+    s->t->lock_key(s->index, std::string(1, lock_mark) + 'L', row_mode::update, [s](db_error e) {
+        if (!e.sqlstate.empty())
+            return s->done(std::move(e), {});
+        const auto lua = gist_tree::class_of(s->x->types[0].oid);
+        if (!lua)
+            return s->done(db_error{"XX000", "the GiST class in Lua of exclusion constraint \"" + s->x->name + "\" is gone"}, {});
+        const std::string mine(s->mine[0].s.view());
+        auto other = std::make_shared<std::string>();
+        auto conflict = [s, lua, mine, other] {
+            const int16_t strategy = lua->strategy(s->x->ops[0], false);
+            gist_tree::walk(
+                s->t, s->index,
+                [s, lua, strategy](const std::string& key, db_error& err) {
+                    bool keep = true;
+                    if (strategy && !lua->consistent(gist_tree::value_of(key), s->mine[0], strategy, false, keep, err))
+                        return false;
+                    return keep;
+                },
+                [s, other](std::string_view tk, std::string_view value, db_error& err) {
+                    if (std::find(s->self.begin(), s->self.end(), tk) != s->self.end() || !s->seen.emplace(tk).second)
+                        return true;
+                    const datum v = gist_tree::value_of(value);
+                    const bool no = false;
+                    std::string row;
+                    encode_row(s->x->types, std::span<const datum>(&v, 1), std::span<const bool>(&no, 1), row);
+                    if (!conflicts(*s, row, err))
+                        return err.sqlstate.empty();
+                    *other = std::move(row);
+                    return false;
+                },
+                [s, other](db_error e) {
+                    if (!e.sqlstate.empty())
+                        return s->done(std::move(e), {});
+                    if (!other->empty())
+                        return s->done(db_error{"23P01", "conflicting key value violates exclusion constraint"}, *other);
+                    s->done({}, {});
+                });
+        };
+        if (s->at.empty())
+            return conflict();
+        auto found = std::make_shared<bool>(false);
+        gist_tree::walk(
+            s->t, s->index,
+            [lua, mine](const std::string& key, db_error& err) {
+                arena a;
+                datum u{};
+                bool same = false;
+                return lua->union_(gist_tree::value_of(key), gist_tree::value_of(mine), a, u, err) &&
+                       lua->same(gist_tree::value_of(key), u, same, err) && same;
+            },
+            [s, mine, found](std::string_view tk, std::string_view value, db_error&) {
+                *found = !s->self.empty() && tk == s->self[0] && value == mine;
+                return !*found;
+            },
+            [s, found, conflict](db_error e) {
+                if (!e.sqlstate.empty())
+                    return s->done(std::move(e), {});
+                if (!*found)
+                    return s->done({}, {});
+                conflict();
+            });
+    });
+}
+
 }   // namespace
 
 void exclusion_item(const exclusion_spec& x, std::span<const datum> parts, std::string& out)
@@ -232,6 +311,8 @@ void exclusion_check(std::shared_ptr<txn> t, tree_id index, std::shared_ptr<cons
     for (size_t k = 0; k < n; ++k)
         if (nulls[k])
             return s->done({}, {});
+    if (spec.cls.size() == 1 && spec.cls[0] == gin::opclass::lua_ops)
+        return lua_check(s);
     const std::string eq = equal_prefix(spec, s->mine);
     std::string head(1, lock_mark);
     head += eq;

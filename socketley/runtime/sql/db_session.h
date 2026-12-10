@@ -377,9 +377,22 @@ private:
     // One statement with the frame's values as its parameters: its tag, its rows and the first of them; `command`
     // refuses rows, as a statement without INTO does.
     // `shown` names an expression whose error while planned Postgres reports as the expression's.
+    // `all` keeps every row in the run's `rows`, with its columns in `cols` (a FOR over a query's rows, EXECUTE).
     void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
                   std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
-                  const pl_shown* shown = nullptr);
+                  const pl_shown* shown = nullptr, bool all = false);
+    // The loops: LOOP, WHILE, FOR over integers, a query's rows or EXECUTE's, FOREACH; each turn of the body on a later
+    // turn of the engine, until it ends, an EXIT or CONTINUE of an outer one passes, or a RETURN.
+    struct pl_loop_state;
+    void pl_loop(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done);
+    // Whether the run is cancelled, or its statement_timeout passed (which cancels it).
+    bool pl_late(pl_run& r);
+    void pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l, std::function<void(db_error, bool)> done);
+    // EXECUTE's command string and USING values, then the statement run with them as $1 ...: its rows in a run of its
+    // own, `then` called with that run.
+    void pl_dynamic(std::shared_ptr<pl_run> r, const pl_stmt* st, bool rows,
+                    std::function<void(db_error, std::shared_ptr<pl_run>)> then);
+    void pl_execute(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done);
     // LANGUAGE lua's runs that may ask (DO, procedures, AFTER and statement triggers): the context its resumes read,
     // then the run on, each statement it asks for run in the session's transaction, until it ends with `done`.
     struct lua_run;

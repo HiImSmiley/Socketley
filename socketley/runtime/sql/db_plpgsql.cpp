@@ -31,6 +31,9 @@ private:
     std::string_view m_s;
     db_error& m_err;
     size_t m_i{0};
+    // The blocks and loops around the reading position, innermost last: each one's label (empty for none) and
+    // whether it is a loop, which EXIT and CONTINUE are checked against.
+    std::vector<std::pair<std::string, bool>> m_around;
 
     // The line of the body's text `at` is on, the first being 1, as PL/pgSQL numbers them in CONTEXT.
     uint32_t line_at(size_t at) const
@@ -50,8 +53,9 @@ private:
     bool unsupported(const std::string& what)
     {
         m_err = db_error{"0A000", "PL/pgSQL's " + what + " is not supported"};
-        m_err.hint = "Functions and DO blocks run DECLARE, assignments, IF, RETURN [NEXT | QUERY], RAISE, ASSERT, "
-                     "PERFORM, SELECT ... INTO, CALL, COMMIT, ROLLBACK and SQL statements here.";
+        m_err.hint = "Functions and DO blocks run DECLARE, assignments, IF, the loops with EXIT and CONTINUE, RETURN "
+                     "[NEXT | QUERY], RAISE, ASSERT, PERFORM, SELECT ... INTO, EXECUTE, CALL, COMMIT, ROLLBACK and SQL "
+                     "statements here.";
         return false;
     }
 
@@ -286,19 +290,330 @@ private:
     bool block(pl_block& out)
     {
         skip();
-        if (m_s.substr(m_i, 2) == "<<")
-            return unsupported("block label");
+        std::string label;
+        if (!label_at(label))
+            return false;
         if (take("declare") && !declarations(out.vars))
             return false;
         if (!take("begin"))
             return syntax();
-        if (!list(out, out.body, {"end", "exception"}))
+        // A labelled outer block is a block statement of its own, which EXIT with its label leaves.
+        std::vector<pl_stmt>* into = &out.body;
+        if (!label.empty())
+        {
+            pl_stmt& b = out.body.emplace_back();
+            b.k = pl_stmt::kind::block;
+            b.label = label;
+            b.line = out.line;
+            into = &b.body;
+        }
+        m_around.emplace_back(label, false);
+        if (!list(out, *into, {"end", "exception"}))
             return false;
+        m_around.pop_back();
         if (word() == "exception")
             return unsupported("EXCEPTION");
         if (!take("end"))
             return syntax();
+        return end_label(label);
+    }
+
+    // `<<name>>` at the reading position: its name in `out`, the reader past it; empty for none.
+    bool label_at(std::string& out)
+    {
+        out.clear();
+        skip();
+        if (m_s.substr(m_i, 2) != "<<")
+            return true;
+        m_i += 2;
+        skip();
+        out = word();
+        if (out.empty())
+            return syntax();
+        m_i += out.size();
+        skip();
+        if (m_s.substr(m_i, 2) != ">>")
+            return syntax();
+        m_i += 2;
+        skip();
         return true;
+    }
+
+    // The label after END [LOOP], which must be the one the block or loop began with (Postgres' check_labels).
+    bool end_label(const std::string& label)
+    {
+        skip();
+        const std::string w = word();
+        if (w.empty())
+            return true;
+        if (label.empty())
+            return fail42601("end label \"" + w + "\" specified for unlabeled block");
+        if (w != label)
+            return fail42601("end label \"" + w + "\" differs from block's label \"" + label + "\"");
+        m_i += w.size();
+        return true;
+    }
+
+    // A loop's steps up to END LOOP [label];
+    bool loop_body(pl_block& blk, pl_stmt& st)
+    {
+        m_around.emplace_back(st.label, true);
+        if (!list(blk, st.body, {"end"}))
+            return false;
+        m_around.pop_back();
+        if (!take("end") || !take("loop"))
+            return syntax();
+        return end_label(st.label) && semicolon();
+    }
+
+    // Where word `w` stands in `t` outside quotes and parentheses, npos for nowhere.
+    size_t top_word(std::string_view t, std::string_view w) const
+    {
+        int depth = 0;
+        for (size_t j = 0; j < t.size();)
+        {
+            const char c = t[j];
+            if (c == '\'' || c == '"')
+            {
+                for (++j; j < t.size() && t[j] != c; ++j)
+                {
+                }
+                ++j;
+                continue;
+            }
+            if (c == '$' && (j == 0 || !ident(t[j - 1])))
+            {
+                size_t k = j + 1;
+                while (k < t.size() && ident(t[k]) && t[k] != '$' && !std::isdigit(static_cast<unsigned char>(t[k])))
+                    ++k;
+                if (k < t.size() && t[k] == '$')
+                {
+                    const size_t end = t.find(t.substr(j, k - j + 1), k + 1);
+                    j = end == std::string_view::npos ? t.size() : end + (k - j + 1);
+                    continue;
+                }
+            }
+            if (c == '(' || c == '[')
+                ++depth;
+            else if (c == ')' || c == ']')
+                --depth;
+            if (depth == 0 && w == ".." && t.substr(j, 2) == "..")
+                return j;
+            if (depth == 0 && ident(c) && (j == 0 || !ident(t[j - 1])))
+            {
+                size_t k = j;
+                std::string ww;
+                while (k < t.size() && ident(t[k]))
+                    ww += static_cast<char>(std::tolower(static_cast<unsigned char>(t[k++])));
+                if (ww == w)
+                    return j;
+                j = k;
+                continue;
+            }
+            ++j;
+        }
+        return std::string_view::npos;
+    }
+
+    static std::string trim(std::string_view t)
+    {
+        size_t a = 0, b = t.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(t[a])))
+            ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(t[b - 1])))
+            --b;
+        return std::string(t.substr(a, b - a));
+    }
+
+    // `t`'s parts between top-level commas, trimmed.
+    std::vector<std::string> split_commas(std::string_view t) const
+    {
+        std::vector<std::string> out;
+        int depth = 0;
+        size_t from = 0;
+        for (size_t j = 0; j <= t.size();)
+        {
+            if (j == t.size() || (depth == 0 && t[j] == ','))
+            {
+                out.push_back(trim(t.substr(from, j - from)));
+                from = ++j;
+                continue;
+            }
+            const char c = t[j];
+            if (c == '\'' || c == '"')
+            {
+                for (++j; j < t.size() && t[j] != c; ++j)
+                {
+                }
+                ++j;
+                continue;
+            }
+            if (c == '(' || c == '[')
+                ++depth;
+            else if (c == ')' || c == ']')
+                --depth;
+            ++j;
+        }
+        return out;
+    }
+
+    // A target list (a, b, "C", rec.f) as the names it holds, lower case unless quoted.
+    static bool names_of(const std::vector<std::string>& parts, std::vector<std::string>& out)
+    {
+        for (const std::string& p : parts)
+        {
+            std::string n;
+            for (size_t j = 0; j < p.size();)
+            {
+                if (p[j] == '"')
+                {
+                    const size_t end = p.find('"', j + 1);
+                    if (end == std::string::npos)
+                        return false;
+                    n.append(p, j + 1, end - j - 1);
+                    j = end + 1;
+                }
+                else if (p[j] == '.' || std::isalnum(static_cast<unsigned char>(p[j])) || p[j] == '_' || (p[j] & 0x80))
+                    n += static_cast<char>(std::tolower(static_cast<unsigned char>(p[j++])));
+                else
+                    return false;
+            }
+            if (n.empty())
+                return false;
+            out.push_back(std::move(n));
+        }
+        return !out.empty();
+    }
+
+    // EXECUTE's tail, `t`: its expression, then INTO [STRICT] targets and USING arguments in either order.
+    bool execute_parts(std::string_view t, pl_stmt& st)
+    {
+        const size_t into = top_word(t, "into"), using_ = top_word(t, "using");
+        const size_t first = std::min(into, using_);
+        st.text = trim(t.substr(0, first));
+        if (st.text.empty())
+            return syntax();
+        if (into != std::string_view::npos)
+        {
+            const size_t end = using_ > into ? using_ : t.size();
+            std::string targets = trim(t.substr(into + 4, end - into - 4));
+            if (top_word(targets, "strict") == 0)
+            {
+                st.strict = true;
+                targets = trim(std::string_view(targets).substr(6));
+            }
+            if (!names_of(split_commas(targets), st.targets))
+                return syntax();
+        }
+        if (using_ != std::string_view::npos)
+        {
+            const size_t end = into > using_ ? into : t.size();
+            st.args = split_commas(t.substr(using_ + 5, end - using_ - 5));
+            for (const std::string& a : st.args)
+                if (a.empty())
+                    return syntax();
+        }
+        return true;
+    }
+
+    // FOR's head after FOR, up to and past LOOP: an integer range, a query, or EXECUTE.
+    bool for_head(pl_stmt& st)
+    {
+        std::string tgt;
+        if (!text(tgt, "in"))
+            return false;
+        std::vector<std::string> targets;
+        if (!names_of(split_commas(tgt), targets))
+            return syntax();
+        skip();
+        const bool reverse = take("reverse");
+        skip();
+        if (word() == "execute")
+        {
+            m_i += 7;
+            std::string t;
+            if (!text(t, "loop"))
+                return false;
+            st.k = pl_stmt::kind::for_execute;
+            if (reverse)
+                return fail42601("cannot specify REVERSE in query FOR loop");
+            if (top_word(t, "into") != std::string_view::npos)
+                return syntax();
+            if (!execute_parts(t, st))
+                return false;
+            st.targets = std::move(targets);
+            return true;
+        }
+        std::string t;
+        if (!text(t, "loop"))
+            return false;
+        if (const size_t dots = top_word(t, ".."); dots != std::string_view::npos)
+        {
+            st.k = pl_stmt::kind::for_int;
+            if (targets.size() != 1)
+                return fail42601("integer FOR loop must have only one target variable");
+            st.text = trim(std::string_view(t).substr(0, dots));
+            std::string_view rest = std::string_view(t).substr(dots + 2);
+            if (const size_t by = top_word(rest, "by"); by != std::string_view::npos)
+            {
+                st.by = trim(rest.substr(by + 2));
+                rest = rest.substr(0, by);
+            }
+            st.upper = trim(rest);
+            st.strict = reverse;
+            if (st.text.empty() || st.upper.empty())
+                return syntax();
+            st.targets = std::move(targets);
+            return true;
+        }
+        if (reverse)
+            return fail42601("cannot specify REVERSE in query FOR loop");
+        st.k = pl_stmt::kind::for_query;
+        st.text = trim(t);
+        if (st.text.size() > 2 && st.text.front() == '(' && st.text.back() == ')')
+            st.text = trim(std::string_view(st.text).substr(1, st.text.size() - 2));
+        if (st.text.empty())
+            return syntax();
+        st.targets = std::move(targets);
+        return true;
+    }
+
+    // EXIT or CONTINUE after its word: [label] [WHEN condition];
+    bool exit_continue(pl_stmt& st, bool exit)
+    {
+        st.k = exit ? pl_stmt::kind::exit_ : pl_stmt::kind::continue_;
+        skip();
+        if (const std::string w = word(); !w.empty() && w != "when")
+        {
+            st.label = w;
+            m_i += w.size();
+        }
+        if (take("when"))
+        {
+            if (!text(st.text))
+                return false;
+            if (st.text.empty())
+                return syntax();
+        }
+        else if (!semicolon())
+            return false;
+        const std::string what = exit ? "EXIT" : "CONTINUE";
+        if (st.label.empty())
+        {
+            const bool in_loop = std::any_of(m_around.begin(), m_around.end(), [](const auto& a) { return a.second; });
+            if (!in_loop)
+                return fail42601(exit ? "EXIT cannot be used outside a loop, unless it has a label"
+                                      : "CONTINUE cannot be used outside a loop");
+            return true;
+        }
+        for (size_t i = m_around.size(); i-- > 0;)
+            if (m_around[i].first == st.label)
+            {
+                if (!exit && !m_around[i].second)
+                    return fail42601("block label \"" + st.label + "\" cannot be used in CONTINUE");
+                return true;
+            }
+        return fail42601("there is no label \"" + st.label + "\" attached to any block or loop enclosing this statement");
     }
 
     // An assignment's target at the reading position: name or record.field, followed by := or =.
@@ -697,12 +1012,94 @@ private:
             if (m_i >= m_s.size())
                 return syntax();
             const uint32_t line = line_at(m_i);
-            const std::string w = word();
+            std::string w = word();
             for (const std::string_view s : stops)
                 if (w == s)
                     return true;
+            std::string label;
             if (m_s.substr(m_i, 2) == "<<")
-                return unsupported("block label");
+            {
+                if (!label_at(label))
+                    return false;
+                w = word();
+                if (w != "loop" && w != "while" && w != "for" && w != "foreach" && w != "begin" && w != "declare")
+                    return syntax();
+            }
+            if (w == "loop" || w == "while" || w == "for" || w == "foreach")
+            {
+                m_i += w.size();
+                pl_stmt st;
+                st.label = label;
+                st.line = line;
+                if (w == "loop")
+                    st.k = pl_stmt::kind::loop;
+                else if (w == "while")
+                {
+                    st.k = pl_stmt::kind::while_;
+                    if (!text(st.text, "loop"))
+                        return false;
+                    if (st.text.empty())
+                        return syntax();
+                }
+                else if (w == "for")
+                {
+                    if (!for_head(st))
+                        return false;
+                }
+                else
+                {
+                    st.k = pl_stmt::kind::foreach_;
+                    skip();
+                    const std::string tgt = word();
+                    if (tgt.empty())
+                        return syntax();
+                    st.targets.push_back(tgt);
+                    m_i += tgt.size();
+                    if (take("slice"))
+                    {
+                        skip();
+                        size_t j = m_i;
+                        while (j < m_s.size() && std::isdigit(static_cast<unsigned char>(m_s[j])))
+                            ++j;
+                        if (j == m_i || j - m_i > 6)
+                            return syntax();
+                        st.slice = std::stoi(std::string(m_s.substr(m_i, j - m_i)));
+                        m_i = j;
+                    }
+                    if (!take("in") || !take("array"))
+                        return syntax();
+                    if (!text(st.text, "loop"))
+                        return false;
+                    if (st.text.empty())
+                        return syntax();
+                }
+                if (!loop_body(blk, st))
+                    return false;
+                out.push_back(std::move(st));
+                continue;
+            }
+            if (w == "exit" || w == "continue")
+            {
+                m_i += w.size();
+                pl_stmt st;
+                if (!exit_continue(st, w == "exit"))
+                    return false;
+                st.line = line;
+                out.push_back(std::move(st));
+                continue;
+            }
+            if (w == "execute")
+            {
+                m_i += 7;
+                pl_stmt st;
+                st.k = pl_stmt::kind::execute;
+                std::string t;
+                if (!text(t) || !execute_parts(t, st))
+                    return false;
+                st.line = line;
+                out.push_back(std::move(st));
+                continue;
+            }
             if (w == "if")
             {
                 m_i += 2;
@@ -741,7 +1138,8 @@ private:
             }
             if (w == "begin" || w == "declare")
             {
-                // A nested block: its declarations join the function's, its steps run in place.
+                // A nested block: its declarations join the function's, its steps run in place, or in a block
+                // statement of their own where a label lets EXIT leave it.
                 if (w == "declare")
                 {
                     m_i += 7;
@@ -750,12 +1148,30 @@ private:
                 }
                 if (!take("begin"))
                     return syntax();
-                if (!list(blk, out, {"end", "exception"}))
+                std::vector<pl_stmt>* into = &out;
+                if (!label.empty())
+                {
+                    pl_stmt& b = out.emplace_back();
+                    b.k = pl_stmt::kind::block;
+                    b.label = label;
+                    b.line = line;
+                    into = &b.body;
+                }
+                m_around.emplace_back(label, false);
+                // `out` may move as the steps inside are added: they go to a vector of their own first.
+                std::vector<pl_stmt> inner;
+                if (!list(blk, inner, {"end", "exception"}))
                     return false;
+                m_around.pop_back();
+                if (label.empty())
+                    for (pl_stmt& x : inner)
+                        out.push_back(std::move(x));
+                else
+                    *into = std::move(inner);
                 if (word() == "exception")
                     return unsupported("EXCEPTION");
-                if (!take("end") || !semicolon())
-                    return syntax();
+                if (!take("end") || !end_label(label) || !semicolon())
+                    return m_err.sqlstate.empty() ? syntax() : false;
                 continue;
             }
             if (w == "null")
@@ -816,8 +1232,7 @@ private:
             }
             if (w == "exception")
                 return unsupported("EXCEPTION");
-            for (const char* u : {"loop", "for", "foreach", "while", "exit", "continue", "execute", "get", "case",
-                                  "open", "fetch", "close", "move"})
+            for (const char* u : {"get", "case", "open", "fetch", "close", "move"})
                 if (w == u)
                     return unsupported(upper(w));
             pl_stmt st;
@@ -877,6 +1292,16 @@ std::string_view pl_stmt_name(pl_stmt::kind k)
     case K::raise: return "RAISE";
     case K::assert_: return "ASSERT";
     case K::perform: return "PERFORM";
+    case K::block: return "statement block";
+    case K::loop: return "LOOP";
+    case K::while_: return "WHILE";
+    case K::for_int: return "FOR with integer loop variable";
+    case K::for_query: return "FOR over SELECT rows";
+    case K::for_execute: return "FOR over EXECUTE statement";
+    case K::foreach_: return "FOREACH over array";
+    case K::exit_: return "EXIT";
+    case K::continue_: return "CONTINUE";
+    case K::execute: return "EXECUTE";
     case K::sql:
     case K::select_into: break;
     }

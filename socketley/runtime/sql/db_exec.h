@@ -737,8 +737,9 @@ struct target_table
 struct pl_step
 {
     enum class kind : uint8_t { assign, if_, return_new, return_old, return_null, raise, assert_, perform, into,
-                                return_value, return_next, return_query } k{kind::assign};
-    uint32_t slot{0};                     // assign: the frame's slot it sets
+                                return_value, return_next, return_query, block, loop, while_, for_int, for_rows,
+                                foreach_, exit_, continue_ } k{kind::assign};
+    uint32_t slot{0};                     // assign: the frame's slot it sets; for_int, foreach_: the loop variable's
     // assign: the value; if_, assert_: unused; perform: the rows' count; return_value: a function's result;
     // return_next: a row of a set; return_query: the array of a query's rows
     program value;
@@ -752,6 +753,16 @@ struct pl_step
     std::vector<std::pair<std::string, program>> options;
     // into: each target's slot with the value its query gives, then FOUND's, and with STRICT the rows' count (to 2)
     std::vector<std::pair<uint32_t, program>> into;
+    // block and the loops: the steps inside and the label; exit_, continue_: the label named (empty: the innermost
+    // loop) and WHEN's condition in `cond`; while_: its condition in `cond`. for_int: the lower bound in `value`, the
+    // upper and BY in `args`; for_rows: the rows as an array of records in `value`, each field to `slots` in order;
+    // foreach_: the array in `value`, its elements (`slice` 0) or slices to `slot`.
+    std::vector<pl_step> body;
+    std::string label;
+    std::optional<program> cond;
+    std::vector<uint32_t> slots;
+    bool reverse{false};
+    int slice{0};
     std::optional<program> found, strict_count;
     // What an error's CONTEXT names it by: its line, PL/pgSQL's word for it, and the query a SQL statement ran.
     uint32_t line{0};

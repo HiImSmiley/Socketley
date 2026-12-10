@@ -527,6 +527,10 @@ struct base_type_hooks
         std::function<bool(const datum& key, const datum& query, double& out, db_error& err)> distance;   // or none
         std::vector<std::pair<int16_t, std::string>> operators;
         std::vector<int16_t> ordering;   // the operators FOR ORDER BY
+        // The function of each boolean operator, by name, as an EXCLUDE calls it on two values.
+        std::vector<std::pair<std::string, std::function<bool(const datum& a, const datum& b, bool& out, db_error& err)>>>
+            calls;
+        bool holds(std::string_view op, const datum& a, const datum& b, bool& out, db_error& err) const;
         int16_t strategy(std::string_view op, bool order_by) const
         {
             for (const auto& [n, name] : operators)

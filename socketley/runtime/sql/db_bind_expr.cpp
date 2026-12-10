@@ -1760,8 +1760,19 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
         }
     }
     // A function body's variable where no column of the statement has the name (variable_conflict use_column).
-    if (m_cx.frame && f.size() <= 2 && frame_ref(rel, col, c.loc, out))
-        return true;
+    if (m_cx.frame && f.size() <= 2)
+    {
+        // A RECORD variable no row was put in yet has no fields to read, nor a row.
+        const pl_frame::record* r = m_cx.frame->record_of(rel.empty() ? col : rel);
+        if (r && !r->shaped && (!rel.empty() || m_cx.frame->find("", col) < 0))
+        {
+            fail("55000", "record \"" + r->name + "\" is not assigned yet", c.loc);
+            m_err.detail = "The tuple structure of a not-yet-assigned record is indeterminate.";
+            return false;
+        }
+        if (frame_ref(rel, col, c.loc, out))
+            return true;
+    }
     if (!rel.empty())
         return missing_rte(sc, rel, c.loc);
     // A table's name alone, where no column has it, is its whole row (Postgres' transformColumnRef).
@@ -2493,9 +2504,13 @@ bool binder::routine_call(const function_desc& fn, type_ref result, const std::v
         values.push_back("false");
         for (size_t i = 0; i < blk.vars.size(); ++i)
         {
+            // A record variable's own slot holds nothing; its fields are slots past the frame's row.
             const type_ref t = pf.slots[slot_types.size() + i].type;
-            names.push_back(blk.vars[i].name);
-            values.push_back("CAST(NULL AS " + format_type(*m_cx.catalog, t.oid, t.typmod, m_cx.search_path) + ")");
+            const bool record = !pf.slots[slot_types.size() + i].record.empty();
+            names.push_back(record ? "pl_record_" + std::to_string(i) : blk.vars[i].name);
+            values.push_back(record ? std::string("CAST(NULL AS boolean)")
+                                    : "CAST(NULL AS " + format_type(*m_cx.catalog, t.oid, t.typmod, m_cx.search_path) +
+                                          ")");
         }
     }
     std::string text = pl ? "SELECT *" : "SELECT NULL";

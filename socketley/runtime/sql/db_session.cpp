@@ -7000,6 +7000,42 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                     (*read)();
                 });
             }
+            // A tree in Lua (db_gist_tree.h): each row inserted in turn, the loop going on once it is in; false while it
+            // waits or once it failed.
+            const auto into_tree = [&](type_oid t, std::string value, std::string_view tk) {
+                struct pending
+                {
+                    bool in_call{true}, done{false};
+                    db_error err;
+                };
+                auto pd = std::make_shared<pending>();
+                gist_tree::insert(m_txn, fs->tt.indexes[fs->ix].tree, gist_tree::class_of(t), std::move(value),
+                                  std::string(tk), [this, alive, loop, done, pd](db_error e) {
+                                      if (pd->in_call)
+                                      {
+                                          pd->done = true;
+                                          pd->err = std::move(e);
+                                          return;
+                                      }
+                                      if (alive.expired())
+                                          return;
+                                      if (!e.sqlstate.empty())
+                                          return done(e);
+                                      m_engine.later([alive, loop] {
+                                          if (!alive.expired())
+                                              (*loop)();
+                                      });
+                                  });
+                pd->in_call = false;
+                if (!pd->done)
+                    return false;
+                if (!pd->err.sqlstate.empty())
+                {
+                    done(pd->err);
+                    return false;
+                }
+                return true;
+            };
             if (computed)
             {
                 bool takes = false, unique = false;
@@ -7020,6 +7056,13 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                         return done(err);
                     if (db_error e = m_txn->load_put(fs->tt.indexes[fs->ix].tree, k, std::move(entry), 0); !e.sqlstate.empty())
                         return done(e);
+                    continue;
+                }
+                const target_table::index& cix = fs->tt.indexes[fs->ix];
+                if (cix.gin.size() == 1 && cix.gin[0] == gin::opclass::lua_ops)
+                {
+                    if (!gk.empty() && !into_tree(fs->tt.slot_types[cix.columns[0]].oid, std::move(gk[0]), key))
+                        return;
                     continue;
                 }
                 if (!fs->tt.indexes[fs->ix].gin.empty())
@@ -7064,38 +7107,11 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             }
             if (ix.gin.size() == 1 && ix.gin[0] == gin::opclass::lua_ops)
             {
-                // A tree in Lua (db_gist_tree.h): each row inserted in turn, the loop going on once it is in.
                 const uint16_t c = ix.columns[0];
                 if (ns[c])
                     continue;
-                struct pending
-                {
-                    bool in_call{true}, done{false};
-                    db_error err;
-                };
-                auto pd = std::make_shared<pending>();
-                gist_tree::insert(m_txn, ix.tree, gist_tree::class_of(fs->types[c].oid), std::string(vals[c].s.view()),
-                                  std::string(key), [this, alive, loop, done, pd](db_error e) {
-                                      if (pd->in_call)
-                                      {
-                                          pd->done = true;
-                                          pd->err = std::move(e);
-                                          return;
-                                      }
-                                      if (alive.expired())
-                                          return;
-                                      if (!e.sqlstate.empty())
-                                          return done(e);
-                                      m_engine.later([alive, loop] {
-                                          if (!alive.expired())
-                                              (*loop)();
-                                      });
-                                  });
-                pd->in_call = false;
-                if (!pd->done)
+                if (!into_tree(fs->types[c].oid, std::string(vals[c].s.view()), key))
                     return;
-                if (!pd->err.sqlstate.empty())
-                    return done(pd->err);
                 continue;
             }
             std::string k, entry;
@@ -8386,13 +8402,34 @@ struct pl_rows_sink final : pg::result_sink
 {
     uint64_t rows{0};
     std::vector<std::optional<std::string>> first;
-    void columns(std::span<const pg::column>) override {}
+    std::vector<pg::column> cols;
+    // all: every row kept, to `room` bytes (`over` past them)
+    bool all{false}, over{false};
+    size_t bytes{0}, room{0};
+    std::vector<std::vector<std::optional<std::string>>> kept;
+    void columns(std::span<const pg::column> c) override { cols.assign(c.begin(), c.end()); }
     void row(std::span<const pg::text_value> v) override
     {
+        if (all && !over)
+        {
+            auto& out = kept.emplace_back();
+            for (const pg::text_value& x : v)
+            {
+                if (x.null)
+                    out.emplace_back();
+                else
+                    out.emplace_back(std::in_place, x.text);
+                bytes += x.text.size() + 32;
+            }
+            over = bytes > room;
+        }
         if (rows++)
             return;
         for (const pg::text_value& x : v)
-            first.push_back(x.null ? std::nullopt : std::optional<std::string>(std::string(x.text)));
+            if (x.null)
+                first.emplace_back();
+            else
+                first.emplace_back(std::in_place, x.text);
     }
     void complete(std::string_view) override {}
     void suspended() override {}
@@ -8453,6 +8490,52 @@ struct db_session::pl_run
     size_t vars_first{0};
     std::string label{"inline_code_block"};   // how CONTEXT names it: a DO block's, or f(integer)
     bool placed{false};                       // an error's CONTEXT names the statement it failed at already
+    // FOR over integers: the slot of each one's variable, hidden outside its loop.
+    std::unordered_map<const pl_stmt*, size_t> int_slot;
+    // An EXIT (1) or a CONTINUE (2) leaving the steps up to the loop or block labelled `jump_label` (empty: the
+    // innermost loop), passed up as `returned`.
+    uint8_t jump{0};
+    std::string jump_label;
+    // Each statement's plan with the frame's shape it was bound at (a loop's variable seen, a record's fields), used
+    // again while that shape and the catalog stay: a loop runs its statements on every turn.
+    uint32_t shape{0};
+    std::unordered_map<std::string, std::pair<uint32_t, std::shared_ptr<prepared>>> plans;
+    // pl_query's columns, and with `all` its rows.
+    std::vector<pg::column> cols;
+    std::vector<std::vector<std::optional<std::string>>> rows;
+    std::string text;                         // a run of EXECUTE: its command string
+    // statement_timeout from the run's start, read at its first check (-1 before it).
+    uint64_t started_us{mono_us()};
+    int64_t timeout_us{-1};
+};
+
+namespace
+{
+
+// A slot of its own for each FOR over integers' variable, hidden until its loop runs.
+void pl_loop_slots(std::shared_ptr<pl_frame>& frame, std::unordered_map<const pl_stmt*, size_t>& slots,
+                   const pl_block& b)
+{
+    std::vector<const pl_stmt*> loops;
+    pl_int_loops(b.body, loops);
+    for (const pl_stmt* st : loops)
+    {
+        slots[st] = frame->slots.size();
+        frame->slots.push_back({std::string(pl_frame::hidden), st->targets[0], {types::int4, -1}});
+    }
+}
+
+}   // namespace
+
+struct db_session::pl_loop_state
+{
+    const pl_stmt* st{nullptr};
+    int64_t i{0}, upper{0}, step{1};
+    size_t slot{0};                                              // for_int's, foreach_'s variable
+    std::vector<size_t> slots;                                   // a loop over rows: what each row sets
+    std::vector<std::vector<std::optional<std::string>>> rows;   // its rows, or FOREACH's elements
+    size_t k{0};
+    bool any{false};
 };
 
 // A LANGUAGE lua run that may ask: its task, and the context and arena every resume of it reads.
@@ -8508,6 +8591,7 @@ void db_session::run_do(const ast::statement& st, std::function<void(db_error, s
     bind_error be;
     if (!declare_vars(*blk, binding(*cat), *r->frame, be))
         return done(failed(be), {});
+    pl_loop_slots(r->frame, r->int_slot, *blk);
     r->values.assign(r->frame->slots.size(), std::nullopt);
     r->values[0] = "f";
     // The query string's text, which its later statements read their own from, comes back after the block.
@@ -8556,9 +8640,8 @@ void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>*
     if (i == steps->size())
         return done({}, false);
     std::weak_ptr<bool> alive = m_alive;
-    // The next step on a later turn, so a run never starts inside the callback of the one before.
-    pl_step(r, (*steps)[i], [this, alive, r, steps, i, done](db_error e, bool returned) {
-        // The innermost statement names where it failed; an IF around it adds nothing.
+    // The innermost statement names where it failed; an IF around it adds nothing.
+    const auto place = [r, steps, i](db_error& e) {
         if (!e.sqlstate.empty() && !std::exchange(r->placed, true))
         {
             const pl_stmt& st = (*steps)[i];
@@ -8572,13 +8655,22 @@ void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>*
             }
             pl_add_context(e, r->label, st.line, what, sql ? std::string_view(st.text) : std::string_view());
         }
+    };
+    // A cancel is seen as a statement starts, as Postgres' exec_stmts sees it, and names that statement.
+    if (pl_late(*r))
+    {
+        db_error e = cancelled();
+        place(e);
+        return done(e, false);
+    }
+    // The next step on a later turn, so a run never starts inside the callback of the one before.
+    pl_step(r, (*steps)[i], [this, alive, r, steps, i, done, place](db_error e, bool returned) {
+        place(e);
         m_engine.later([this, alive, r, steps, i, done, e, returned] {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty() || returned)
                 return done(e, returned);
-            if (m_cancel)
-                return done(cancelled(), false);
             pl_steps(r, steps, i + 1, done);
         });
     });
@@ -8594,6 +8686,41 @@ int pl_target(const pl_frame& f, const std::string& name)
     if (dot == std::string::npos)
         return f.find("", name);
     return f.find(name.substr(0, dot), name.substr(dot + 1));
+}
+
+// RECORD variable `rec` given a row of the run's last columns (NULLs for `none`), shaped as they are.
+void pl_put_row(db_session::pl_run& r, const std::string& rec, const std::vector<std::optional<std::string>>& row,
+                bool none)
+{
+    std::vector<std::string> names;
+    std::vector<type_ref> types;
+    for (const pg::column& c : r.cols)
+    {
+        names.push_back(c.name);
+        types.push_back({c.type_oid, c.type_mod});
+    }
+    bool changed = false;
+    pl_shape(*r.frame, rec, names, types, changed);
+    if (changed)
+    {
+        r.values.resize(r.frame->slots.size());
+        ++r.shape;
+    }
+    const pl_frame::record* x = r.frame->record_of(rec);
+    for (size_t i = 0; x && i < x->count; ++i)
+        r.values[x->first + i] = none || i >= row.size() ? std::nullopt : row[i];
+}
+
+// `sql` with its columns cast to `types` in order, as an INTO of variables takes them.
+std::string pl_cast_columns(const std::string& sql, const std::vector<std::string>& types)
+{
+    std::string cols, casts;
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+        cols += (i ? ", c" : "c") + std::to_string(i + 1);
+        casts += (i ? ", CAST(pl_into.c" : "CAST(pl_into.c") + std::to_string(i + 1) + " AS " + types[i] + ")";
+    }
+    return "WITH pl_into(" + cols + ") AS (" + sql + ") SELECT " + casts + " FROM pl_into";
 }
 
 }   // namespace
@@ -8631,71 +8758,95 @@ void db_session::pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::stri
 
 void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
                           std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
-                          const pl_shown* shown)
+                          const pl_shown* shown, bool all)
 {
-    std::vector<ast::statement_ptr> stmts;
-    pg::sql_error perr;
-    if (!parse_one(sql, stmts, perr) || stmts.size() != 1)
-        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {}, 0, {});
-    const ast::stmt_kind k = stmts[0]->kind;
-    const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
-                       k == ast::stmt_kind::delete_;
-    if (k == ast::stmt_kind::transaction)
+    // The plan this statement had when the frame's shape and the catalog were the same, as a loop's next turn finds.
+    std::shared_ptr<prepared> p;
+    if (const auto it = r->plans.find(sql); it != r->plans.end() && it->second.first == r->shape)
     {
-        auto p = std::make_shared<prepared>();
-        p->ast = std::move(stmts);
-        return routine_tx(*p->ast[0], [p, done](db_error e, std::string tag) {
-            done(std::move(e), std::move(tag), 0, {});
-        });
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {}, 0, {});
+        if (it->second.second->made_at == catalog_for_statement())
+            p = it->second.second;
+        if (p && command && p->ast[0]->kind == ast::stmt_kind::select)
+        {
+            db_error e{"42601", "query has no destination for result data"};
+            e.hint = "If you want to discard the results of a SELECT, use PERFORM instead.";
+            return done(e, {}, 0, {});
+        }
     }
-    if (!plans)
+    if (!p)
     {
-        // A command (DDL, SET ...) runs as the statement it is, without the frame.
-        auto p = std::make_shared<prepared>();
+        std::vector<ast::statement_ptr> stmts;
+        pg::sql_error perr;
+        if (!parse_one(sql, stmts, perr) || stmts.size() != 1)
+            return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {}, 0, {});
+        const ast::stmt_kind k = stmts[0]->kind;
+        const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
+                           k == ast::stmt_kind::delete_;
+        if (k == ast::stmt_kind::transaction)
+        {
+            auto tp = std::make_shared<prepared>();
+            tp->ast = std::move(stmts);
+            return routine_tx(*tp->ast[0], [tp, done](db_error e, std::string tag) {
+                done(std::move(e), std::move(tag), 0, {});
+            });
+        }
+        if (!plans)
+        {
+            // A command (DDL, SET ...) runs as the statement it is, without the frame.
+            auto cp = std::make_shared<prepared>();
+            cp->sql = sql;
+            cp->ast = std::move(stmts);
+            const std::string text = std::exchange(m_query_text, sql);
+            const bool was = std::exchange(m_pl_command, true);
+            return run_statement(*cp->ast[0], [this, cp, text, was, done](db_error e, std::string tag) {
+                m_query_text = text;
+                m_pl_command = was;
+                done(std::move(e), std::move(tag), 0, {});
+            });
+        }
+        if (command && k == ast::stmt_kind::select)
+        {
+            db_error e{"42601", "query has no destination for result data"};
+            e.hint = "If you want to discard the results of a SELECT, use PERFORM instead.";
+            return done(e, {}, 0, {});
+        }
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {}, 0, {});
+        auto cat = catalog_for_statement();
+        p = std::make_shared<prepared>();
         p->sql = sql;
         p->ast = std::move(stmts);
-        const std::string text = std::exchange(m_query_text, sql);
-        const bool was = std::exchange(m_pl_command, true);
-        return run_statement(*p->ast[0], [this, p, text, was, done](db_error e, std::string tag) {
-            m_query_text = text;
-            m_pl_command = was;
-            done(std::move(e), std::move(tag), 0, {});
-        });
+        for (const pl_frame::slot& sl : r->frame->slots)
+            p->client_types.push_back(sl.type.oid);
+        bind_context cx = binding(*cat, p->client_types);
+        cx.frame = r->frame.get();
+        bind_error be;
+        db_error planned;
+        if (!db::bind(*p->ast[0], cx, p->q, be))
+            planned = failed(be);
+        p->p = std::make_shared<plan>();
+        plan_error pe;
+        if (planned.sqlstate.empty() && !make_plan(*p->q, planning(cx), *p->p, pe))
+            planned = failed(pe);
+        if (!planned.sqlstate.empty())
+        {
+            if (shown)
+                pl_expr_error(planned, *shown);
+            return done(std::move(planned), {}, 0, {});
+        }
+        p->made_at = cat;
+        p->runs_plan = true;
+        // The columns a loop over rows shapes its record by, and FOREACH reads its array's type from.
+        if (pg::sql_error se; !shape_of(*p, se))
+            p->shape = {};
+        r->plans[sql] = {r->shape, p};
     }
-    if (command && k == ast::stmt_kind::select)
-    {
-        db_error e{"42601", "query has no destination for result data"};
-        e.hint = "If you want to discard the results of a SELECT, use PERFORM instead.";
-        return done(e, {}, 0, {});
-    }
-    if (db_error e = ensure_txn(); !e.sqlstate.empty())
-        return done(e, {}, 0, {});
-    auto cat = catalog_for_statement();
-    auto p = std::make_shared<prepared>();
-    p->sql = sql;
-    for (const pl_frame::slot& s : r->frame->slots)
-        p->client_types.push_back(s.type.oid);
-    bind_context cx = binding(*cat, p->client_types);
-    cx.frame = r->frame.get();
-    bind_error be;
-    db_error planned;
-    if (!db::bind(*stmts[0], cx, p->q, be))
-        planned = failed(be);
-    p->p = std::make_shared<plan>();
-    plan_error pe;
-    if (planned.sqlstate.empty() && !make_plan(*p->q, planning(cx), *p->p, pe))
-        planned = failed(pe);
-    if (!planned.sqlstate.empty())
-    {
-        if (shown)
-            pl_expr_error(planned, *shown);
-        return done(std::move(planned), {}, 0, {});
-    }
-    p->made_at = cat;
-    p->runs_plan = true;
     // The frame's values made the slots' types, each statement's parameters.
     auto args = std::make_shared<arena>();
     std::vector<std::pair<datum, bool>> params;
+    params.reserve(r->values.size());
     for (size_t i = 0; i < r->values.size(); ++i)
     {
         datum d{};
@@ -8705,11 +8856,22 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
         params.emplace_back(d, !r->values[i]);
     }
     auto c = std::make_shared<pl_rows_sink>();
+    c->all = all;
+    c->room = cursor_bytes_max;
     auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
-    run_query(p, std::move(params), *c, false, 0, [this, c, saved, args, p, command, done](db_error e, std::string tag) {
+    run_query(p, std::move(params), *c, false, 0, [this, r, c, saved, args, p, command, done](db_error e, std::string tag) {
         m_work = std::move(*saved);
         if (e.sqlstate.empty() && command && c->rows)
             e = db_error{"42601", "query has no destination for result data"};
+        if (e.sqlstate.empty() && c->over)
+        {
+            e = db_error{"54000", "the rows of a PL/pgSQL loop or EXECUTE passed the " +
+                                      std::to_string(cursor_bytes_max >> 20) + " MB a session's cursors may hold"};
+            e.hint = "The sql runtime keeps a loop's rows in memory; narrow the query.";
+        }
+        // A run without a Describe tells the sink no columns: the plan's shape has them.
+        r->cols = c->cols.empty() ? p->shape.columns : std::move(c->cols);
+        r->rows = std::move(c->kept);
         done(std::move(e), std::move(tag), c->rows, std::move(c->first));
     });
 }
@@ -8743,20 +8905,84 @@ void db_session::pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::func
         return pl_if(r, &st, 0, std::move(done));
     case K::return_:
         return done({}, true);
+    case K::block:
+        return pl_steps(r, &st.body, 0, [r, label = st.label, done](db_error e, bool returned) {
+            // An EXIT of this block's label ends the block alone.
+            if (returned && r->jump == 1 && r->jump_label == label)
+            {
+                r->jump = 0;
+                r->jump_label.clear();
+                returned = false;
+            }
+            done(std::move(e), returned);
+        });
+    case K::exit_:
+    case K::continue_:
+    {
+        const uint8_t jump = st.k == K::exit_ ? 1 : 2;
+        if (st.text.empty())
+        {
+            r->jump = jump;
+            r->jump_label = st.label;
+            return done({}, true);
+        }
+        const pl_shown shown{"PL/pgSQL expression", st.text, 0, 8};
+        return pl_query(r, "SELECT (" + st.text + ")::boolean", false,
+                        [r, jump, label = st.label, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
+                            if (!e.sqlstate.empty())
+                                return done(e, false);
+                            if (v.empty() || !v[0] || *v[0] != "t")
+                                return done({}, false);
+                            r->jump = jump;
+                            r->jump_label = label;
+                            done({}, true);
+                        }, &shown);
+    }
+    case K::loop:
+    case K::while_:
+    case K::for_int:
+    case K::for_query:
+    case K::for_execute:
+    case K::foreach_:
+        return pl_loop(r, &st, std::move(done));
+    case K::execute:
+        return pl_execute(r, &st, std::move(done));
     case K::select_into:
     {
+        // INTO a RECORD variable: the statement as written, the record shaped as its columns.
+        if (st.targets.size() == 1)
+            if (const pl_frame::record* rec = r->frame->record_of(st.targets[0]); rec && !rec->row_type)
+            {
+                const bool strict = st.strict;
+                return pl_query(r, st.text, false,
+                                [this, r, found, name = rec->name, strict, done](db_error e, std::string, uint64_t rows,
+                                                                                 std::vector<std::optional<std::string>> first) {
+                                    if (!e.sqlstate.empty())
+                                        return done(e, false);
+                                    if (strict && rows != 1)
+                                    {
+                                        db_error s = rows ? db_error{"P0003", "query returned more than one row"}
+                                                          : db_error{"P0002", "query returned no rows"};
+                                        if (rows)
+                                            s.hint = "Make sure the query returns a single row, or use LIMIT 1.";
+                                        return done(s, false);
+                                    }
+                                    pl_put_row(*r, name, first, rows == 0);
+                                    r->values[found] = rows ? "t" : "f";
+                                    done({}, false);
+                                });
+            }
         // The targets' values cast to their types, each a column of the statement's first row.
         auto cat = catalog_for_statement();
         const auto path = binding(*cat).search_path;
         std::string cols, casts;
         std::vector<size_t> slots;
-        for (size_t i = 0; i < st.targets.size(); ++i)
+        const pl_frame::record* rec = nullptr;
+        if (bind_error be; !pl_targets(*r->frame, st.targets, slots, rec, be))
+            return done(db_error{be.sqlstate, be.message}, false);
+        for (size_t i = 0; i < slots.size(); ++i)
         {
-            const int at = pl_target(*r->frame, st.targets[i]);
-            if (at < 0)
-                return done(db_error{"42601", "\"" + st.targets[i] + "\" is not a known variable"}, false);
-            slots.push_back(static_cast<size_t>(at));
-            const type_ref t = r->frame->slots[static_cast<size_t>(at)].type;
+            const type_ref t = r->frame->slots[slots[i]].type;
             cols += (i ? ", c" : "c") + std::to_string(i + 1);
             casts += (i ? ", CAST(pl_into.c" : "CAST(pl_into.c") + std::to_string(i + 1) + " AS " +
                      format_type(*cat, t.oid, t.typmod, path) + ")";
@@ -8816,6 +9042,471 @@ void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t bran
                      pl_if(r, st, branch + 1, done);
                  });
              }, &shown);
+}
+
+void db_session::pl_loop(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done)
+{
+    using K = pl_stmt::kind;
+    auto l = std::make_shared<pl_loop_state>();
+    l->st = st;
+    std::weak_ptr<bool> alive = m_alive;
+    if (st->k == K::loop || st->k == K::while_)
+        return pl_turn(r, l, std::move(done));
+    auto cat = catalog_for_statement();
+    const auto path = binding(*cat).search_path;
+    const auto type_name = [&](type_ref t) { return format_type(*cat, t.oid, t.typmod, path); };
+    if (st->k == K::for_int)
+    {
+        // The bounds read once, as integers, before the variable is seen.
+        std::string sql = "SELECT CAST((" + st->text + ") AS integer), CAST((" + st->upper + ") AS integer)";
+        if (!st->by.empty())
+            sql += ", CAST((" + st->by + ") AS integer)";
+        return pl_query(r, sql, false, [this, alive, r, l, done](db_error e, std::string, uint64_t,
+                                                                std::vector<std::optional<std::string>> v) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, false);
+            static const char* null_of[3] = {"lower bound of FOR loop cannot be null",
+                                             "upper bound of FOR loop cannot be null",
+                                             "BY value of FOR loop cannot be null"};
+            int64_t b[3] = {0, 0, 1};
+            for (size_t i = 0; i < 3 && i < v.size(); ++i)
+            {
+                if (!v[i])
+                    return done(db_error{"22004", null_of[i]}, false);
+                b[i] = std::strtoll(v[i]->c_str(), nullptr, 10);
+            }
+            if (b[2] <= 0)
+                return done(db_error{"22023", "BY value of FOR loop must be greater than zero"}, false);
+            l->i = b[0];
+            l->upper = b[1];
+            l->step = b[2];
+            l->slot = r->int_slot.at(l->st);
+            r->frame->slots[l->slot].record.clear();
+            ++r->shape;
+            pl_turn(r, l, done);
+        });
+    }
+    if (st->k == K::foreach_)
+    {
+        const int at = pl_target(*r->frame, st->targets[0]);
+        if (at < 0)
+            return done(db_error{"42601", "\"" + st->targets[0] + "\" is not a known variable"}, false);
+        l->slot = static_cast<size_t>(at);
+        const type_ref var = r->frame->slots[l->slot].type;
+        return pl_query(r, "SELECT (" + st->text + ")", false,
+                        [this, alive, r, l, var, cat, path, done](db_error e, std::string, uint64_t,
+                                                                  std::vector<std::optional<std::string>> v) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, false);
+            const pl_stmt* st = l->st;
+            const type_ref got = r->cols.empty() ? type_ref{types::text, -1}
+                                                 : type_ref{r->cols[0].type_oid, r->cols[0].type_mod};
+            const type_info* gi = type_of(got.oid);
+            const type_info* vi = type_of(var.oid);
+            if (!gi || !gi->element)
+                return done(db_error{"42804", "FOREACH expression must yield an array, not type " +
+                                                  format_type(*cat, got.oid, got.typmod, path)}, false);
+            const bool var_array = vi && vi->element;
+            if (st->slice == 0 && var_array)
+                return done(db_error{"42804", "FOREACH loop variable must not be of an array type"}, false);
+            if (st->slice > 0 && !var_array)
+                return done(db_error{"42804", "FOREACH ... SLICE loop variable must be of an array type"}, false);
+            if (v.empty() || !v[0])
+                return done(db_error{"22004", "FOREACH expression must not be null"}, false);
+            // The elements, or the slices, each as the text of the variable's type.
+            arena a;
+            datum d{};
+            db_error fe;
+            if (!from_text(got, *v[0], a, d, fe, &m_zone))
+                return done(fe, false);
+            array_value arr;
+            array_read(d.s, a, arr);
+            if (static_cast<size_t>(st->slice) > arr.dims.size())
+                return done(db_error{"2202E", "slice dimension (" + std::to_string(st->slice) +
+                                                  ") is out of the valid range 0.." + std::to_string(arr.dims.size())},
+                            false);
+            size_t inner = 1;
+            for (size_t k = arr.dims.size() - static_cast<size_t>(st->slice); k < arr.dims.size(); ++k)
+                inner *= static_cast<size_t>(arr.dims[k]);
+            for (size_t k = 0; inner && k < arr.items.size(); k += inner)
+            {
+                if (st->slice == 0)
+                {
+                    if (arr.nulls[k])
+                    {
+                        l->rows.push_back({std::nullopt});
+                        continue;
+                    }
+                    std::string t;
+                    to_text({gi->element, got.typmod}, arr.items[k], t, &m_zone);
+                    l->rows.push_back({std::move(t)});
+                    continue;
+                }
+                array_value part;
+                part.elem = arr.elem;
+                part.dims.assign(arr.dims.end() - st->slice, arr.dims.end());
+                part.lbounds.assign(arr.lbounds.end() - st->slice, arr.lbounds.end());
+                part.items.assign(arr.items.begin() + static_cast<std::ptrdiff_t>(k),
+                                  arr.items.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                part.nulls.assign(arr.nulls.begin() + static_cast<std::ptrdiff_t>(k),
+                                  arr.nulls.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                arena pa;
+                datum pd{};
+                pd.s = array_write(part, pa);
+                std::string t;
+                to_text(got, pd, t, &m_zone);
+                l->rows.push_back({std::move(t)});
+            }
+            l->slots = {l->slot};
+            // An element of another type than the variable's is cast as an assignment casts it.
+            const type_oid elem_want = st->slice > 0 ? var.oid : (vi ? vi->array : 0);
+            if (l->rows.empty() || elem_want == got.oid || !elem_want)
+                return pl_turn(r, l, done);
+            std::string lit = "'";
+            for (const char c : *v[0])
+                lit += c == '\'' ? std::string("''") : std::string(1, c);
+            lit += "'";
+            l->rows.clear();
+            const std::string want = st->slice > 0 ? format_type(*cat, var.oid, var.typmod, path)
+                                                   : format_type(*cat, var.oid, var.typmod, path) + "[]";
+            pl_query(r, "SELECT CAST(CAST(" + lit + " AS " + format_type(*cat, got.oid, got.typmod, path) + ") AS " +
+                            want + ")",
+                     false, [this, alive, r, l, done](db_error e, std::string, uint64_t,
+                                                      std::vector<std::optional<std::string>> cv) {
+                         if (alive.expired())
+                             return;
+                         if (!e.sqlstate.empty())
+                             return done(e, false);
+                         const type_ref ct = r->cols.empty() ? type_ref{types::text, -1}
+                                                             : type_ref{r->cols[0].type_oid, r->cols[0].type_mod};
+                         const type_info* ci = type_of(ct.oid);
+                         arena a;
+                         datum d{};
+                         db_error fe;
+                         if (cv.empty() || !cv[0] || !ci || !from_text(ct, *cv[0], a, d, fe, &m_zone))
+                             return done(fe.sqlstate.empty() ? db_error{"XX000", "FOREACH's array did not cast"} : fe,
+                                         false);
+                         array_value arr;
+                         array_read(d.s, a, arr);
+                         size_t inner = 1;
+                         for (size_t k = arr.dims.size() - static_cast<size_t>(l->st->slice); k < arr.dims.size(); ++k)
+                             inner *= static_cast<size_t>(arr.dims[k]);
+                         for (size_t k = 0; inner && k < arr.items.size(); k += inner)
+                         {
+                             if (l->st->slice == 0)
+                             {
+                                 std::string t;
+                                 if (!arr.nulls[k])
+                                     to_text({ci->element, -1}, arr.items[k], t, &m_zone);
+                                 l->rows.push_back({arr.nulls[k] ? std::nullopt : std::optional<std::string>(t)});
+                                 continue;
+                             }
+                             array_value part;
+                             part.elem = arr.elem;
+                             part.dims.assign(arr.dims.end() - l->st->slice, arr.dims.end());
+                             part.lbounds.assign(arr.lbounds.end() - l->st->slice, arr.lbounds.end());
+                             part.items.assign(arr.items.begin() + static_cast<std::ptrdiff_t>(k),
+                                               arr.items.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                             part.nulls.assign(arr.nulls.begin() + static_cast<std::ptrdiff_t>(k),
+                                               arr.nulls.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                             arena pa;
+                             datum pd{};
+                             pd.s = array_write(part, pa);
+                             std::string t;
+                             to_text(ct, pd, t, &m_zone);
+                             l->rows.push_back({std::move(t)});
+                         }
+                         pl_turn(r, l, done);
+                     });
+        });
+    }
+    // A loop over rows: a RECORD variable shaped as the rows come, other targets given them cast to their types.
+    const pl_frame::record* rec = st->targets.size() == 1 ? r->frame->record_of(st->targets[0]) : nullptr;
+    const bool raw = rec && !rec->row_type;
+    std::vector<std::string> casts;
+    if (!raw)
+    {
+        const pl_frame::record* any = nullptr;
+        bind_error be;
+        if (!pl_targets(*r->frame, st->targets, l->slots, any, be))
+            return done(db_error{"42601", "loop variable of loop over rows must be a record variable or list of "
+                                          "scalar variables"}, false);
+        for (const size_t at : l->slots)
+            casts.push_back(type_name(r->frame->slots[at].type));
+    }
+    auto rows_in = [this, alive, r, l, raw, done](db_error e, std::shared_ptr<pl_run> from) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e, false);
+        l->rows = std::move(from->rows);
+        if (raw)
+        {
+            // The record's shape now, its fields the slots each row sets.
+            std::vector<std::string> names;
+            std::vector<type_ref> ts;
+            for (const pg::column& c : from->cols)
+            {
+                names.push_back(c.name);
+                ts.push_back({c.type_oid, c.type_mod});
+            }
+            bool changed = false;
+            pl_shape(*r->frame, l->st->targets[0], names, ts, changed);
+            if (changed)
+            {
+                r->values.resize(r->frame->slots.size());
+                ++r->shape;
+            }
+            const pl_frame::record* x = r->frame->record_of(l->st->targets[0]);
+            for (size_t i = 0; i < x->count; ++i)
+                l->slots.push_back(x->first + i);
+        }
+        pl_turn(r, l, done);
+    };
+    if (st->k == K::for_execute)
+        return pl_dynamic(r, st, true, [this, r, l, raw, casts, rows_in](db_error e, std::shared_ptr<pl_run> x) {
+            if (!e.sqlstate.empty())
+                return rows_in(e, x);
+            pl_query(x, raw ? x->text : pl_cast_columns(x->text, casts), false,
+                     [x, rows_in](db_error e, std::string, uint64_t, auto) { rows_in(std::move(e), x); }, nullptr, true);
+        });
+    pl_query(r, raw ? st->text : pl_cast_columns(st->text, casts), false,
+             [r, rows_in](db_error e, std::string, uint64_t, auto) { rows_in(std::move(e), r); }, nullptr, true);
+}
+
+bool db_session::pl_late(pl_run& r)
+{
+    if (r.timeout_us < 0)
+    {
+        uint64_t ms = 0;
+        r.timeout_us = duration_ms(guc("statement_timeout"), ms) ? static_cast<int64_t>(ms * 1000) : 0;
+    }
+    if (!m_cancel && r.timeout_us && mono_us() - r.started_us >= static_cast<uint64_t>(r.timeout_us))
+        cancel(true);
+    return m_cancel;
+}
+
+void db_session::pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l,
+                         std::function<void(db_error, bool)> done)
+{
+    using K = pl_stmt::kind;
+    const pl_stmt* st = l->st;
+    std::weak_ptr<bool> alive = m_alive;
+    // The loop's end: its variable hidden again, FOUND set by a FOR.
+    auto finish = [r, l](std::function<void(db_error, bool)> done, db_error e, bool returned) {
+        const pl_stmt* st = l->st;
+        if (st->k == K::for_int)
+        {
+            r->frame->slots[l->slot].record = pl_frame::hidden;
+            ++r->shape;
+        }
+        if (e.sqlstate.empty() && (st->k == K::for_int || st->k == K::for_query || st->k == K::for_execute))
+            r->values[static_cast<size_t>(r->frame->find("", "found"))] = l->any ? "t" : "f";
+        done(std::move(e), returned);
+    };
+    auto body = [this, alive, r, l, finish, done] {
+        pl_steps(r, &l->st->body, 0, [this, alive, r, l, finish, done](db_error e, bool returned) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return finish(done, e, false);
+            if (returned)
+            {
+                // This loop's EXIT or CONTINUE, or one that passes it to a loop or block outside, or a RETURN.
+                if (!r->jump || (!r->jump_label.empty() && r->jump_label != l->st->label))
+                    return finish(done, {}, true);
+                const bool exit = r->jump == 1;
+                r->jump = 0;
+                r->jump_label.clear();
+                if (exit)
+                    return finish(done, {}, false);
+            }
+            // A body of statements sees a cancel as its first one starts; an empty one here, naming the loop.
+            if (l->st->body.empty() && pl_late(*r))
+                return finish(done, cancelled(), false);
+            if (l->st->k == K::for_int)
+            {
+                if (l->st->strict ? l->i - l->step < INT32_MIN : l->i + l->step > INT32_MAX)
+                    return finish(done, {}, false);
+                l->i += l->st->strict ? -l->step : l->step;
+            }
+            m_engine.later([this, alive, r, l, done] {
+                if (alive.expired())
+                    return;
+                pl_turn(r, l, done);
+            });
+        });
+    };
+    switch (st->k)
+    {
+    case K::loop:
+        return body();
+    case K::while_:
+    {
+        const pl_shown shown{"PL/pgSQL expression", st->text, 0, 8};
+        return pl_query(r, "SELECT (" + st->text + ")::boolean", false,
+                        [alive, r, l, finish, done, body](db_error e, std::string, uint64_t,
+                                                          std::vector<std::optional<std::string>> v) {
+                            if (alive.expired())
+                                return;
+                            if (!e.sqlstate.empty())
+                                return finish(done, e, false);
+                            if (v.empty() || !v[0] || *v[0] != "t")
+                                return finish(done, {}, false);
+                            body();
+                        }, &shown);
+    }
+    case K::for_int:
+        if (st->strict ? l->i < l->upper : l->i > l->upper)
+            return finish(done, {}, false);
+        r->values[l->slot] = std::to_string(l->i);
+        l->any = true;
+        return body();
+    default:
+    {
+        if (l->k == l->rows.size())
+            return finish(done, {}, false);
+        const auto& row = l->rows[l->k++];
+        db_error e;
+        for (size_t i = 0; i < l->slots.size() && e.sqlstate.empty(); ++i)
+            pl_set(r, l->slots[i], i < row.size() ? row[i] : std::nullopt, e);
+        if (!e.sqlstate.empty())
+            return finish(done, e, false);
+        l->any = true;
+        return body();
+    }
+    }
+}
+
+void db_session::pl_dynamic(std::shared_ptr<pl_run> r, const pl_stmt* st, bool,
+                            std::function<void(db_error, std::shared_ptr<pl_run>)> then)
+{
+    // The command string and the USING values in one row; the values are the statement's $1 ... in a frame of
+    // their own, where no variable of the body is seen.
+    std::string sql = "SELECT CAST((" + st->text + ") AS text)";
+    for (const std::string& a : st->args)
+        sql += ", (" + a + ")";
+    std::weak_ptr<bool> alive = m_alive;
+    pl_query(r, sql, false, [alive, r, then](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return then(e, nullptr);
+        if (v.empty() || !v[0])
+            return then(db_error{"22004", "query string argument of EXECUTE is null"}, nullptr);
+        auto x = std::make_shared<pl_run>();
+        x->block = r->block;
+        x->label = r->label;
+        x->frame = std::make_shared<pl_frame>();
+        x->text = *v[0];
+        for (size_t i = 1; i < v.size() && i < r->cols.size(); ++i)
+        {
+            const type_oid t = r->cols[i].type_oid == types::unknown ? types::text : r->cols[i].type_oid;
+            x->frame->slots.push_back({std::string(pl_frame::hidden), "", {t, r->cols[i].type_mod}});
+            x->values.push_back(v[i]);
+        }
+        x->vars_first = x->frame->slots.size();
+        then({}, x);
+    }, nullptr, true);
+}
+
+void db_session::pl_execute(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done)
+{
+    std::weak_ptr<bool> alive = m_alive;
+    pl_dynamic(r, st, false, [this, alive, r, st, done](db_error e, std::shared_ptr<pl_run> x) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e, false);
+        std::vector<ast::statement_ptr> stmts;
+        pg::sql_error perr;
+        if (!parse_one(x->text, stmts, perr))
+            return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, false);
+        for (const auto& s : stmts)
+            if (s->kind == ast::stmt_kind::transaction)
+                return done(db_error{"0A000", "EXECUTE of transaction commands is not implemented"}, false);
+        if (st->targets.empty())
+        {
+            // Each statement of the string in turn, their rows let go.
+            auto texts = std::make_shared<std::vector<std::string>>();
+            for (const auto& s : stmts)
+                texts->push_back(stmts.size() == 1 ? x->text : x->text.substr(s->loc, s->len));
+            auto next = std::make_shared<std::function<void(size_t)>>();
+            *next = [this, alive, x, texts, next, done](size_t i) {
+                if (i == texts->size())
+                {
+                    auto d = done;
+                    *next = nullptr;
+                    return d({}, false);
+                }
+                pl_query(x, (*texts)[i], false, [this, alive, next, i, done](db_error e, std::string, uint64_t, auto) {
+                    if (alive.expired())
+                        return;
+                    if (!e.sqlstate.empty())
+                    {
+                        *next = nullptr;
+                        return done(e, false);
+                    }
+                    m_engine.later([alive, next, i] {
+                        if (!alive.expired() && *next)
+                            (*next)(i + 1);
+                    });
+                });
+            };
+            return (*next)(0);
+        }
+        if (stmts.size() != 1)
+            return done(db_error{"42601", "cannot insert multiple commands into a prepared statement"}, false);
+        const ast::stmt_kind k = stmts[0]->kind;
+        if (k != ast::stmt_kind::select && k != ast::stmt_kind::insert && k != ast::stmt_kind::update &&
+            k != ast::stmt_kind::delete_)
+            return done(db_error{"42601", "INTO used with a command that cannot return data"}, false);
+        // INTO: a RECORD variable shaped as the row, other targets given its columns cast to their types.
+        const pl_frame::record* rec = st->targets.size() == 1 ? r->frame->record_of(st->targets[0]) : nullptr;
+        const bool raw = rec && !rec->row_type;
+        std::vector<size_t> slots;
+        std::vector<std::string> casts;
+        if (!raw)
+        {
+            const pl_frame::record* any = nullptr;
+            bind_error be;
+            if (!pl_targets(*r->frame, st->targets, slots, any, be))
+                return done(db_error{be.sqlstate, be.message}, false);
+            auto cat = catalog_for_statement();
+            const auto path = binding(*cat).search_path;
+            for (const size_t at : slots)
+                casts.push_back(format_type(*cat, r->frame->slots[at].type.oid, r->frame->slots[at].type.typmod, path));
+        }
+        const bool strict = st->strict;
+        pl_query(x, raw ? x->text : pl_cast_columns(x->text, casts), false,
+                 [this, r, x, raw, slots, strict, name = st->targets[0], done](db_error e, std::string, uint64_t rows,
+                                                                              std::vector<std::optional<std::string>> first) {
+                     if (!e.sqlstate.empty())
+                         return done(e, false);
+                     if (strict && rows != 1)
+                     {
+                         db_error s = rows ? db_error{"P0003", "query returned more than one row"}
+                                           : db_error{"P0002", "query returned no rows"};
+                         if (rows)
+                             s.hint = "Make sure the query returns a single row, or use LIMIT 1.";
+                         return done(s, false);
+                     }
+                     if (raw)
+                     {
+                         r->cols = std::move(x->cols);
+                         pl_put_row(*r, name, first, rows == 0);
+                         return done({}, false);
+                     }
+                     db_error se;
+                     for (size_t i = 0; i < slots.size() && se.sqlstate.empty(); ++i)
+                         pl_set(r, slots[i], i < first.size() && rows ? first[i] : std::nullopt, se);
+                     done(se, false);
+                 });
+    });
 }
 
 void db_session::pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done)
@@ -9018,6 +9709,7 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
     bind_error be;
     if (!declare_vars(*r->block, binding(*cat), *r->frame, be))
         return done(failed(be));
+    pl_loop_slots(r->frame, r->int_slot, *r->block);
     r->values.assign(r->frame->slots.size(), std::nullopt);
     const size_t n = rel->columns.size();
     for (size_t c = 0; c < n; ++c)
@@ -9742,6 +10434,7 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
     }
     else
         r->block = std::make_shared<pl_block>();
+    pl_loop_slots(r->frame, r->int_slot, *r->block);
     r->values.assign(r->frame->slots.size(), std::nullopt);
     for (size_t j = 0; j < f.args.size() && j < args.size(); ++j)
         if (f.args[j].mode != 'o')

@@ -1946,7 +1946,14 @@ bool stored_entry(const target_table& t, size_t x, std::string_view table_key, s
     if (!ix.gin.empty())
     {
         unique = false;
-        if (gin_keys)
+        // A tree in Lua takes the part's value itself, none for NULL.
+        if (gin_keys && ix.gin.size() == 1 && ix.gin[0] == gin::opclass::lua_ops)
+        {
+            gin_keys->clear();
+            if (!nulls[ix.columns[0]])
+                gin_keys->emplace_back(rs->v[ix.columns[0]].s.view());
+        }
+        else if (gin_keys)
             gin_entries(ix, types, rs->v, nulls, table_key, *gin_keys, entry);
         return true;
     }
@@ -2172,8 +2179,62 @@ task<bool> raise_of(env& e, const pl_step& st, const row_ref* outer)
     co_return true;
 }
 
+task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret,
+                     const pl_step*& at);
+
+// What `ret` holds once an EXIT or a CONTINUE ran, `at` left at it for its label.
+constexpr int ret_exit = 5, ret_continue = 6;
+
+// The frame's values moved to a new arena once the old one holds mostly values assigned over since: a loop assigns
+// a string slot again on each turn, and its old bytes would stay to the end.
+void compact_frame(const pl_body& t, pl_place f, arena& a, size_t& live)
+{
+    if (a.bytes() < (64u << 10) + 2 * live)
+        return;
+    arena b;
+    for (size_t i = 0; i < f.slots.values.size() && i < t.frame.size(); ++i)
+        if (!f.slots.nulls[i])
+            copy_value(t.frame[i], f.slots.values[i], b, f.slots.values[i]);
+    a = std::move(b);
+    live = a.bytes();
+}
+
+// One turn of loop `loop`'s body: `stop` once the loop ends, by its own EXIT, an outer one's or a RETURN (`ret` kept
+// for those), and a CONTINUE of this loop taken.
+task<bool> loop_turn(env& e, const pl_body& t, pl_place f, const pl_step& loop, arena& a, int& ret, const pl_step*& at,
+                     bool& stop, size_t& live)
+{
+    stop = false;
+    // Postgres checks for a cancel as each statement starts: the body's first one is named, the loop where it has none.
+    const pl_step* first = loop.body.empty() ? &loop : &loop.body.front();
+    if (e.interrupted())
+    {
+        at = first;
+        co_return false;
+    }
+    if (!co_await run_steps(e, t, f, loop.body, a, ret, at))
+        co_return false;
+    if (ret == ret_exit || ret == ret_continue)
+    {
+        if (at->label.empty() || at->label == loop.label)
+        {
+            stop = ret == ret_exit;
+            ret = 0;
+        }
+        else
+            stop = true;
+    }
+    else if (ret)
+        stop = true;
+    compact_frame(t, f, a, live);
+    if (!stop)
+        at = first;
+    co_await checkpoint_awaiter{e};
+    co_return true;
+}
+
 // A PL/pgSQL body's steps over its frame; `ret` 1 NEW, 2 OLD, 3 NULL, 4 a value (in the frame's last slot) once a
-// RETURN ran.
+// RETURN ran, 5 and 6 while an EXIT or a CONTINUE leaves the loops and blocks up to its label.
 // `at` is the step running, left at the innermost one that failed for its CONTEXT.
 task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret,
                      const pl_step*& at)
@@ -2187,6 +2248,183 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
         at = &st;
         switch (st.k)
         {
+        case K::block:
+            if (!co_await run_steps(e, t, f, st.body, a, ret, at))
+                co_return false;
+            if (ret == ret_exit && at->label == st.label)
+                ret = 0;
+            break;
+        case K::exit_:
+        case K::continue_:
+        {
+            if (st.cond)
+            {
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(*st.cond, f.outer, e, ev, d, null));
+                if (null || !d.b)
+                    break;
+            }
+            ret = st.k == K::exit_ ? ret_exit : ret_continue;
+            break;
+        }
+        case K::loop:
+        case K::while_:
+        {
+            size_t live = a.bytes();
+            for (;;)
+            {
+                if (st.k == K::while_)
+                {
+                    evaluator ev;
+                    datum d{};
+                    bool null = false;
+                    TASK_TRY_EVAL(run_scalar(*st.cond, f.outer, e, ev, d, null));
+                    if (null || !d.b)
+                        break;
+                }
+                bool stop = false;
+                if (!co_await loop_turn(e, t, f, st, a, ret, at, stop, live))
+                    co_return false;
+                if (stop)
+                    break;
+                at = &st;
+            }
+            break;
+        }
+        case K::for_int:
+        {
+            // The bounds and the step read once, as integers; the loop ends before its variable would overflow.
+            int64_t b[3] = {0, 0, 1};
+            const char* what[3] = {"lower bound of FOR loop cannot be null", "upper bound of FOR loop cannot be null",
+                                   "BY value of FOR loop cannot be null"};
+            const program* ps[3] = {&st.value, &st.args[0], st.args.size() > 1 ? &st.args[1] : nullptr};
+            for (int i = 0; i < 3; ++i)
+            {
+                if (!ps[i])
+                    continue;
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(*ps[i], f.outer, e, ev, d, null));
+                if (null)
+                {
+                    e.fail("22004", what[i]);
+                    co_return false;
+                }
+                b[i] = d.i32;
+            }
+            if (b[2] <= 0)
+            {
+                e.fail("22023", "BY value of FOR loop must be greater than zero");
+                co_return false;
+            }
+            bool any = false;
+            size_t live = a.bytes();
+            for (int64_t i = b[0]; st.reverse ? i >= b[1] : i <= b[1]; i += st.reverse ? -b[2] : b[2])
+            {
+                any = true;
+                datum d{};
+                d.i32 = static_cast<int32_t>(i);
+                f.slots.values[st.slot] = d;
+                f.slots.nulls[st.slot] = false;
+                bool stop = false;
+                if (!co_await loop_turn(e, t, f, st, a, ret, at, stop, live))
+                    co_return false;
+                if (stop || (st.reverse ? i - b[2] < INT32_MIN : i + b[2] > INT32_MAX))
+                    break;
+                at = &st;
+            }
+            datum fd{};
+            fd.b = any;
+            set_slot(e, t, f, found, fd, false, a);
+            break;
+        }
+        case K::for_rows:
+        case K::foreach_:
+        {
+            // The query's rows, or the array, read once; each turn puts the next into the loop's variables.
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            if (null && st.k == K::foreach_)
+            {
+                e.fail("22004", "FOREACH expression must not be null");
+                co_return false;
+            }
+            arena items;
+            array_value v;
+            if (!null)
+                array_read(d.s, items, v);
+            const size_t inner = st.k == K::foreach_ && st.slice > 0 ? [&] {
+                size_t n = 1;
+                for (size_t k = v.dims.size() - static_cast<size_t>(st.slice); k < v.dims.size(); ++k)
+                    n *= static_cast<size_t>(v.dims[k]);
+                return n;
+            }() : 1;
+            if (st.k == K::foreach_ && st.slice > 0 && static_cast<size_t>(st.slice) > v.dims.size())
+            {
+                e.fail("2202E", "slice dimension (" + std::to_string(st.slice) + ") is out of the valid range 0.." +
+                                    std::to_string(v.dims.size()));
+                co_return false;
+            }
+            size_t live = a.bytes();
+            bool any = false;
+            for (size_t k = 0; inner && k < v.items.size(); k += inner)
+            {
+                any = true;
+                if (st.k == K::for_rows)
+                {
+                    record_value rv;
+                    arena ra;
+                    if (!v.nulls[k] && !record_read(v.items[k].s, ra, rv))
+                    {
+                        e.fail("XX000", "a row of a FOR loop that does not read");
+                        co_return false;
+                    }
+                    for (size_t c = 0; c < st.slots.size(); ++c)
+                        if (!set_slot(e, t, f, st.slots[c], c < rv.values.size() ? rv.values[c] : datum{},
+                                      v.nulls[k] || c >= rv.values.size() || rv.nulls[c], a))
+                            co_return false;
+                }
+                else if (st.slice == 0)
+                {
+                    if (!set_slot(e, t, f, st.slot, v.items[k], v.nulls[k], a))
+                        co_return false;
+                }
+                else
+                {
+                    array_value part;
+                    part.elem = v.elem;
+                    part.dims.assign(v.dims.end() - st.slice, v.dims.end());
+                    part.lbounds.assign(v.lbounds.end() - st.slice, v.lbounds.end());
+                    part.items.assign(v.items.begin() + static_cast<std::ptrdiff_t>(k),
+                                      v.items.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                    part.nulls.assign(v.nulls.begin() + static_cast<std::ptrdiff_t>(k),
+                                      v.nulls.begin() + static_cast<std::ptrdiff_t>(k + inner));
+                    arena pa;
+                    datum pd{};
+                    pd.s = array_write(part, pa);
+                    if (!set_slot(e, t, f, st.slot, pd, false, a))
+                        co_return false;
+                }
+                bool stop = false;
+                if (!co_await loop_turn(e, t, f, st, a, ret, at, stop, live))
+                    co_return false;
+                if (stop)
+                    break;
+                at = &st;
+            }
+            if (st.k == K::for_rows)
+            {
+                datum fd{};
+                fd.b = any;
+                set_slot(e, t, f, found, fd, false, a);
+            }
+            break;
+        }
         case K::assign:
         {
             evaluator ev;

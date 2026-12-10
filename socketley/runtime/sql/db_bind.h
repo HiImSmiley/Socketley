@@ -438,13 +438,34 @@ struct pl_frame
         type_ref type;
     };
     std::vector<slot> slots;
+    // A record whose fields are slots: NEW and OLD, a %ROWTYPE variable, a RECORD variable once a row was put in it
+    // (`shaped` false before: its fields are not known yet).
     struct record
     {
         std::string name;
         oid row_type{0};
         size_t first{0}, count{0};
+        bool shaped{true};
     };
     std::vector<record> records;
+    // The record of `name`, null for none.
+    const record* record_of(std::string_view name) const
+    {
+        for (const record& r : records)
+            if (r.name == name)
+                return &r;
+        return nullptr;
+    }
+    record* record_of(std::string_view name)
+    {
+        for (record& r : records)
+            if (r.name == name)
+                return &r;
+        return nullptr;
+    }
+    // A slot of no name a statement can read: a record variable's own, a loop's variable outside its loop, a field
+    // of a record's earlier shape.
+    static constexpr std::string_view hidden{"\x01"};
     // The slot of `record.name` (record empty: a variable), -1 for none.
     int find(std::string_view rec, std::string_view name) const
     {

@@ -23,8 +23,19 @@ enum tg_slot : size_t
 pl_frame trigger_frame(const relation_desc& r, oid row_type, bool with_new, bool with_old, bool tg);
 // A DO block's: FOUND alone.
 pl_frame block_frame();
-// The block's declared variables appended to `f`, their types bound (name%TYPE of a table's column too).
+// The block's declared variables appended to `f`, their types bound (name%TYPE of a table's column too), a slot each;
+// a RECORD or table%ROWTYPE variable's slot is hidden, and the %ROWTYPE one's fields follow every variable's slot.
 bool declare_vars(const pl_block& b, const bind_context& cx, pl_frame& f, bind_error& err);
+// Record `rec` of `f` given the fields of a row put in it: the slots of its fields, new ones when the shape differs
+// from the one it has (the old ones hidden); false when `rec` names no RECORD variable (a %ROWTYPE one keeps its own).
+bool pl_shape(pl_frame& f, std::string_view rec, const std::vector<std::string>& names,
+              const std::vector<type_ref>& types, bool& changed);
+// The slots a target list sets, in order: a record's fields (`rec` set when the list is that one record), or the
+// variables and record.field names; false with 42601 for a name that is neither.
+bool pl_targets(const pl_frame& f, const std::vector<std::string>& targets, std::vector<size_t>& out,
+                const pl_frame::record*& rec, bind_error& err);
+// Every FOR over integers in `steps` and below: its statement, in order of the text.
+void pl_int_loops(const std::vector<pl_stmt>& steps, std::vector<const pl_stmt*>& out);
 
 // TG_ARGV's text: an array literal of the arguments, numbered from 0 as Postgres numbers them.
 std::string trigger_argv(const std::vector<std::string>& args);

@@ -3,6 +3,7 @@
 #include "db_collation.h"
 #include "db_gin.h"
 #include "db_gist.h"
+#include "db_gist_tree.h"
 #include "db_range.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
@@ -1537,9 +1538,10 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
                                               ? "\nHINT:  You must specify an operator class for the index or define a "
                                                 "default operator class for the data type."
                                               : ""));
-            if (cls == gin::opclass::lua_ops)
-                return fail("0A000", "EXCLUDE over operator class \"" + gist::class_name(cls, part_type) +
-                                         "\" in Lua is not supported yet", at);
+            // A class in Lua keeps a tree of its own (db_gist_tree.h): over one part, a column or an expression.
+            if (cls == gin::opclass::lua_ops && c.exclude.size() != 1)
+                return fail("0A000", "an index of operator class \"" + gist::class_name(cls, part_type) +
+                                         "\" in Lua is over one column or expression", at);
             // btree takes an order, as Postgres' does, which an equality alone never reads.
             if (c.method != "btree" && e.d != ast::sort_by::dir::none)
                 return fail("0A000", "access method \"" + c.method + "\" does not support ASC/DESC options", at);
@@ -1547,6 +1549,39 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
                 return fail("0A000", "access method \"" + c.method + "\" does not support NULLS FIRST/LAST options", at);
             // The operator: over the part's type on both sides, its own commutator, one the class serves.
             const std::string& op = i < c.exclude_ops.size() ? c.exclude_ops[i] : std::string("=");
+            // A class in Lua is over a type CREATE TYPE made, whose operators CREATE OPERATOR made.
+            if (cls == gin::opclass::lua_ops)
+            {
+                const operator_desc* user = nullptr;
+                for (const operator_desc& o : m_cur->operators())
+                    if (o.name == op && o.left == part_type && o.right == part_type && o.function)
+                        user = &o;
+                const std::string type = format_type(part_type, -1);
+                if (!user)
+                    return fail("42883", "operator does not exist: " + type + " " + op + " " + type, at);
+                const std::string sig = op + "(" + type + "," + type + ")";
+                if (user->commutator != user->id)
+                {
+                    fail("42809", "operator " + sig + " is not commutative", at);
+                    m_err.detail = "Only commutative operators can be used in exclusion constraints.";
+                    return false;
+                }
+                const auto lua = gist_tree::class_of(part_type);
+                if (!lua || !lua->strategy(op, false))
+                {
+                    fail("42809", "operator " + sig + " is not a member of operator family \"" +
+                                      gist::class_name(cls, part_type) + "\"", at);
+                    m_err.detail = "The exclusion operator must be related to the index operator class for the constraint.";
+                    return false;
+                }
+                d.exclude_ops.push_back(user->id);
+                d.exclude_names.push_back(op);
+                x.desc.push_back(false);
+                x.nulls_first.push_back(false);
+                x.opclass.push_back(named);
+                x.collation.push_back(std::string());
+                continue;
+            }
             resolved res;
             db_error re;
             if (!resolve_operator(op, part_type, part_type, res, re) || !res.func)
@@ -2741,10 +2776,10 @@ bool ddl::create_index(const ast::create_index_statement& s)
                                                 "default operator class for the data type."
                                               : ""),
                             s.loc);
-            // A class in Lua keeps a tree of its own (db_gist_tree.h): over one column, of every row.
-            if (c == gin::opclass::lua_ops && (s.elems.size() != 1 || e.column.empty() || s.where))
+            // A class in Lua keeps a tree of its own (db_gist_tree.h): over one part, a column or an expression.
+            if (c == gin::opclass::lua_ops && s.elems.size() != 1)
                 return fail("0A000", "an index of operator class \"" + gist::class_name(c, part_type) +
-                                         "\" is over one column of every row", e.loc ? e.loc : s.loc);
+                                         "\" in Lua is over one column or expression", e.loc ? e.loc : s.loc);
             if (e.d != ast::sort_by::dir::none)
                 return fail("0A000", "access method \"" + s.method + "\" does not support ASC/DESC options", e.loc ? e.loc : s.loc);
             if (e.n != ast::sort_by::nulls::none)
@@ -5687,7 +5722,7 @@ bool ddl::create_function(const ast::create_function_statement& s)
                 for (const auto& [c, b] : st.branches)
                     if (self(self, b))
                         return true;
-                if (self(self, st.otherwise))
+                if (self(self, st.otherwise) || self(self, st.body))
                     return true;
             }
             return false;

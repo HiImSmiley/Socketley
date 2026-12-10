@@ -66,16 +66,34 @@ pl_frame block_frame()
 
 bool declare_vars(const pl_block& b, const bind_context& cx, pl_frame& f, bind_error& err)
 {
+    // table%ROWTYPE variables, whose fields follow the variables' slots.
+    std::vector<std::pair<std::string, const relation_desc*>> rowtypes;
     for (const pl_var& v : b.vars)
     {
         std::string t = v.type, lower;
         for (const char c : t)
             lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         type_ref type;
-        if (lower.ends_with("%rowtype") || lower == "record")
+        if (lower == "record")
         {
-            err = {"0A000", "PL/pgSQL record variables are not supported: \"" + v.name + "\" is declared " + t, {}, {}};
-            return false;
+            f.slots.push_back({std::string(pl_frame::hidden), v.name, {types::record, -1}});
+            f.records.push_back({v.name, 0, 0, 0, false});
+            continue;
+        }
+        if (lower.ends_with("%rowtype"))
+        {
+            std::string ref = lower.substr(0, lower.size() - 8);
+            while (!ref.empty() && std::isspace(static_cast<unsigned char>(ref.back())))
+                ref.pop_back();
+            const relation_desc* r = cx.catalog ? cx.catalog->resolve(ref, cx.search_path) : nullptr;
+            if (!r)
+            {
+                err = {"42P01", "relation \"" + ref + "\" does not exist", {}, {}};
+                return false;
+            }
+            f.slots.push_back({std::string(pl_frame::hidden), v.name, {row_type_of(*r), -1}});
+            rowtypes.emplace_back(v.name, r);
+            continue;
         }
         if (lower.ends_with("%type"))
         {
@@ -112,7 +130,90 @@ bool declare_vars(const pl_block& b, const bind_context& cx, pl_frame& f, bind_e
         }
         f.slots.push_back({"", v.name, type});
     }
+    for (const auto& [name, r] : rowtypes)
+    {
+        pl_frame::record rec{name, row_type_of(*r), f.slots.size(), 0, true};
+        for (const column_desc& c : r->columns)
+            if (!c.dropped)
+            {
+                f.slots.push_back({name, c.name, c.type});
+                ++rec.count;
+            }
+        f.records.push_back(std::move(rec));
+    }
     return true;
+}
+
+bool pl_shape(pl_frame& f, std::string_view rec, const std::vector<std::string>& names,
+              const std::vector<type_ref>& types, bool& changed)
+{
+    changed = false;
+    pl_frame::record* r = f.record_of(rec);
+    if (!r)
+        return false;
+    if (r->row_type)
+        return true;
+    if (r->shaped && r->count == names.size())
+    {
+        bool same = true;
+        for (size_t i = 0; same && i < names.size(); ++i)
+            same = f.slots[r->first + i].name == names[i] && f.slots[r->first + i].type == types[i];
+        if (same)
+            return true;
+    }
+    for (size_t i = r->first; r->shaped && i < r->first + r->count; ++i)
+        f.slots[i].record = pl_frame::hidden;
+    const size_t first = f.slots.size();
+    for (size_t i = 0; i < names.size(); ++i)
+        f.slots.push_back({std::string(rec), names[i], types[i]});
+    r = f.record_of(rec);
+    r->first = first;
+    r->count = names.size();
+    r->shaped = true;
+    changed = true;
+    return true;
+}
+
+bool pl_targets(const pl_frame& f, const std::vector<std::string>& targets, std::vector<size_t>& out,
+                const pl_frame::record*& rec, bind_error& err)
+{
+    rec = nullptr;
+    out.clear();
+    if (targets.size() == 1 && targets[0].find('.') == std::string::npos)
+        if (const pl_frame::record* r = f.record_of(targets[0]))
+        {
+            rec = r;
+            for (size_t i = r->first; r->shaped && i < r->first + r->count; ++i)
+                out.push_back(i);
+            return true;
+        }
+    for (const std::string& t : targets)
+    {
+        const size_t dot = t.find('.');
+        const int at = dot == std::string::npos ? f.find("", t) : f.find(t.substr(0, dot), t.substr(dot + 1));
+        if (at < 0)
+        {
+            const bool record = dot == std::string::npos && f.record_of(t);
+            err = {"42601", record ? "record variable cannot be part of multiple-item INTO list"
+                                   : "\"" + t + "\" is not a known variable", {}, {}};
+            return false;
+        }
+        out.push_back(static_cast<size_t>(at));
+    }
+    return true;
+}
+
+void pl_int_loops(const std::vector<pl_stmt>& steps, std::vector<const pl_stmt*>& out)
+{
+    for (const pl_stmt& st : steps)
+    {
+        if (st.k == pl_stmt::kind::for_int)
+            out.push_back(&st);
+        for (const auto& [c, b] : st.branches)
+            pl_int_loops(b, out);
+        pl_int_loops(st.otherwise, out);
+        pl_int_loops(st.body, out);
+    }
 }
 
 namespace
@@ -183,6 +284,27 @@ std::string refusal_in(const std::vector<pl_stmt>& steps, const std::string& fn)
                 if (why = refusal_in(b, fn); !why.empty())
                     return why;
             if (why = refusal_in(st.otherwise, fn); !why.empty())
+                return why;
+            break;
+        case pl_stmt::kind::execute:
+        case pl_stmt::kind::for_execute:
+            return who + " cannot run EXECUTE" + (fn.empty() ? "" : " in a query") + instead;
+        case pl_stmt::kind::for_query:
+        {
+            std::string w;
+            for (const char c : st.text.substr(0, 6))
+                w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (w != "select" && !w.starts_with("with") && !w.starts_with("values"))
+                return who + " cannot run \"" + st.text.substr(0, 60) + "\"" + (fn.empty() ? "" : " in a query") +
+                       instead;
+            [[fallthrough]];
+        }
+        case pl_stmt::kind::block:
+        case pl_stmt::kind::loop:
+        case pl_stmt::kind::while_:
+        case pl_stmt::kind::for_int:
+        case pl_stmt::kind::foreach_:
+            if (why = refusal_in(st.body, fn); !why.empty())
                 return why;
             break;
         default: break;

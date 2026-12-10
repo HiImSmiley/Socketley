@@ -1843,12 +1843,36 @@ void register_base_types(const catalog_view& v)
                 };
             for (const auto& [n, o] : c->operators)
                 if (const operator_desc* od = v.operator_(o))
+                {
                     g->operators.emplace_back(n, od->name);
+                    const function_desc* of = od->result == types::bool_ ? v.function(od->function) : nullptr;
+                    if (const function_desc* f = of ? type_fn(*of, {types::bool_, -1}) : nullptr)
+                        g->calls.emplace_back(od->name, [f, self](const datum& x, const datum& y, bool& out, db_error& err) {
+                            const type_oid ts[2] = {self, self};
+                            const datum args[2] = {x, y};
+                            arena a;
+                            datum r{};
+                            if (!type_call(*f, ts, args, a, r, err))
+                                return false;
+                            out = r.b;
+                            return true;
+                        });
+                }
             g->ordering = c->ordering;
             h->gist = std::move(g);
         }
         register_base_type(std::move(h));
     }
+}
+
+bool base_type_hooks::gist_class::holds(std::string_view op, const datum& a, const datum& b, bool& out,
+                                        db_error& err) const
+{
+    for (const auto& [n, f] : calls)
+        if (n == op)
+            return f(a, b, out, err);
+    err = db_error{"XX000", "operator " + std::string(op) + " of GiST class " + name + " has no function"};
+    return false;
 }
 
 void register_enum(const enum_desc& e)

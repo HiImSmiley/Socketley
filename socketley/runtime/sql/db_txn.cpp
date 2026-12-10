@@ -1747,6 +1747,14 @@ void txn::lock_key(tree_id t, std::string_view key, row_mode mode, std::function
         (*shared)(st);
 }
 
+bool txn::try_lock_key(tree_id t, std::string_view key, row_mode mode)
+{
+    if (!writable().sqlstate.empty())
+        return false;
+    return m_mgr.m_locks.acquire(request(lock_kind::row, t, key, static_cast<uint8_t>(mode), lock_wait::skip),
+                                 [](lock_status) {}) == lock_status::granted;
+}
+
 void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                       std::shared_ptr<std::set<std::string, std::less<>>> skip, std::function<void(db_error)> done,
                       bool probe)
