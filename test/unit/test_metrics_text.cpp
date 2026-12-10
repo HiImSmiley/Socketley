@@ -3,7 +3,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <bit>
+#include <charconv>
 #include <cmath>
+#include <random>
 #include <cstdlib>
 #include <new>
 #include <string>
@@ -344,4 +347,41 @@ TEST_CASE("a line that starts with the series the sink expects is handed over wi
     CHECK(k.samples[1].series == "latency");
     CHECK(st.samples == 4);
     CHECK(st.refused == 1);
+}
+
+TEST_CASE("a value is the double from_chars reads from it, to the bit, however its decimal is written")
+{
+    // Mantissas around 2^53, fractions and exponents around the powers of ten a double holds exactly, and past them.
+    std::mt19937_64 rng(20261210);
+    const auto digits_of = [&](int n) {
+        std::string d;
+        for (int k = 0; k < n; ++k)
+            d += static_cast<char>('0' + rng() % 10);
+        return d;
+    };
+    int checked = 0;
+    for (int round = 0; round < 200000; ++round)
+    {
+        const int whole = static_cast<int>(rng() % 20), frac = static_cast<int>(rng() % 20);
+        std::string text = (rng() % 4 == 0 ? "-" : "") + digits_of(whole);
+        if (frac > 0 || whole == 0)
+            text += "." + digits_of(frac == 0 ? 1 : frac);
+        if (rng() % 2)
+            text += (rng() % 2 ? "e" : "E") + std::string(rng() % 2 ? "-" : "+") + std::to_string(rng() % 40);
+        if (round % 1000 == 0)
+            text = std::to_string(uint64_t{1} << 53) + (rng() % 2 ? "1" : "") + "e" + std::to_string(rng() % 23);
+        const std::string_view body = text[0] == '-' ? std::string_view(text).substr(1) : std::string_view(text);
+        double want = 0;
+        const auto r = std::from_chars(body.data(), body.data() + body.size(), want, std::chars_format::general);
+        if (r.ec != std::errc{} || r.ptr != body.data() + body.size())
+            continue;
+        if (text[0] == '-')
+            want = -want;
+        double got = 1;
+        INFO(text);
+        REQUIRE(parse_go_float(text, got));
+        CHECK(std::bit_cast<uint64_t>(got) == std::bit_cast<uint64_t>(want));
+        ++checked;
+    }
+    CHECK(checked > 150000);
 }

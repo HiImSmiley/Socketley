@@ -186,8 +186,8 @@ private:
     pump_result pump(const std::shared_ptr<web_conn>& c);
     void pump_later(const std::shared_ptr<web_conn>& c);
 
-    // What `path` is now, from the cache or the disk.
-    std::shared_ptr<entry> lookup(const std::string& path);
+    // What `path` is now, from the cache or the disk; its gzip copy is made once a request `f` would take it.
+    std::shared_ptr<entry> lookup(const std::string& path, const request_fields& f);
     // Without inotify, the release --root names is looked for once a second, as it may have been swapped.
     void check_root();
     std::shared_ptr<entry> resolve(const std::string& path);

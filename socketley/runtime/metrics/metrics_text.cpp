@@ -1,6 +1,7 @@
 #include "metrics_text.h"
 
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
@@ -61,19 +62,30 @@ bool parse_go_float(std::string_view s, double& out)
         out = neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
         return true;
     }
-    // The decimal grammar checked here, since from_chars would also take forms Go refuses such as `nan(1)`.
-    size_t i = 0, digits = 0;
+    // The decimal grammar checked here, since from_chars would also take forms Go refuses such as `nan(1)`; the
+    // digits are summed on the way, for the exact case below.
+    size_t i = 0, digits = 0, fraction = 0;
+    uint64_t mantissa = 0;
     while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+    {
+        if (digits < 19)
+            mantissa = mantissa * 10 + static_cast<uint64_t>(s[i] - '0');
         ++i, ++digits;
+    }
     if (i < s.size() && s[i] == '.')
     {
         ++i;
         while (i < s.size() && s[i] >= '0' && s[i] <= '9')
-            ++i, ++digits;
+        {
+            if (digits < 19)
+                mantissa = mantissa * 10 + static_cast<uint64_t>(s[i] - '0');
+            ++i, ++digits, ++fraction;
+        }
     }
     if (!digits)
         return false;
     bool negative_exponent = false;
+    int64_t exponent = 0;
     if (i < s.size() && (s[i] == 'e' || s[i] == 'E'))
     {
         ++i;
@@ -81,12 +93,28 @@ bool parse_go_float(std::string_view s, double& out)
             negative_exponent = s[i++] == '-';
         const size_t from = i;
         while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+        {
+            if (exponent < 100000)
+                exponent = exponent * 10 + (s[i] - '0');
             ++i;
+        }
         if (i == from)
             return false;
     }
     if (i != s.size())
         return false;
+    // Clinger's exact case: a mantissa below 2^53 and a power of ten up to 1e22 are both doubles as written, so one
+    // multiply or divide rounds once, to what from_chars gives.
+    static constexpr double pow10[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                       1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    const int64_t e10 = (negative_exponent ? -exponent : exponent) - static_cast<int64_t>(fraction);
+    if (digits <= 19 && mantissa <= (uint64_t{1} << 53) && e10 >= -22 && e10 <= 22)
+    {
+        const double m = static_cast<double>(mantissa);
+        const double v = e10 < 0 ? m / pow10[-e10] : m * pow10[e10];
+        out = neg ? -v : v;
+        return true;
+    }
     double v = 0;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v, std::chars_format::general);
     if (ec == std::errc::result_out_of_range)

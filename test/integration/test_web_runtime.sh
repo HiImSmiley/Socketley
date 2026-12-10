@@ -151,6 +151,14 @@ has "with its coding" "$(hdr)" '^content-encoding: br$'
 expect "the .gz to who takes gzip" "$(get -H 'Accept-Encoding: gzip' "$U/pre.css")" "$(sha "$W/pre.css.gz")"
 expect "neither to who takes none" "$(get "$U/pre.css")" "$(sha "$W/pre.css")"
 has "which says it varies" "$(hdr)" '^vary: accept-encoding$'
+# A copy is made for a client that takes it: a file only ever asked for plain is never compressed.
+cjobs() { "$BIN" stats site 2>&1 | sed -n 's/^compress_jobs://p'; }
+python3 -c 'import sys; sys.stdout.write("body { margin: 0 }\n" * 400)' > "$W/only-plain.css"
+j0=$(cjobs)
+for _ in 1 2 3; do get "$U/only-plain.css" >/dev/null; done
+expect "a file asked for only plain is not compressed" "$(cjobs)" "$j0"
+get -H 'Accept-Encoding: gzip' "$U/only-plain.css" >/dev/null
+expect "the first client that takes gzip has it made" "$(cjobs)" "$((j0 + 1))"
 # A text file without a copy is compressed once, by the helper, after its first answer.
 for _ in $(seq 1 50); do
     get -H 'Accept-Encoding: gzip' "$U/style.css" >/dev/null

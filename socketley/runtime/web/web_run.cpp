@@ -785,7 +785,7 @@ void web_run::check_root()
         }
 }
 
-std::shared_ptr<entry> web_run::lookup(const std::string& path)
+std::shared_ptr<entry> web_run::lookup(const std::string& path, const request_fields& f)
 {
     check_root();
     std::shared_ptr<entry> e;
@@ -828,7 +828,10 @@ std::shared_ptr<entry> web_run::lookup(const std::string& path)
     if (e->what == entry::kind::file)
     {
         warm(*e);
-        if (e->compressible && !e->compress_asked)
+        // Made for a client that takes it, not for one that never will: a first pass over a site with no such
+        // client compressed every page at the best effort for nobody.
+        if (e->compressible && !e->compress_asked && !f.accept_encoding.empty() &&
+            socketley::http::accepts_coding(f.accept_encoding, "gzip"))
             ask_compress(e);
     }
     return e;
@@ -1092,7 +1095,7 @@ bool web_run::answer_request(const std::shared_ptr<web_conn>& c, std::string_vie
         if (path.back() == '/' && m_index.ends_with(".lua"))
             return answer_page(c, method, path, path + m_index, query, f);
         // A file answers first; an address none does is the page it names without its .lua, then a .lua fallback.
-        e = lookup(path);
+        e = lookup(path, f);
         if (e->shared)
         {
             const bool has_ext = path.find('.', path.rfind('/')) != std::string::npos;
@@ -1125,7 +1128,7 @@ bool web_run::answer_request(const std::shared_ptr<web_conn>& c, std::string_vie
         return true;
     }
     if (!e)
-        e = lookup(path);
+        e = lookup(path, f);
     switch (e->what)
     {
         case entry::kind::redirect:
@@ -1341,7 +1344,7 @@ int web_run::answer_php(const std::shared_ptr<web_conn>& c, std::string_view met
         return 1;
     }
     if (!e)
-        e = lookup(path);
+        e = lookup(path, f);
     // A file answers first.
     if (!e->shared)
         return -1;
