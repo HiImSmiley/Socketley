@@ -199,7 +199,7 @@ workspace "Socketley"
     filter "configurations:Dev"
         optimize "On"
         symbols "On"
-        buildoptions { "-fstack-protector-strong", "-march=native" }
+        buildoptions { "-fstack-protector-strong" }
         linkoptions { dev_linker, "-Wl,--as-needed" }
     filter {}
 
@@ -221,9 +221,8 @@ workspace "Socketley"
     -- is written here as one line to change rather than inferred from whoever
     -- ran the build.
     --
-    -- -mtune stays native: it only reorders for the local CPU and emits nothing
-    -- an older one cannot execute.  For a package it is a no-op worth keeping
-    -- because Dev and Release then schedule alike.
+    -- -mtune is generic: native tuned the package to the build machine (znver5 on the desktop costs +3.4 % cycles on
+    -- Meteor Lake).
     filter "configurations:Release"
         optimize "Full"
         buildoptions {
@@ -231,7 +230,7 @@ workspace "Socketley"
             "-fstack-protector-strong",
             "-D_FORTIFY_SOURCE=2",
             "-fvisibility=hidden",
-            "-mtune=native"
+            "-mtune=generic"
         }
         -- ─── HOW TO CHECK THIS, IF IT IS EVER CHANGED AGAIN ─────────────────
         --
@@ -272,6 +271,11 @@ workspace "Socketley"
     filter { "configurations:Release", "platforms:x64" }
         buildoptions { "-march=x86-64-v2" }
     filter { "configurations:Release", "platforms:arm64" }
+        buildoptions { "-march=armv8-a" }
+    -- Dev emits what the package emits.
+    filter { "configurations:Dev", "platforms:x64" }
+        buildoptions { "-march=x86-64-v2" }
+    filter { "configurations:Dev", "platforms:arm64" }
         buildoptions { "-march=armv8-a" }
     filter {}
     -- What Prof changes against Release: no LTO, frame pointers for perf's call graphs, line tables for perf annotate.
