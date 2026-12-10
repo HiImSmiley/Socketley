@@ -11,11 +11,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -587,8 +589,57 @@ static std::string cpu_list(const std::string& cpus)
     return !cpus.empty() && parse_cpu_set(cpus, spec, err) && !spec.all ? spec.to_string() : std::string();
 }
 
+// The lowest CPU of a sysfs CPU list (`0-7,16-23`), or `fallback` where the file is missing.
+static uint32_t first_cpu_of(const std::string& path, uint32_t fallback)
+{
+    char buf[256];
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return fallback;
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    if (n <= 0 || buf[0] < '0' || buf[0] > '9')
+        return fallback;
+    buf[n] = 0;
+    return static_cast<uint32_t>(std::strtoul(buf, nullptr, 10));
+}
+
+// The set's CPUs in the order shards take them, from the machine's topology in sysfs: one thread of every core
+// before a second thread of any, and a last-level cache's cores before the next cache's.
+static std::vector<uint32_t> shard_order(uint64_t mask)
+{
+    struct place
+    {
+        uint32_t cpu, core, llc;
+        bool second;   // not the lowest thread of its core
+    };
+    std::vector<place> v;
+    for (uint32_t c = 0; c < cpu_set_spec::max_cpus; ++c)
+        if ((mask >> c) & 1)
+        {
+            const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c);
+            const uint32_t core = first_cpu_of(dir + "/topology/thread_siblings_list", c);
+            uint32_t llc = 0;
+            for (int i = 3; i >= 2; --i)
+                if (const std::string f = dir + "/cache/index" + std::to_string(i); first_cpu_of(f + "/level", 0) == 3)
+                {
+                    llc = first_cpu_of(f + "/shared_cpu_list", 0);
+                    break;
+                }
+            v.push_back({c, core, llc, core != c});
+        }
+    std::stable_sort(v.begin(), v.end(), [](const place& a, const place& b) {
+        return a.second != b.second ? !a.second : a.llc != b.llc ? a.llc < b.llc : a.cpu < b.cpu;
+    });
+    std::vector<uint32_t> out;
+    out.reserve(v.size());
+    for (const place& p : v)
+        out.push_back(p.cpu);
+    return out;
+}
+
 // A shard set that fits the daemon's CPUs gives each shard one of them, so two loops are never stacked on a core
-// while another idles, with the sets of several runtimes taking the CPUs after each other.
+// while another idles, with the sets of several runtimes taking the CPUs after each other in shard_order.
 static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name, uint32_t shards, uint32_t index)
 {
     if (shards <= 1 || set.all || shards > set.count())
@@ -598,12 +649,10 @@ static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name,
     const auto [it, fresh] = bases.try_emplace(name, next);
     if (fresh)
         next += shards;
-    uint64_t left = set.mask;
-    for (uint32_t k = (it->second + index) % set.count(); k > 0; --k)
-        left &= left - 1;
+    const std::vector<uint32_t> order = shard_order(set.mask);
     cpu_set_spec one;
     one.all = false;
-    one.mask = left & (~left + 1);
+    one.mask = uint64_t{1} << order[(it->second + index) % order.size()];
     return one;
 }
 
