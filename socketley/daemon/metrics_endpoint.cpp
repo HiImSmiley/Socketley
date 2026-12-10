@@ -1106,6 +1106,10 @@ constexpr family rt_memory{"socketley_runtime_memory_bytes", kind::gauge,
                            "the sum over the runtimes is the memory they hold between them."};
 constexpr family rt_cg_memory{"socketley_runtime_cgroup_memory_bytes", kind::gauge,
                               "Memory the kernel charges a runtime's cgroup, its page cache included."};
+constexpr family rt_cg_memory_anon{"socketley_runtime_cgroup_anon_bytes", kind::gauge,
+                                   "Of a runtime's cgroup memory, what its processes and their children hold themselves."};
+constexpr family rt_cg_memory_file{"socketley_runtime_cgroup_file_bytes", kind::gauge,
+                                   "Of a runtime's cgroup memory, the page cache of the files it read and wrote."};
 constexpr family rt_cg_memory_limit{"socketley_runtime_memory_limit_bytes", kind::gauge,
                                     "A runtime's --memory, the most its cgroup may hold."};
 constexpr family rt_cg_cpu_limit{"socketley_runtime_cpu_limit_cores", kind::gauge,
@@ -1251,6 +1255,8 @@ void metrics_endpoint::walk_series(const runtime_manager& manager, fact_cache& c
         };
         const auto always = [](size_t) { return true; };
         each(top::rt_cg_memory, [&](size_t i) { return cg[i].memory_bytes; }, always);
+        each(top::rt_cg_memory_anon, [&](size_t i) { return cg[i].memory_anon; }, always);
+        each(top::rt_cg_memory_file, [&](size_t i) { return cg[i].memory_file; }, always);
         each(top::rt_cg_memory_limit, [&](size_t i) { return snapshots[i].memory_limit; },
              [&](size_t i) { return snapshots[i].memory_limit > 0; });
         each(top::rt_cg_cpu_limit, [&](size_t i) { return snapshots[i].cpu_limit / 1000.0; },

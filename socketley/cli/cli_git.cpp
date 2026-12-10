@@ -58,8 +58,17 @@ namespace
 
 // ─── git ────────────────────────────────────────────────────────────────────
 
-// The environment git runs in: never a prompt, and a token, when there is one, as the header GitHub takes it in,
-// so it is on no command line.
+// What git may hold while it packs, for a fetch, a repack and a bundle alike: one thread, bounded delta windows and
+// caches, and pack windows mapped a few at a time, so a large repository costs a node tens of megabytes and not the
+// gigabyte git's defaults took on a 4.8 GiB clone.
+constexpr std::pair<std::string_view, std::string_view> bounded_git[] = {
+    {"pack.threads", "1"},          {"pack.windowMemory", "64m"},          {"pack.deltaCacheSize", "32m"},
+    {"core.deltaBaseCacheLimit", "32m"}, {"core.packedGitLimit", "256m"}, {"core.packedGitWindowSize", "32m"},
+    {"core.bigFileThreshold", "64m"},
+};
+
+// The environment git runs in: never a prompt, the bounds above, and a token, when there is one, as the header GitHub
+// takes it in, so it is on no command line.
 std::vector<std::string> git_env()
 {
     std::vector<std::string> env;
@@ -71,15 +80,32 @@ std::vector<std::string> git_env()
     }
     env.emplace_back("GIT_TERMINAL_PROMPT=0");
     env.emplace_back("GIT_ASKPASS=/bin/false");
+    std::vector<std::pair<std::string, std::string>> config(std::begin(bounded_git), std::end(bounded_git));
     if (const char* t = socketley::settings::text("SOCKETLEY_GIT_TOKEN"); t && *t)
+        config.emplace_back("http.extraHeader",
+                            "Authorization: Basic " + socketley::base64::encode(std::string("x-access-token:") + t));
+    env.emplace_back("GIT_CONFIG_COUNT=" + std::to_string(config.size()));
+    for (size_t i = 0; i < config.size(); ++i)
     {
-        const std::string pair = std::string("x-access-token:") + t;
-        env.emplace_back("GIT_CONFIG_COUNT=1");
-        env.emplace_back("GIT_CONFIG_KEY_0=http.extraHeader");
-        env.emplace_back("GIT_CONFIG_VALUE_0=Authorization: Basic " + socketley::base64::encode(pair));
+        env.emplace_back("GIT_CONFIG_KEY_" + std::to_string(i) + "=" + config[i].first);
+        env.emplace_back("GIT_CONFIG_VALUE_" + std::to_string(i) + "=" + config[i].second);
     }
     return env;
 }
+
+// The page cache a file holds, given back: a clone's packs and a bundle are read once a day, and kept they push the
+// pages of the runtimes that serve out of memory.
+void forget_pages(const std::string& path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {}
+    ::close(fd);
+}
+
+// Past this many packs a clone is packed into one: each fetch leaves a pack, and a bundle or a repack reads them all.
+constexpr size_t max_packs = 16;
 
 struct child
 {
@@ -565,6 +591,7 @@ public:
             return 3;
         }
         const int rc = body(repo);
+        forget_packs(repo);
         save(rc == 0);
         return rc;
     }
@@ -596,6 +623,7 @@ private:
         if (!git(with({"-C", repo, "fetch", "--quiet", "--prune", "--no-auto-gc", "--tags", "--force", from, spec})))
             return fail("fetching " + m_o.url + (m_o.branch == "*" ? "" : " (branch " + m_o.branch + ")") +
                         " failed; see the log");
+        tidy(repo);
         // What the files are taken from: the branch, or with every branch the remote's own default.
         std::string shown = m_o.branch;
         if (shown == "*")
@@ -867,6 +895,31 @@ private:
         return ok;
     }
 
+    // The clone packed into one once its fetches have left more than max_packs, what no ref reaches dropped; a repack
+    // that fails leaves the packs as they were and fails nothing.
+    void tidy(const std::string& repo)
+    {
+        size_t packs = 0;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(repo + "/objects/pack", ec))
+            packs += e.path().extension() == ".pack" ? 1 : 0;
+        if (packs <= max_packs)
+            return;
+        if (git({"-C", repo, "repack", "-a", "-d", "-q"}))
+            std::cerr << "git-sync: " << packs << " packs packed into one\n";
+        else
+            std::cerr << "git-sync: the repack of " << packs << " packs failed; they stay as they are\n";
+    }
+
+    // The clone's packs out of the page cache once the run has read them.
+    static void forget_packs(const std::string& repo)
+    {
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(repo + "/objects/pack", ec))
+            if (e.path().extension() == ".pack")
+                forget_pages(e.path().string());
+    }
+
     // A bundle of the refs fetched, full history, under _backups/<name>/<date>_<time>_<short commit>.bundle.
     int backup(const std::string& repo, const std::string& commit)
     {
@@ -905,6 +958,7 @@ private:
                                            }
                                            return true;
                                        });
+        if (::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {}
         ::close(fd);
         ::unlink(file.c_str());
         if (!sent || r.status != 200)

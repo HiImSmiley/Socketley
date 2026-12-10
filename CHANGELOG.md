@@ -122,6 +122,11 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- git-sync runs git with its memory bounded (one pack thread, 64 MiB delta windows, pack windows mapped 32 MiB at a
+  time) and packs a clone into one once its fetches have left more than sixteen packs, and gives the pages of the
+  packs and the bundle back after a run: a 4.8 GiB clone of 64 packs took a sync runtime's cgroup to 6 GB each night.
+- stats shows `cgroup_memory_anon` and `cgroup_memory_file`, what a runtime's processes hold and its page cache, and
+  /metrics has them as `socketley_runtime_cgroup_anon_bytes` and `socketley_runtime_cgroup_file_bytes`.
 - cluster: `cluster edit <name> <flags>` changes a cluster runtime's flags and makes its replicas again with them one
   at a time, each only once the others run, a cache's primary last; without `--replicas` the count stays, and a
   secret flag's value sent back as `***` keeps the old one. `cluster plan <command> [; <command>...]` says what a

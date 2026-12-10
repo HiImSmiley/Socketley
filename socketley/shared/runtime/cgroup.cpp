@@ -157,6 +157,8 @@ std::string stats_text(const usage& u, const limits& l)
     if (!u.present)
         return out;
     out += "cgroup_memory:" + std::to_string(u.memory_bytes) + "\n";
+    out += "cgroup_memory_anon:" + std::to_string(u.memory_anon) + "\n";
+    out += "cgroup_memory_file:" + std::to_string(u.memory_file) + "\n";
     out += "cgroup_cpu_seconds:" + seconds(u.cpu_usage_usec) + "\n";
     out += "cgroup_cpu_throttled_seconds:" + seconds(u.cpu_throttled_usec) + "\n";
     out += "cgroup_memory_high_events:" + std::to_string(u.events_high) + "\n";
@@ -504,6 +506,9 @@ usage read_dir(int rt)
     usage u;
     u.present      = true;
     u.memory_bytes = to_u64(read_at(rt, "memory.current"));
+    const std::string stat = read_at(rt, "memory.stat");
+    u.memory_anon  = keyed(stat, "anon");
+    u.memory_file  = keyed(stat, "file");
     const std::string max = read_at(rt, "memory.max");
     u.memory_limit = max.starts_with("max") ? 0 : to_u64(max);
     const std::string cpu = read_at(rt, "cpu.stat");

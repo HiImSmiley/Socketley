@@ -5005,7 +5005,12 @@ shows
 .BR memory_limit ,
 .BR cpu_limit ,
 and what the kernel charged the cgroup:
-.BR cgroup_memory ,
+.B cgroup_memory
+(of it
+.B cgroup_memory_anon
+what its processes hold and
+.B cgroup_memory_file
+the page cache of its files),
 .BR cgroup_cpu_seconds ,
 .BR cgroup_cpu_throttled_seconds ,
 .BR cgroup_memory_high_events ,
@@ -36618,7 +36623,11 @@ Where the daemon gives its runtimes cgroups (see
 .BR Limits ),
 each runtime also has
 .B socketley_runtime_cgroup_memory_bytes
-(what the kernel charges its cgroup, page cache included),
+(what the kernel charges its cgroup, page cache included), split as
+.B socketley_runtime_cgroup_anon_bytes
+(what its processes and their children hold themselves) and
+.B socketley_runtime_cgroup_file_bytes
+(page cache),
 .B socketley_runtime_memory_limit_bytes
 and
 .B socketley_runtime_cpu_limit_cores

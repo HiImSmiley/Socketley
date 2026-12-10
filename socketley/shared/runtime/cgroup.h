@@ -29,6 +29,9 @@ struct usage
 {
     bool     present = false;
     uint64_t memory_bytes = 0;
+    // Of memory_bytes, what its processes and their children hold themselves and what is page cache (memory.stat).
+    uint64_t memory_anon = 0;
+    uint64_t memory_file = 0;
     // Zero when the file says max.
     uint64_t memory_limit = 0;
     // cpu.max as thousandths of a core, zero for max.
