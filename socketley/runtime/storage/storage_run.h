@@ -815,13 +815,17 @@ public:
     void audit(const fs::who& w, fs::audit_record r);
     // The audit lines not yet appended, written by one blocking-call job at a time, every line queued meanwhile in
     // the next one: a line each was a stat, an open, a write and a close for each of the two lines a small file's
-    // save makes (10,000 files through SFTP).
+    // save makes (10,000 files through SFTP). A job starts audit_gather_ms after the first line it takes, so the
+    // lines of a client's files one after another go in one job, not a job (two thread switches) a line.
+    static constexpr int64_t audit_gather_ms = 20;
+    void audit_soon();
     void audit_flush();
     std::string audit_ring_path() const;
     std::string m_audit_queue;
     // The session as an audit line names it, its strings' room kept from line to line.
     fs::who m_audit_who;
     bool        m_audit_writing{false};
+    bool        m_audit_armed{false};
 
     // --clamav (share_P76 6.9), in storage_protect.cpp: the clamd every object written is streamed to after its write
     // was answered, live; empty for none.

@@ -53,8 +53,7 @@ void storage_run::audit(const fs::who& told, fs::audit_record r)
     r.ms = static_cast<int64_t>(m_store.now_ms());
     ++m_c.audit_lines;
     m_audit_queue += fs::audit_line(w, r);
-    if (!m_audit_writing)
-        audit_flush();
+    audit_soon();
     // Through the notifier's outbox, delivered at least once, to every target the share file names that is one.
     if (const share_set* f = current_shares(); f && !f->audit_targets.empty())
     {
@@ -71,10 +70,28 @@ std::string storage_run::audit_ring_path() const
     return m_store.options().dir + "/.fs/audit." + std::to_string(m_store.shard());
 }
 
+void storage_run::audit_soon()
+{
+    if (m_audit_writing || m_audit_armed)
+        return;
+    m_audit_armed = true;
+    std::weak_ptr<bool> alive = m_store.alive_token();
+    if (!m_io.after(std::chrono::milliseconds(audit_gather_ms), [this, alive](int64_t)
+        {
+            if (alive.expired() || !*alive.lock())
+                return;
+            m_audit_armed = false;
+            audit_flush();
+        }))
+    {
+        m_audit_armed = false;
+        audit_flush();
+    }
+}
+
 void storage_run::audit_flush()
 {
-    m_audit_writing = false;
-    if (m_audit_queue.empty())
+    if (m_audit_queue.empty() || m_audit_writing)
         return;
     auto lines = std::make_shared<std::string>(std::exchange(m_audit_queue, {}));
     const std::string dir = m_store.options().dir + "/.fs";
@@ -87,7 +104,12 @@ void storage_run::audit_flush()
     if (hash_pool* p = blocking_pool())
     {
         m_audit_writing = true;
-        p->submit(0, write, [this]() { audit_flush(); });
+        p->submit(0, write, [this]()
+        {
+            m_audit_writing = false;
+            if (!m_audit_queue.empty())
+                audit_soon();
+        });
     }
     else
         write();

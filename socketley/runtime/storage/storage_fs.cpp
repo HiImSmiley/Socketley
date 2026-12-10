@@ -2867,6 +2867,16 @@ private:
         }
         if (at < limit)
             gaps.emplace_back(at, limit);
+        // Nothing to copy (a new file over the empty object its CREATE made, a file written whole): no thread's turn.
+        if (gaps.empty())
+        {
+            let_go(m_under);
+            m_under = -1;
+            m_under_size = 0;
+            m_written.clear();
+            then(fs::fs_err::ok);
+            return;
+        }
         auto failed = std::make_shared<bool>(false);
         auto self = shared_from_this();
         const int src = m_under, dst = m_fd;
@@ -8725,6 +8735,8 @@ std::string storage_run::drive_verb_part(const std::vector<std::string>& words)
             }
             ::close(fd);
         }
+        // The lines still gathered for their write (audit_soon) are the newest.
+        text += m_audit_queue;
         if (text.size() > (1u << 20))
             text.erase(0, text.find('\n', text.size() - (1u << 20)) + 1);
         return text;
