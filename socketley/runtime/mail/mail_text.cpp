@@ -380,11 +380,11 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     // What a search reads: the message as written, and what differs from it as a client reads it.
     std::vector<std::string> read_as;
     // A header's value also with its folds undone and its encoded words decoded.
-    for (const auto& [n, v] : split_headers(head))
-    {
+    each_header(head, [&](std::string_view, std::string_view v) {
         std::string unfolded;
         if (v.find("\r\n") != std::string_view::npos)
         {
+            unfolded.reserve(v.size());
             for (size_t i = 0; i < v.size(); ++i)
                 if (v[i] == '\r' && i + 1 < v.size() && v[i + 1] == '\n')
                     ++i;
@@ -399,7 +399,8 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
         }
         if (!unfolded.empty())
             read_as.push_back(std::move(unfolded));
-    }
+        return true;
+    });
     // A text part whose decoding changes nothing is read as written already.
     const auto walk = [&](const auto& self, const mime::part& p, int depth) -> void {
         if (depth > 32)
@@ -447,6 +448,9 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     constexpr unsigned most_log = 15;
     std::vector<uint64_t> seen(1024, 0);
     std::vector<uint8_t> most(size_t{1} << most_log >> 3, 0);
+    // The trigrams met last, one a slot by their whole key: one met again sets no bit that is not set already.
+    constexpr unsigned recent_log = 11;
+    std::vector<uint32_t> recent(size_t{1} << recent_log, 0);
     for (const auto p : pieces)
     {
         if (p.size() < 3)
@@ -458,6 +462,10 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
         {
             key = (key << 8 | low(p[i])) & 0xFFFFFFu;
             const uint64_t h = mixed(key);
+            uint32_t& r = recent[h >> (64 - recent_log)];
+            if (r == key + 1)
+                continue;
+            r = key + 1;
             seen[(h >> 6) & 1023] |= uint64_t{1} << (h & 63);
             bits_of(h, most_log, [&](uint32_t bit) { most[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7)); });
         }

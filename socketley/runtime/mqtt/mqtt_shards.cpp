@@ -47,7 +47,12 @@ enum class sverb : uint8_t
     adopted       = 13,
     handover      = 14,
     handover_part = 15,
+    // Messages of one publisher on one topic, numbered one after another, with nothing but their payloads apart.
+    deliver_run   = 16,
 };
+
+// A run frame is closed at this, so a batch still carries several.
+constexpr size_t run_bytes = 32u << 10;
 
 // A batch is cut at this, far below the 4 MiB a link's backlog holds before it gives up.
 constexpr size_t batch_bytes = 128u << 10;
@@ -169,6 +174,7 @@ bool mqtt_run::queue_shard(uint32_t to, std::string_view frame, bool droppable)
     }
     socketley::bytes::append32(q.pending, static_cast<uint32_t>(frame.size()));
     q.pending.append(frame);
+    q.run_at = std::string::npos;
     ++q.queued;
     if (q.waiting() >= batch_bytes)
         send_shard(to);
@@ -192,6 +198,8 @@ void mqtt_run::send_shard(uint32_t to)
     if (!mgr || (q.failing_since && now_ms() < q.retry_at))
         return;
     const uint32_t me = m_owner.get_shard_index();
+    // What is posted, or moved below, is joined by nothing more.
+    q.run_at = std::string::npos;
     while (q.waiting() > 0 && q.flying < flying_cap)
     {
         // Whole frames up to the batch's size, at least one however large.
@@ -456,7 +464,7 @@ bool mqtt_run::dump_reply(uint64_t cookie, request_status st, std::string_view r
         for (uint32_t i = 0; i < n; ++i)
         {
             std::string_view body;
-            auto m = std::make_shared<message>();
+            auto m = make_local<message>();
             if (!r.view(body, 1u << 28) || !message_from(body, *m))
                 return true;
             // A retained value that came live from another shard meanwhile is newer than this snapshot.
@@ -755,7 +763,7 @@ void mqtt_run::take_forward(std::string_view frame)
     std::string client;
     std::vector<std::string> filters;
     std::string_view body;
-    auto m = std::make_shared<message>();
+    auto m = make_local<message>();
     if (!r.marker(shard_prefix) || !r.u8(v) || !r.u32(from) || !r.bytes(client, 1u << 16) || !r.u32(origin) ||
         !r.u64(epoch) || !r.u64(seq) || !r.u64(taken) || !r.flag(direct) || !get_list(r, filters) ||
         !r.view(body, 1u << 28) || !message_from(body, *m))
@@ -875,14 +883,13 @@ void mqtt_run::share_message(const message_ptr& m)
         for (uint32_t j = 0; j < n && j < 64; ++j)
             if ((m_plain[j] || !m_sharing[j].empty()) && deliver_room(j, m->qos))
                 taken |= uint64_t{1} << j;
-        const std::string body = message_bytes(*m);
         for (uint32_t j = 0; j < n; ++j)
         {
             if (!m_plain[j] && m_sharing[j].empty())
                 continue;
             if (j < 64)
                 m_reached |= uint64_t{1} << j;
-            if (queue_deliver(j, m->qos, body, m_sharing[j], taken))
+            if (queue_deliver(j, *m, m_sharing[j], taken))
                 ++m_shard_forwarded;
         }
     }
@@ -902,27 +909,83 @@ bool mqtt_run::deliver_room(uint32_t to, uint8_t qos) const
     return q.waiting() < drop_bytes && !unreachable(q) && !(qos == 0 && stalled(q));
 }
 
-bool mqtt_run::queue_deliver(uint32_t to, uint8_t qos, std::string_view body, const std::vector<std::string>& groups,
-                             uint64_t taken)
+bool mqtt_run::queue_deliver(uint32_t to, const message& m, const std::vector<std::string>& groups, uint64_t taken)
 {
-    if (!deliver_room(to, qos))
+    if (!deliver_room(to, m.qos))
     {
         if (to < m_squeue.size() && to != m_owner.get_shard_index())
             ++m_shard_dropped;
         return false;
     }
     shard_queue& q = m_squeue[to];
-    // The frame queue_shard() would make, written where it waits rather than built and copied there.
-    size_t size = shard_prefix.size() + 1 + 4 + 4 + body.size() + 4 + 24;
-    for (const auto& g : groups)
-        size += 4 + g.size();
     std::string& out = q.pending;
-    socketley::bytes::append32(out, static_cast<uint32_t>(size));
+    // A message with no properties of its own and no shared group goes in a run, which the one before it of the same
+    // publisher, topic and flags already began when it was numbered just before it.
+    const bool plain = groups.empty() && !m.payload_format && !m.content_type && !m.response_topic &&
+                       !m.correlation_data && m.user.empty() && m.expires_ms == 0 && m.topic.size() < (1u << 16) &&
+                       m.from_client.size() < (1u << 16) && m.payload.size() < run_bytes;
+    if (plain)
+    {
+        const size_t at = q.run_at;
+        const char* t = out.data() + (at != std::string::npos ? q.run_topic_at : 0);
+        if (at != std::string::npos && q.run_seq + 1 == m_msg_seq && q.run_taken == taken &&
+            out.size() - at + 4 + m.payload.size() <= run_bytes &&
+            socketley::bytes::load32(t) == m.topic.size() &&
+            std::string_view(t + 4, m.topic.size()) == m.topic &&
+            static_cast<uint8_t>(t[4 + m.topic.size()]) == m.qos &&
+            static_cast<uint8_t>(t[5 + m.topic.size()]) == (m.retain ? 1 : 0) &&
+            socketley::bytes::load32(t + 6 + m.topic.size()) == m.from_client.size() &&
+            std::string_view(t + 10 + m.topic.size(), m.from_client.size()) == m.from_client)
+        {
+            socketley::bytes::append32(out, static_cast<uint32_t>(m.payload.size()));
+            out.append(m.payload);
+            socketley::bytes::store32(out.data() + q.run_count_at,
+                                      socketley::bytes::load32(out.data() + q.run_count_at) + 1);
+            socketley::bytes::store32(out.data() + at, static_cast<uint32_t>(out.size() - at - 4));
+            q.run_seq = m_msg_seq;
+            if (q.waiting() >= batch_bytes)
+                send_shard(to);
+            return true;
+        }
+        const size_t frame_at = out.size();
+        socketley::bytes::append32(out, 0);
+        out.append(shard_prefix);
+        out += static_cast<char>(sverb::deliver_run);
+        socketley::bytes::append32(out, m_owner.get_shard_index());
+        q.run_topic_at = out.size();
+        socketley::bytes::append32(out, static_cast<uint32_t>(m.topic.size()));
+        out.append(m.topic);
+        out += static_cast<char>(m.qos);
+        out += static_cast<char>(m.retain ? 1 : 0);
+        socketley::bytes::append32(out, static_cast<uint32_t>(m.from_client.size()));
+        out.append(m.from_client);
+        socketley::bytes::append64(out, m_shard_epoch);
+        socketley::bytes::append64(out, m_msg_seq);
+        socketley::bytes::append64(out, taken);
+        q.run_count_at = out.size();
+        socketley::bytes::append32(out, 1);
+        socketley::bytes::append32(out, static_cast<uint32_t>(m.payload.size()));
+        out.append(m.payload);
+        socketley::bytes::store32(out.data() + frame_at, static_cast<uint32_t>(out.size() - frame_at - 4));
+        q.run_at    = frame_at;
+        q.run_seq   = m_msg_seq;
+        q.run_taken = taken;
+        ++q.queued;
+        if (q.waiting() >= batch_bytes)
+            send_shard(to);
+        return true;
+    }
+    q.run_at = std::string::npos;
+    // The frame queue_shard() would make, the message written where it waits and the two lengths filled in after.
+    const size_t frame_at = out.size();
+    socketley::bytes::append32(out, 0);
     out.append(shard_prefix);
     out += static_cast<char>(sverb::deliver);
     socketley::bytes::append32(out, m_owner.get_shard_index());
-    socketley::bytes::append32(out, static_cast<uint32_t>(body.size()));
-    out.append(body);
+    const size_t body_at = out.size();
+    socketley::bytes::append32(out, 0);
+    append_message(out, m);
+    socketley::bytes::store32(out.data() + body_at, static_cast<uint32_t>(out.size() - body_at - 4));
     socketley::bytes::append32(out, static_cast<uint32_t>(groups.size()));
     for (const auto& g : groups)
     {
@@ -932,6 +995,7 @@ bool mqtt_run::queue_deliver(uint32_t to, uint8_t qos, std::string_view body, co
     socketley::bytes::append64(out, m_shard_epoch);
     socketley::bytes::append64(out, m_msg_seq);
     socketley::bytes::append64(out, taken);
+    socketley::bytes::store32(out.data() + frame_at, static_cast<uint32_t>(out.size() - frame_at - 4));
     ++q.queued;
     if (q.waiting() >= batch_bytes)
         send_shard(to);
@@ -1446,17 +1510,61 @@ void mqtt_run::shard_frame(std::string_view payload, std::string& reply, size_t 
             std::string_view body;
             std::vector<std::string> groups;
             uint64_t epoch = 0, seq = 0, taken = 0;
-            auto m = std::make_shared<message>();
+            // A spare of the broker's, so a message from another shard costs no allocation once the spares are warm.
+            auto m = m_broker->fresh_message();
             if (r.view(body, 1u << 28) && get_list(r, groups) && r.u64(epoch) && r.u64(seq) && r.u64(taken) &&
                 message_from(body, *m))
             {
-                message_ptr held = m;
+                message_ptr held = std::move(m);
                 // Not tapped here: a tap is open on every shard, and the shard that accepted it tapped it.
                 m_broker->deliver_remote(held, groups);
                 if (std::pair{epoch, seq} > m_seen[from])
                     m_seen[from] = {epoch, seq};
                 if (!m_moved.empty())
                     forward_moved(held, from, epoch, seq, taken, &groups);
+                m_broker->recycle(held);
+            }
+            break;
+        }
+        case sverb::deliver_run:
+        {
+            std::string_view topic, from_client, body;
+            uint8_t qos = 0, retain = 0;
+            uint64_t epoch = 0, seq = 0, taken = 0;
+            uint32_t count = 0;
+            if (!r.view(topic, 1u << 16) || !r.u8(qos) || qos > 2 || !r.u8(retain) || !r.view(from_client, 1u << 16) ||
+                !r.u64(epoch) || !r.u64(seq) || !r.u64(taken) || !r.u32(count))
+                break;
+            static const std::vector<std::string> no_groups;
+            // One message filled again for each payload while nothing else kept it, the topic routed once for all.
+            local_ref<message> m;
+            for (uint32_t i = 0; i < count && r.view(body, run_bytes); ++i, ++seq)
+            {
+                if (!m)
+                {
+                    m = m_broker->fresh_message();
+                    m->topic.assign(topic);
+                    m->from_client.assign(from_client);
+                    m->qos    = qos;
+                    m->retain = retain != 0;
+                }
+                m->payload.assign(body);
+                message_ptr held = std::move(m);
+                m_broker->deliver_remote(held, no_groups);
+                if (std::pair{epoch, seq} > m_seen[from])
+                    m_seen[from] = {epoch, seq};
+                if (!m_moved.empty())
+                    forward_moved(held, from, epoch, seq, taken, &no_groups);
+                if (held.use_count() == 1)
+                {
+                    m = local_ref<message>(const_cast<message*>(held.get()));
+                    m->wire.p.reset();
+                }
+            }
+            if (m)
+            {
+                message_ptr last = std::move(m);
+                m_broker->recycle(last);
             }
             break;
         }
@@ -1542,7 +1650,7 @@ void mqtt_run::shard_frame(std::string_view payload, std::string& reply, size_t 
                 else
                 {
                     std::string_view body;
-                    auto m = std::make_shared<message>();
+                    auto m = make_local<message>();
                     if (r.view(body, 1u << 28) && message_from(body, *m))
                         m_broker->apply_retained(topic, m);
                 }

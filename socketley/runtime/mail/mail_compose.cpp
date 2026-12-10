@@ -469,56 +469,39 @@ std::string_view header_block(std::string_view message)
 std::vector<std::pair<std::string_view, std::string_view>> split_headers(std::string_view headers)
 {
     std::vector<std::pair<std::string_view, std::string_view>> out;
-    size_t at = 0;
-    while (at < headers.size())
-    {
-        size_t end = at;
-        // A header runs on over lines that begin with a space or a tab.
-        for (;;)
-        {
-            const size_t nl = headers.find("\r\n", end);
-            if (nl == std::string_view::npos)
-            {
-                end = headers.size();
-                break;
-            }
-            end = nl + 2;
-            if (end >= headers.size() || (headers[end] != ' ' && headers[end] != '\t'))
-                break;
-        }
-        const std::string_view one = headers.substr(at, end - at);
-        at = end;
-        if (one == "\r\n" || one.empty())
-            break;
-        const size_t colon = one.find(':');
-        if (colon == std::string_view::npos)
-            continue;
-        std::string_view value = one.substr(colon + 1);
-        if (value.ends_with("\r\n"))
-            value.remove_suffix(2);
-        out.emplace_back(one.substr(0, colon), value);
-    }
+    // A message's usual header count, so the list grows once or not at all.
+    out.reserve(24);
+    each_header(headers, [&](std::string_view n, std::string_view v) {
+        out.emplace_back(n, v);
+        return true;
+    });
     return out;
 }
 
 std::string header_value(std::string_view headers, std::string_view name)
 {
-    for (const auto& [n, v] : split_headers(headers))
-        if (socketley::ascii::iequals(trim(n), name))
+    std::string out;
+    each_header(headers, [&](std::string_view n, std::string_view v) {
+        if (!socketley::ascii::iequals(trim(n), name))
+            return true;
+        // Unfolded and trimmed while it is copied, so the value is made once.
+        v = trim(v);
+        out.reserve(v.size());
+        for (size_t i = 0; i < v.size(); ++i)
         {
-            std::string out;
-            for (size_t i = 0; i < v.size(); ++i)
+            if (v[i] == '\r' && i + 1 < v.size() && v[i + 1] == '\n')
             {
-                if (v[i] == '\r' && i + 1 < v.size() && v[i + 1] == '\n')
-                {
-                    ++i;
-                    continue;
-                }
-                out += v[i];
+                ++i;
+                continue;
             }
-            return std::string(trim(out));
+            out += v[i];
         }
-    return {};
+        const std::string_view t = trim(out);
+        if (t.size() != out.size())
+            out = std::string(t);
+        return false;
+    });
+    return out;
 }
 
 size_t from_headers(std::string_view headers, std::string* first)

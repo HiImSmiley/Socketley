@@ -267,6 +267,13 @@ private:
         uint64_t    queued{0};
         // The batches posted and not yet receipted, in the order they went.
         std::deque<shard_batch> sent;
+        // The run frame at the end of `pending` that the next message of its publisher and topic joins, none when
+        // npos: where it starts, where its topic and count sit, and the number of its last message.
+        size_t   run_at{std::string::npos};
+        size_t   run_topic_at{0};
+        size_t   run_count_at{0};
+        uint64_t run_seq{0};
+        uint64_t run_taken{0};
         size_t waiting() const { return pending.size() - head; }
     };
     // A word owed only a receipt, kept for the next batch; false when it is dropped instead.
@@ -275,7 +282,7 @@ private:
     bool deliver_room(uint32_t to, uint8_t qos) const;
     // A message for another shard, dropped where queue_shard() drops a delivery, numbered and with the shards that
     // take it.
-    bool queue_deliver(uint32_t to, uint8_t qos, std::string_view body, const std::vector<std::string>& groups,
+    bool queue_deliver(uint32_t to, const message& m, const std::vector<std::string>& groups,
                        uint64_t taken);
     // What a session given up here would have had of a message, handed on to the shard it went to: `groups` are
     // the shared groups this shard was chosen for, all of them when null for one accepted here.
@@ -365,6 +372,8 @@ private:
     int64_t m_accept_paused_until_ms{0};
     int64_t m_next_persist_ms{0};
     bool m_persist_busy{false};
+    // What the pool is writing, held here so its messages are let go on the loop's thread.
+    std::shared_ptr<broker::snapshot_parts> m_writing;
     bool m_persist_failed{false};
     uint64_t m_persists{0};
 

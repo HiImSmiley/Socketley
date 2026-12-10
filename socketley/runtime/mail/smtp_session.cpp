@@ -870,7 +870,8 @@ void smtp_session::drop_data(int code, std::string_view enhanced, std::string_vi
 
 bool smtp_session::data(std::string_view& in)
 {
-    std::string out;
+    std::string& out = m_piece;
+    out.clear();
     out.reserve(in.size() + 16);
     const char* p = in.data();
     const char* end = p + in.size();
@@ -1109,7 +1110,8 @@ bool smtp_session::chunk(std::string_view& in)
     {
         // A bare LF and a lone CR are written as CRLF, as DATA writes them, so what is relayed by DATA ends where
         // this one ends; a CR that ended the last piece is lone where this one begins with no LF.
-        std::string out;
+        std::string& out = m_piece;
+        out.clear();
         out.reserve(piece.size() + 16);
         if (m_chunk_cr && piece.front() != '\n')
             out += '\n';

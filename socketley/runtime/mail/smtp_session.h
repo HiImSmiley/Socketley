@@ -192,6 +192,8 @@ private:
     // DATA: the state of the line being read, what was counted, and whether the message is refused already.
     uint8_t     m_dstate{0};
     uint64_t    m_size{0};
+    // A piece of DATA or BDAT as it is handed on, kept from one read to the next so a message is not a string a read.
+    std::string m_piece;
     // The header as it streams by: whether it is still being read, the start of the line being read, and the
     // Received lines so far, a count past which the message is a loop (RFC 5321 6.3).
     bool        m_in_header{true};

@@ -48,6 +48,41 @@ std::string_view header_block(std::string_view message);
 std::string header_value(std::string_view headers, std::string_view name);
 // Each header as name and raw value (folding kept), in order.
 std::vector<std::pair<std::string_view, std::string_view>> split_headers(std::string_view headers);
+// The same headers handed to `fn(name, value)` in turn until it returns false, so a reader after one makes no list.
+template <class F>
+void each_header(std::string_view headers, F&& fn)
+{
+    size_t at = 0;
+    while (at < headers.size())
+    {
+        size_t end = at;
+        // A header runs on over lines that begin with a space or a tab.
+        for (;;)
+        {
+            const size_t nl = headers.find("\r\n", end);
+            if (nl == std::string_view::npos)
+            {
+                end = headers.size();
+                break;
+            }
+            end = nl + 2;
+            if (end >= headers.size() || (headers[end] != ' ' && headers[end] != '\t'))
+                break;
+        }
+        const std::string_view one = headers.substr(at, end - at);
+        at = end;
+        if (one == "\r\n" || one.empty())
+            break;
+        const size_t colon = one.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        std::string_view value = one.substr(colon + 1);
+        if (value.ends_with("\r\n"))
+            value.remove_suffix(2);
+        if (!fn(one.substr(0, colon), value))
+            return;
+    }
+}
 // How many From headers a block has, each name trimmed as header_value reads it and a bare LF ending a line as some
 // readers take it, with header_value's value in `first`; the one place DMARC, submission and signing count them.
 size_t from_headers(std::string_view headers, std::string* first = nullptr);

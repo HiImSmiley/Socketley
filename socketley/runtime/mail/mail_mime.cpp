@@ -258,10 +258,14 @@ void parse_into(part& p, std::string_view msg, size_t off, size_t len, int depth
         p.type = "message";
         p.subtype = "rfc822";
     }
-    for (const auto& [name, value] : split_headers(head))
-    {
-        const std::string n = lower(trim(name));
+    each_header(head, [&](std::string_view name, std::string_view value) {
+        // Only a Content- header says anything of the part, so the others are neither lowered nor copied.
+        const std::string_view tn = trim(name);
+        if (tn.size() < 8 || !socketley::ascii::iequals(tn.substr(0, 8), "content-"))
+            return true;
+        const std::string n = lower(tn);
         std::string v;
+        v.reserve(value.size());
         for (size_t i = 0; i < value.size(); ++i)
             if (value[i] != '\r' && value[i] != '\n')
                 v += value[i];
@@ -291,7 +295,8 @@ void parse_into(part& p, std::string_view msg, size_t off, size_t len, int depth
             p.language = std::string(trim(uncommented(v)));
         else if (n == "content-location")
             p.location = std::string(trim(uncommented(v)));
-    }
+        return true;
+    });
     if (p.encoding.empty())
         p.encoding = "7BIT";
     const std::string_view body = msg.substr(p.body_off, p.body_len);

@@ -288,12 +288,17 @@ void leg_hooks::give_credit(leg& g, size_t n)
     // A frame per 64 KiB at most, and whatever is left once the socket has written everything.
     if (!g.l || back == 0 || (back < mux::max_payload && g.unsent() != 0))
         return;
-    // The link's round trip, which tells a window that limits the stream from a reader that does.
-    const auto t = g.l->transport.lock();
-    const uint32_t rtt = t ? socket_tuning::rtt_us(t->fd) : 0;
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    g.l->s.consumed(g.stream, back, g.l->out, static_cast<uint64_t>(now), rtt);
+    // The link's round trip, which tells a window that limits the stream from a reader that does, asked of the kernel
+    // once a millisecond and not on every grant, which an echo makes once a round trip; until it has one, each time.
+    if (g.l->rtt_us == 0 || now - g.l->rtt_read_us >= link::rtt_keep_us)
+    {
+        const auto t = g.l->transport.lock();
+        g.l->rtt_us      = t ? socket_tuning::rtt_us(t->fd) : 0;
+        g.l->rtt_read_us = now;
+    }
+    g.l->s.consumed(g.stream, back, g.l->out, static_cast<uint64_t>(now), g.l->rtt_us);
     g.unacked -= back;
     g.left -= back;
     run.flush_link(*g.l);

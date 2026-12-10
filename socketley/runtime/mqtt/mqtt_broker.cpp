@@ -192,11 +192,6 @@ bool broker::expired(const message& m) const
     return m.expires_ms && m.expires_ms <= m_io.now_ms();
 }
 
-void broker::send_packet(connection& c, std::string_view bytes)
-{
-    m_io.send(c.id, bytes);
-}
-
 void broker::send_ack(connection& c, packet_type type, uint16_t id, uint8_t code)
 {
     // The one most sent, four bytes, written without a packet built for it.
@@ -818,7 +813,7 @@ bool broker::on_publish(connection& c, const frame& f)
         ack(reason::not_authorized);
         return true;
     }
-    std::shared_ptr<message> m = fresh_message();
+    local_ref<message> m = fresh_message();
     m->topic.swap(p.topic);
     m->payload.swap(p.payload);
     m_pub_topic.swap(p.topic);
@@ -907,21 +902,24 @@ void broker::finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uin
         process(*c);
 }
 
-std::shared_ptr<message> broker::fresh_message()
+local_ref<message> broker::fresh_message()
 {
     if (m_spare.empty())
-        return std::make_shared<message>();
-    std::shared_ptr<message> m = std::move(m_spare.back());
+        return make_local<message>();
+    local_ref<message> m = std::move(m_spare.back());
     m_spare.pop_back();
     return m;
 }
 
 void broker::recycle(message_ptr& m)
 {
-    // Held by nobody else -- no queue, retained store, hook or other shard -- so no other thread can take it back.
-    if (!m || m.use_count() != 1 || m_spare.size() >= spare_max || m->payload.capacity() > spare_bytes_max)
+    // Held by nobody else -- no queue, retained store, hook or snapshot being written -- so it can be filled again.
+    // Its strings counted whole, since a topic or a client identifier may be as long as a payload.
+    if (!m || m.use_count() != 1 || m_spare.size() >= spare_max ||
+        m->payload.capacity() + m->topic.capacity() + m->from_client.capacity() > spare_bytes_max)
         return;
-    std::shared_ptr<message> w = std::const_pointer_cast<message>(std::move(m));
+    local_ref<message> w(const_cast<message*>(m.get()));
+    m.reset();
     w->payload_format.reset();
     w->content_type.reset();
     w->response_topic.reset();
@@ -929,6 +927,7 @@ void broker::recycle(message_ptr& m)
     w->user.clear();
     w->expires_ms = 0;
     w->hops = 0;
+    w->wire.p.reset();
     m_spare.push_back(std::move(w));
 }
 
@@ -1179,7 +1178,7 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
     {
         if (!c)
             return;
-        if (m_io.backlog(c->id) > m_cfg.write_limit)
+        if (backlog_of(*c) > m_cfg.write_limit)
         {
             ++m_stats.dropped_slow;
             return;
@@ -1218,7 +1217,7 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
     charge(s, size);
     // Nothing waiting before it and room for it: sent now, without a turn through the queue.
     if (c && s.queue.empty() && s.out.size() < s.receive_max && !s.out.full() &&
-        m_io.backlog(c->id) <= m_cfg.write_limit)
+        backlog_of(*c) <= m_cfg.write_limit)
     {
         send_queued(s, *c, std::move(q));
         return;
@@ -1256,7 +1255,7 @@ void broker::pump(session& s)
     if (!c || c->ph != connection::phase::open)
         return;
     const bool checked = m_hooks.reads_checked();
-    while (!s.queue.empty() && s.out.size() < s.receive_max && m_io.backlog(c->id) <= m_cfg.write_limit)
+    while (!s.queue.empty() && s.out.size() < s.receive_max && backlog_of(*c) <= m_cfg.write_limit)
     {
         queued q = std::move(s.queue.front());
         s.queue.pop_front();
@@ -1354,10 +1353,17 @@ bool broker::write_publish_to(session& s, connection& c, uint16_t id, const queu
     out.clear();
     // A large payload is sent from the message itself by every subscriber, as a cache sends a PUBLISH from one
     // segment; below this a copy costs less than the slice that would carry it.
-    if (m.payload.size() >= shared_payload_bytes)
+    if (m.payload.size() >= shared_payload_bytes && !c.corking)
     {
         write_publish_head(out, c.level, p);
-        m_io.send_parts(c.id, out, std::shared_ptr<const std::string>(q.msg, &m.payload), m.payload);
+        std::shared_ptr<const std::string> owner = m.wire.p.lock();
+        // The queues may hold it past this turn, so it holds the message; made once a message, not once a subscriber.
+        if (!owner)
+        {
+            owner = std::shared_ptr<const std::string>(&m.payload, [keep = q.msg](const std::string*) mutable { keep.reset(); });
+            m.wire.p = owner;
+        }
+        m_io.send_parts(c.id, out, owner, m.payload);
         return true;
     }
     write_publish_parts(out, c.level, p);
@@ -1401,13 +1407,13 @@ bool broker::send_retained(session& s, const std::string& filter, const sub_opti
 {
     std::vector<message_ptr> found;
     const bool whole =
-        m_retained.match_within(filter, left, [&](const std::shared_ptr<const message>& m) { found.push_back(m); });
+        m_retained.match_within(filter, left, [&](const message_ptr& m) { found.push_back(m); });
     connection* c = s.link;
     for (const auto& m : found)
     {
         // At QoS 0 a subscriber that is not reading past its write limit has the rest dropped by deliver(), so they
         // are not walked; a higher QoS queues them, the oldest giving way, as before.
-        if (c && std::min(m->qos, o.qos) == 0 && m_io.backlog(c->id) > m_cfg.write_limit)
+        if (c && std::min(m->qos, o.qos) == 0 && backlog_of(*c) > m_cfg.write_limit)
             continue;
         if (expired(*m) || !m_hooks.may_read(s.username, s.client_id, m->topic))
             continue;
@@ -1605,15 +1611,26 @@ void broker::subscribe_step(uint64_t conn, uint64_t generation, std::shared_ptr<
             granted.push_back(p.entries[k].filter);
     if (!granted.empty() &&
         !m_hooks.filters_heard(granted, [this, conn, generation, st] { subscribe_ack(conn, generation, st); }))
+    {
+        // A client takes the SUBACK before any PUBLISH of the filter it asked for, as most expect, though 3.8.4 permits
+        // otherwise: what reaches it while the other shards are told waits behind the answer.
+        c->corking = true;
         return;
+    }
     subscribe_ack(conn, generation, st);
 }
 
 void broker::subscribe_ack(uint64_t conn, uint64_t generation, const std::shared_ptr<subscribe_state>& st)
 {
     connection* c = conn_of(conn);
-    if (!c || c->generation != generation || c->ph != connection::phase::open || !c->s)
+    if (!c || c->generation != generation)
         return;
+    if (c->ph != connection::phase::open || !c->s)
+    {
+        c->corking = false;
+        std::string().swap(c->corked);
+        return;
+    }
     session& s = *c->s;
     const subscribe_packet& p = st->p;
     suback_packet ack;
@@ -1621,7 +1638,16 @@ void broker::subscribe_ack(uint64_t conn, uint64_t generation, const std::shared
     ack.reasons   = st->codes;
     std::string out;
     write_suback(out, c->level, ack);
+    c->corking = false;
     send_packet(*c, out);
+    if (!c->corked.empty())
+    {
+        m_io.send(c->id, c->corked);
+        std::string().swap(c->corked);
+    }
+    // What the held bytes kept in the session's queue goes now that they count against the transport.
+    if (!s.queue.empty())
+        pump(s);
     // Retained messages after the SUBACK, for every granted plain filter whose Retain Handling asks for them, each
     // filter once however often the packet names it: 60,000 copies of `#` walked every retained message 60,000 times.
     // Together the filters walk at most four times the tree: distinct filters that each match every message, which a
@@ -1726,7 +1752,7 @@ void broker::fire_will(session& s)
     mark(s);
     if (!valid_topic(m.topic) || m.topic.front() == '$' || !m_hooks.may_write(s.username, s.client_id, m.topic))
         return;
-    const message_ptr p = std::make_shared<const message>(std::move(m));
+    const message_ptr p = make_local<const message>(std::move(m));
     const auto send = [this](const message_ptr& out) {
         ++m_stats.wills_sent;
         if (out->retain)
@@ -1906,7 +1932,7 @@ void broker::tick()
 void broker::publish_sys(int64_t now)
 {
     const auto put = [&](const char* name, const std::string& value) {
-        auto m = std::make_shared<message>();
+        auto m = make_local<message>();
         m->topic   = "$SYS/broker/" + m_cfg.sys_prefix + name;
         m->payload = value;
         m->retain  = true;
@@ -1937,7 +1963,7 @@ void broker::publish(message m, bool notify)
 {
     if (!valid_topic(m.topic))
         return;
-    auto p = std::make_shared<const message>(std::move(m));
+    auto p = make_local<const message>(std::move(m));
     if (p->retain)
         store_retained(p, notify);
     route(p, notify);
@@ -1947,7 +1973,7 @@ void broker::apply_retained(const std::string& topic, message_ptr m)
 {
     if (!m)
     {
-        auto blank = std::make_shared<message>();
+        auto blank = make_local<message>();
         blank->topic = topic;
         store_retained(blank, false);
         return;
@@ -1978,7 +2004,7 @@ bool broker::clear_retained(std::string_view topic)
 {
     if (!m_retained.get(topic))
         return false;
-    auto blank = std::make_shared<message>();
+    auto blank = make_local<message>();
     blank->topic = std::string(topic);
     store_retained(blank, true);
     return true;

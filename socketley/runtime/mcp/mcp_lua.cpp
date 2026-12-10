@@ -41,7 +41,9 @@ bool json_of(const sol::object& o, std::string& out, std::string& why)
         }
         return true;
     }
-    std::vector<const void*> path;
+    // Kept from one answer to the next, so a table's walk takes no allocation once it has been as deep.
+    static thread_local std::vector<const void*> path;
+    path.clear();
     return socketley::lua_json::json_encode_value(out, o, 0, path, why);
 }
 

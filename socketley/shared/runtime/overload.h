@@ -20,6 +20,8 @@ enum class reason : uint8_t { connections, network, rate, global_rate, queue, pr
 inline constexpr size_t reasons = 7;
 // The label value socketley_runtime_shed_total carries.
 const char* reason_name(reason r);
+// What a client is told when its connection is refused for r, in a protocol that answers with words.
+const char* reason_text(reason r);
 
 // A client network as a connection is counted by: IPv4 by its /24 and IPv6 by its /56, what one subscriber is handed.
 struct network_key

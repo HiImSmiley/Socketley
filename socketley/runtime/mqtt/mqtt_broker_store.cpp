@@ -16,7 +16,23 @@ constexpr size_t   cap_field        = 1u << 16;
 constexpr size_t   cap_payload      = 1u << 28;
 constexpr uint32_t cap_count        = 1u << 24;
 
-void put_opt(bytes::writer& w, const std::optional<std::string>& v)
+// Appends a message's fields to a string the caller keeps, the way bytes::writer would write them into its own.
+struct append_sink
+{
+    std::string& out;
+    void u8(uint8_t v) { out += static_cast<char>(v); }
+    void u32(uint32_t v) { bytes::append32(out, v); }
+    void u64(uint64_t v) { bytes::append64(out, v); }
+    void flag(bool v) { u8(v ? 1 : 0); }
+    void bytes(std::string_view b)
+    {
+        u32(static_cast<uint32_t>(b.size()));
+        out.append(b);
+    }
+};
+
+template <class W>
+void put_opt(W& w, const std::optional<std::string>& v)
 {
     w.flag(v.has_value());
     if (v)
@@ -40,7 +56,8 @@ bool get_opt(bytes::reader& r, std::optional<std::string>& v, size_t cap)
     return true;
 }
 
-void put_message(bytes::writer& w, const message& m)
+template <class W>
+void put_message(W& w, const message& m)
 {
     w.bytes(m.topic);
     w.bytes(m.payload);
@@ -120,6 +137,12 @@ std::string message_bytes(const message& m)
     bytes::writer w;
     put_message(w, m);
     return w.take();
+}
+
+void append_message(std::string& out, const message& m)
+{
+    append_sink w{out};
+    put_message(w, m);
 }
 
 bool message_from(std::string_view in, message& m)
@@ -209,7 +232,7 @@ bool broker::decode_session(std::string_view in, session& s,
         subs.emplace_back(std::move(filter), o);
     }
     const auto get_queued = [&](queued& q) {
-        auto m = std::make_shared<message>();
+        auto m = make_local<message>();
         if (!get_message(r, *m) || !r.u8(q.qos) || q.qos > 2 || !r.flag(q.retain_flag) || !get_ids(r, q.sub_ids))
             return false;
         q.msg = std::move(m);
@@ -317,7 +340,7 @@ broker::snapshot_parts broker::snapshot_now(bool with_retained) const
     snapshot_parts p;
     // The broker's own '$' figures are made again after a start, not read back stale.
     if (with_retained)
-        m_retained.each([&](const std::shared_ptr<const message>& m) {
+        m_retained.each([&](const message_ptr& m) {
             if (m->topic.starts_with('$'))
                 return;
             p.size += m->topic.size() + m->payload.size() + 64;
@@ -371,10 +394,10 @@ bool broker::restore(std::string_view in, std::string& why)
         why = "the retained messages are cut off";
         return false;
     }
-    std::vector<std::shared_ptr<message>> retained;
+    std::vector<local_ref<message>> retained;
     for (uint32_t i = 0; i < n; ++i)
     {
-        auto m = std::make_shared<message>();
+        auto m = make_local<message>();
         if (!get_message(r, *m) || m->topic.empty())
         {
             why = "a retained message is cut off";

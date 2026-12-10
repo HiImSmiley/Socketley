@@ -9,6 +9,7 @@
 #include "runtime/mqtt/mqtt_topics.h"
 #include "runtime/mqtt/mqtt_key_index.h"
 
+#include <algorithm>
 #include <map>
 #include <random>
 #include <unordered_map>
@@ -425,6 +426,39 @@ TEST_CASE("the subscription tree matches as the specification says, '$' topics a
     CHECK_FALSE(t.remove("a/b/#", {}, 7));
     CHECK(who("a/b").size() == 5);
     CHECK(t.size() == names.size() - 1);
+}
+
+TEST_CASE("the same topic matched again reaches what the tree holds now, after each add, remove and new option")
+{
+    subscription_tree t;
+    const auto who = [&](std::string_view topic) {
+        std::vector<std::pair<uint64_t, uint8_t>> out;
+        t.match(topic, [&](uint64_t s, const sub_options& o) { out.emplace_back(s, o.qos); },
+                [](std::string_view, uint64_t, const sub_options&) {});
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    using got = std::vector<std::pair<uint64_t, uint8_t>>;
+    t.add("bench/#", {}, 1, {});
+    CHECK(who("bench/0") == got{{1, 0}});
+    CHECK(who("bench/0") == got{{1, 0}});
+    t.add("bench/+", {}, 2, {.qos = 1});
+    CHECK(who("bench/0") == got{{1, 0}, {2, 1}});
+    t.add("bench/+", {}, 2, {.qos = 2});
+    CHECK(who("bench/0") == got{{1, 0}, {2, 2}});
+    CHECK(who("bench/1/x") == got{{1, 0}});
+    CHECK(who("bench/0") == got{{1, 0}, {2, 2}});
+    t.remove("bench/#", {}, 1);
+    CHECK(who("bench/0") == got{{2, 2}});
+    // A topic that also reaches a group is matched afresh, and its plain subscriptions with it.
+    t.add("bench/0", "g", 3, {});
+    t.add("bench/0", "g", 4, {});
+    std::vector<uint64_t> picks;
+    for (int i = 0; i < 4; ++i)
+        t.match("bench/0", [](uint64_t, const sub_options&) {},
+                [&](std::string_view, uint64_t s, const sub_options&) { picks.push_back(s); });
+    CHECK(picks == std::vector<uint64_t>{3, 4, 3, 4});
+    CHECK(who("bench/0") == got{{2, 2}});
 }
 
 TEST_CASE("a shared group hands each message to one member, round them, preferring those connected")

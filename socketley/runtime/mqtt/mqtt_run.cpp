@@ -1415,10 +1415,11 @@ void mqtt_run::persist(bool now_and_wait)
     }
     auto routes = std::make_shared<const std::string>(m_routes ? m_routes->save(flying) : std::string());
     // The magic, the broker's snapshot as one length-prefixed piece written in place, and the routes'.
-    const auto encode = [parts, routes] {
+    // The pool's thread reads the parts and takes no reference to them: a message's count is only the loop's to change.
+    const auto encode = [held = parts.get(), routes] {
         std::string data(8, '\0');
         socketley::bytes::store32(data.data(), snapshot_magic);
-        broker::write_snapshot(*parts, data);
+        broker::write_snapshot(*held, data);
         socketley::bytes::store32(data.data() + 4, static_cast<uint32_t>(data.size() - 8));
         socketley::bytes::append32(data, static_cast<uint32_t>(routes->size()));
         data.append(*routes);
@@ -1435,6 +1436,7 @@ void mqtt_run::persist(bool now_and_wait)
         return;
     }
     m_persist_busy = true;
+    m_writing = std::move(parts);
     auto result = std::make_shared<std::string>();
     auto ok = std::make_shared<bool>(false);
     m_pool.submit(0,
@@ -1445,6 +1447,7 @@ void mqtt_run::persist(bool now_and_wait)
                       if (!*alive)
                           return;
                       m_persist_busy = false;
+                      m_writing.reset();
                       if (*ok)
                       {
                           ++m_persists;

@@ -646,7 +646,12 @@ uint64_t spool::begin(entry_ptr e, std::string_view head)
 {
     const uint64_t id = m_next_writer++;
     auto w = std::make_unique<writer>();
-    w->buf = header_of(*e);
+    if (!m_spare_bufs.empty())
+    {
+        w->buf = std::move(m_spare_bufs.back());
+        m_spare_bufs.pop_back();
+    }
+    w->buf.append(header_of(*e));
     w->head = w->buf.size();
     e->body_off = w->head;
     e->body_len = head.size();
@@ -842,6 +847,16 @@ void spool::pump(uint64_t w)
     }
 }
 
+void spool::keep_spare(writer& x)
+{
+    for (std::string* b : {&x.buf, &x.flying})
+        if (b->capacity() > 4096 && b->capacity() <= spare_cap && m_spare_bufs.size() < spare_bufs)
+        {
+            b->clear();
+            m_spare_bufs.push_back(std::move(*b));
+        }
+}
+
 void spool::end(uint64_t w, bool ok)
 {
     const auto it = m_writers.find(w);
@@ -877,6 +892,7 @@ void spool::end(uint64_t w, bool ok)
     }
     else
         ++m_write_failures;
+    keep_spare(*x);
     if (ok && on_written)
     {
         on_written(x->e, [this, id = x->e->id, done = std::move(x->done)](bool kept) {

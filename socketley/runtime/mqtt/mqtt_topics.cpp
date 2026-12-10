@@ -72,6 +72,7 @@ subscription_tree::node* subscription_tree::find_or_make(std::string_view filter
 
 bool subscription_tree::add(std::string_view filter, std::string_view group, uint64_t session, const sub_options& o)
 {
+    ++m_changes;
     node* n = find_or_make(filter);
     if (!group.empty())
     {
@@ -93,6 +94,7 @@ bool subscription_tree::add(std::string_view filter, std::string_view group, uin
 
 bool subscription_tree::remove(std::string_view filter, std::string_view group, uint64_t session)
 {
+    ++m_changes;
     const auto levels = split_levels(filter);
     std::vector<node*> path{m_root.get()};
     for (const auto l : levels)
@@ -199,8 +201,31 @@ void subscription_tree::match(std::string_view topic,
                               fn_ref<void(std::string_view, uint64_t, const sub_options&)> shared,
                               fn_ref<bool(uint64_t)> online)
 {
+    if (m_last_changes == m_changes && topic == m_last_topic)
+    {
+        for (const member& m : m_last_plain)
+            plain(m.session, m.opts);
+        return;
+    }
+    m_last_plain.clear();
+    bool reached_group = false;
+    auto keep = [&](uint64_t session, const sub_options& o) {
+        m_last_plain.push_back({session, o});
+        plain(session, o);
+    };
+    auto pick = [&](std::string_view group, uint64_t session, const sub_options& o) {
+        reached_group = true;
+        shared(group, session, o);
+    };
     const topic_levels levels(topic);
-    collect(*m_root, levels.view(), 0, !topic.empty() && topic.front() == '$', plain, shared, online);
+    collect(*m_root, levels.view(), 0, !topic.empty() && topic.front() == '$', keep, pick, online);
+    // A long topic or a crowd of subscribers is not kept, so the cache stays the size of a short name and a few lines.
+    const bool kept = !reached_group && topic.size() <= last_topic_max && m_last_plain.size() <= last_plain_max;
+    m_last_changes = kept ? m_changes : ~uint64_t{0};
+    if (kept)
+        m_last_topic.assign(topic);
+    else if (m_last_plain.capacity() > last_plain_max)
+        std::vector<member>().swap(m_last_plain);
 }
 
 bool subscription_tree::any_at(const node& n, std::span<const std::string_view> levels, size_t i, bool root_dollar)

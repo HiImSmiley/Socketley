@@ -111,6 +111,10 @@ public:
     std::vector<uint32_t> parked;
     std::unordered_map<uint32_t, std::shared_ptr<leg>> legs;
     std::weak_ptr<http::server_conn> transport;
+    // The transport's round trip as the kernel measured it, read again once it is older than rtt_keep_us.
+    uint32_t rtt_us{0};
+    int64_t  rtt_read_us{INT64_MIN / 2};
+    static constexpr int64_t rtt_keep_us = 1'000;
     // A person who is an admin of the edge's idp, who may reach an agent's TCP service by its name.
     bool admin{false};
     // A person's account, when it signed in and the sign-in (sid) its token is of, asked of the idp again for as long

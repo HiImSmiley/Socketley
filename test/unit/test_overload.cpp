@@ -148,3 +148,16 @@ TEST_CASE("memory pressure on the runtime's cgroup refuses new connections, and 
     g.configure({.pressure = 0});
     CHECK(g.admit_connection(0, nullptr, why));
 }
+
+TEST_CASE("each refusal is told in its own words: memory pressure is not a connection limit")
+{
+    CHECK(std::string_view(ov::reason_text(ov::reason::pressure)) == "out of memory");
+    CHECK(std::string_view(ov::reason_text(ov::reason::connections)) == "too many connections");
+    for (size_t r = 0; r < ov::reasons; ++r)
+    {
+        const std::string_view t = ov::reason_text(static_cast<ov::reason>(r));
+        CHECK_FALSE(t.empty());
+        if (static_cast<ov::reason>(r) != ov::reason::connections && static_cast<ov::reason>(r) != ov::reason::network)
+            CHECK(t.find("connections") == std::string_view::npos);
+    }
+}

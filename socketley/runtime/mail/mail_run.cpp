@@ -1190,13 +1190,18 @@ void mail_run::accept_done(listener& l, struct io_uring_cqe* cqe)
         const bool crowded = !loopback(peer) && m_clients[net].conns >= per_ip;
         // LMTP takes mail for the mailboxes with no check of it, so only a server on this machine may speak it.
         const bool stranger = l.kind == port_kind::lmtp && !loopback(peer);
-        if (m_stopped || full || crowded || stranger || !m_owner.admit_connection(fd))
+        const bool admitted = !m_stopped && !full && !crowded && !stranger && m_owner.admit_connection(fd);
+        if (!admitted)
         {
-            // Refused with a word where the port speaks first in the clear, so a client knows it is a full server.
+            // Refused with a word where the port speaks first in the clear, so a client knows why it was turned away.
+            const bool short_of_memory = !m_stopped && !full && !crowded && !stranger &&
+                                         m_owner.last_refusal() == socketley::overload::reason::pressure;
             const std::string why = stranger ? "LMTP is for this machine"
                                     : full   ? "too many connections"
-                                             : "too many connections from " + ip;
-            const std::string said = smtp_port ? "421 4.7.0 " + m_hostname + " " + why + ", try again later\r\n"
+                                    : crowded ? "too many connections from " + ip
+                                    : m_stopped ? std::string()
+                                    : socketley::overload::reason_text(m_owner.last_refusal());
+            const std::string said = smtp_port ? std::string(short_of_memory ? "421 4.3.0 " : "421 4.7.0 ") + m_hostname + " " + why + ", try again later\r\n"
                                      : imap_port && l.kind == port_kind::imap ? "* BYE " + why + "\r\n"
                                      : l.kind == port_kind::sieve ? "BYE \"" + why + "\"\r\n"
                                      : l.kind == port_kind::pop3  ? "-ERR [SYS/TEMP] " + why + "\r\n"

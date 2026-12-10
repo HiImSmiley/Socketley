@@ -126,7 +126,7 @@ void mqtt_lua::publish(const client_info& c, const message_ptr& m, std::function
         if (!error && n >= 1 && lua_type(th, 1) == LUA_TTABLE)
         {
             // A table is the message as it is to go on.
-            auto out = std::make_shared<message>(*m);
+            auto out = make_local<message>(*m);
             lua_getfield(th, 1, "topic");
             if (lua_type(th, -1) == LUA_TSTRING)
                 out->topic = lua_tostring(th, -1);

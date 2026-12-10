@@ -260,6 +260,11 @@ private:
     bool     m_preparing{false};
     uint32_t m_next_gen{1};
     uint32_t m_next_file{1};
+    // Buffers of writers that ended, handed to the next ones, so a message's bytes land in memory already mapped.
+    std::vector<std::string> m_spare_bufs;
+    static constexpr size_t spare_bufs = 8;
+    static constexpr size_t spare_cap = 512u << 10;
+    void keep_spare(writer& x);
     // Records waiting, and the batch being written and synced.
     std::string m_batch;
     std::vector<queued> m_waiting;

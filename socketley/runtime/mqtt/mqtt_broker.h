@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "mqtt_key_index.h"
+#include "mqtt_local_ref.h"
 #include "mqtt_codec.h"
 #include "mqtt_topics.h"
 #include "../../shared/util/transparent_string.h"
@@ -32,13 +33,16 @@ namespace socketley::mqtt
 inline constexpr size_t max_session_filters      = 10000;
 inline constexpr size_t max_session_filter_bytes = 1u << 20;
 
-// A message as it is routed: what a PUBLISH carried and the properties that travel with it.
-struct message
+// A message as it is routed: what a PUBLISH carried and the properties that travel with it, its topic and payload on
+// one line wherever it is allocated.
+struct alignas(64) message
 {
     std::string topic;
     std::string payload;
     uint8_t     qos{0};
     bool        retain{false};
+    // Beside the QoS every delivery reads, so its count costs no line of its own, and topic and payload keep the first.
+    local_count refs;
     std::optional<uint8_t>     payload_format;
     std::optional<std::string> content_type;
     std::optional<std::string> response_topic;
@@ -50,11 +54,15 @@ struct message
     std::string from_client;
     // How many mqtt:// topic rules passed it on to get here, so rules that point at each other stop.
     uint8_t     hops{0};
+    // The payload as the send queues own it once it is large enough to be sent from here, shared by every subscriber.
+    fresh_weak<const std::string> wire;
 };
-using message_ptr = std::shared_ptr<const message>;
+using message_ptr = local_ref<const message>;
 
 // A message as bytes, for the snapshot and for the shard it is handed to.
 std::string message_bytes(const message& m);
+// The same bytes appended to `out`.
+void append_message(std::string& out, const message& m);
 // What a message takes of --retained-max and --queue-max.
 size_t message_size(const message& m);
 bool message_from(std::string_view in, message& m);
@@ -453,6 +461,10 @@ public:
     // A message another shard accepted, delivered to the subscribers here, and to the shared groups among `groups`
     // that shard chose this one for.
     void deliver_remote(const message_ptr& m, const std::vector<std::string>& groups);
+    // A message for a PUBLISH or one another shard sends, a spare one with its buffers where there is one.
+    local_ref<message> fresh_message();
+    // `m` kept as a spare when nothing else holds it.
+    void recycle(message_ptr& m);
     // A message the shard this client's session moved from had for it, delivered to that session alone by those of
     // its subscriptions among `filters`; false when no session of the client is here.
     bool deliver_moved(std::string_view client_id, const message_ptr& m, const std::vector<std::string>& filters);
@@ -632,6 +644,9 @@ private:
         // Where what is not yet handled of `in` begins, so a publisher held again and again is not moved each time.
         size_t      in_at{0};
         bool        busy{false};
+        // Set while its SUBACK waits for the other shards: what it is sent meanwhile waits in `corked`, behind the SUBACK.
+        bool        corking{false};
+        std::string corked;
         // Inside process(), so an answer that comes at once does not start a second walk over the same bytes.
         bool        processing{false};
         int64_t     opened_ms{0};
@@ -681,11 +696,7 @@ private:
     bool on_publish(connection& c, const frame& f);
     void finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uint16_t id, uint8_t level,
                         publish_verdict v, const message_ptr& m);
-    // A message for a PUBLISH, a spare one with its buffers where there is one.
-    std::shared_ptr<message> fresh_message();
-    // `m` kept as a spare when nothing else holds it.
-    void recycle(message_ptr& m);
-    std::vector<std::shared_ptr<message>> m_spare;
+    std::vector<local_ref<message>> m_spare;
     static constexpr size_t spare_max = 64;
     static constexpr size_t spare_bytes_max = 64 * 1024;
     // The buffers the next PUBLISH's topic and payload are read into.
@@ -743,7 +754,18 @@ private:
         std::string    bytes;
     };
     publish_once m_qos0[2][2];
-    void send_packet(connection& c, std::string_view bytes);
+    // Written in the class so a delivery pays no call for the cork it almost never meets.
+    void send_packet(connection& c, std::string_view bytes)
+    {
+        if (c.corking) [[unlikely]]
+        {
+            c.corked.append(bytes);
+            return;
+        }
+        m_io.send(c.id, bytes);
+    }
+    // What waits to be written to a connection, its held bytes counted, against --write-limit.
+    size_t backlog_of(const connection& c) const { return m_io.backlog(c.id) + c.corked.size(); }
     client_info info_of(const connection& c) const;
     void resend(session& s, connection& c);
     bool expired(const message& m) const;
@@ -789,7 +811,7 @@ private:
     uint64_t m_next_generation{1};
 
     subscription_tree m_subs;
-    retained_tree<const message> m_retained;
+    retained_tree<const message, message_ptr> m_retained;
     size_t m_retained_bytes{0};
     // The retained messages that expire, by when, so the sweep reads only those due.
     std::set<std::pair<int64_t, std::string>> m_retained_due;

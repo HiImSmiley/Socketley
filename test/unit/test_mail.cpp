@@ -712,6 +712,15 @@ TEST_CASE("compose: headers encoded, text quoted-printable, parts and attachment
     CHECK_FALSE(compose_message(own, from, "", "x@y", 0, out, why));
 }
 
+TEST_CASE("header_value unfolds and trims a header read in one pass, and takes the first of a name in any case")
+{
+    const std::string_view h = "X-One: first\r\nsubject:  a folded\r\n\tsubject line  \r\nSubject: second\r\nTo:\r\n";
+    CHECK(header_value(h, "Subject") == "a folded\tsubject line");
+    CHECK(header_value(h, "x-one") == "first");
+    CHECK(header_value(h, "To").empty());
+    CHECK(header_value(h, "Cc").empty());
+}
+
 TEST_CASE("quoted-printable keeps lines under 76 and a trailing space safe")
 {
     const std::string qp = quoted_printable(std::string(200, 'a') + " \r\nend\r\n");

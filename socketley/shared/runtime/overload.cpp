@@ -23,6 +23,20 @@ const char* reason_name(reason r)
     return "connections";
 }
 
+const char* reason_text(reason r)
+{
+    switch (r)
+    {
+    case reason::connections: return "too many connections";
+    case reason::network:     return "too many connections from your network";
+    case reason::rate:
+    case reason::global_rate: return "too many requests";
+    case reason::queue:       return "too busy";
+    case reason::pressure:    return "out of memory";
+    }
+    return "too many connections";
+}
+
 network_key network_key::of(const sockaddr_storage& a)
 {
     network_key k;

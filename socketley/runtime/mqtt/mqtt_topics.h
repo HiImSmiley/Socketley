@@ -140,16 +140,24 @@ private:
 
     std::unique_ptr<node> m_root;
     size_t m_count{0};
+    // The last topic matched and the plain subscriptions it reached, kept until one is added or removed, since a
+    // publisher sends runs on one topic; a topic that reached a shared group is not kept, its pick goes round.
+    std::string         m_last_topic;
+    std::vector<member> m_last_plain;
+    uint64_t            m_changes{0};
+    uint64_t            m_last_changes{~uint64_t{0}};
+    static constexpr size_t last_topic_max = 1024;
+    static constexpr size_t last_plain_max = 1024;
 };
 
 // The retained messages by topic, each an opaque value the broker owns; a filter finds those it matches.
-template <class V>
+template <class V, class P = std::shared_ptr<V>>
 class retained_tree
 {
 public:
     // Replaces or, given an empty value, removes; the bytes the store held before and after are tracked by the
     // caller.
-    void set(std::string_view topic, std::shared_ptr<V> v)
+    void set(std::string_view topic, P v)
     {
         const auto levels = split_levels(topic);
         if (!v)
@@ -173,7 +181,7 @@ public:
         n->value = std::move(v);
     }
 
-    std::shared_ptr<V> get(std::string_view topic) const
+    P get(std::string_view topic) const
     {
         const node* n = &m_root;
         for (const auto l : split_levels(topic))
@@ -187,13 +195,13 @@ public:
     }
 
     // Every retained message a filter matches; topics starting with '$' only for a filter that names that level.
-    void match(std::string_view filter, const std::function<void(const std::shared_ptr<V>&)>& f) const
+    void match(std::string_view filter, const std::function<void(const P&)>& f) const
     {
         size_t left = SIZE_MAX;
         walk(m_root, split_levels(filter), 0, f, left);
     }
     // The same, entering at most `left` levels of the tree, less what it entered; false when that ran out first.
-    bool match_within(std::string_view filter, size_t& left, const std::function<void(const std::shared_ptr<V>&)>& f) const
+    bool match_within(std::string_view filter, size_t& left, const std::function<void(const P&)>& f) const
     {
         return walk(m_root, split_levels(filter), 0, f, left);
     }
@@ -201,7 +209,7 @@ public:
     size_t nodes() const { return m_nodes; }
 
     // Every retained message, for a snapshot and a listing.
-    void each(const std::function<void(const std::shared_ptr<V>&)>& f) const { all(m_root, f, false, true); }
+    void each(const std::function<void(const P&)>& f) const { all(m_root, f, false, true); }
 
     size_t size() const { return m_count; }
 
@@ -210,7 +218,7 @@ private:
     {
         // Keyed by the hash every client-named table takes, since a client names the topics.
         std::unordered_map<std::string, std::unique_ptr<node>, string_hash, string_equal> children;
-        std::shared_ptr<V> value;
+        P value;
     };
 
     bool erase(node& n, const std::vector<std::string_view>& levels, size_t i)
@@ -236,7 +244,7 @@ private:
     }
 
     // Everything at and below `n`, the '$' topics of the root level left out unless asked.
-    static bool all(const node& n, const std::function<void(const std::shared_ptr<V>&)>& f, bool root_skip_dollar,
+    static bool all(const node& n, const std::function<void(const P&)>& f, bool root_skip_dollar,
                     bool is_root, size_t& left)
     {
         if (left == 0)
@@ -253,7 +261,7 @@ private:
         }
         return true;
     }
-    static void all(const node& n, const std::function<void(const std::shared_ptr<V>&)>& f, bool root_skip_dollar,
+    static void all(const node& n, const std::function<void(const P&)>& f, bool root_skip_dollar,
                     bool is_root)
     {
         size_t left = SIZE_MAX;
@@ -261,7 +269,7 @@ private:
     }
 
     static bool walk(const node& n, const std::vector<std::string_view>& levels, size_t i,
-                     const std::function<void(const std::shared_ptr<V>&)>& f, size_t& left)
+                     const std::function<void(const P&)>& f, size_t& left)
     {
         if (left == 0)
             return false;
