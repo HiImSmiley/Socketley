@@ -732,6 +732,10 @@ public:
         return m_shard_note_sink && m_shard_note_sink(shard, payload);
     }
     virtual void on_shard_note(std::string_view) {}
+    // Whether every sibling is reached over the mesh right now, so a note to all of them keeps a broadcast's order.
+    using siblings_probe = std::function<bool()>;
+    void set_siblings_probe(siblings_probe p) { m_siblings_probe = std::move(p); }
+    bool siblings_direct() const { return m_siblings_probe && m_siblings_probe(); }
     // Whether the link to `shard` still stands, which is how a handoff it never answered is told from a slow one.
     using handoff_probe = std::function<bool(uint32_t shard)>;
     void set_handoff_probe(handoff_probe p) { m_handoff_probe = std::move(p); }
@@ -1288,6 +1292,7 @@ private:
     // See set_handoff_sink.  Empty everywhere but in a sharded cache worker, unless SOCKETLEY_CACHE_HANDOFF=0.
     handoff_sink  m_handoff_sink;
     shard_note_sink m_shard_note_sink;
+    siblings_probe m_siblings_probe;
     handoff_probe m_handoff_probe;
 
     // See set_daemon_sink.

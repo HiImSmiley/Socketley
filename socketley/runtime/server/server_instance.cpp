@@ -67,6 +67,12 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 
+// The notes a server sends its siblings, by their first byte: a relayed line (the master flag, the frame kind, the
+// line), a login (the master's shard), and a line forwarded to the master (the frame kind, the line).
+static constexpr char relay_note_tag = 'r';
+static constexpr char master_note_tag = 'm';
+static constexpr char forward_note_tag = 'f';
+
 server_instance::server_instance(std::string_view name)
     : runtime_instance(runtime_server, name), m_mode(mode_inout), m_listen_fd(-1), m_loop(nullptr)
 {
@@ -6095,7 +6101,7 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                     if ((to & send_to_sender) && sender)
                         queue_send(sender, relay_msg, false, kind);
                     if (to & send_to_others)
-                        queue_broadcast(relay_msg, sender ? sender->fd : -1, -1, kind);
+                        relay_to_others(relay_msg, sender ? sender->fd : -1, false, kind);
                 }
             }
             break;
@@ -6169,6 +6175,14 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                 if (auth_ok)
                 {
                     m_master_fd = sender->fd;
+                    m_master_shard = UINT32_MAX;
+                    // One master for the runtime: the siblings let theirs go and send what they forward here.
+                    if (get_shards() > 1)
+                    {
+                        std::string note(1, master_note_tag);
+                        note.append(std::to_string(get_shard_index()));
+                        if (!note_shard(UINT32_MAX, note)) {}
+                    }
                     sender->auth_failures = 0;
                     auto ok_msg = std::make_shared<const std::string>("master: ok\n");
                     queue_send(sender, ok_msg);
@@ -6225,7 +6239,7 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                     buf.append(msg);
                     buf.push_back('\n');
                     auto relay_msg = std::make_shared<const std::string>(std::move(buf));
-                    queue_broadcast(relay_msg, sender->fd, -1, kind);
+                    relay_to_others(relay_msg, sender->fd, false, kind);
                 }
                 break;
             }
@@ -6239,13 +6253,20 @@ void server_instance::process_message(server_connection* sender, std::string_vie
             const bool master_live = m_master_fd >= 0 && m_master_fd < MAX_FDS &&
                                      m_conn_idx[m_master_fd];
 
-            if ((m_send_to & send_to_master) && master_live)
+            if ((m_send_to & send_to_master) && (master_live || m_master_shard != UINT32_MAX))
             {
                 // The sender's descriptor stays in front of it: it is how the
                 // master tells two clients apart, and --master-forward wrote
                 // it this way before this flag absorbed it.
-                char fd_buf[16];
-                auto [fd_end, fd_ec] = std::to_chars(fd_buf, fd_buf + sizeof(fd_buf), sender->fd);
+                char fd_buf[24];
+                char* fd_at = fd_buf;
+                // Descriptors repeat across shards, so a sharded runtime's carry the shard in front.
+                if (get_shards() > 1)
+                {
+                    fd_at = std::to_chars(fd_at, fd_buf + sizeof(fd_buf), get_shard_index()).ptr;
+                    *fd_at++ = ':';
+                }
+                auto [fd_end, fd_ec] = std::to_chars(fd_at, fd_buf + sizeof(fd_buf), sender->fd);
                 const std::string_view prefix_fd(fd_buf, static_cast<size_t>(fd_end - fd_buf));
                 std::string buf;
                 buf.reserve(msg.size() + 16);
@@ -6269,8 +6290,15 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                     buf.append("] ", 2);
                 }
                 buf.push_back('\n');
-                auto fwd_msg = std::make_shared<const std::string>(std::move(buf));
-                queue_send(m_conn_idx[m_master_fd], fwd_msg, false, kind);
+                if (master_live)
+                    queue_send(m_conn_idx[m_master_fd], std::make_shared<const std::string>(std::move(buf)), false, kind);
+                else
+                {
+                    buf.insert(0, 2, '\0');
+                    buf[0] = forward_note_tag;
+                    buf[1] = static_cast<char>(kind);
+                    if (!note_shard(m_master_shard, buf)) {}
+                }
             }
 
             if (m_send_to & (send_to_sender | send_to_others))
@@ -6285,12 +6313,81 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                 // Two exclusions: the master has already had this message in
                 // its own form above, or was deliberately left out of the set.
                 if (m_send_to & send_to_others)
-                    queue_broadcast(relay_msg, sender->fd, m_master_fd, kind);
+                    relay_to_others(relay_msg, sender->fd, true, kind);
             }
             break;
         }
         default:
             break;
+    }
+}
+
+
+void server_instance::relay_to_others(const std::shared_ptr<const std::string>& line, int exclude_fd, bool skip_master,
+                                      ws_kind kind)
+{
+    queue_broadcast(line, exclude_fd, skip_master ? m_master_fd : -1, kind);
+    if (get_shards() <= 1)
+        return;
+    // Over the mesh, a sibling relays it as this shard does; through the daemon, it goes as a send to the runtime.
+    if (siblings_direct())
+    {
+        std::string note;
+        note.reserve(3 + line->size());
+        note.push_back(relay_note_tag);
+        note.push_back(skip_master ? '1' : '0');
+        note.push_back(static_cast<char>(kind));
+        note.append(*line);
+        if (note_shard(UINT32_MAX, note))
+            return;
+    }
+    std::string_view msg = *line;
+    if (!msg.empty() && msg.back() == '\n')
+        msg.remove_suffix(1);
+    fanout_to_siblings(msg);
+}
+
+void server_instance::on_shard_note(std::string_view payload)
+{
+    if (payload.empty() || (m_mode != mode_inout && m_mode != mode_master))
+        return;
+    const auto valid = [](char k) {
+        const auto kind = static_cast<ws_kind>(k);
+        return kind == ws_kind::by_payload || kind == ws_kind::text || kind == ws_kind::binary;
+    };
+    switch (payload[0])
+    {
+        case relay_note_tag:
+        {
+            if (payload.size() < 3 || !valid(payload[2]))
+                return;
+            const bool skip_master = payload[1] == '1';
+            queue_broadcast(std::make_shared<const std::string>(payload.substr(3)), -1, skip_master ? m_master_fd : -1,
+                            static_cast<ws_kind>(payload[2]));
+            return;
+        }
+        case master_note_tag:
+        {
+            uint32_t shard = 0;
+            const auto r = std::from_chars(payload.data() + 1, payload.data() + payload.size(), shard);
+            if (r.ec != std::errc{} || r.ptr != payload.data() + payload.size() || shard == get_shard_index() ||
+                m_mode != mode_master)
+                return;
+            m_master_fd = -1;
+            m_master_shard = shard;
+            return;
+        }
+        case forward_note_tag:
+        {
+            if (payload.size() < 2 || !valid(payload[1]) || m_master_fd < 0 || m_master_fd >= MAX_FDS ||
+                !m_conn_idx[m_master_fd])
+                return;
+            queue_send(m_conn_idx[m_master_fd], std::make_shared<const std::string>(payload.substr(2)), false,
+                       static_cast<ws_kind>(payload[1]));
+            return;
+        }
+        default:
+            return;
     }
 }
 

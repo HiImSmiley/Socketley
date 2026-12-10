@@ -1224,6 +1224,10 @@ private:
     std::shared_ptr<std::string> m_bcast_ws_seg;
     fanout_count queue_broadcast(const std::shared_ptr<const std::string>& msg, int exclude_fd,
                          int exclude_fd2 = -1, ws_kind kind = ws_kind::by_payload);
+    // A client's line to every other client of the runtime, this shard's and its siblings', the master left out where
+    // `skip_master` says; the one way inout and master mode relay.
+    void relay_to_others(const std::shared_ptr<const std::string>& line, int exclude_fd, bool skip_master, ws_kind kind);
+    void on_shard_note(std::string_view payload) override;
     // Where one fan-out's bytes were placed, at the first recipient that takes each form.
     struct fanout_placement
     {
@@ -1384,6 +1388,8 @@ private:
 
     // Master mode
     int m_master_fd{-1};
+    // The sibling shard whose client is the master, which a login there tells every shard; none while it is here.
+    uint32_t m_master_shard{UINT32_MAX};
     std::string m_master_pw;
     std::string m_origins;
     int m_listen_fd;

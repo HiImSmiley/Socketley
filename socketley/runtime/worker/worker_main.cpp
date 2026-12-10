@@ -1167,6 +1167,7 @@ private:
                         sent = link->send_note(worker_proto::frame_type::shard_note, payload) || sent;
                 return sent;
             });
+            m_rt->set_siblings_probe([this] { return note_link(UINT32_MAX) != nullptr; });
             m_notes_direct = m_mesh_links.size() + 1 == cfg.shards;
             if (!m_mesh_links.empty())
                 LOG_INFO(("shard mesh: " + std::to_string(m_mesh_links.size())

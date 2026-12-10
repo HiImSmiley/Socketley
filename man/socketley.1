@@ -5653,7 +5653,12 @@ the flag decides what happens to a NON\-master's message. The master's own
 message still reaches everyone else, which is what the mode means.
 .B "\-\-send\-to master"
 forwards the message with a prefix: the sender's descriptor stays in front of
-the line, so the master can tell two clients apart.
+the line, so the master can tell two clients apart. With
+.BR \-\-shards ,
+the prefix is the shard and the descriptor,
+.BR [shard:fd] ,
+since descriptors repeat across shards; one login makes its client the master of
+every shard, and relayed messages reach the clients of every shard.
 .B "\-\-send\-to others,master"
 makes a moderated room that the master reads along with.
 .IP
