@@ -37678,7 +37678,9 @@ GIN indexes (USING gin) serve jsonb's @>, ?, ?| and ?& (jsonb_ops), @>
 the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and =
 (array_ops), on a column or an expression, as a Bitmap Heap Scan over a Bitmap
 Index Scan, each row checked again; BitmapAnd and BitmapOr join them, an OR's
-arms also over B-tree indexes.
+arms also over B-tree indexes. A partial GIN or GiST index serves a query whose
+WHERE holds each condition of the index's WHERE as it is written, and its
+Recheck Cond adds them.
 .IP \(bu 2
 vector is pgvector 0.8: the types vector, halfvec, sparsevec and bit with
 their operators (<\->, <#>, <=>, <+>, <~>, <%>), functions, casts and
@@ -37773,11 +37775,18 @@ Functions, procedures, DO and trigger functions run this part of PL/pgSQL: DECLA
 NULL, CONSTANT and a default), :=, IF ... ELSIF ... ELSE, nested BEGIN ... END,
 RETURN, RAISE with its levels, format and USING options, ASSERT, PERFORM,
 SELECT ... INTO [STRICT] and FOUND, NEW, OLD and the TG_ variables, SQL
-statements, CALL, COMMIT and ROLLBACK; loops, EXECUTE, EXCEPTION, GET DIAGNOSTICS and record variables are
-refused with 0A000, and an error carries no CONTEXT line naming the function's
-line. The system catalogs are
-read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint
-from such a loop, wants
+statements, CALL, COMMIT and ROLLBACK; LOOP, WHILE, FOR i IN [REVERSE] a..b [BY
+n], FOR over a query's rows and over EXECUTE ... [USING], FOREACH x [SLICE n] IN
+ARRAY, EXIT and CONTINUE [label] [WHEN], labels of blocks and loops, RECORD and
+table%ROWTYPE variables, and EXECUTE ... [INTO [STRICT]] [USING], with Postgres'
+refusals and their SQLSTATEs. A DO block, a procedure and an AFTER trigger plan
+each statement once per run and keep the plan for every turn of a loop; a
+function a query calls and a BEFORE ROW trigger are compiled whole, and refuse
+EXECUTE with 0A000. A FOR over a query reads its rows first, as Postgres' cursor
+reads its snapshot, up to 256 MB (54000 past it). EXCEPTION, GET DIAGNOSTICS,
+CASE and cursors (OPEN, FETCH, MOVE, CLOSE) are refused with 0A000. The system
+catalogs are read only, so Rails' verify_foreign_keys_for_fixtures, which writes
+pg_constraint from such a loop, wants
 .B config.active_record.verify_foreign_keys_for_fixtures = false
 in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures
 use, is there.
@@ -37795,8 +37804,11 @@ CREATE EXTENSION btree_gist, the scalar types; it serves &&, @>, <@, <<, >>, &<,
 value LIMIT n over points and boxes nearest first. EXCLUDE USING gist (col WITH
 op, ...) [WHERE ...] [DEFERRABLE [INITIALLY DEFERRED]] refuses a conflicting row
 with 23P01 as Postgres words it; a writer whose value may conflict with another's
-uncommitted row waits for it, one whose value cannot does not. EXCLUDE over btree
-or hash and an exclusion constraint as ON CONFLICT's arbiter are 0A000. SP-GiST
+uncommitted row waits for it, one whose value cannot does not. EXCLUDE USING
+btree and hash take = alone, as a unique index would but with 23P01, and
+pg_get_constraintdef prints a part's COLLATE, DESC and NULLS and an INCLUDE.
+ON CONFLICT [ON CONSTRAINT name] DO NOTHING skips a row an exclusion constraint
+refuses; DO UPDATE and DO SELECT over one are 42809. SP-GiST
 and BRIN indexes are not there (USING spgist and brin are 0A000). Under
 SERIALIZABLE a read through a GiST index takes its predicate on the cells it
 read, so two writers into each other's regions end one with 40001.
@@ -37812,9 +37824,11 @@ CAST (WITH FUNCTION, WITHOUT FUNCTION, WITH INOUT, AS ASSIGNMENT and AS
 IMPLICIT) take functions in sql, plpgsql and lua. CREATE OPERATOR CLASS ...
 USING btree orders a base type for ORDER BY, DISTINCT and its indexes; ...
 USING gist with FUNCTION 1 consistent, 2 union, 5 penalty, 6 picksplit, 7 same
-and 8 distance in Lua makes a GiST index over a base type of one column, its
-operators and a FOR ORDER BY one served from it. Its writers take the index in
-turn, and EXCLUDE, an expression and a WHERE over such a class are refused.
+and 8 distance in Lua makes a GiST index over a base type of one column or
+expression, with a WHERE, its operators and a FOR ORDER BY one served from it,
+and EXCLUDE over it. Its writers do not wait for each other: a split that meets
+another writer's open insert in its node keeps the node's key as wide as it
+was. The writers of one EXCLUDE over such a class check one after another.
 A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with
 0A000 once about sixteen labels have gone between the same two, where Postgres
 renumbers the type.

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Twenty-nine refusals are new, and a setup that relied on what they refuse needs a change:
+Thirty-one refusals are new, and a setup that relied on what they refuse needs a change:
 
 - a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
   `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
@@ -107,7 +107,11 @@ Twenty-nine refusals are new, and a setup that relied on what they refuse needs 
   key exchange and no ECDSA P-256 host key (ML-KEM-768 with X25519, X25519, and
   Ed25519 and RSA host keys remain). A client that speaks only the NIST curves is
   refused at the key exchange; a client that pinned the ECDSA host key in its
-  known_hosts asks again. A user's ECDSA key still signs in.
+  known_hosts asks again. A user's ECDSA key still signs in;
+- a sql runtime's `CREATE INDEX` checks the btree operator class it names: one no class has is `42704`, another
+  type's is `42804`, where any name was taken before;
+- a sql runtime's `CREATE DOMAIN` and `CREATE TYPE ... AS ENUM` refuse a name a shell or base type or a domain
+  already holds (`42710`), as Postgres' one list of type names does; two such types of one name could be made before.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -122,6 +126,18 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- sql: PL/pgSQL runs its loops as Postgres 19 does, with its errors and SQLSTATEs: `LOOP`, `WHILE`, `FOR i IN
+  [REVERSE] a..b [BY n]`, `FOR` over a query's rows and over `EXECUTE ... USING`, `FOREACH x [SLICE n] IN ARRAY`,
+  `EXIT` and `CONTINUE` with `WHEN` and labels, `RECORD` and `table%ROWTYPE` variables, and `EXECUTE ... [INTO
+  [STRICT]] [USING]` in DO blocks, procedures and AFTER triggers. A migration's `FOR r IN SELECT tablename FROM
+  pg_tables ... LOOP EXECUTE 'DROP TABLE ' || quote_ident(r.tablename); END LOOP` and a procedure that commits in
+  batches run as written; a DO block plans each statement once per run, not once per turn.
+- sql: `EXCLUDE USING btree` and `hash`, `ON CONFLICT [ON CONSTRAINT name] DO NOTHING` over an exclusion
+  constraint, and `pg_get_constraintdef` with a part's `COLLATE`, `DESC`, `NULLS` and an `INCLUDE`.
+- sql: a GiST operator class in Lua serves `EXCLUDE`, an index over an expression and a partial index, and the
+  writers of one such index no longer wait for each other's transactions.
+- sql: a partial GIN or GiST index serves a query whose `WHERE` holds each condition of the index's `WHERE`, as a
+  Bitmap Index Scan whose Recheck Cond adds them; such an index was never read before.
 - git-sync runs git with its memory bounded (one pack thread, 64 MiB delta windows, pack windows mapped 32 MiB at a
   time) and packs a clone into one once its fetches have left more than sixteen packs, and gives the pages of the
   packs and the bundle back after a run: a 4.8 GiB clone of 64 packs took a sync runtime's cgroup to 6 GB each night.
