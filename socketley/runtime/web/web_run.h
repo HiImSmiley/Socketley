@@ -247,6 +247,8 @@ private:
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::unordered_map<std::string, std::shared_ptr<entry>, string_hash, string_equal> m_entries;
     std::shared_ptr<entry> m_not_found;
+    // Addresses found to have nothing behind them while the tree is watched, and whether each has an extension.
+    std::unordered_map<std::string, bool, string_hash, string_equal> m_missing;
     std::shared_ptr<entry> m_fallback_entry;
     std::shared_ptr<kept_count> m_kept{std::make_shared<kept_count>()};
     size_t m_jobs{0};

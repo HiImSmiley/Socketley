@@ -4,6 +4,7 @@
 # handler runs, as every MCP revision asks of a server ("Servers MUST validate all tool inputs").
 #
 # What each part would catch:
+#   * a handler handed arguments other than those sent: a number of another value, a nested table or string changed
 #   * a handler handed a string, a table or a missing field where its schema promised a number, which Lua coerces or
 #     the handler passes on into what it builds (a path, a query, a command line)
 #   * a field the schema does not take (additionalProperties false) reaching the handler
@@ -43,6 +44,7 @@ mcp.tool{ name = "file", read_only = true,
   handler = function(args) calls = calls + 1; return "would open /srv/files/" .. args.name end }
 mcp.tool{ name = "plain", handler = function() calls = calls + 1; return "plain" end }
 mcp.tool{ name = "calls", read_only = true, handler = function() return tostring(calls) end }
+mcp.tool{ name = "echo", read_only = true, input = { type = "object" }, handler = function(args) return { structured = args } end }
 EOF
 daemon_start "$BIN"
 "$BIN" create mcp m -p "$P" --bind 127.0.0.1 --anonymous --lua "$T/tools.lua" -s >/dev/null 2>&1
@@ -64,6 +66,11 @@ out=$(C plain '{"x":1}')
 case "$out" in *" True") ok ;; *) bad "a tool declared without input takes no arguments" "$out" ;; esac
 expect "a tool declared without input is called without" "$(C plain)" "plain False"
 expect "no handler ran for an argument that did not fit" "$(C calls)" "3 False"
+
+# The handler is given the arguments as they were sent: every JSON type, nesting, escapes and numbers of each form.
+ARGS='{"n":{"i":2,"f":1.5,"e":1e3,"neg":-3,"small":-2.5e-3,"big":12345678901},"a":[1,"two",true,false,{"k":"v"},[0.25]],"s":"q\"uote\\ \u00e9 \u2028 tab\t","t":true}'
+out=$(C echo "$ARGS")
+expect "a handler sees every argument as sent" "$(python3 -c 'import json,sys; got=json.loads(sys.argv[1].rsplit(" ",1)[0]); print(got == json.loads(sys.argv[2]))' "$out" "$ARGS" 2>&1)" "True"
 
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="

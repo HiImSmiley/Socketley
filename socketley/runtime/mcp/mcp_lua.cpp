@@ -2,6 +2,9 @@
 
 #ifndef SOCKETLEY_NO_LUA
 #include "mcp_lua_table.h"
+
+#include <charconv>
+#include <cstdlib>
 #include "../../shared/json/json_escape.h"
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/lua/lua_json.h"
@@ -76,18 +79,84 @@ sol::table caller_table(sol::state_view L, const caller& who)
     return t;
 }
 
+// A read document pushed as lua_json's decoder would make it of its text, without writing and reading it again.
+void push_json(lua_State* L, const js::jvalue& v)
+{
+    switch (v.k)
+    {
+        case js::jvalue::kind::null:
+            lua_pushnil(L);
+            return;
+        case js::jvalue::kind::boolean:
+            lua_pushboolean(L, v.b);
+            return;
+        case js::jvalue::kind::string:
+            lua_pushlstring(L, v.s.data(), v.s.size());
+            return;
+        case js::jvalue::kind::number:
+        {
+            const char* b = v.s.data();
+            const char* e = b + v.s.size();
+            int64_t n = 0;
+            const bool whole = v.s.find_first_of(".eE") == std::string::npos;
+            if (whole && std::from_chars(b, e, n).ec == std::errc{})
+                lua_pushnumber(L, static_cast<double>(n));
+            else
+                lua_pushnumber(L, std::strtod(v.s.c_str(), nullptr));
+            return;
+        }
+        case js::jvalue::kind::array:
+        {
+            lua_createtable(L, static_cast<int>(v.items.size()), 0);
+            int i = 1;
+            for (const js::jvalue& x : v.items)
+            {
+                push_json(L, x);
+                lua_rawseti(L, -2, i++);
+            }
+            return;
+        }
+        case js::jvalue::kind::object:
+            lua_createtable(L, 0, static_cast<int>(v.members.size()));
+            for (const auto& [k, x] : v.members)
+            {
+                lua_pushlstring(L, k.data(), k.size());
+                push_json(L, x);
+                lua_rawset(L, -3);
+            }
+            return;
+    }
+    lua_pushnil(L);
+}
+
 sol::object lua_of(sol::state& L, const js::jvalue& v)
 {
-    const std::string text = js::written(v);
-    const char* p = text.data();
-    auto st = socketley::lua_json::json_status::ok;
-    sol::object o = socketley::lua_json::json_decode_value(L, p, text.data() + text.size(), 0, st);
-    return st == socketley::lua_json::json_status::ok ? o : sol::make_object(L, sol::lua_nil);
+    lua_State* s = L.lua_state();
+    if (!lua_checkstack(s, 2 * js::json_max_depth + 8))
+        return sol::make_object(L, sol::lua_nil);
+    push_json(s, v);
+    sol::object o(s, -1);
+    lua_pop(s, 1);
+    return o;
 }
 
 std::string text_block(std::string_view s)
 {
-    return "[{\"type\":\"text\",\"text\":" + js::quote(s) + "}]";
+    std::string o;
+    o.reserve(s.size() + 32);
+    o.append("[{\"type\":\"text\",\"text\":");
+    js::quote_into(o, s);
+    o.append("}]");
+    return o;
+}
+
+// A string or number the handler gave, as text, without a copy of a string.
+std::string_view text_of(const sol::object& v, std::string& number)
+{
+    if (v.get_type() == sol::type::string)
+        return v.as<std::string_view>();
+    number = v.as<std::string>();
+    return number;
 }
 
 // What a tool's handler returned, as its result: a string, or a table of text, content, structured and error.
@@ -96,7 +165,8 @@ bool tool_answer(const sol::object& v, tool_result& out, std::string& why)
     out.content = "[]";
     if (v.get_type() == sol::type::string || v.get_type() == sol::type::number)
     {
-        out.content = text_block(v.as<std::string>());
+        std::string number;
+        out.content = text_block(text_of(v, number));
         return true;
     }
     if (v.get_type() != sol::type::table)
@@ -117,6 +187,11 @@ bool tool_answer(const sol::object& v, tool_result& out, std::string& why)
             why = "the tool's content " + err;
             return false;
         }
+    }
+    else if (text.valid() && (text.get_type() == sol::type::string || text.get_type() == sol::type::number))
+    {
+        std::string number;
+        out.content = text_block(text_of(text, number));
     }
     else if (text.valid() && text.get_type() != sol::type::lua_nil)
         out.content = text_block(text.as<std::string>());
@@ -211,7 +286,8 @@ void register_lua_table(runtime_instance* owner, sol::state& lua, sol::table& se
             return fail("mcp.tool " + t.def.name + " needs a handler function");
         L[handlers_key][tools_key][t.def.name] = *fn;
         const std::string name = t.def.name;
-        t.call = [rt, name](const js::jvalue& args, const caller& who, tool_done done) {
+        t.call = std::make_shared<const std::function<void(const js::jvalue&, const caller&, tool_done)>>(
+                     [rt, name](const js::jvalue& args, const caller& who, tool_done done) {
             std::string why;
             sol::protected_function f = handler(rt, tools_key, name, why);
             if (!f.valid())
@@ -223,7 +299,7 @@ void register_lua_table(runtime_instance* owner, sol::state& lua, sol::table& se
             sol::state& S = ctx->state();
             // On a coroutine, so a handler that waits on socketley.http or socketley.db lets the runtime go on serving.
             auto& sus = ctx->suspender();
-            sus.set_next_result([done](lua_State* th, int n, const char* error) {
+            sus.set_next_result([done = std::move(done)](lua_State* th, int n, const char* error) {
                 tool_result out;
                 // A tool that raised has failed, which is the model's to read; the suspender has told the operator.
                 if (error)
@@ -240,7 +316,7 @@ void register_lua_table(runtime_instance* owner, sol::state& lua, sol::table& se
             });
             lua_suspender::id_t id = 0;
             sus.start(f, "mcp tool", ctx->callback_timeout_ms(), id, lua_of(S, args), caller_table(S, who));
-        };
+        });
         auto& tools = rt->declared().tools;
         std::erase_if(tools, [&](const lua_tool& x) { return x.def.name == name; });
         tools.push_back(std::move(t));

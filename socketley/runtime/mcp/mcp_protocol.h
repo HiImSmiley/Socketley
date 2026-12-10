@@ -84,6 +84,9 @@ public:
     // The contents array of the resource; false with `why` when it cannot be read.
     virtual bool read_resource(const resource_def& r, const caller& who, std::string& contents, std::string& why) = 0;
     // The messages array and a description; false with `why` when the prompt cannot be made.
+    // Room for the written tools/list answer of an administering caller or not, kept until the tools change; none to
+    // write it every time.
+    virtual std::string* tools_list_cache(bool /*admin*/) { return nullptr; }
     virtual bool get_prompt(const prompt_def& p, const json::jvalue& args, const caller& who, std::string& messages,
                             std::string& description, std::string& why) = 0;
 };
@@ -91,6 +94,8 @@ public:
 struct server_info
 {
     std::string name, title, version, instructions;
+    // Its serverInfo object, written once; cleared by whoever changes the fields above.
+    mutable std::string json{};
 };
 
 // The headers a message is checked against; empty for one not sent.

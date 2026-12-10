@@ -62,6 +62,8 @@ constexpr uint64_t kept_max = 256ull << 20;
 // Descriptors kept open; past this a large file is opened for each request instead of kept.
 constexpr uint64_t fds_max = 4096;
 constexpr size_t entries_max = 200000;
+// Kept apart from the entries, so addresses that miss cannot push the site's pages out.
+constexpr size_t missing_max = 16384;
 // Text outside these sizes is sent as it is: too small to gain, or too large for the helper to hold.
 constexpr uint64_t compress_min = 256;
 constexpr uint64_t compress_max = 32ull << 20;
@@ -534,6 +536,7 @@ void web_run::forget_all()
     // Every page is asked of the disk again the next time it runs.
     ++m_site_gen;
     m_entries.clear();
+    m_missing.clear();
     m_not_found.reset();
     m_fallback_entry.reset();
 }
@@ -793,12 +796,22 @@ std::shared_ptr<entry> web_run::lookup(const std::string& path)
         else
             m_entries.erase(it);
     }
+    // A miss already seen, while a change to the tree would have forgotten it, is answered without the disk.
+    if (!e && m_watching)
+        if (const auto mi = m_missing.find(path); mi != m_missing.end())
+            return missing(mi->second);
     if (!e)
     {
         if (m_entries.size() >= entries_max)
             forget_all();
         m_transient = false;
         e = resolve(path);
+        if (e->shared && m_watching && !m_transient)
+        {
+            if (m_missing.size() >= missing_max)
+                m_missing.clear();
+            m_missing.emplace(path, path.find('.', path.rfind('/')) != std::string::npos);
+        }
         if (m_transient && e->what != entry::kind::file)
         {
             auto u = std::make_shared<entry>();

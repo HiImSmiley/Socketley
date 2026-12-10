@@ -23,7 +23,8 @@ class mcp_run;
 struct lua_tool
 {
     tool_def def;
-    std::function<void(const json::jvalue&, const caller&, tool_done)> call;
+    // Shared, so a call in flight keeps its handler while a script read again replaces the declaration.
+    std::shared_ptr<const std::function<void(const json::jvalue&, const caller&, tool_done)>> call;
     // Declared by a program, not a script, so a script read again leaves it.
     bool kept{false};
 };

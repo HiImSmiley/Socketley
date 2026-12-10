@@ -1,6 +1,8 @@
 #include "mcp_protocol.h"
 
 #include <algorithm>
+#include <charconv>
+#include <initializer_list>
 #include <optional>
 
 #include "mcp_schema.h"
@@ -42,38 +44,74 @@ struct message
     bool legacy{false};
 };
 
-reply error_reply(const message& m, int code, std::string_view text, std::string_view data = {}, int status = 200)
+reply error_reply(std::string_view id, int code, std::string_view text, std::string_view data = {}, int status = 200)
 {
     ++stats().errors;
     reply r;
     r.status = status;
-    r.body = "{\"jsonrpc\":\"2.0\",\"id\":" + m.id + ",\"error\":{\"code\":" + std::to_string(code) +
-             ",\"message\":" + js::quote(text);
+    char num[16];
+    const auto end = std::to_chars(num, num + sizeof num, code).ptr;
+    r.body.reserve(80 + id.size() + text.size() + data.size());
+    r.body.append("{\"jsonrpc\":\"2.0\",\"id\":").append(id).append(",\"error\":{\"code\":").append(num, end);
+    r.body.append(",\"message\":");
+    js::quote_into(r.body, text);
     if (!data.empty())
-        r.body += ",\"data\":" + std::string(data);
-    r.body += "}}";
+        r.body.append(",\"data\":").append(data);
+    r.body.append("}}");
     return r;
 }
 
-std::string server_info_json(const server_info& info)
+reply error_reply(const message& m, int code, std::string_view text, std::string_view data = {}, int status = 200)
 {
-    std::string o = "{\"name\":" + js::quote(info.name) + ",\"version\":" + js::quote(info.version);
-    if (!info.title.empty())
-        o += ",\"title\":" + js::quote(info.title);
-    return o + "}";
+    return error_reply(m.id, code, text, data, status);
 }
 
-// A result: what the method gave, with the fields every result of the revision carries.
-reply result_reply(const message& m, const server_info& info, std::string_view fields)
+const std::string& server_info_json(const server_info& info)
+{
+    if (info.json.empty())
+    {
+        std::string& o = info.json;
+        o = "{\"name\":" + js::quote(info.name) + ",\"version\":" + js::quote(info.version);
+        if (!info.title.empty())
+            o += ",\"title\":" + js::quote(info.title);
+        o += "}";
+    }
+    return info.json;
+}
+
+// A result: what the method gave, with the fields every result of the revision carries; `parts` are the fields in
+// pieces, so a tool's content goes into the body without a copy of its own first.
+reply result_reply(std::string_view id, bool legacy, const server_info& info,
+                   std::initializer_list<std::string_view> parts)
 {
     reply r;
-    r.body = "{\"jsonrpc\":\"2.0\",\"id\":" + m.id + ",\"result\":{\"resultType\":\"complete\"";
-    if (!fields.empty())
-        r.body += "," + std::string(fields);
-    if (!m.legacy)
-        r.body += ",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":" + server_info_json(info) + "}";
-    r.body += "}}";
+    size_t n = 64 + id.size();
+    for (const std::string_view f : parts)
+        n += f.size();
+    static const std::string none;
+    const std::string& si = legacy ? none : server_info_json(info);
+    n += legacy ? 0 : 48 + si.size();
+    r.body.reserve(n + 4);
+    r.body.append("{\"jsonrpc\":\"2.0\",\"id\":").append(id).append(",\"result\":{\"resultType\":\"complete\"");
+    bool first = true;
+    for (const std::string_view f : parts)
+    {
+        if (f.empty())
+            continue;
+        if (first)
+            r.body += ',';
+        first = false;
+        r.body.append(f);
+    }
+    if (!legacy)
+        r.body.append(",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":").append(si).append("}");
+    r.body.append("}}");
     return r;
+}
+
+reply result_reply(const message& m, const server_info& info, std::string_view fields)
+{
+    return result_reply(m.id, m.legacy, info, {fields});
 }
 
 std::string capabilities_json(backend& b)
@@ -119,24 +157,29 @@ const js::jvalue* object_member(const js::jvalue& v, std::string_view name)
     return m && m->k == js::jvalue::kind::object ? m : nullptr;
 }
 
-// A tool's end as the answer to `m`.
-reply tool_reply(const message& m, const server_info& info, bool ok, const tool_result& out, const std::string& why)
+// A tool's end as the answer to the message of `id`.
+reply tool_reply(std::string_view id, bool legacy, const server_info& info, bool ok, const tool_result& out,
+                 const std::string& why)
 {
     if (!ok)
-        return error_reply(m, internal_error, why.empty() ? "the tool could not be run" : why);
+        return error_reply(id, internal_error, why.empty() ? "the tool could not be run" : why);
     if (out.is_error)
         ++stats().tool_errors;
-    std::string f = "\"content\":" + out.content;
-    if (!out.structured.empty())
-        f += ",\"structuredContent\":" + out.structured;
-    if (out.is_error)
-        f += ",\"isError\":true";
-    return result_reply(m, info, f);
+    const bool structured = !out.structured.empty();
+    return result_reply(id, legacy, info,
+                        {"\"content\":", out.content, structured ? ",\"structuredContent\":" : "",
+                         structured ? std::string_view(out.structured) : std::string_view(),
+                         out.is_error ? ",\"isError\":true" : ""});
+}
+
+reply tool_reply(const message& m, const server_info& info, bool ok, const tool_result& out, const std::string& why)
+{
+    return tool_reply(m.id, m.legacy, info, ok, out, why);
 }
 
 // The answer, or none when a tool was started and `later` hears its answer.
-std::optional<reply> dispatch(backend& b, const server_info& info, const message& m, const caller& who,
-                              const std::function<void(reply)>& later)
+std::optional<reply> dispatch(backend& b, const server_info& info, message& m, const caller& who,
+                              std::function<void(reply)>& later)
 {
     const std::string_view method = m.method;
     if (method == "initialize")
@@ -162,6 +205,9 @@ std::optional<reply> dispatch(backend& b, const server_info& info, const message
     if (method == "tools/list")
     {
         // A key that may not administer is not shown what it may not call, so the list is its own.
+        std::string* cached = b.tools_list_cache(who.admin);
+        if (cached && !cached->empty())
+            return result_reply(m, info, *cached);
         bool per_caller = false;
         std::string f = "\"tools\":[";
         bool first = true;
@@ -174,7 +220,10 @@ std::optional<reply> dispatch(backend& b, const server_info& info, const message
             first = false;
             f += tool_json(t);
         }
-        return result_reply(m, info, f + "]" + cache_fields(per_caller));
+        f += "]" + cache_fields(per_caller);
+        if (cached)
+            *cached = f;
+        return result_reply(m, info, f);
     }
     if (method == "tools/call")
     {
@@ -198,8 +247,10 @@ std::optional<reply> dispatch(backend& b, const server_info& info, const message
             out.is_error = true;
             return tool_reply(m, info, true, out, {});
         }
+        // The continuation keeps the id, the revision and the answer's way back; info outlives every call in flight.
         b.call_tool(*it, args ? *args : no_args, who,
-                    [m, info, later](bool ok, tool_result out, std::string why) { later(tool_reply(m, info, ok, out, why)); });
+                    [id = std::move(m.id), legacy = m.legacy, info = &info, later = std::move(later)](
+                        bool ok, tool_result out, std::string why) { later(tool_reply(id, legacy, *info, ok, out, why)); });
         return std::nullopt;
     }
     if (method == "resources/list")
@@ -300,7 +351,7 @@ counters& stats()
 
 static std::optional<reply> handle_or_start(backend& b, const server_info& info, const headers& h,
                                             std::string_view body, const caller& who,
-                                            const std::function<void(reply)>& later)
+                                            std::function<void(reply)>& later)
 {
     ++stats().requests;
     message m;
@@ -327,13 +378,14 @@ static std::optional<reply> handle_or_start(backend& b, const server_info& info,
             return reply{202, {}};
         return error_reply(m, invalid_request, "Invalid Request", {}, 400);
     }
-    m.method = method->s;
+    m.method = std::move(const_cast<js::jvalue*>(method)->s);
     if (const js::jvalue* p = js::member(doc, "params"))
     {
         if (p->k != js::jvalue::kind::object && p->k != js::jvalue::kind::null)
             return error_reply(m, invalid_params, "params is an object");
+        // Moved out of the document, which is not read again.
         if (p->k == js::jvalue::kind::object)
-            m.params = *p;
+            m.params = std::move(const_cast<js::jvalue&>(*p));
     }
     if (m.params.k != js::jvalue::kind::object)
         m.params.k = js::jvalue::kind::object;
@@ -372,6 +424,7 @@ static std::optional<reply> handle_or_start(backend& b, const server_info& info,
 void handle(backend& b, const server_info& info, const headers& h, std::string_view body, const caller& who,
             std::function<void(reply)> answer)
 {
+    // handle_or_start moves `answer` into a tool's continuation only when it answers nothing now.
     if (std::optional<reply> r = handle_or_start(b, info, h, body, who, answer))
         answer(std::move(*r));
 }

@@ -361,13 +361,15 @@ int skl_mcp_tool(skl_runtime* runtime, const char* name, const char* description
         if (input_schema_json)
             t.def.input_schema = input_schema_json;
         t.kept = true;
-        t.call = [state = runtime->s, fn, user](const socketley::json::jvalue& args, const mcp::caller& who,
-                                                mcp::tool_done done) {
-            auto* call = new skl_mcp_call{state, std::move(done)};
-            std::string text;
-            socketley::json::write_into(text, args);
-            fn(user, call, text.c_str(), who.name.c_str());
-        };
+        t.call = std::make_shared<const std::function<void(const socketley::json::jvalue&, const mcp::caller&,
+                                                           mcp::tool_done)>>(
+            [state = runtime->s, fn, user](const socketley::json::jvalue& args, const mcp::caller& who,
+                                           mcp::tool_done done) {
+                auto* call = new skl_mcp_call{state, std::move(done)};
+                std::string text;
+                socketley::json::write_into(text, args);
+                fn(user, call, text.c_str(), who.name.c_str());
+            });
         static_cast<mcp_instance*>(rt)->declare_tool(std::move(t));
     });
     if (!ran || !why.empty())

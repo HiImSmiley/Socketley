@@ -177,9 +177,11 @@ has "two pipelined requests are answered in order" "$(printf '%s' "$two" | grep 
 printf '<html><body>home, changed</body></html>\n' > "$W/index.html"
 for _ in $(seq 1 30); do get "$U/" >/dev/null; grep -q changed "$T/b" && break; sleep 0.1; done
 has "a changed page is served at once" "$(cat "$T/b")" 'changed'
+expect "an address asked before its file exists is a 404" "$(code "$U/new.txt")" "404"
+expect "and again, from what the first found" "$(code "$U/new.txt")" "404"
 printf 'new\n' > "$W/new.txt"
 for _ in $(seq 1 30); do [ "$(code "$U/new.txt")" = 200 ] && break; sleep 0.1; done
-expect "a new file is served" "$(code "$U/new.txt")" "200"
+expect "a new file is served, though its address was a 404 before" "$(code "$U/new.txt")" "200"
 rm "$W/new.txt"
 for _ in $(seq 1 30); do [ "$(code "$U/new.txt")" = 404 ] && break; sleep 0.1; done
 expect "a removed one is gone" "$(code "$U/new.txt")" "404"

@@ -77,7 +77,7 @@ struct fake : backend
     }
 };
 
-const server_info info{"shop", "Shop", "1.0", "Ask about orders."};
+const server_info info{"shop", "Shop", "1.0", "Ask about orders.", {}};
 
 const std::string meta = R"("_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}})";
 

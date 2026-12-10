@@ -38,6 +38,7 @@ public:
     std::string stats() const;
 
     const std::vector<tool_def>& tools() const override { return m_tools; }
+    std::string* tools_list_cache(bool admin) override { return &m_tools_list[admin ? 1 : 0]; }
     const std::vector<resource_def>& resources() const override { return m_resources; }
     const std::vector<prompt_def>& prompts() const override { return m_prompts; }
     void call_tool(const tool_def& t, const json::jvalue& args, const caller& who, tool_done done) override;
@@ -82,6 +83,8 @@ private:
     socketley::http::conn_server m_http;
     server_info m_info;
     std::vector<tool_def> m_tools;
+    // The written tools/list of a caller who may not administer and of one who may, until collect() sees a change.
+    std::string m_tools_list[2];
     std::vector<resource_def> m_resources;
     std::vector<prompt_def> m_prompts;
     size_t m_declared_seen{SIZE_MAX};

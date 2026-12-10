@@ -711,6 +711,16 @@ private:
     void send_queued(session& s, connection& c, queued q);
     // False when the message is larger than the client takes, which counts as delivered.
     bool write_publish_to(session& s, connection& c, uint16_t id, const queued& q, bool dup);
+    // A QoS 0 PUBLISH without subscription ids, written once a route for each level and retain flag.
+    bool write_qos0(session& s, connection& c, const message& m, bool retain_flag);
+    // A message's 5.0 properties, in m_props_scratch.
+    std::string_view publish_props(const message& m, const std::vector<uint32_t>& sub_ids);
+    struct publish_once
+    {
+        const message* msg{nullptr};
+        std::string    bytes;
+    };
+    publish_once m_qos0[2][2];
     void send_packet(connection& c, std::string_view bytes);
     client_info info_of(const connection& c) const;
     void resend(session& s, connection& c);

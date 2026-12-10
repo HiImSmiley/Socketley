@@ -73,6 +73,7 @@ bool mcp_run::start(std::string& why)
     m_info.title = m_info.name;
     m_info.version = SOCKETLEY_VERSION;
     m_info.instructions = std::string(m_owner.get_instructions());
+    m_info.json.clear();
     m_origins = socketley::http::cors::origins::parse(m_owner.get_origins());
     if (!m_owner.get_keys_path().empty() && !reload_keys(why))
         return false;
@@ -194,6 +195,8 @@ void mcp_run::collect()
     if (d.gen == m_declared_seen)
         return;
     m_declared_seen = d.gen;
+    m_tools_list[0].clear();
+    m_tools_list[1].clear();
     m_tools.clear();
     m_resources.clear();
     m_prompts.clear();
@@ -229,9 +232,9 @@ void mcp_run::call_tool(const tool_def& t, const json::jvalue& args, const calle
     for (const auto& l : m_owner.declared().tools)
         if (l.def.name == t.name)
         {
-            // A copy, since a handler that waits may outlive this declaration when the script is read again.
+            // Held, since a handler that waits may outlive this declaration when the script is read again.
             const auto call = l.call;
-            call(args, who, std::move(done));
+            (*call)(args, who, std::move(done));
             return;
         }
     done(false, {}, "the tool " + t.name + " is no longer declared");
@@ -369,16 +372,20 @@ void mcp_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, int
 {
     if (status >= 400)
         ++m_refused;
+    char num[24];
     std::string& o = c->out;
-    o += "HTTP/1.1 " + std::to_string(status) + " " + socketley::http::status_text(status) + "\r\n";
+    o.reserve(o.size() + 160 + extra.size() + body.size());
+    o.append("HTTP/1.1 ").append(num, std::to_chars(num, num + sizeof num, status).ptr).append(" ");
+    o.append(socketley::http::status_text(status)).append("\r\n");
     if (!body.empty())
-        o += "Content-Type: application/json\r\n";
-    o += "Content-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
-    o += extra;
+        o.append("Content-Type: application/json\r\n");
+    o.append("Content-Length: ").append(num, std::to_chars(num, num + sizeof num, body.size()).ptr);
+    o.append("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n");
+    o.append(extra);
     if (!c->keep_alive)
-        o += "Connection: close\r\n";
-    o += "\r\n";
-    o += body;
+        o.append("Connection: close\r\n");
+    o.append("\r\n");
+    o.append(body);
 }
 
 bool mcp_run::admits(const std::shared_ptr<socketley::http::server_conn>& c, std::string_view method,
@@ -492,19 +499,22 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             answer(c, refusal, {});
             break;
         }
-        const std::string method(v.method), path(v.path);
-        const std::string body(c->in.view(v.head_len, v.body_len));
-        c->in.consume(v.head_len + v.body_len);
+        // Read in place: nothing below writes to `in`, and a tool that waits has taken what it needs of the body.
+        const size_t used = v.head_len + v.body_len;
+        const std::string_view body = c->in.view(v.head_len, v.body_len);
         c->keep_alive = !v.close;
         runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
-        if (!admits(c, method, path, f, who, cors))
+        if (!admits(c, v.method, v.path, f, who, cors))
+        {
+            c->in.consume(used);
             continue;
+        }
         collect();
         // A tool whose handler waits answers on a later turn, and nothing more is read off the connection meanwhile.
         auto in_line = std::make_shared<bool>(true);
         std::weak_ptr<socketley::http::server_conn> weak = c;
         c->waiting = true;
-        handle(*this, m_info, h, body, who, [this, weak, cors, in_line](reply rep) {
+        handle(*this, m_info, h, body, who, [this, weak, cors = std::move(cors), in_line](reply rep) {
             auto cc = weak.lock();
             if (!cc || cc->dead || m_stopped)
                 return;
@@ -513,6 +523,7 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             if (!*in_line)
                 m_http.resume(cc);
         });
+        c->in.consume(used);
         *in_line = false;
     }
 }

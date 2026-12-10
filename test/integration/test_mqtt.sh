@@ -288,6 +288,32 @@ if phase == "main":
             truth("and what is left of its expiry", 295 <= m.props.get(MESSAGE_EXPIRY, 0) <= 300, m.props)
             check("and the payload, bytes as they were", m.payload, b"\x00\x01binary")
 
+        # One QoS 0 message to subscribers of each level, retain handling and subscription id: each its own bytes.
+        subs = {"v311": connected(port, "qz-311", version=4), "v5": connected(port, "qz-5"),
+                "v5b": connected(port, "qz-5b"), "rap": connected(port, "qz-rap"), "sid": connected(port, "qz-sid")}
+        for k, c in subs.items():
+            c.subscribe(("qz/#", 8 if k == "rap" else 0), props={SUB_ID: 7} if k == "sid" else None)
+        qpub = connected(port, "qz-pub")
+        qpub.publish("qz/a", "hello", retain=True, props={USER_PROPERTY: [("u", "1")], CONTENT_TYPE: "text/plain"})
+        qpub.publish("qz/b", "two")
+        for k, c in subs.items():
+            got = c.messages(2)
+            check(f"QoS 0 to the {k} subscriber: both messages, in order", [(m.topic, m.payload) for m in got],
+                  [("qz/a", b"hello"), ("qz/b", b"two")])
+            if len(got) == 2:
+                check(f"QoS 0 to the {k} subscriber: the retain flag as its options say", [m.retain for m in got],
+                      [k == "rap", False])
+                v5 = k != "v311"
+                check(f"QoS 0 to the {k} subscriber: the properties of its level", got[0].props.get(USER_PROPERTY),
+                      [("u", "1")] if v5 else None)
+                check(f"QoS 0 to the {k} subscriber: its own subscription id only", got[0].props.get(SUB_ID),
+                      [7] if k == "sid" else None)
+                check(f"QoS 0 to the {k} subscriber: the second message carries none of the first's properties",
+                      got[1].props.get(CONTENT_TYPE), None)
+            c.disconnect()
+        qpub.publish("qz/a", "", retain=True)
+        qpub.disconnect()
+
         # A topic alias set once and used alone after.
         pub.publish("pr/alias/long/topic", "one", props={ALIAS: 1})
         pub.publish("", "two", props={ALIAS: 1})

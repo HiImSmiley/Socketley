@@ -1080,6 +1080,9 @@ void broker::route(const message_ptr& m, bool notify, const std::vector<std::str
     m_routing = true;
     plain.clear();
     const uint64_t stamp = ++m_route_stamp;
+    for (auto& level : m_qos0)
+        for (publish_once& e : level)
+            e.msg = nullptr;
     std::vector<std::pair<session*, sub_options>> shared;
     m_subs.match(
         m->topic,
@@ -1139,7 +1142,6 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
     connection* c = s.conn ? conn_of(s.conn) : nullptr;
     if (c && c->ph != connection::phase::open)
         c = nullptr;
-    queued q{m, qos, retain_flag, std::move(sub_ids)};
     if (qos == 0)
     {
         if (!c)
@@ -1149,10 +1151,18 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
             ++m_stats.dropped_slow;
             return;
         }
-        if (write_publish_to(s, *c, 0, q, false))
+        // Inside a route, the message's bytes are shared by its subscribers without a reference taken per copy.
+        if (m_routing && sub_ids.empty() && m->payload.size() < shared_payload_bytes)
+        {
+            if (write_qos0(s, *c, *m, retain_flag))
+                ++m_stats.sent[0];
+            return;
+        }
+        if (write_publish_to(s, *c, 0, queued{m, qos, retain_flag, std::move(sub_ids)}, false))
             ++m_stats.sent[0];
         return;
     }
+    queued q{m, qos, retain_flag, std::move(sub_ids)};
     mark(s);
     // What one owner's sessions hold is bounded in bytes, as the queue of each is in messages: the oldest waiting
     // go first, and a message that does not fit even then is not kept.
@@ -1161,13 +1171,16 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
         const auto it = m_held_by.find(s.owner);
         return it == m_held_by.end() ? size_t{0} : it->second;
     };
-    while (held() + size > m_cfg.queue_max_bytes && !s.queue.empty())
+    // The owner's total is looked up once; only a queue being cut for room asks again.
+    size_t now_held = held();
+    while (now_held + size > m_cfg.queue_max_bytes && !s.queue.empty())
     {
         release(s, s.queue.front().msg);
         s.queue.pop_front();
         ++m_stats.dropped_queue;
+        now_held = held();
     }
-    if (held() + size > m_cfg.queue_max_bytes)
+    if (now_held + size > m_cfg.queue_max_bytes)
     {
         ++m_stats.dropped_queue;
         return;
@@ -1240,6 +1253,56 @@ void broker::pump(session& s)
     }
 }
 
+std::string_view broker::publish_props(const message& m, const std::vector<uint32_t>& sub_ids)
+{
+    // In the order the specification lists them, as put_properties writes a packet's own.
+    std::string& pr = m_props_scratch;
+    pr.clear();
+    if (m.payload_format)
+        put_prop_byte(pr, 0x01, *m.payload_format);
+    if (m.expires_ms)
+    {
+        const int64_t left = m.expires_ms - m_io.now_ms();
+        put_prop_u32(pr, 0x02, static_cast<uint32_t>(std::max<int64_t>(1, (left + 999) / 1000)));
+    }
+    if (m.content_type)
+        put_prop_str(pr, 0x03, *m.content_type);
+    if (m.response_topic)
+        put_prop_str(pr, 0x08, *m.response_topic);
+    if (m.correlation_data)
+        put_prop_str(pr, 0x09, *m.correlation_data);
+    for (const uint32_t sid : sub_ids)
+        put_prop_varint(pr, 0x0B, sid);
+    for (const auto& [k, v] : m.user)
+        put_prop_pair(pr, 0x26, k, v);
+    return pr;
+}
+
+bool broker::write_qos0(session& s, connection& c, const message& m, bool retain_flag)
+{
+    // Every subscriber of one level and retain flag is sent the same bytes, so a route writes them once for all.
+    publish_once& e = m_qos0[c.level == level_5][retain_flag];
+    if (e.msg != &m)
+    {
+        publish_parts p;
+        p.retain  = retain_flag;
+        p.topic   = m.topic;
+        p.payload = m.payload;
+        if (c.level == level_5)
+            p.props = publish_props(m, {});
+        e.bytes.clear();
+        write_publish_parts(e.bytes, c.level, p);
+        e.msg = &m;
+    }
+    if (s.max_packet && e.bytes.size() > s.max_packet)
+    {
+        ++m_stats.dropped_too_large;
+        return false;
+    }
+    send_packet(c, e.bytes);
+    return true;
+}
+
 bool broker::write_publish_to(session& s, connection& c, uint16_t id, const queued& q, bool dup)
 {
     const message& m = *q.msg;
@@ -1251,29 +1314,7 @@ bool broker::write_publish_to(session& s, connection& c, uint16_t id, const queu
     p.packet_id = id;
     p.payload   = m.payload;
     if (c.level == level_5)
-    {
-        // In the order the specification lists them, as put_properties writes a packet's own.
-        std::string& pr = m_props_scratch;
-        pr.clear();
-        if (m.payload_format)
-            put_prop_byte(pr, 0x01, *m.payload_format);
-        if (m.expires_ms)
-        {
-            const int64_t left = m.expires_ms - m_io.now_ms();
-            put_prop_u32(pr, 0x02, static_cast<uint32_t>(std::max<int64_t>(1, (left + 999) / 1000)));
-        }
-        if (m.content_type)
-            put_prop_str(pr, 0x03, *m.content_type);
-        if (m.response_topic)
-            put_prop_str(pr, 0x08, *m.response_topic);
-        if (m.correlation_data)
-            put_prop_str(pr, 0x09, *m.correlation_data);
-        for (const uint32_t sid : q.sub_ids)
-            put_prop_varint(pr, 0x0B, sid);
-        for (const auto& [k, v] : m.user)
-            put_prop_pair(pr, 0x26, k, v);
-        p.props = pr;
-    }
+        p.props = publish_props(m, q.sub_ids);
     if (s.max_packet && publish_parts_size(c.level, p) > s.max_packet)
     {
         ++m_stats.dropped_too_large;
