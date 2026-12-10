@@ -25,6 +25,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_ports.sh"
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_split_shards
 T="$SOCKETLEY_TMPD"

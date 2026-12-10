@@ -79,8 +79,8 @@ check "with one node per shard"     "3"  "$(nodes srv)"
 # Each of them is a listener, not just a file.
 LISTENING=0
 for i in 0 1 2; do
-    printf 'hello\n' | timeout 3 nc -q0 -U "$SOCKETLEY_TMPD/srv#$i.sock" >/dev/null 2>&1 \
-        && LISTENING=$((LISTENING+1))
+    timeout 3 python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"hello\n")' \
+        "$SOCKETLEY_TMPD/srv#$i.sock" >/dev/null 2>&1 && LISTENING=$((LISTENING+1))
 done
 check "and all three answer" "3" "$LISTENING"
 

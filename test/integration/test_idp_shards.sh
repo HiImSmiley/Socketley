@@ -33,6 +33,7 @@ stats_of() { sleep 0.6; "$BIN" stats "$1" 2>/dev/null; }
 sum_of() { awk -F: -v k="$1" '$1 == k { n += $2 } END { print n + 0 }'; }
 
 echo "=== Integration: an idp runtime of several shards, one writing the accounts and every one signing in ==="
+python3 -c 'import jwt' 2>/dev/null || { echo "  SKIP: python module jwt (PyJWT) is not installed"; exit 0; }
 daemon_isolate idpshards
 T=$SOCKETLEY_TMPD
 PI=$((SL_PORT_BASE + 1995))
