@@ -337,14 +337,17 @@ private:
 };
 
 // SHA512(password) split as RFC 8032 5.1.5 splits the hash of a seed: the clamped scalar and the prefix.
-void ed25519_secret(std::string_view password, std::string& scalar, std::string& prefix)
+bool ed25519_secret(std::string_view password, std::string& scalar, std::string& prefix)
 {
     std::string az = crypto::digest(EVP_sha512(), password);
+    if (az.size() != 64)
+        return false;
     az[0] = static_cast<char>(az[0] & 248);
     az[31] = static_cast<char>((az[31] & 127) | 64);
     scalar = az.substr(0, 32);
     prefix = az.substr(32, 32);
     wipe(az);
+    return true;
 }
 
 // SHA512 of `m` as a little-endian number reduced mod the group's order, 32 bytes.
@@ -367,7 +370,8 @@ std::string ed25519_public(std::string_view password)
     if (!e.ok())
         return {};
     std::string a, prefix;
-    ed25519_secret(password, a, prefix);
+    if (!ed25519_secret(password, a, prefix))
+        return {};
     std::string out = e.encode(e.base_times(a));
     wipe(a);
     wipe(prefix);
@@ -380,7 +384,8 @@ std::string ed25519_signature(std::string_view password, std::string_view nonce)
     if (!e.ok())
         return {};
     std::string a, prefix;
-    ed25519_secret(password, a, prefix);
+    if (!ed25519_secret(password, a, prefix))
+        return {};
     const std::string pub = e.encode(e.base_times(a));
     std::string rm = prefix;
     rm.append(nonce);
