@@ -65,7 +65,8 @@ public:
         for (const piece& p : out)
             fn(p);
     }
-    void cut_into(std::string_view text, std::vector<piece>& out) const;
+    // unicode_only takes every byte through the code point path, the reference the ASCII path is tested against.
+    void cut_into(std::string_view text, std::vector<piece>& out, bool unicode_only = false) const;
 
     // A word's normalized form as cut() gives it, taken as one word of the script it is mostly written in.
     std::string normalize(std::string_view word) const;
@@ -87,6 +88,9 @@ private:
     bool m_cjk_pairs{true};
     std::shared_ptr<const cjk_dict> m_dict;
     bool m_german{false};
+    // An ASCII byte's single separator class (0 none, 1 soft, 2 hard), and whether a word keeps it.
+    uint8_t m_ascii_sep[128]{};
+    bool m_ascii_keep[128]{};
 };
 
 // Helpers the rest of the library shares.

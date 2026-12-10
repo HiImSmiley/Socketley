@@ -86,6 +86,7 @@ private:
     static void to_bits(container& c);
     static void to_array(container& c);
     static container and_of(const container& a, const container& b);
+    static uint64_t and_count(const container& a, const container& b);
     static container or_of(const container& a, const container& b);
     static container andnot_of(const container& a, const container& b);
     // `a` made a | b, a - b, where it is.

@@ -254,6 +254,48 @@ uint32_t bitmap::max() const
     return hi;
 }
 
+// How many values two containers share, of which one at least is an array: counted, the meet never made.
+uint64_t bitmap::and_count(const container& a, const container& b)
+{
+    if (!a.bits.empty() || !b.bits.empty())
+    {
+        const container& arr = a.bits.empty() ? a : b;
+        const uint64_t* bits = (a.bits.empty() ? b : a).bits.data();
+        uint64_t n = 0;
+        for (const uint16_t lo : arr.arr)
+            n += (bits[lo >> 6] >> (lo & 63)) & 1;
+        return n;
+    }
+    const auto& s = a.arr.size() <= b.arr.size() ? a.arr : b.arr;
+    const auto& l = a.arr.size() <= b.arr.size() ? b.arr : a.arr;
+    uint64_t n = 0;
+    if (s.size() * 32 < l.size())
+    {
+        auto from = l.begin();
+        for (const uint16_t x : s)
+        {
+            from = std::lower_bound(from, l.end(), x);
+            if (from == l.end())
+                break;
+            n += *from == x;
+        }
+        return n;
+    }
+    // A merge without a branch on which side is smaller: each step moves the side that is behind, or both.
+    const uint16_t* p = s.data();
+    const uint16_t* pe = p + s.size();
+    const uint16_t* q = l.data();
+    const uint16_t* qe = q + l.size();
+    while (p < pe && q < qe)
+    {
+        const uint16_t x = *p, y = *q;
+        n += x == y;
+        p += x <= y;
+        q += y <= x;
+    }
+    return n;
+}
+
 bitmap::container bitmap::and_of(const container& a, const container& b)
 {
     container r;
@@ -576,7 +618,7 @@ uint64_t bitmap::and_size(const bitmap& o) const
                 for (size_t w = 0; w < 1024; ++w)
                     n += static_cast<uint64_t>(__builtin_popcountll(a.bits[w] & b.bits[w]));
             else
-                n += and_of(a, b).card;
+                n += and_count(a, b);
         }
     }
     return n;

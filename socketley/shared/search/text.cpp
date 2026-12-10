@@ -453,6 +453,12 @@ text_cutter::text_cutter(const text_rules& rules)
         m_first_byte[static_cast<unsigned char>(p.text[0])] = true;
     for (const std::string& w : rules.stop_words)
         m_stop.insert(encode_all(first_steps(decode_all(w))));
+    for (uint32_t b = 1; b < 128; ++b)
+    {
+        if (single_separator(b))
+            m_ascii_sep[b] = in_list(hard_separator_cps, sizeof(hard_separator_cps) / sizeof(hard_separator_cps[0]), b) ? 2 : 1;
+        m_ascii_keep[b] = !(is_control(b) && !is_whitespace(b));
+    }
 }
 
 bool text_cutter::single_separator(uint32_t cp) const
@@ -471,7 +477,7 @@ std::string text_cutter::normalize(std::string_view word) const
     return m_german ? german_normalize(out) : out;
 }
 
-void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
+void text_cutter::cut_into(std::string_view text, std::vector<piece>& out, bool unicode_only) const
 {
     // A word, a stop word where its lemma before lower case is one.
     const auto word = [&](size_t start, size_t end, uint8_t sc) {
@@ -489,9 +495,7 @@ void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
     };
     // The text between two matches: one word if it is all digits and punctuation, else a word per script run, a run of
     // Han and kana in overlapping pairs.
-    const auto chunk = [&](size_t a, size_t b) {
-        if (a >= b)
-            return;
+    const auto chunk_any = [&](size_t a, size_t b) {
         const std::string_view c = text.substr(a, b - a);
         if (text::numeric_or_punct(c))
         {
@@ -565,12 +569,77 @@ void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
             k = j;
         }
     };
+    // An ASCII chunk is one word: its bytes less control characters, in lower case where a letter makes it Latin.
+    const auto chunk = [&](size_t a, size_t b) {
+        if (a >= b)
+            return;
+        if (unicode_only)
+        {
+            chunk_any(a, b);
+            return;
+        }
+        piece& p = out.emplace_back();
+        p.start = static_cast<uint32_t>(a);
+        p.len = static_cast<uint32_t>(b - a);
+        p.lemma.resize(b - a);
+        size_t n = 0;
+        bool letter = false, ascii = true;
+        for (size_t i = a; i < b; ++i)
+        {
+            const unsigned char ch = static_cast<unsigned char>(text[i]);
+            ascii &= ch < 0x80;
+            p.lemma[n] = static_cast<char>(ch);
+            n += ch < 0x80 && m_ascii_keep[ch];
+            letter |= static_cast<unsigned char>((ch | 0x20) - 'a') < 26;
+        }
+        if (!ascii)
+        {
+            out.pop_back();
+            chunk_any(a, b);
+            return;
+        }
+        p.lemma.resize(n);
+        if (!m_stop.empty() && m_stop.count(p.lemma))
+            p.kind = piece_kind::stop_word;
+        if (letter)
+            for (char& ch : p.lemma)
+                ch = static_cast<unsigned char>(ch - 'A') < 26 ? static_cast<char>(ch | 0x20) : ch;
+        if (m_german)
+            p.lemma = german_normalize(p.lemma);
+    };
     size_t chunk_start = 0;
     for (size_t i = 0; i < text.size();)
     {
         size_t best = 0;
         const pattern* hit = nullptr;
-        if (m_first_byte[static_cast<unsigned char>(text[i])])
+        const unsigned char b0 = static_cast<unsigned char>(text[i]);
+        if (b0 > 0 && b0 < 0x80 && !unicode_only)
+        {
+            if (m_first_byte[b0])
+                for (const pattern& p : m_patterns)
+                    if (p.text.size() > best && text.compare(i, p.text.size(), p.text) == 0)
+                    {
+                        best = p.text.size();
+                        hit = &p;
+                    }
+            if (!best && !m_ascii_sep[b0])
+            {
+                ++i;
+                continue;
+            }
+            if (!best)
+            {
+                chunk(chunk_start, i);
+                piece& p = out.emplace_back();
+                p.start = static_cast<uint32_t>(i);
+                p.len = 1;
+                p.lemma.assign(1, static_cast<char>(b0));
+                p.kind = m_ascii_sep[b0] == 2 ? piece_kind::hard_separator : piece_kind::soft_separator;
+                chunk_start = ++i;
+                continue;
+            }
+        }
+        if (m_first_byte[static_cast<unsigned char>(text[i])] && !best)
             for (const pattern& p : m_patterns)
                 if (p.text.size() > best && text.compare(i, p.text.size(), p.text) == 0)
                 {

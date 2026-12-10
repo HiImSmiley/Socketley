@@ -3,6 +3,7 @@
 #include "../../socketley/shared/search/bitmap.h"
 #include "../../socketley/shared/search/text.h"
 
+#include <algorithm>
 #include <random>
 #include <set>
 #include <string>
@@ -264,4 +265,109 @@ TEST_CASE("casefold folds as a substring search compares: sharp s, the Kelvin si
             t += pieces[rng() % pieces.size()];
         CHECK(casefold(casefold(t)) == casefold(t));
     }
+}
+
+namespace
+{
+
+// Both ways of cutting `t` give the same pieces, field by field.
+void same_as_unicode_path(const text_cutter& c, const std::string& t)
+{
+    std::vector<piece> fast, ref;
+    c.cut_into(t, fast);
+    c.cut_into(t, ref, true);
+    REQUIRE(fast.size() == ref.size());
+    for (size_t i = 0; i < fast.size(); ++i)
+    {
+        INFO("text [" << t << "] piece " << i << " [" << ref[i].lemma << "]");
+        CHECK(fast[i].kind == ref[i].kind);
+        CHECK(fast[i].start == ref[i].start);
+        CHECK(fast[i].len == ref[i].len);
+        CHECK(fast[i].lemma == ref[i].lemma);
+        CHECK(fast[i].reading == ref[i].reading);
+    }
+}
+
+}   // namespace
+
+TEST_CASE("the ASCII path cuts as the code point path does, under every rule an index can set")
+{
+    std::vector<text_rules> rules(7);
+    rules[1].non_separators = {"@", ".", "_", "#", " ", "-", "'"};
+    rules[1].separators = {"|", "&", "--", "x"};
+    rules[2].dictionary = {"C++", "J.R.R.", "e-mail", "東京"};
+    rules[3].stop_words = {"the", "The", "a", "of", "ok"};
+    rules[4].german_normalization = true;
+    rules[4].stop_words = {"und", "der"};
+    rules[5].cjk_pairs = false;
+    rules[6].non_separators = {" ", "\t", "\n"};
+    rules[6].stop_words = {"is"};
+    std::vector<std::string> frags;
+    for (int b = 1; b < 128; ++b)
+        frags.emplace_back(1, static_cast<char>(b));
+    for (const char* f : {"the", "The", "a", "Of", "OK", "und", "Strasse", "Mueller", "que", "C++", "J.R.R.", "e-mail",
+                          "--", "abc", "XYZ", "123", "4.5", "$9", "é", "É", "東", "京", "カ", "ß", "ﬁ", "²", "\xff", "\xe2\x82",
+                          "\xe2\x80\x8b", "’", "。", "🎉", "Ｈ"})
+        frags.emplace_back(f);
+    frags.emplace_back(1, '\0');
+    std::mt19937 rng(7);
+    for (const text_rules& r : rules)
+    {
+        const text_cutter c(r);
+        // Every ASCII byte between words, at the start and at the end, alone and doubled.
+        for (int b = 0; b < 128; ++b)
+        {
+            const std::string ch(1, static_cast<char>(b));
+            for (const std::string& t : {"ab" + ch + "cd", ch + "Ab", "aB" + ch, ch, ch + ch, "12" + ch + "34", "é" + ch + "x"})
+                same_as_unicode_path(c, t);
+        }
+        // Mixed words of ASCII and the rest, patterns and NUL among them.
+        for (int i = 0; i < 4000; ++i)
+        {
+            std::string t;
+            const int n = 1 + static_cast<int>(rng() % 12);
+            for (int k = 0; k < n; ++k)
+                t += frags[rng() % frags.size()];
+            same_as_unicode_path(c, t);
+        }
+    }
+}
+
+TEST_CASE("and_size counts what the meet holds, arrays against bitsets and arrays against arrays")
+{
+    std::mt19937 rng(5);
+    // Sets of several shapes over two keys: empty, full, a few, a gallop's worth, an array's most, a bitset's least.
+    const auto make = [&](int shape) {
+        std::vector<uint32_t> v;
+        switch (shape)
+        {
+            case 0: break;
+            case 1: return bitmap::range(0, 131072);
+            case 2: for (int i = 0; i < 3; ++i) v.push_back(rng() % 131072); break;
+            case 3: for (int i = 0; i < 40; ++i) v.push_back(rng() % 131072); break;
+            case 4: for (int i = 0; i < 8000; ++i) v.push_back(rng() % 131072); break;
+            case 5: for (int i = 0; i < 4096; ++i) v.push_back(static_cast<uint32_t>(i) * 16); break;
+            case 6: for (int i = 0; i < 9000; ++i) v.push_back(rng() % 131072); break;
+            case 7: for (uint32_t i = 65535; i < 65600; ++i) v.push_back(i); break;
+            default: for (int i = 0; i < 2000; ++i) v.push_back(rng() % 70000); break;
+        }
+        std::sort(v.begin(), v.end());
+        return bitmap::from_sorted(v);
+    };
+    for (int round = 0; round < 5; ++round)
+        for (int x = 0; x < 9; ++x)
+            for (int y = 0; y < 9; ++y)
+            {
+                const bitmap a = make(x), b = make(y);
+                std::set<uint32_t> sa, sb;
+                a.each([&](uint32_t e) { sa.insert(e); return true; });
+                b.each([&](uint32_t e) { sb.insert(e); return true; });
+                uint64_t both = 0;
+                for (const uint32_t e : sa)
+                    both += sb.count(e);
+                INFO("shapes " << x << " " << y);
+                CHECK(a.and_size(b) == (a & b).size());
+                CHECK(a.and_size(b) == both);
+                CHECK(b.and_size(a) == both);
+            }
 }
