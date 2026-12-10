@@ -212,6 +212,7 @@ struct user_types
     std::map<type_oid, std::shared_ptr<const base_type_hooks>> bases;
     std::atomic<size_t> base_count{0};   // read without the lock: no base type, no lookup of one
     std::atomic<uint64_t> base_gen{1};   // moved on each change of `bases`: is_base_type's answers older than it are stale
+    std::atomic<uint64_t> type_gen{1};   // moved on each change of `infos`: type_of's answers older than it are stale
 };
 
 user_types& users()
@@ -571,9 +572,22 @@ const type_info* type_of(type_oid t)
         return ci[t - types::citext];
     }
     user_types& u = users();
+    // The thread's last answers, good while no type was registered since (an entry is never erased, so its address
+    // stays): a column of a user type asks per value.
+    struct seen
+    {
+        type_oid t;
+        uint64_t gen;
+        const type_info* info;
+    };
+    thread_local seen cache[4]{};
+    seen& c = cache[t & 3];
+    if (const uint64_t g = u.type_gen.load(std::memory_order_acquire); c.t == t && c.gen == g)
+        return c.info;
     std::lock_guard<std::mutex> g(u.m);
     const auto it = u.infos.find(t);
-    return it == u.infos.end() ? nullptr : &it->second;
+    c = {t, u.type_gen.load(std::memory_order_relaxed), it == u.infos.end() ? nullptr : &it->second};
+    return c.info;
 }
 
 const type_info* type_by_name(std::string_view typname)
@@ -918,6 +932,7 @@ void register_type(const type_info& t, std::vector<std::string> enum_labels, std
     type_info copy = t;
     copy.name = name;
     u.infos[t.oid] = copy;
+    u.type_gen.fetch_add(1, std::memory_order_release);
     if (t.cat == category::enumeration)
     {
         // Labels given without their datums sit where CREATE TYPE puts them.
