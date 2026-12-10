@@ -307,15 +307,16 @@ ROW_FN(mac_to_mac8)
 ROW_FN(mac8_to_mac)
 {
     UNUSED_ROW;
-    std::string s(sv(a[0]));
-    if (static_cast<uint8_t>(s[3]) != 0xff || static_cast<uint8_t>(s[4]) != 0xfe)
+    const std::string_view v = sv(a[0]);
+    if (v.size() != 8 || static_cast<uint8_t>(v[3]) != 0xff || static_cast<uint8_t>(v[4]) != 0xfe)
     {
         e = err("22003", "macaddr8 data out of range to convert to macaddr");
         e.hint = "Only addresses that have FF and FE as values in the 4th and 5th bytes from the left, for example "
                  "xx:xx:xx:ff:fe:xx:xx:xx, are eligible to be converted from macaddr8 to macaddr.";
         return false;
     }
-    s.erase(3, 2);
+    std::string s(v.substr(0, 3));
+    s.append(v.substr(5));
     o = bytes_out(cx, std::move(s));
     return true;
 }
