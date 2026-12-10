@@ -1690,9 +1690,12 @@ web_run::pump_result web_run::pump(const std::shared_ptr<web_conn>& c)
     if (c->file_left == 0)
         return pump_result::done;
     const std::shared_ptr<const body> b = c->sending_body;
-    if (!socketley::file_send::cold(b->fd, c->file_off, c->file_left))
+    if (!socketley::file_send::cold(b->fd, c->file_off, c->file_left, b->warm))
     {
         uint64_t sent = 0;
+        // The ring does nothing on the socket but send, recv and poll, so it stays non-blocking for every burst after.
+        if (!socketley::file_send::stay_nonblocking(c->fd, c->sock_flags))
+            return pump_result::failed;
         const auto r = socketley::file_send::send(c->fd, c->sock_flags, b->fd, c->file_off, c->file_left, sent);
         if (sent)
         {

@@ -3,13 +3,14 @@
 // a runtime that serves files never blocks its loop on the disk.
 #include <cstdint>
 #include <chrono>
-#include <functional>
 #include <string>
-#include <unordered_set>
+#include <memory>
+#include <vector>
 
 #include <sys/types.h>
 
 #include "event_loop.h"
+#include "../util/inline_fn.h"
 
 namespace socketley
 {
@@ -19,7 +20,8 @@ class file_io
 public:
     // The completion's result as the kernel reported it: a byte count, a
     // descriptor or zero on success, and a negative errno otherwise.
-    using done = std::function<void(int64_t res)>;
+    // Held inside the operation when its captures fit, so an operation costs no allocation of its own.
+    using done = inline_fn<void(int64_t res)>;
 
     // `owner` is the io_handler whose on_cqe() forwards every completion of the
     // types owns() recognises back here, so one registration serves a runtime's
@@ -65,6 +67,12 @@ public:
     // `rw_flags` as pwritev2 takes them: RWF_DONTCACHE for data seldom read again (shared/persist/page_cache.h).
     bool pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb, int rw_flags = 0);
 
+    // A socket's read and write as net operations (recv, send), which wait on a socket made non-blocking for sendfile
+    // (shared/net/file_send.h) where a ring read or write answers -EAGAIN on an older kernel; the write is continued
+    // across a short count as pwrite's is.
+    bool recv(int fd, char* buf, uint32_t len, done cb);
+    bool send(int fd, const char* buf, uint32_t len, done cb);
+
     // The offset of a descriptor with no position of its own, a socket's, which a continued write keeps.
     static constexpr uint64_t at_stream = UINT64_MAX;
 
@@ -97,19 +105,28 @@ public:
     // (a conn_server's op_connect).
     bool owns(const io_request* req) const
     {
-        return owns_type(req->type) && m_live.contains(reinterpret_cast<op*>(req->buffer));
+        return owns_type(req->type) && pooled(req->buffer);
     }
 
-    size_t inflight() const { return m_live.size(); }
+    size_t inflight() const { return m_inflight; }
 
 private:
     struct op;
     bool submit(op* o);
     void finish(op* o, int64_t res);
+    op* acquire();
+    void release(op* o);
+    // Whether `p` is an op of this pool's that is in flight.
+    bool pooled(const void* p) const;
+
+    // The ops of the pool's k-th chunk: 32, doubling up to 4096.
+    static constexpr size_t chunk_size(size_t k) { return size_t{32} << (k < 7 ? k : 7); }
 
     event_loop*         m_loop;
     io_handler*         m_owner;
-    std::unordered_set<op*> m_live;
+    std::vector<std::unique_ptr<op[]>> m_chunks;
+    op*                 m_free{nullptr};
+    size_t              m_inflight{0};
     bool                m_relaxed{false};
     uint64_t            m_syncs{0};
     uint64_t            m_skipped{0};

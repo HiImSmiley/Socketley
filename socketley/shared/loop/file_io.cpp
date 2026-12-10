@@ -24,6 +24,8 @@ struct file_io::op
     int         flags{0};
     // A read's preadv2 or a write's pwritev2 flags.
     int         rw_flags{0};
+    // A socket's read or write as recv or send.
+    bool        net{false};
     mode_t      mode{0};
     bool        datasync{false};
     // A sync the runtime's durability mode may skip.
@@ -43,6 +45,10 @@ struct file_io::op
     socklen_t   addr_len{0};
 
     struct __kernel_timespec ts{};
+
+    // The pool's links: the next free op while this one is free, and whether a completion may still name it.
+    op*         next_free{nullptr};
+    bool        live{false};
 };
 
 file_io::file_io(event_loop& loop, io_handler* owner) : m_loop(&loop), m_owner(owner)
@@ -50,10 +56,50 @@ file_io::file_io(event_loop& loop, io_handler* owner) : m_loop(&loop), m_owner(o
     m_loop->register_owner(owner);
 }
 
-file_io::~file_io()
+file_io::~file_io() = default;
+
+file_io::op* file_io::acquire()
 {
-    for (op* o : m_live)
-        delete o;
+    if (!m_free)
+    {
+        // A chunk at a time, each twice the last up to a cap, so an operation costs no allocation once the pool has
+        // grown to the most in flight, and owns() looks through few chunks.
+        const size_t n = chunk_size(m_chunks.size());
+        m_chunks.push_back(std::make_unique<op[]>(n));
+        op* c = m_chunks.back().get();
+        for (size_t i = n; i-- > 0;)
+        {
+            c[i].next_free = m_free;
+            m_free = &c[i];
+        }
+    }
+    op* o = m_free;
+    m_free = o->next_free;
+    o->next_free = nullptr;
+    o->live = true;
+    ++m_inflight;
+    return o;
+}
+
+void file_io::release(op* o)
+{
+    // Back to its defaults, which also lets go of what its callback held.
+    *o = op{};
+    o->next_free = m_free;
+    m_free = o;
+    --m_inflight;
+}
+
+bool file_io::pooled(const void* p) const
+{
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    for (size_t k = 0; k < m_chunks.size(); ++k)
+    {
+        const auto c = reinterpret_cast<uintptr_t>(m_chunks[k].get());
+        if (a >= c && a < c + chunk_size(k) * sizeof(op))
+            return (a - c) % sizeof(op) == 0 && reinterpret_cast<const op*>(p)->live;
+    }
+    return false;
 }
 
 bool file_io::submit(op* o)
@@ -88,9 +134,15 @@ bool file_io::submit(op* o)
                                 : m_loop->submit_fsync(o->fd, o->datasync, &o->req, false);
             break;
         case op_file_read:
-            queued = m_loop->submit_file_read(o->fd, o->rbuf, o->len, o->off, &o->req, o->rw_flags);
+            queued = o->net ? m_loop->submit_read(o->fd, o->rbuf, o->len, &o->req)
+                            : m_loop->submit_file_read(o->fd, o->rbuf, o->len, o->off, &o->req, o->rw_flags);
             break;
         case op_file_write:
+            if (o->net)
+            {
+                queued = m_loop->submit_write(o->fd, o->wbuf + o->written, o->len - o->written, &o->req);
+                break;
+            }
             queued = m_loop->submit_file_write(o->fd, o->wbuf + o->written, o->len - o->written,
                                                o->off == at_stream ? at_stream : o->off + o->written, &o->req, false,
                                                o->rw_flags);
@@ -123,7 +175,7 @@ bool file_io::submit(op* o)
 
 bool file_io::openat(int dirfd, std::string path, int flags, mode_t mode, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_openat;
     o->fd = dirfd;
     o->path = std::move(path);
@@ -132,16 +184,15 @@ bool file_io::openat(int dirfd, std::string path, int flags, mode_t mode, done c
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::mkdirat(int dirfd, std::string path, mode_t mode, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_mkdir;
     o->fd = dirfd;
     o->path = std::move(path);
@@ -149,16 +200,15 @@ bool file_io::mkdirat(int dirfd, std::string path, mode_t mode, done cb)
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::unlinkat(int dirfd, std::string path, int flags, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_unlink;
     o->fd = dirfd;
     o->path = std::move(path);
@@ -166,16 +216,15 @@ bool file_io::unlinkat(int dirfd, std::string path, int flags, done cb)
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::renameat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb, unsigned flags)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_rename;
     o->flags = static_cast<int>(flags);
     o->fd = olddirfd;
@@ -185,16 +234,15 @@ bool file_io::renameat(int olddirfd, std::string oldpath, int newdirfd, std::str
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::linkat(int olddirfd, std::string oldpath, int newdirfd, std::string newpath, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_link;
     o->fd = olddirfd;
     o->fd2 = newdirfd;
@@ -203,32 +251,30 @@ bool file_io::linkat(int olddirfd, std::string oldpath, int newdirfd, std::strin
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::fsync(int fd, bool datasync, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_fsync;
     o->fd = fd;
     o->datasync = datasync;
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::fallocate(int fd, int mode, uint64_t off, uint64_t len, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_file_fallocate;
     o->fd = fd;
     o->flags = mode;
@@ -237,16 +283,15 @@ bool file_io::fallocate(int fd, int mode, uint64_t off, uint64_t len, done cb)
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::sync_range(int fd, uint64_t off, uint32_t len, unsigned flags, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_file_sync_range;
     o->fd = fd;
     o->flags = static_cast<int>(flags);
@@ -255,16 +300,15 @@ bool file_io::sync_range(int fd, uint64_t off, uint32_t len, unsigned flags, don
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::sync(int fd, bool datasync, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_fsync;
     o->fd = fd;
     o->datasync = datasync;
@@ -272,16 +316,15 @@ bool file_io::sync(int fd, bool datasync, done cb)
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::pread(int fd, char* buf, uint32_t len, uint64_t off, done cb, int rw_flags)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_file_read;
     o->rw_flags = rw_flags;
     o->fd = fd;
@@ -291,16 +334,15 @@ bool file_io::pread(int fd, char* buf, uint32_t len, uint64_t off, done cb, int 
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done cb, int rw_flags)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_file_write;
     o->fd = fd;
     o->wbuf = buf;
@@ -310,48 +352,81 @@ bool file_io::pwrite(int fd, const char* buf, uint32_t len, uint64_t off, done c
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
+    return true;
+}
+
+bool file_io::recv(int fd, char* buf, uint32_t len, done cb)
+{
+    op* o = acquire();
+    o->kind = op_file_read;
+    o->net = true;
+    o->fd = fd;
+    o->rbuf = buf;
+    o->len = len;
+    o->off = at_stream;
+    o->cb = std::move(cb);
+    if (!submit(o))
+    {
+        release(o);
+        return false;
+    }
+    return true;
+}
+
+bool file_io::send(int fd, const char* buf, uint32_t len, done cb)
+{
+    op* o = acquire();
+    o->kind = op_file_write;
+    o->net = true;
+    o->fd = fd;
+    o->wbuf = buf;
+    o->len = len;
+    o->off = at_stream;
+    o->cb = std::move(cb);
+    if (!submit(o))
+    {
+        release(o);
+        return false;
+    }
     return true;
 }
 
 bool file_io::after(std::chrono::nanoseconds wait, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind       = op_file_timer;
     o->ts.tv_sec  = wait.count() / 1000000000;
     o->ts.tv_nsec = wait.count() % 1000000000;
     o->cb         = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::poll(int fd, unsigned mask, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind  = op_file_poll;
     o->fd    = fd;
     o->flags = static_cast<int>(mask);
     o->cb    = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
 bool file_io::splice(int fd_in, uint64_t off, int fd_out, uint32_t len, done cb)
 {
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_io_splice;
     o->fd   = fd_in;
     o->fd2  = fd_out;
@@ -360,10 +435,9 @@ bool file_io::splice(int fd_in, uint64_t off, int fd_out, uint32_t len, done cb)
     o->cb   = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
@@ -371,7 +445,7 @@ bool file_io::connect(int fd, const struct sockaddr* addr, socklen_t len, done c
 {
     if (len > sizeof(sockaddr_storage))
         return false;
-    auto* o = new op;
+    op* o = acquire();
     o->kind = op_connect;
     o->fd = fd;
     std::memcpy(&o->addr, addr, len);
@@ -379,10 +453,9 @@ bool file_io::connect(int fd, const struct sockaddr* addr, socklen_t len, done c
     o->cb = std::move(cb);
     if (!submit(o))
     {
-        delete o;
+        release(o);
         return false;
     }
-    m_live.insert(o);
     return true;
 }
 
@@ -398,8 +471,7 @@ void file_io::finish(op* o, int64_t res)
         else if (res >= 0)
             ++m_syncs;
     }
-    m_live.erase(o);
-    delete o;
+    release(o);
     if (cb)
         cb(res);
 }
@@ -409,9 +481,9 @@ void file_io::on_cqe(struct io_uring_cqe* cqe)
     auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
     if (!req)
         return;
-    auto* o = reinterpret_cast<op*>(req->buffer);
-    if (!m_live.contains(o))
+    if (!pooled(req->buffer))
         return;
+    auto* o = reinterpret_cast<op*>(req->buffer);
 
     const int64_t res = cqe->res;
     if (o->kind == op_file_write && res >= 0)

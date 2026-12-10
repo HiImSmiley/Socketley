@@ -21,6 +21,7 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/net/file_send.h"
 #include "../../shared/util/transparent_string.h"
 #include "web_fcgi.h"
 
@@ -59,6 +60,8 @@ struct body
     std::string bytes;
     bool in_memory{false};
     int fd{-1};
+    // Whether sendfile from `fd` would wait for the disk, as last found.
+    mutable socketley::file_send::warm_memo warm;
     std::shared_ptr<kept_count> kept;
     uint64_t counted_bytes{0};
 

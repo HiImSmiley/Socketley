@@ -162,6 +162,9 @@ private:
     // Whether a kept connection is still open, which a host that gave up on it no longer has; what TLS sent on it
     // since, a session ticket, is taken in.
     bool still_open();
+    // A poll on the kept connection while it waits, so the next exchange asks the socket nothing unless the host
+    // spoke or closed meanwhile.
+    void watch_idle();
     // The exchange ends, answered or failed for `why`, and `done` hears the answer.
     void finish(bool answered, std::string why = {});
     void close_socket();
@@ -253,6 +256,12 @@ private:
     // When the connection was made, and since when, kept from the last exchange, it has had nothing on it.
     std::chrono::steady_clock::time_point m_connected_at{};
     std::chrono::steady_clock::time_point m_idle_since{};
+    // The idle watch: which one counts (a reuse or a close ends its say), whether it is armed, and whether it fired.
+    uint64_t    m_idle_watch{0};
+    // The turn it was armed in, whose poll has not reached the kernel yet.
+    uint64_t    m_idle_turn{0};
+    bool        m_idle_watched{false};
+    bool        m_idle_heard{false};
 };
 
 }   // namespace socketley

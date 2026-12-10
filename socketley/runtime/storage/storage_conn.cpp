@@ -2938,6 +2938,12 @@ void storage_run::file_pump(const std::shared_ptr<conn>& c)
     if (c->spliced && !file_send::cold(c->file_fd, c->file_off, c->file_left))
     {
         uint64_t sent = 0;
+        // The ring does nothing on the socket but send, recv and poll, so it stays non-blocking for every burst after.
+        if (!file_send::stay_nonblocking(c->fd, c->sock_flags))
+        {
+            close_conn(c);
+            return;
+        }
         const auto b = file_send::send(c->fd, c->sock_flags, c->file_fd, c->file_off, c->file_left, sent);
         if (sent > 0)
         {

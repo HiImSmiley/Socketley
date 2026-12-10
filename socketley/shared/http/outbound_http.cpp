@@ -1,5 +1,6 @@
 #include "../net/socket_tuning.h"
 #include "outbound_http.h"
+#include "../loop/turn_clock.h"
 #include "../util/settings.h"
 #include "../net/file_send.h"
 
@@ -212,8 +213,10 @@ http_peer::~http_peer()
     for (const int fd : {m_pipe_rd, m_pipe_wr})
         if (fd >= 0)
             ::close(fd);
-    // A kept connection a stop did not close, which nothing in the ring names any more.
-    if (m_fd >= 0)
+    // A kept connection a stop did not close; one its idle watch still names goes through the loop, which cancels it.
+    if (m_fd >= 0 && m_idle_watched)
+        m_loop.close_fd(m_fd);
+    else if (m_fd >= 0)
         ::close(m_fd);
 }
 
@@ -367,7 +370,12 @@ void http_peer::exchange(http_request req, std::function<void(http_answer)> done
     // or it is as old as the addresses it was made to.
     if (m_fd >= 0)
     {
-        if (now - m_connected_at < std::chrono::seconds(resolve_every_secs) && still_open())
+        // A watch that stayed quiet says the host neither spoke nor closed, without a recv of its own; but only from
+        // the turn after it was armed, since before that it has not reached the kernel.
+        const bool quiet = m_idle_watched && !m_idle_heard && socketley::turn_clock::now_ns() != m_idle_turn;
+        ++m_idle_watch;
+        m_idle_watched = false;
+        if (now - m_connected_at < std::chrono::seconds(resolve_every_secs) && (quiet || still_open()))
         {
             ++m_reuses;
             m_handshaken = m_ssl != nullptr;
@@ -671,6 +679,12 @@ void http_peer::file_body()
         return;
     }
     uint64_t off = m_req.file_off + m_file_sent, left = m_req.file_len - m_file_sent, sent = 0;
+    // Every other ring operation on the socket is a net one but the splice below, so it stays non-blocking until then.
+    if (!socketley::file_send::stay_nonblocking(m_fd, m_sock_flags))
+    {
+        finish(false, "the socket's flags could not be set");
+        return;
+    }
     const auto b = socketley::file_send::send(m_fd, m_sock_flags, m_req.file_fd, off, left, sent);
     m_file_sent += sent;
     if (sent > 0)
@@ -727,6 +741,11 @@ void http_peer::splice_body()
     // What is in the pipe goes to the socket first, and the file fills it again once it is empty.
     if (m_in_pipe > 0)
     {
+        if (!socketley::file_send::back_to_blocking(m_fd, m_sock_flags))
+        {
+            finish(false, "the socket's flags could not be set");
+            return;
+        }
         if (!m_io.splice(m_pipe_rd, file_io::at_stream, m_fd, m_in_pipe, [this, alive, gen](int64_t res)
             {
                 if (!*alive || m_gen != gen)
@@ -767,8 +786,8 @@ void http_peer::send(std::shared_ptr<std::string> bytes, size_t off)
 {
     const uint64_t gen = m_gen;
     auto alive = m_alive;
-    if (!m_io.pwrite(m_fd, bytes->data() + off, static_cast<uint32_t>(bytes->size() - off), file_io::at_stream,
-                     [this, alive, gen, bytes, off](int64_t res)
+    if (!m_io.send(m_fd, bytes->data() + off, static_cast<uint32_t>(bytes->size() - off),
+                   [this, alive, gen, bytes, off](int64_t res)
         {
             if (!*alive || m_gen != gen)
                 return;
@@ -804,7 +823,7 @@ void http_peer::receive()
     std::shared_ptr<char[]> buf = m_rbuf;
     const uint64_t gen = m_gen;
     auto alive = m_alive;
-    if (!m_io.pread(m_fd, buf.get(), want, file_io::at_stream, [this, alive, gen, buf](int64_t res)
+    if (!m_io.recv(m_fd, buf.get(), want, [this, alive, gen, buf](int64_t res)
         {
             if (!*alive || m_gen != gen)
                 return;
@@ -988,6 +1007,20 @@ bool http_peer::still_open()
     }
 }
 
+void http_peer::watch_idle()
+{
+    // The poll outlives the watch: once a reuse ends its say it fires on that exchange's answer, which is ignored.
+    m_idle_heard = false;
+    m_idle_turn = socketley::turn_clock::now_ns();
+    const uint64_t watch = ++m_idle_watch;
+    auto alive = m_alive;
+    m_idle_watched = m_io.poll(m_fd, POLLIN | POLLRDHUP, [this, alive, watch](int64_t)
+        {
+            if (*alive && m_idle_watch == watch)
+                m_idle_heard = true;
+        });
+}
+
 void http_peer::finish(bool answered, std::string why)
 {
     ++m_gen;
@@ -995,7 +1028,10 @@ void http_peer::finish(bool answered, std::string why)
     if (m_pipe_dirty)
         drop_pipe();
     if (answered && keepable())
+    {
         m_idle_since = std::chrono::steady_clock::now();
+        watch_idle();
+    }
     else
         close_socket();
     http_answer a;
@@ -1079,6 +1115,8 @@ void http_peer::close_socket()
         tls_context::free_ssl(m_ssl);
         m_ssl = nullptr;
     }
+    ++m_idle_watch;
+    m_idle_watched = false;
     // Only then: the answer is what this side waits for, and the server's own close ends it.
     if (m_fd >= 0)
     {
