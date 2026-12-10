@@ -63,7 +63,15 @@ ok "$(q "PREPARE p(int) AS SELECT count(*) FROM r WHERE r && tstzrange('2020-01-
    "60 31 0" "a parameter's range is computed again for each EXECUTE"
 ok "$(q "SELECT count(*) FILTER (WHERE now() > '2000-01-01'), sum(CASE WHEN now() > '2000-01-01' THEN a END), sum(CASE WHEN a % 3 = 0 THEN plus(plus(1, 2), plus(3, 4)) - 10 + a END) FROM generate_series(1, 600) a")" \
    "600|180300|60300" "row-free steps only row-free steps read: the result, a CASE's test and a branch's sum still see every row"
+ok "$(q "PREPARE pc(int) AS SELECT sum(CASE WHEN plus(\$1, 0) > 5 THEN a ELSE 0 END) FROM generate_series(1, 600) a; EXECUTE pc(9); EXECUTE pc(1); EXECUTE pc(9); EXECUTE pc(1)")" \
+   "180300 0 180300 0" "a CASE whose test is a row-free call of a parameter: every row sees the test of this EXECUTE"
 
+q "CREATE TABLE rr (i int, r int8range)" >/dev/null
+q "INSERT INTO rr SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE int8range(i, i + 10) END FROM generate_series(1, 1000) i" >/dev/null
+ok "$(q "SELECT (SELECT count(*) FROM rr WHERE r && int8range(100, 150)), (SELECT count(*) FROM rr WHERE r @> int8range(120, 125)), (SELECT count(*) FROM rr WHERE r << int8range(100, 150)), (SELECT count(*) FROM rr WHERE r >> int8range(100, 150)), (SELECT count(*) FROM rr WHERE r &< int8range(100, 150)), (SELECT count(*) FROM rr WHERE r &> int8range(100, 150)), (SELECT count(*) FROM rr WHERE r <@ int8range(100, 200)), (SELECT count(*) FROM rr WHERE r && int8range(100, 150) AND i % 2 = 0), (SELECT count(*) FROM rr WHERE r && NULL::int8range)")" \
+   "50|5|78|730|120|773|78|25|0" "a stored range column against a range no row changes, compared on its stored bytes: each relation, NULL rows, inside an AND, a NULL side"
+ok "$(q "SELECT string_agg((SELECT count(*) FROM rr WHERE r && int8range(o * 100, o * 100 + 50))::text, ' ' ORDER BY o) FROM generate_series(1, 3) o")" \
+   "50 51 51" "a stored range check whose other side reads the outer row is computed again for each outer row"
 echo ""
 echo "row-free: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

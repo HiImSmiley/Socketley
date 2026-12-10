@@ -49,7 +49,7 @@ range_value span_of(const std::vector<range_value>& v)
 }
 
 // The relations the boolean operators answer, over two sides of ranges.
-enum class rel : uint8_t { overlaps, contains, contained, before, after, overleft, overright, adjacent };
+using rel = range_relation;
 
 bool relation(rel k, const range_shape& s, const std::vector<range_value>& l, const std::vector<range_value>& r)
 {
@@ -134,49 +134,6 @@ bool rel_of(const range_shape& s, C&& cmp, const R& x, const R& y)
     }
 }
 
-// A range of a fixed-width subtype with each bound as one unsigned key in range_bound_cmp's order: its class (lower
-// infinity, a value, upper infinity), the value with its sign bit flipped, then its rank at that value (an exclusive
-// upper bound, an inclusive one, an exclusive lower one).
-template <size_t W>
-struct key_range
-{
-    using key = std::conditional_t<W == 4, uint64_t, unsigned __int128>;
-    static constexpr unsigned cls = 8 * W + 2;
-    key lo{0}, hi{0};
-    bool empty{true};
-
-    static key of(const char* p, unsigned rank)
-    {
-        if constexpr (W == 4)
-        {
-            uint32_t v;
-            std::memcpy(&v, p, 4);
-            return (key{1} << cls) | (key{v ^ 0x80000000u} << 2) | rank;
-        }
-        else
-        {
-            uint64_t v;
-            std::memcpy(&v, p, 8);
-            return (key{1} << cls) | (key{v ^ 0x8000000000000000u} << 2) | rank;
-        }
-    }
-
-    // range_read_fixed's reading: bytes no range of this width holds read as empty.
-    [[gnu::always_inline]] void read(bytes_view d)
-    {
-        empty = true;
-        if (d.n == 0)
-            return;
-        const uint8_t f = static_cast<uint8_t>(d.p[0]);
-        const bool li = f & range_flags::lb_inf, ui = f & range_flags::ub_inf;
-        if ((f & range_flags::empty) || d.n != 1 + (li ? 0 : W) + (ui ? 0 : W))
-            return;
-        empty = false;
-        lo = li ? key{0} : of(d.p + 1, (f & range_flags::lb_inc) ? 1u : 2u);
-        hi = ui ? key{2} << cls : of(d.p + 1 + (li ? 0 : W), (f & range_flags::ub_inc) ? 1u : 0u);
-    }
-};
-
 template <rel K>
 ROW_FN(range_rel)
 {
@@ -208,7 +165,7 @@ ROW_FN(range_rel)
 template <rel K, size_t W>
 void range_rel_fixed(const range_shape& s, std::span<const datum* const> a, const uint16_t* at, size_t n, datum* o)
 {
-    using kr = key_range<W>;
+    using kr = range_keys<W>;
     // -|- asks whether nothing lies between two bounds, which the subtype's step answers, not the keys' order.
     using R = std::conditional_t<K == rel::adjacent, range_value, kr>;
     const auto cmp = [](const auto& p, const auto& q) {
@@ -630,7 +587,7 @@ ROW_FN(range_agg_step)
 template <size_t W>
 bytes_view range_agg_fixed(std::string_view st, arena& out)
 {
-    using kr = key_range<W>;
+    using kr = range_keys<W>;
     using key = typename kr::key;
     std::vector<std::pair<key, key>> v;
     for (size_t at = 0; at < st.size();)
@@ -802,6 +759,18 @@ ROW_FN(multirange_add)
 }
 
 }   // namespace
+
+bool range_relation_of(const func_info& f, range_relation& k)
+{
+    using enum range_relation;
+    for (const auto& [fn, r] : {std::pair{&range_rel<overlaps>, overlaps}, std::pair{&range_rel<contains>, contains},
+                                std::pair{&range_rel<contained>, contained}, std::pair{&range_rel<before>, before},
+                                std::pair{&range_rel<after>, after}, std::pair{&range_rel<overleft>, overleft},
+                                std::pair{&range_rel<overright>, overright}})
+        if (f.fn == fn)
+            return k = r, true;
+    return false;
+}
 
 void register_ranges(registry& g)
 {

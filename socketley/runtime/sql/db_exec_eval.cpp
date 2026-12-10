@@ -1812,7 +1812,8 @@ void mark_row_free(program& p)
 {
     if (p.code.size() < 2)
         return;
-    // A register is row-free when one step alone writes it and that step is: CASE's merges write theirs more than once.
+    // A register is row-free when one step alone names it in `a` and that step is: CASE's merges and the mask steps
+    // that read a CASE's test name theirs too, so a register a mask step reads is never kept in one row.
     std::vector<uint8_t> writes(p.regs.size(), 0);
     for (const instruction& i : p.code)
         if (i.a < writes.size() && writes[i.a] < 2)
@@ -1860,7 +1861,6 @@ void mark_row_free(program& p)
     for (const instruction& i : p.code)
         if (!i.once)
         {
-            note(i.a);   // the mask steps read their `a`
             note(i.b);
             note(i.c);
             note(i.d);

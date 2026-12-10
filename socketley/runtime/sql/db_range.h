@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "db_types.h"
@@ -111,6 +112,82 @@ inline bool range_read_fixed(size_t w, bytes_view d, range_value& out)
     if (!out.hi.inf)
         get(out.hi.v);
     return true;
+}
+
+// The relations the boolean range operators answer (&&, @>, <@, <<, >>, &<, &>, -|-).
+enum class range_relation : uint8_t { overlaps, contains, contained, before, after, overleft, overright, adjacent };
+
+struct func_info;
+namespace fn
+{
+// The relation a built-in range operator's function answers over two ranges (not -|-); false for any other function.
+bool range_relation_of(const func_info& f, range_relation& k);
+}
+
+// A range of a fixed-width subtype with each bound as one unsigned key in range_bound_cmp's order: its class (lower
+// infinity, a value, upper infinity), the value with its sign bit flipped, then its rank at that value (an exclusive
+// upper bound, an inclusive one, an exclusive lower one).
+template <size_t W>
+struct range_keys
+{
+    using key = std::conditional_t<W == 4, uint64_t, unsigned __int128>;
+    static constexpr unsigned cls = 8 * W + 2;
+    key lo{0}, hi{0};
+    bool empty{true};
+
+    static key of(const char* p, unsigned rank)
+    {
+        if constexpr (W == 4)
+        {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            return (key{1} << cls) | (key{v ^ 0x80000000u} << 2) | rank;
+        }
+        else
+        {
+            uint64_t v;
+            std::memcpy(&v, p, 8);
+            return (key{1} << cls) | (key{v ^ 0x8000000000000000u} << 2) | rank;
+        }
+    }
+
+    // range_read_fixed's reading: bytes no range of this width holds read as empty.
+    [[gnu::always_inline]] void read(bytes_view d)
+    {
+        empty = true;
+        if (d.n == 0)
+            return;
+        const uint8_t f = static_cast<uint8_t>(d.p[0]);
+        const bool li = f & range_flags::lb_inf, ui = f & range_flags::ub_inf;
+        if ((f & range_flags::empty) || d.n != 1 + (li ? 0 : W) + (ui ? 0 : W))
+            return;
+        empty = false;
+        lo = li ? key{0} : of(d.p + 1, (f & range_flags::lb_inc) ? 1u : 2u);
+        hi = ui ? key{2} << cls : of(d.p + 1 + (li ? 0 : W), (f & range_flags::ub_inc) ? 1u : 0u);
+    }
+};
+
+// Relation k of two ranges as keys, range_overlaps ... over them; -|- is no relation of the keys' order alone.
+template <size_t W>
+[[gnu::always_inline]] inline bool key_relation(range_relation k, const range_keys<W>& x, const range_keys<W>& y)
+{
+    switch (k)
+    {
+    case range_relation::contains: return y.empty || (!x.empty && x.lo <= y.lo && x.hi >= y.hi);
+    case range_relation::contained: return x.empty || (!y.empty && y.lo <= x.lo && y.hi >= x.hi);
+    default: break;
+    }
+    if (x.empty || y.empty)
+        return false;
+    switch (k)
+    {
+    case range_relation::overlaps: return (x.lo >= y.lo && x.lo <= y.hi) || (y.lo >= x.lo && y.lo <= x.hi);
+    case range_relation::before: return x.hi < y.lo;
+    case range_relation::after: return x.lo > y.hi;
+    case range_relation::overleft: return x.hi <= y.hi;
+    case range_relation::overright: return x.lo >= y.lo;
+    default: return false;
+    }
 }
 
 // A range datum's parts; bound values that are bytes point into `d`'s bytes or `a`.  False for bytes no range holds.

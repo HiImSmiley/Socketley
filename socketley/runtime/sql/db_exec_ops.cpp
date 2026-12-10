@@ -559,6 +559,111 @@ std::vector<stored_contains> contains_checks(const scan_node& n)
     return out;
 }
 
+// A conjunct `column <relation> <range no row changes>` of a scan's filter over a stored range column of a fixed-width
+// subtype at a fixed start: the stored range compared as keys with the other side, computed once per round of the scan.
+struct stored_range
+{
+    uint16_t col{0};
+    uint32_t start{0};
+    range_relation rel{};
+    uint8_t width{0};
+    bool whole{false};          // the check is the whole filter
+    std::shared_ptr<program> side;   // the other side's steps alone
+    bool ready{false};          // the other side computed this round, and not NULL
+    range_keys<4> y4;
+    range_keys<8> y8;
+};
+
+std::vector<stored_range> range_checks(const scan_node& n)
+{
+    std::vector<stored_range> out;
+    if (!n.filter)
+        return out;
+    const program& p = *n.filter;
+    std::unordered_map<reg, size_t> def;
+    for (size_t i = 0; i < p.code.size(); ++i)
+        def[p.code[i].a] = i;
+    // The steps a register is made of, when every one of them reads no row; empty otherwise.
+    const auto row_free = [&](reg r, std::vector<bool>& take) {
+        std::vector<reg> todo{r};
+        while (!todo.empty())
+        {
+            const reg x = todo.back();
+            todo.pop_back();
+            const auto it = def.find(x);
+            if (it == def.end())
+                return false;
+            const instruction& in = p.code[it->second];
+            if (!in.once)
+                return false;
+            if (take[it->second])
+                continue;
+            take[it->second] = true;
+            if (in.op == opcode::call)
+                for (const reg a : in.args)
+                    todo.push_back(a);
+            else if (in.op != opcode::constant && in.op != opcode::param && in.op != opcode::outer)
+            {
+                todo.push_back(static_cast<reg>(in.b));
+                if (in.op != opcode::cast && in.op != opcode::neg)
+                    todo.push_back(static_cast<reg>(in.c));
+            }
+        }
+        return true;
+    };
+    std::vector<reg> todo{p.result};
+    while (!todo.empty())
+    {
+        const reg r = todo.back();
+        todo.pop_back();
+        const auto it = def.find(r);
+        if (it == def.end())
+            continue;
+        const instruction& in = p.code[it->second];
+        if (in.op == opcode::and_)
+        {
+            todo.push_back(static_cast<reg>(in.b));
+            todo.push_back(static_cast<reg>(in.c));
+            continue;
+        }
+        range_relation rel;
+        if (in.op != opcode::call || !in.func || !in.func->func || in.args.size() != 2 ||
+            !fn::range_relation_of(*in.func->func, rel))
+            continue;
+        const auto a = def.find(in.args[0]);
+        if (a == def.end() || p.code[a->second].op != opcode::column || p.code[a->second].b >= n.columns.size())
+            continue;
+        const uint16_t col = n.columns[p.code[a->second].b];
+        if (col == hidden_row_id || col >= n.table_columns.size())
+            continue;
+        const type_oid t = n.table_columns[col].oid;
+        const range_shape* s = range_of(t);
+        if (!s || s->oid != t || p.regs[in.args[1]].oid != t)
+            continue;
+        const size_t w = fixed_width(s->subtype);
+        const auto at = fixed_start(n.table_columns, col);
+        std::vector<bool> take(p.code.size(), false);
+        if (!w || !at || !row_free(in.args[1], take))
+            continue;
+        auto side = std::make_shared<program>(p);
+        side->code.clear();
+        for (size_t i = 0; i < p.code.size(); ++i)
+            if (take[i])
+                side->code.push_back(p.code[i]);
+        side->result = in.args[1];
+        side->type = p.regs[in.args[1]];
+        stored_range c;
+        c.col = col;
+        c.start = *at;
+        c.rel = rel;
+        c.width = static_cast<uint8_t>(w);
+        c.whole = r == p.result;
+        c.side = std::move(side);
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
 // pg_stat's counters of one scan node: a scan counted as each round opens, its rows as it reads them, added at the
 // round's end or when a LIMIT drops the scan.  `index`: a read by a key, of that index (a primary key's: the table).
 struct scan_tally
@@ -842,6 +947,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     };
     // A top-n above whose first key is a stored column at a fixed place: a row past its last kept one is not decoded.
     const std::vector<stored_contains> contains = e.opt.analyze ? std::vector<stored_contains>{} : contains_checks(n);
+    std::vector<stored_range> ranges = e.opt.analyze ? std::vector<stored_range>{} : range_checks(n);
+    evaluator rev;
     // 0: a row the checks drop, 1: one they pass, 2: one only the filter decides (a NULL, a row older than the column)
     const auto check = [&](std::string_view row) {
         int r = 1;
@@ -850,9 +957,34 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 r = 2;
             else if (!c.lit.in(f))
                 return 0;
+        for (const stored_range& c : ranges)
+        {
+            std::string_view f;
+            if (!c.ready || !read_bytes_at(row, c.col, c.start, f))
+            {
+                r = 2;
+                continue;
+            }
+            const bytes_view b{f.data(), static_cast<uint32_t>(f.size())};
+            if (c.width == 4)
+            {
+                range_keys<4> x;
+                x.read(b);
+                if (!key_relation(c.rel, x, c.y4))
+                    return 0;
+            }
+            else
+            {
+                range_keys<8> x;
+                x.read(b);
+                if (!key_relation(c.rel, x, c.y8))
+                    return 0;
+            }
+        }
         return r;
     };
-    const bool decides = contains.size() == 1 && contains[0].whole;
+    const bool on_stored = !contains.empty() || !ranges.empty();
+    const bool decides = contains.size() + ranges.size() == 1 && (contains.empty() ? ranges[0].whole : contains[0].whole);
     const auto filter_needed = [&] { return n.filter && !(decides && decided == out.rows); };
     std::optional<env::scan_bound> bound;   // a copy: e.bounds may grow while this scan runs
     size_t bound_col = 0;
@@ -864,6 +996,21 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     {
         tally.open();
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
+        // The stored range checks' other sides for this round; one that fails or waits is left to the filter.
+        for (stored_range& c : ranges)
+        {
+            datum d{};
+            bool null = false;
+            const bool had = e.failed(), waited = e.pending_host;
+            c.ready = run_scalar(*c.side, outer, e, rev, d, null) == eval_status::ok && !e.failed() && !null;
+            if (!had && e.failed())
+                e.err = db_error{};
+            e.pending_host = waited;
+            if (c.ready && c.width == 4)
+                c.y4.read(d.s);
+            else if (c.ready)
+                c.y8.read(d.s);
+        }
         if (e.cut && e.cut->scan == &n)
             for (range_check& rc : probes)
                 cut_probe(*e.cut, rc);
@@ -968,7 +1115,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     }
                     if (st == step::end)
                         break;
-                    const bool on_bytes = bound || !contains.empty();   // a check on the stored row before its decoding
+                    const bool on_bytes = bound || on_stored;   // a check on the stored row before its decoding
                     uint32_t passes = 0;
                     bool inside = true, begun = true;
                     if (in_place)
@@ -990,7 +1137,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                             uint32_t read = 0;
                             const auto take = [&](const auto& cut) {
                                 return take_cells(cells, rc, n.reverse, inside, begun, bound.has_value(), cut,
-                                                  !contains.empty(), check, run, passes, read, past);
+                                                  on_stored, check, run, passes, read, past);
                             };
                             // A bound of one integer key is checked against a copy of its worst value, not through it.
                             const bool one = bound && !bound->worst->empty() && !(*bound->worst_n)[0] &&
@@ -1026,7 +1173,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     uint16_t rows = out.rows;
                     uint32_t seen = 0;
                     const bool clear = inside && begun, by_bound = !in_place && bound.has_value(),
-                               by_contains = !in_place && !contains.empty();
+                               by_contains = !in_place && on_stored;
                     const decode_target* const tg = targets.data();
                     // Every row of the run inside, none checked on its bytes, no row id: the run decoded as one.
                     if (clear && !by_bound && !by_contains && !blind && row_ids.empty() && run.n)
