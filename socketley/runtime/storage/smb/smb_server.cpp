@@ -4497,28 +4497,22 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             lease_ask(q, dir, ask, asked, leased, oplock);
             // An application instance (MS-SMB2 3.3.5.9.13, .15): the open another client made of this file under the
             // same AppInstanceId is closed first, or this CREATE refused where that one's version is not older.
-            open app;
-            app.client_guid.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
+            ask.client.assign(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16);
             if (m_dialect >= dialect_300 && !dir)
                 for (const create_context& c : q.contexts)
                 {
                     if (c.name == std::string_view("\x45\xBC\xA6\x6A\xEF\xA7\xF7\x4A\x90\x08\xFA\x46\x2E\x14\x4D\x74", 16) &&
                         c.data.size() >= 20 && c.data.substr(4, 16).find_first_not_of('\0') != std::string_view::npos)
-                        app.app_id.assign(c.data.substr(4, 16));
+                        ask.app.assign(c.data.substr(4, 16));
                     else if (c.name == std::string_view("\xB9\x82\xD0\xB7\x3B\x56\x07\x4F\xA0\x7B\x52\x4A\x81\x16\xA0\x10", 16) &&
                              c.data.size() >= 24 && m_dialect >= dialect_311)
                     {
-                        app.app_versioned = true;
-                        app.app_high = le64(c.data, 8);
-                        app.app_low = c.data.size() >= 24 ? le64(c.data, 16) : 0;
+                        ask.app_versioned = true;
+                        ask.app_high = le64(c.data, 8);
+                        ask.app_low = c.data.size() >= 24 ? le64(c.data, 16) : 0;
                     }
                 }
             // Shard 0's table closes the other clients' opens of the instance, every shard's, parked ones too.
-            ask.app = app.app_id;
-            ask.app_versioned = app.app_versioned;
-            ask.app_high = app.app_high;
-            ask.app_low = app.app_low;
-            ask.client = app.client_guid;
             // A folder's lease (directory leasing, 3.0 and up) is a v2 lease of reads and handles; the open table grants
             // no write caching on one. An oplock of a folder there is none of.
             leased = leased && (!dir || (asked.v2 && m_dialect >= dialect_300));
@@ -4526,7 +4520,7 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             auto attempt = std::make_shared<std::function<void(uint64_t)>>();
             std::weak_ptr<std::function<void(uint64_t)>> again = attempt;
             *attempt = [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, r, n2, fresh2, dir, held,
-                        ask, asked, leased, oplock, again, app](uint64_t aid)
+                        ask, asked, leased, oplock, again](uint64_t aid)
             {
             const auto answer = [this, aid, r](uint32_t st, std::string body)
             {
@@ -4537,9 +4531,9 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
             };
             fs::open_ask asking = ask;
             asking.waited = aid != 0;
-            m_store.open(who, share, held, asking,
+            m_store.open(who, share, held, std::move(asking),
                          [this, alive, w, h, q, key, sid, tid, share, who, action, writes, ro, answer, r, n2, fresh2,
-                          dir, asked, leased, oplock, aid, ask, app, keep = again.lock()](fs::fs_err e,
+                          dir, asked, leased, oplock, aid, ask, keep = again.lock()](fs::fs_err e,
                                                                               std::shared_ptr<fs::handle> hd,
                                                                               fs::open_got got)
             {
@@ -4618,13 +4612,13 @@ void connection::do_create_named(const std::shared_ptr<work>& w, const header& h
                         o.lease_v2 = x->second.lease_v2;
             o.cached = got.lease_state;
             o.channel_seq = m_dialect >= dialect_300 ? static_cast<uint16_t>(h.status & 0xFFFF) : 0;
-            o.client_guid = app.client_guid;
+            o.client_guid = ask.client;
             o.persist_user = who->user;
             o.persist_share = share->name;
-            o.app_id = app.app_id;
-            o.app_versioned = app.app_versioned;
-            o.app_high = app.app_high;
-            o.app_low = app.app_low;
+            o.app_id = ask.app;
+            o.app_versioned = ask.app_versioned;
+            o.app_high = ask.app_high;
+            o.app_low = ask.app_low;
             // An id that is the same for the key at every open, which a client takes for its inode number; a file
             // this CREATE makes has its own, which its commit keeps (8.2.1), so a rename before it keeps it too.
             if (action == action_created && !dir)

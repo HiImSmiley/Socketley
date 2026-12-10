@@ -1179,6 +1179,12 @@ auth_verdict sigv4_authenticator::authorize_key(std::string_view access_key)
     return v;
 }
 
+std::shared_ptr<const user_identity> sigv4_authenticator::key_user(std::string_view access_key)
+{
+    maybe_reload();
+    return secret_or_reload(access_key).empty() ? nullptr : m_creds.user_of(access_key);
+}
+
 std::string sigv4_authenticator::ui_session_mac(std::string_view access_key, int64_t issued_ms, int64_t expires_ms) const
 {
     const std::string_view secret = m_creds.secret(access_key);

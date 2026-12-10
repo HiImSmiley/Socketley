@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -818,6 +819,8 @@ public:
     void audit_flush();
     std::string audit_ring_path() const;
     std::string m_audit_queue;
+    // The session as an audit line names it, its strings' room kept from line to line.
+    fs::who m_audit_who;
     bool        m_audit_writing{false};
 
     // --clamav (share_P76 6.9), in storage_protect.cpp: the clamd every object written is streamed to after its write
@@ -1330,8 +1333,15 @@ public:
     void handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb);
     // The body of an open's handle_call ('H'), as its case in handle_op reads it: one writer for every caller.
     static std::string open_call(std::string_view bucket_key, uint64_t id, const fs::open_ask& ask);
+    // Shard 0 enters an open of the table's `key` ('H' read, or an open of its own) and answers once it may go on.
+    void open_decide(std::string key, uint64_t id, const fs::open_ask& ask,
+                     std::function<void(fs::fs_err, const fs::open_got&)> answer);
+    // What an open's answer carries past its status, written and read.
+    static std::string open_answer(const fs::open_got& got);
+    static bool open_answer_read(std::string_view more, fs::open_got& got);
     // Shard 0 tells every shard the locks and leases of `keys` as they now are, itself first, and then calls `then`.
-    void state_told(const std::vector<std::string>& keys, std::function<void()> then);
+    void state_told(std::span<const std::string> keys, std::function<void()> then);
+    void state_told(const std::string& key, std::function<void()> then);
     // A key's locks and leases as this shard knows them, each waiting lock and open woken to try again.
     void state_apply(const std::string& key, std::vector<fs::range_lock> held, std::vector<fs::lease_entry> leases,
                      uint64_t epoch);

@@ -6622,7 +6622,7 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
             return;
         }
     }
-    enter_open(w, c, s, key, ask, {}, 0, std::move(cb));
+    enter_open(w, c, s, std::move(key), std::move(ask), {}, 0, std::move(cb));
 }
 
 void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn>& c_in, const fs::share& s_in,
@@ -6647,8 +6647,7 @@ void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn
     };
     auto x = std::make_shared<const open_ctx>(open_ctx{m_run.m_store.alive_token(), w_in, c_in, s_in, std::move(key_in),
                                                        std::move(ask_in), std::move(home_in), token_in, std::move(cb_in)});
-    m_run.handle_call(storage_run::open_call(x->s.bucket + '\0' + x->key, id, x->ask), [this, x, id](fs::fs_err e,
-                                                                                                     std::string_view more)
+    auto entered = [this, x, id](fs::fs_err e, fs::open_got got)
     {
         if (x->alive.expired() || !*x->alive.lock())
             return;
@@ -6659,14 +6658,6 @@ void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn
         const auto& home = x->home;
         const uint64_t token = x->token;
         const auto& cb = x->cb;
-        fs::open_got got;
-        bytes::reader r(more);
-        uint32_t epoch = 0;
-        if (e == fs::fs_err::ok &&
-            (!r.u32(got.lease_state) || !r.u32(epoch) || !r.flag(got.breaking) || !r.flag(got.flushed) ||
-             !r.flag(got.existed)))
-            e = fs::fs_err::io;
-        got.epoch = static_cast<uint16_t>(epoch);
         if (e != fs::fs_err::ok)
         {
             if (token)
@@ -6769,6 +6760,20 @@ void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn
             h->pin(std::move(o));
             cb(fs::fs_err::ok, h, got);
         });
+    };
+    // Shard 0 keeps the table: the open is entered there as it is, not written to a call and read back.
+    if (m_run.m_store.shard() == 0)
+    {
+        m_run.open_decide(fs::table_key(x->s.bucket + '\0' + x->key, x->ask), id, x->ask, std::move(entered));
+        return;
+    }
+    m_run.handle_call(storage_run::open_call(x->s.bucket + '\0' + x->key, id, x->ask),
+                      [entered = std::move(entered)](fs::fs_err e, std::string_view more)
+    {
+        fs::open_got got;
+        if (e == fs::fs_err::ok && !storage_run::open_answer_read(more, got))
+            e = fs::fs_err::io;
+        entered(e, std::move(got));
     });
 }
 
@@ -7925,40 +7930,61 @@ void storage_backing::move_file(const fs::who& w, std::shared_ptr<conn> c, const
     });
 }
 
+namespace
+{
+// The tightest of the limits on a bucket and the disk under `dir`: its size, and what is left of it.
+void space_within(const object_store::space_report& sum, const char* dir, uint64_t tm, uint64_t share_limit,
+                  uint64_t share_used, uint64_t& total, uint64_t& free)
+{
+    struct statvfs v{};
+    total = 0;
+    free = 0;
+    if (::statvfs(dir, &v) == 0)
+    {
+        total = static_cast<uint64_t>(v.f_blocks) * v.f_frsize;
+        free  = static_cast<uint64_t>(v.f_bavail) * v.f_frsize;
+    }
+    const auto limit = [&](uint64_t lim, uint64_t used)
+    {
+        if (!lim)
+            return;
+        total = total ? std::min(total, lim) : lim;
+        free  = std::min(free, lim > used ? lim - used : 0);
+    };
+    limit(sum.bucket_limit, sum.bucket_bytes);
+    limit(sum.owner_limit, sum.owner_bytes);
+    limit(sum.store_limit, sum.store_bytes);
+    limit(tm, sum.bucket_bytes);
+    limit(share_limit, share_used);
+    free = std::min(free, total);
+}
+}   // namespace
+
 void storage_backing::space(const fs::who&, const fs::share& s, std::function<void(uint64_t, uint64_t)> cb)
 {
     // The tightest of the bucket's quota, its owner's, --max-bytes and the disk under --dir: the size the smallest
     // limit allows, and what is left of each, the least of them (share_P76 6.5, Quota-Anzeige). Every shard holds its
     // share of a limit, so the use is summed over all of them; a file that would pass its own shard's share is
     // refused there all the same.
-    auto sum = std::make_shared<object_store::space_report>(m_run.m_store.space_of(s.bucket));
-    const std::string dir = m_run.m_store.options().dir;
     // A Time Machine share is a volume of its size, less what its bucket holds: a Mac thins its backups to fit it.
     const uint64_t tm = s.time_machine_bytes;
+    // One shard and no share quota: all of it is here, answered now with nothing held for later.
+    if (!s.quota_bytes && m_run.m_store.shards() <= 1)
+    {
+        uint64_t total = 0, free = 0;
+        space_within(m_run.m_store.space_of(s.bucket), m_run.m_store.options().dir.c_str(), tm, 0, 0, total, free);
+        cb(total, free);
+        return;
+    }
+    auto sum = std::make_shared<object_store::space_report>(m_run.m_store.space_of(s.bucket));
+    const std::string dir = m_run.m_store.options().dir;
     // The share's own quota and the bytes under its folder.
     auto shr = std::make_shared<std::pair<uint64_t, uint64_t>>(s.quota_bytes, 0);
     const auto give = [sum, shr, dir, tm, cb]()
     {
-        struct statvfs v{};
         uint64_t total = 0, free = 0;
-        if (::statvfs(dir.c_str(), &v) == 0)
-        {
-            total = static_cast<uint64_t>(v.f_blocks) * v.f_frsize;
-            free  = static_cast<uint64_t>(v.f_bavail) * v.f_frsize;
-        }
-        const auto limit = [&](uint64_t lim, uint64_t used)
-        {
-            if (!lim)
-                return;
-            total = total ? std::min(total, lim) : lim;
-            free  = std::min(free, lim > used ? lim - used : 0);
-        };
-        limit(sum->bucket_limit, sum->bucket_bytes);
-        limit(sum->owner_limit, sum->owner_bytes);
-        limit(sum->store_limit, sum->store_bytes);
-        limit(tm, sum->bucket_bytes);
-        limit(shr->first, shr->second);
-        cb(total, std::min(free, total));
+        space_within(*sum, dir.c_str(), tm, shr->first, shr->second, total, free);
+        cb(total, free);
     };
     // A share's quota is its own size, the bytes under its folder counted on every shard.
     if (s.quota_bytes)

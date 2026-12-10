@@ -5,6 +5,7 @@
 // Pure encoding with no I/O, so a unit test and a fuzz target reach it without a ring.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstring>
 #include <initializer_list>
@@ -150,6 +151,7 @@ private:
 };
 
 // An object's extra header entries, a pointer wide while there are none, which is most objects' case in memory.
+// A copy shares the entries and the first change of a shared one copies them: a meta is copied far more than changed.
 class meta_extras
 {
 public:
@@ -163,15 +165,27 @@ public:
         for (const value_type& v : l)
             push_back(v);
     }
-    meta_extras(const meta_extras& o) : m_v(o.empty() ? nullptr : std::make_unique<std::vector<value_type>>(*o.m_v)) {}
-    meta_extras(meta_extras&&) noexcept = default;
-    meta_extras& operator=(const meta_extras& o)
+    meta_extras(const meta_extras& o) noexcept : m_r(o.m_r) { hold(); }
+    meta_extras(meta_extras&& o) noexcept : m_r(std::exchange(o.m_r, nullptr)) {}
+    meta_extras& operator=(const meta_extras& o) noexcept
     {
-        if (this != &o)
-            m_v = o.empty() ? nullptr : std::make_unique<std::vector<value_type>>(*o.m_v);
+        if (m_r != o.m_r)
+        {
+            drop();
+            m_r = o.m_r;
+            hold();
+        }
         return *this;
     }
-    meta_extras& operator=(meta_extras&&) noexcept = default;
+    meta_extras& operator=(meta_extras&& o) noexcept
+    {
+        if (this != &o)
+        {
+            drop();
+            m_r = std::exchange(o.m_r, nullptr);
+        }
+        return *this;
+    }
     meta_extras& operator=(std::initializer_list<value_type> l)
     {
         clear();
@@ -179,17 +193,19 @@ public:
             push_back(v);
         return *this;
     }
+    ~meta_extras() { drop(); }
 
-    iterator       begin() { return m_v ? m_v->data() : nullptr; }
-    iterator       end() { return m_v ? m_v->data() + m_v->size() : nullptr; }
-    const_iterator begin() const { return m_v ? m_v->data() : nullptr; }
-    const_iterator end() const { return m_v ? m_v->data() + m_v->size() : nullptr; }
-    size_t size() const { return m_v ? m_v->size() : 0; }
+    // The mutable accessors take the entries for this value alone first.
+    iterator       begin() { return m_r ? own().data() : nullptr; }
+    iterator       end() { return m_r ? own().data() + m_r->v.size() : nullptr; }
+    const_iterator begin() const { return m_r ? m_r->v.data() : nullptr; }
+    const_iterator end() const { return m_r ? m_r->v.data() + m_r->v.size() : nullptr; }
+    size_t size() const { return m_r ? m_r->v.size() : 0; }
     bool   empty() const { return size() == 0; }
-    value_type&       operator[](size_t i) { return (*m_v)[i]; }
-    const value_type& operator[](size_t i) const { return (*m_v)[i]; }
-    value_type&       back() { return m_v->back(); }
-    const value_type& back() const { return m_v->back(); }
+    value_type&       operator[](size_t i) { return own()[i]; }
+    const value_type& operator[](size_t i) const { return m_r->v[i]; }
+    value_type&       back() { return own().back(); }
+    const value_type& back() const { return m_r->v.back(); }
 
     template <class... A>
     value_type& emplace_back(A&&... a)
@@ -199,28 +215,34 @@ public:
     void push_back(value_type v) { vec().push_back(std::move(v)); }
     void pop_back()
     {
-        m_v->pop_back();
-        if (m_v->empty())
-            m_v.reset();
+        own().pop_back();
+        if (m_r->v.empty())
+            clear();
     }
     iterator erase(const_iterator at)
     {
-        const auto i = at - begin();
-        m_v->erase(m_v->begin() + i);
-        if (m_v->empty())
+        const auto i = at - std::as_const(*this).begin();
+        auto& v = own();
+        v.erase(v.begin() + i);
+        if (v.empty())
         {
-            m_v.reset();
+            clear();
             return nullptr;
         }
-        return begin() + i;
+        return v.data() + i;
     }
-    iterator insert(const_iterator at, value_type v)
+    iterator insert(const_iterator at, value_type x)
     {
-        const auto i = at - begin();
-        vec().insert(vec().begin() + i, std::move(v));
-        return begin() + i;
+        const auto i = at - std::as_const(*this).begin();
+        auto& v = vec();
+        v.insert(v.begin() + i, std::move(x));
+        return v.data() + i;
     }
-    void clear() { m_v.reset(); }
+    void clear()
+    {
+        drop();
+        m_r = nullptr;
+    }
 
     bool operator==(const meta_extras& o) const
     {
@@ -230,22 +252,52 @@ public:
     template <class P>
     friend size_t erase_if(meta_extras& e, P pred)
     {
-        if (!e.m_v)
+        if (!e.m_r)
             return 0;
-        const size_t n = static_cast<size_t>(std::erase_if(*e.m_v, pred));
-        if (e.m_v->empty())
-            e.m_v.reset();
+        const auto& seen = e.m_r->v;
+        if (std::none_of(seen.begin(), seen.end(), [&pred](const value_type& x) { return pred(x); }))
+            return 0;
+        const size_t n = static_cast<size_t>(std::erase_if(e.own(), pred));
+        if (e.m_r->v.empty())
+            e.clear();
         return n;
     }
 
 private:
+    struct rep
+    {
+        std::atomic<uint32_t> refs{1};
+        std::vector<value_type> v;
+    };
+    void hold() const
+    {
+        if (m_r)
+            m_r->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+    void drop()
+    {
+        if (m_r && m_r->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete m_r;
+    }
+    // The entries, this value's alone.
+    std::vector<value_type>& own()
+    {
+        if (m_r->refs.load(std::memory_order_acquire) != 1)
+        {
+            rep* r = new rep;
+            r->v = m_r->v;
+            drop();
+            m_r = r;
+        }
+        return m_r->v;
+    }
     std::vector<value_type>& vec()
     {
-        if (!m_v)
-            m_v = std::make_unique<std::vector<value_type>>();
-        return *m_v;
+        if (!m_r)
+            m_r = new rep;
+        return own();
     }
-    std::unique_ptr<std::vector<value_type>> m_v;
+    rep* m_r{nullptr};
 };
 
 // Everything S3 tells a client about an object beyond its bytes.
@@ -619,6 +671,8 @@ inline constexpr size_t max_meta_bytes      = 8192;
 
 // Appends the meta fields in the encoding both the header and the journal use.
 void encode_meta(std::string& out, std::string_view key, const object_meta& m);
+// The bytes encode_meta writes for `key` and `m`, counted without writing them.
+size_t encoded_meta_len(std::string_view key, const object_meta& m);
 
 // The header that precedes an object's bytes, padded to a multiple of
 // object_header_align and at least `min_len` long, so the body starts where

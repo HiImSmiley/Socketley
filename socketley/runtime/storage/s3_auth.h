@@ -225,6 +225,12 @@ public:
         v.error   = {"AccessDenied", "The access key is not one of this runtime's.", 403};
         return v;
     }
+    // The user `access_key` belongs to, as authorize_key gives it, null for a key that is gone or no user's.
+    virtual std::shared_ptr<const user_identity> key_user(std::string_view access_key)
+    {
+        auth_verdict v = authorize_key(access_key);
+        return v.allowed ? std::move(v.user) : nullptr;
+    }
     // The HMAC-SHA256, hex, of ui_session_text(access_key, issued_ms, expires_ms) under that key's secret, which a
     // session cookie carries; empty for a key that is none.
     virtual std::string ui_session_mac(std::string_view /*access_key*/, int64_t /*issued_ms*/, int64_t /*expires_ms*/) const

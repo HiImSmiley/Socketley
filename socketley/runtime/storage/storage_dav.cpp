@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <iterator>
 
 
 #include "digest.h"
@@ -838,17 +839,19 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
     r.key.assign(key);
     r.query = std::move(query);
     auth_verdict v;
-    v.anonymous = c->anonymous;
-    v.user      = c->user;
-    v.principal = c->principal;
     static const std::vector<header_ref> none;
     request_view rv;
     rv.method  = r.method;
     rv.headers = &none;
     rv.bucket  = r.bucket;
     rv.key     = r.key;
-    if ((v.allowed || v.anonymous) && needs_judging(v.anonymous ? nullptr : v.user.get()))
+    if (needs_judging(c->anonymous ? nullptr : c->user.get()))
+    {
+        v.anonymous = c->anonymous;
+        v.user      = c->user;
+        v.principal = c->principal;
         apply_policy(c, rv, v);
+    }
     // A request the bucket left to the object's own grants is admitted only by them, read while r.bucket is the one judged.
     if (v.allowed && c->acl_need)
         v.allowed = m && acl_admits(c, *m);
@@ -884,12 +887,15 @@ void storage_run::app_forward(const std::shared_ptr<conn>& c, std::string_view m
     rv.headers = &r.headers;
     rv.bucket  = r.bucket;
     rv.key     = r.key;
+    // The verdict is filled only for a request that is judged: a principal copied per GET is an allocation.
     auth_verdict v;
-    v.anonymous = c->anonymous;
-    v.user      = c->user;
-    v.principal = c->principal;
-    if ((v.allowed || v.anonymous) && needs_judging(v.anonymous ? nullptr : v.user.get()))
+    if (needs_judging(c->anonymous ? nullptr : c->user.get()))
+    {
+        v.anonymous = c->anonymous;
+        v.user      = c->user;
+        v.principal = c->principal;
         apply_policy(c, rv, v);
+    }
     if (!v.allowed)
     {
         c->on_answer = nullptr;
@@ -922,10 +928,15 @@ void storage_run::app_list(std::string bucket, list_query q, std::function<void(
     {
         m_node.list(raw->bucket, raw->q, [raw, hold = raw->self.lock()](st s, list_page page)
         {
-            for (list_entry& e : page.objects)
-                raw->all.objects.push_back(std::move(e));
-            for (std::string& x : page.prefixes)
-                raw->all.prefixes.push_back(std::move(x));
+            // The first page is the listing so far; a later one is appended.
+            if (raw->all.objects.empty())
+                raw->all.objects = std::move(page.objects);
+            else
+                std::move(page.objects.begin(), page.objects.end(), std::back_inserter(raw->all.objects));
+            if (raw->all.prefixes.empty())
+                raw->all.prefixes = std::move(page.prefixes);
+            else
+                std::move(page.prefixes.begin(), page.prefixes.end(), std::back_inserter(raw->all.prefixes));
             if (s == st::ok && page.truncated && raw->all.objects.size() + raw->all.prefixes.size() < listing_max)
             {
                 raw->q.resume_at  = page.resume_at;
@@ -1812,23 +1823,35 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
     {
         // RFC 4331: what the folder's bucket may still take and holds, as a drive's free space is told (fs_space),
         // known before the folder is listed.
-        auto quota = std::make_shared<std::string>();
-        auto then = std::make_shared<std::function<void()>>();
+        struct space_wait
+        {
+            std::string quota;
+            std::function<void()> then;
+        };
+        auto sw = std::make_shared<space_wait>();
         if (m_fs_backing)
         {
             fs::share sh;
             sh.bucket = bucket;
-            m_fs_backing->space(fs::who{}, sh, [quota, then](uint64_t total, uint64_t free)
+            m_fs_backing->space(fs::who{}, sh, [sw](uint64_t total, uint64_t free)
             {
                 if (total)
-                    *quota = "<D:quota-available-bytes>" + std::to_string(free) + "</D:quota-available-bytes>"
-                             "<D:quota-used-bytes>" + std::to_string(total - free) + "</D:quota-used-bytes>";
-                if (*then)
-                    (*then)();
+                {
+                    std::string& q = sw->quota;
+                    q.reserve(128);
+                    q += "<D:quota-available-bytes>";
+                    q += std::to_string(free);
+                    q += "</D:quota-available-bytes><D:quota-used-bytes>";
+                    q += std::to_string(total - free);
+                    q += "</D:quota-used-bytes>";
+                }
+                if (sw->then)
+                    sw->then();
                 else
-                    *then = [] {};
+                    sw->then = [] {};
             });
         }
+        const std::shared_ptr<const std::string> quota(sw, &sw->quota);
         list_query q;
         q.prefix    = prefix;
         q.delimiter = "/";
@@ -1851,6 +1874,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                     return;
                 const list_page& pg = *page;
                 std::string x(multistatus_head);
+                // An entry's response is some 400 bytes: the body is made once, not grown entry by entry.
+                x.reserve(1024 + 512 * (children ? pg.objects.size() + pg.prefixes.size() : 0));
                 const dav_view* v = c2->dav_share.get();
                 const bool writable = !(v && v->read_only);
                 // A Nextcloud client's: the oc: properties, and each folder's ETag, which changes with anything below
@@ -1926,10 +1951,10 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 m_node.list(bucket, q, std::move(answer));
         };
         // Now when the space is known already (one shard answers at once), else when it is.
-        if (!m_fs_backing || *then)
+        if (!m_fs_backing || sw->then)
             go();
         else
-            *then = std::move(go);
+            sw->then = std::move(go);
     };
     if (key.empty() || key.back() == '/')
     {

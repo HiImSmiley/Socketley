@@ -1168,17 +1168,26 @@ part_status part_range_in(const part_list& l, uint32_t n, uint64_t& first, uint6
     return part_status::ok;
 }
 
+size_t encoded_meta_len(std::string_view key, const object_meta& m)
+{
+    size_t n = 8 + 8 + 16 + 4 + 4 + key.size() + 4 + m.content_type.size() + 4;
+    for (const auto& [k, v] : m.extra)
+        n += 4 + k.size() + 4 + v.size();
+    if (m.checksum)
+        n += 4 + checksum_header(m.checksum.algo).size() + 4 + m.checksum.b64().size();
+    return n;
+}
+
 size_t object_header_len(std::string_view key, const object_meta& m)
 {
-    std::string body;
-    encode_meta(body, key, m);
-    const size_t used = prelude_len + body.size();
+    const size_t used = prelude_len + encoded_meta_len(key, m);
     return (used + object_header_align - 1) / object_header_align * object_header_align;
 }
 
 size_t wide_header_len(std::string_view key, const object_meta& m)
 {
-    return wide_len_of(prelude_len + meta_body(key, m, true).size());
+    // meta_body's wide marker is one entry more.
+    return wide_len_of(prelude_len + encoded_meta_len(key, m) + 4 + wide_extra.size() + 4 + std::string_view("wide").size());
 }
 
 size_t user_meta_bytes(const object_meta& m)

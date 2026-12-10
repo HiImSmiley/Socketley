@@ -948,6 +948,8 @@ private:
 st object_store::list(std::string_view bucket_name, const list_query& q, list_page& out) const
 {
     out = list_page{};
+    // Room for a folder's worth up front, not grown from one entry; a larger listing grows from there.
+    out.objects.reserve(std::min<size_t>(q.max_keys, 128));
     page_builder builder(out);
     return list_walk(bucket_name, q, builder);
 }

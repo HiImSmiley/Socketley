@@ -135,6 +135,7 @@ public:
     auth_verdict password_verdict(std::string_view user, std::string_view password, const password_probe& probe) override;
     auth_verdict authorize_identity(std::string_view id) override;
     auth_verdict authorize_key(std::string_view access_key) override;
+    std::shared_ptr<const user_identity> key_user(std::string_view access_key) override;
     std::string smb_secret(std::string_view access_key) override
     {
         maybe_reload();

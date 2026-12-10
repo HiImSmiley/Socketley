@@ -290,6 +290,58 @@ size_t count_pool_files(const std::string& dir, const std::string& bucket)
 
 }   // namespace
 
+TEST_CASE("a meta's encoded length is counted as encode_meta writes it")
+{
+    object_meta m;
+    m.size = 7;
+    m.content_type = "application/octet-stream";
+    for (size_t n = 0; n < 300; n += 7)
+    {
+        INFO(n);
+        m.extra = {{"x-amz-meta-v", std::string(n, 'v')}, {std::string(n % 40, 'k'), "x"}};
+        for (checksum_algo a : {checksum_algo::none, checksum_algo::crc32, checksum_algo::sha256})
+        {
+            object_meta c = m;
+            if (a != checksum_algo::none)
+                set_checksum(c, a, std::string(a == checksum_algo::sha256 ? 32 : 4, 'z'));
+            const std::string key(n % 97, 'p');
+            std::string body;
+            encode_meta(body, key, c);
+            CHECK(encoded_meta_len(key, c) == body.size());
+            CHECK(object_header_len(key, c) == encode_object_header(key, c).size());
+        }
+    }
+}
+
+TEST_CASE("a meta's extra entries are shared by a copy and copied when one changes")
+{
+    object_meta a;
+    a.extra = {{"x-amz-meta-one", std::string(40, '1')}, {"x-amz-meta-two", "2"}};
+    object_meta b = a;
+    CHECK(b.extra == a.extra);
+    b.extra[0].second = "changed";
+    CHECK(a.extra[0].second == std::string(40, '1'));
+    object_meta c = a;
+    c.extra.erase(c.extra.begin());
+    CHECK(a.extra.size() == 2);
+    CHECK(c.extra.size() == 1);
+    object_meta d = a;
+    erase_if(d.extra, [](const auto& e) { return e.first == "x-amz-meta-two"; });
+    CHECK(a.extra.size() == 2);
+    CHECK(d.extra.size() == 1);
+    object_meta e;
+    e = a;
+    e.extra.push_back({"x-amz-meta-three", "3"});
+    for (auto& [k, v] : e.extra)
+        v += "!";
+    CHECK(a.extra.size() == 2);
+    CHECK(a.extra[1].second == "2");
+    CHECK(e.extra[1].second == "2!");
+    a = object_meta{};
+    CHECK(b.extra.size() == 2);
+    CHECK(b.extra[1].second == "2");
+}
+
 TEST_CASE("an object header round-trips and refuses a flipped bit")
 {
     object_meta m;

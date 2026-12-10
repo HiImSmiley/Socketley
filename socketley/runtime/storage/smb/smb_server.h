@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -606,7 +607,36 @@ private:
         answer_body(std::string b) : bytes(std::move(b)) {}
         answer_body(std::string b, size_t r) : bytes(std::move(b)), room(r) {}
     };
-    using reply = std::function<void(uint32_t status, answer_body body)>;
+    // A message's reply, carried into every step of its work: a copy shares the callable, it does not clone it.
+    class reply
+    {
+    public:
+        reply() = default;
+        reply(std::nullptr_t) {}
+        template <class F, class = std::enable_if_t<!std::is_same_v<std::decay_t<F>, reply> &&
+                                                    std::is_invocable_v<std::decay_t<F>&, uint32_t, answer_body>>>
+        reply(F&& f) : m_f(std::make_shared<fn_of<std::decay_t<F>>>(std::forward<F>(f)))
+        {
+        }
+        void operator()(uint32_t status, answer_body body) const { m_f->call(status, std::move(body)); }
+        explicit operator bool() const { return m_f != nullptr; }
+
+    private:
+        struct base
+        {
+            virtual ~base() = default;
+            virtual void call(uint32_t status, answer_body body) = 0;
+        };
+        template <class F>
+        struct fn_of final : base
+        {
+            explicit fn_of(F&& x) : f(std::move(x)) {}
+            explicit fn_of(const F& x) : f(x) {}
+            void call(uint32_t status, answer_body body) override { f(status, std::move(body)); }
+            F f;
+        };
+        std::shared_ptr<base> m_f;
+    };
 
     void next(const std::shared_ptr<work>& w);
     void finish(const std::shared_ptr<work>& w);

@@ -37,16 +37,16 @@ void storage_run::audit(const fs::who& told, fs::audit_record r)
 {
     // One name for a person whatever the protocol: the user's id. SMB and NFS name a session by the access key it
     // signed in with, which is kept as the line's principal.
-    // Copied only where the line names another user than the session does.
-    fs::who mapped;
+    // Copied only where the line names another user than the session does, into strings kept from line to line.
+    fs::who& mapped = m_audit_who;
     const fs::who* wp = &told;
     if (m_auth && !told.guest && told.account.empty() && !told.user.empty())
-        if (const auth_verdict v = m_auth->authorize_key(told.user); v.allowed && v.user)
+        if (const auto u = m_auth->key_user(told.user))
         {
             mapped = told;
             if (mapped.principal.empty())
                 mapped.principal = mapped.user;
-            mapped.user = v.user->id;
+            mapped.user = u->id;
             wp = &mapped;
         }
     const fs::who& w = *wp;
