@@ -387,6 +387,8 @@ private:
     // pl_query of a plan that is one expression over the frame: computed here, on this turn, without a statement run.
     void pl_simple(pl_run& r, const prepared& p,
                    const std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)>& done);
+    // A frame's text of type `t` read back as a value: a reg* name as a statement writes it made its OID again.
+    bool pl_from_text(type_ref t, const std::string& text, arena& a, datum& d, db_error& err);
     // The one expression's value of a plan pl_simple runs: false with `err`.
     bool pl_eval(pl_run& r, const prepared& p, db_error& err, std::optional<std::string>& value);
     // The plan an expression at `site` (its text in the body) had at this frame shape and catalog, when pl_eval runs it.

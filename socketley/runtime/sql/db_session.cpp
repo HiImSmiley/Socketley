@@ -8982,7 +8982,7 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
     {
         datum d{};
         db_error e;
-        if (r->values[i] && !from_text(r->frame->slots[i].type, *r->values[i], *args, d, e, &m_zone))
+        if (r->values[i] && !pl_from_text(r->frame->slots[i].type, *r->values[i], *args, d, e))
             return done(e, {}, 0, {});
         params.emplace_back(d, !r->values[i]);
     }
@@ -9008,6 +9008,54 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
     });
 }
 
+namespace
+{
+// The reg* type `t` is, or the element of a reg* array; 0 for any other type.
+type_oid reg_of(type_oid t)
+{
+    switch (t)
+    {
+    case types::regclass: case types::regtype: case types::regnamespace: case types::regproc:
+    case types::regprocedure: case types::regrole: case types::regdatabase:
+        return t;
+    case 2210: return types::regclass;
+    case 2211: return types::regtype;
+    case 4090: return types::regnamespace;
+    case 1008: return types::regproc;
+    case 2207: return types::regprocedure;
+    case 4097: return types::regrole;
+    case 6491: return types::regdatabase;
+    default: return 0;
+    }
+}
+}   // namespace
+
+bool db_session::pl_from_text(type_ref t, const std::string& text, arena& a, datum& d, db_error& err)
+{
+    const type_oid reg = reg_of(t.oid);
+    if (!reg || text.empty() || std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return from_text(t, text, a, d, err, &m_zone);
+    // The frame holds reg* values by name, as row_out shows them; regclassin and its siblings find their OIDs again.
+    std::string oid_text = text;
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat);
+    bind_error be;
+    detail::binder b(cx, be);
+    const bool ok = reg != t.oid                ? b.reg_array(oid_text, reg, 0)
+                    : reg == types::regclass     ? b.regclass_oid(oid_text, 0)
+                    : reg == types::regtype      ? b.regtype_oid(oid_text, 0)
+                    : reg == types::regnamespace ? b.regnamespace_oid(oid_text, 0)
+                    : reg == types::regrole || reg == types::regdatabase
+                        ? b.reg_global_oid(reg, oid_text, 0)
+                        : b.regproc_oid(oid_text, reg == types::regprocedure, 0);
+    if (!ok)
+    {
+        err = failed(be);
+        return false;
+    }
+    return from_text(t, oid_text, a, d, err, &m_zone);
+}
+
 bool db_session::pl_eval(pl_run& r, const prepared& p, db_error& err, std::optional<std::string>& value)
 {
     const program& prog = *p.simple;
@@ -9017,8 +9065,7 @@ bool db_session::pl_eval(pl_run& r, const prepared& p, db_error& err, std::optio
     for (const instruction& in : prog.code)
         if (in.op == opcode::param && in.b < r.values.size() && r.eval_params[in.b].second && r.values[in.b])
         {
-            if (!from_text(r.frame->slots[in.b].type, *r.values[in.b], r.eval_args, r.eval_params[in.b].first, err,
-                           &m_zone))
+            if (!pl_from_text(r.frame->slots[in.b].type, *r.values[in.b], r.eval_args, r.eval_params[in.b].first, err))
                 return false;
             r.eval_params[in.b].second = false;
         }
@@ -9374,7 +9421,7 @@ void db_session::pl_loop(std::shared_ptr<pl_run> r, const pl_stmt* st, std::func
             arena a;
             datum d{};
             db_error fe;
-            if (!from_text(got, *v[0], a, d, fe, &m_zone))
+            if (!pl_from_text(got, *v[0], a, d, fe))
                 return done(fe, false);
             array_value arr;
             array_read(d.s, a, arr);
@@ -9440,7 +9487,7 @@ void db_session::pl_loop(std::shared_ptr<pl_run> r, const pl_stmt* st, std::func
                          arena a;
                          datum d{};
                          db_error fe;
-                         if (cv.empty() || !cv[0] || !ci || !from_text(ct, *cv[0], a, d, fe, &m_zone))
+                         if (cv.empty() || !cv[0] || !ci || !pl_from_text(ct, *cv[0], a, d, fe))
                              return done(fe.sqlstate.empty() ? db_error{"XX000", "FOREACH's array did not cast"} : fe,
                                          false);
                          array_value arr;

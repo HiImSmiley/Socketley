@@ -8,7 +8,8 @@
 #
 #   * steps run back to back without bound: a long loop overflows the stack, or holds the engine so another session
 #     waits for the whole block
-#   * a reg* value written as its OID instead of its name, a NULL or a type's text form that differs from a statement's
+#   * a reg* value written as its OID instead of its name, or its name not read back as its OID
+#   * a NULL or a type's text form that differs from a statement's
 #   * a volatile call (nextval, random) computed once and reused, or taken out of its statement
 #   * a record field or loop variable read from the wrong slot, a slot the expression does not read made its type anyway
 #   * an error inside such an expression without its SQLSTATE, or a block statement_timeout no longer stops
@@ -94,6 +95,21 @@ BEGIN
 END $$;
 SQL
 )" 'NOTICE:  named integer 2024-02-29 3.30 <null> 7 t {7,8}' 'reg*, dates, numerics, NULLs, booleans and arrays as a statement writes them'
+
+# reg* values the frame holds by name read back as their OIDs: a condition, an array and FOREACH over it.
+ok "$(e <<'SQL'
+DO $$
+DECLARE c regclass := 'named'; cs regclass[]; k regclass; n int := 0; ty regtype := 'text';
+BEGIN
+  cs := ARRAY['named'::regclass, 'pg_class'::regclass];
+  FOREACH k IN ARRAY cs LOOP
+    IF k = 'named'::regclass THEN n := n + 1; END IF;
+  END LOOP;
+  IF c = 'named'::regclass AND ty = 'text'::regtype THEN n := n + 10; END IF;
+  RAISE NOTICE '% % %', n, cs, ty;
+END $$;
+SQL
+)" 'NOTICE:  11 {named,pg_class} text' 'reg* variables and arrays read back in conditions and FOREACH'
 
 # A volatile call stays a statement's: each turn a new value.
 ok "$(s <<'SQL'
