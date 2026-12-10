@@ -24,6 +24,8 @@
 #                one each
 #   runtimes     with per-user every user has a sync runtime the storage made, which runs
 #                their repositories and goes when the storage stops
+#   packs        a clone of more than sixteen packs is packed into one by the next
+#                run, and git runs with pack threads and windows bounded
 #   remove       a removed repository is no longer listed; its files stay
 set -uo pipefail
 
@@ -371,6 +373,36 @@ acusers() { "$BIN" stats ac-sync 2>/dev/null | sed -n 's/^user://p'; }
 for _ in $(seq 1 60); do [ "$(acusers)" = "alice,bob" ] && break; sleep 0.5; done
 expect "which pulls for every user, not for one" "$(acusers)" "alice,bob"
 "$BIN" remove nv >/dev/null 2>&1; "$BIN" remove ac >/dev/null 2>&1
+
+# ─── packs ──────────────────────────────────────────────────────────────────
+# A clone whose fetches left more than sixteen packs is packed into one, and git runs with its memory bounded.
+git clone -q --bare "$T/up" "$T/srv/packs.git"
+git clone -q "$T/srv/packs.git" "$T/pk" 2>/dev/null
+psync() {
+    PATH="$T/shim:$PATH" SOCKETLEY_GIT_ACCESS_KEY=$ALICE_K SOCKETLEY_GIT_SECRET=$ALICE_S "$BIN" git-sync \
+        --url "git://127.0.0.1:$GP/packs.git" --branch main --work "$T/pw" --endpoint "127.0.0.1:$ST" --bucket code --name packs
+}
+mkdir -p "$T/shim"; REALGIT=$(command -v git)
+printf '#!/bin/sh\nenv | grep "^GIT_CONFIG_" >> "%s/git.env"\nexec "%s" "$@"\n' "$T" "$REALGIT" > "$T/shim/git"; chmod +x "$T/shim/git"
+psync > "$T/pw1.out" 2>&1
+expect "a clone is made" "$?" 0
+git -C "$T/pw/repo.git" config fetch.unpackLimit 1
+for i in $(seq 1 18); do
+    printf '%s\n' "$i" > "$T/pk/n.txt"; git -C "$T/pk" add -A && git -C "$T/pk" commit -qm "n$i" && git -C "$T/pk" push -q origin main
+    git -C "$T/pw/repo.git" fetch -q --no-auto-gc "git://127.0.0.1:$GP/packs.git" +refs/heads/main:refs/heads/main 2>/dev/null
+done
+packs() { ls "$T/pw/repo.git/objects/pack" | grep -c '\.pack$'; }
+expect "eighteen fetches leave more than sixteen packs" "$(( $(packs) > 16 ))" 1
+printf '19\n' > "$T/pk/n.txt"; git -C "$T/pk" commit -qam n19 && git -C "$T/pk" push -q origin main
+: > "$T/git.env"
+psync > "$T/pw2.out" 2>&1
+expect "the next run ends well" "$?" 0
+expect "and leaves one pack" "$(packs)" 1
+expect "and says so" "$(grep -c 'packs packed into one' "$T/pw2.out")" 1
+expect "with the history whole" "$(git -C "$T/pw/repo.git" rev-list --count main)" 21
+expect "and the last commit's file in the library" "$(s3 "http://127.0.0.1:$ST/code/packs/n.txt")" 19
+expect "git is told one pack thread" "$(grep -c '^GIT_CONFIG_KEY_[0-9]*=pack.threads$' "$T/git.env" | awk '{print ($1 > 0)}')" 1
+expect "and a bounded pack window" "$(grep -c '^GIT_CONFIG_KEY_[0-9]*=pack.windowMemory$' "$T/git.env" | awk '{print ($1 > 0)}')" 1
 
 # ─── remove ─────────────────────────────────────────────────────────────────
 expect "a repository is removed" "$(post "$ALICE_K:$ALICE_S" "{\"action\":\"remove\",\"id\":\"$id\"}")" 204

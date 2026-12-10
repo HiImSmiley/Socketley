@@ -14,6 +14,7 @@
 #                  it to runtimes setting no limit
 #  placement       a worker forked outside rt-<name>/, or into it only later
 #  limits          memory.max, memory.high or cpu.max not what the flags say
+#  split           the cgroup's memory not split into its anon and file parts
 #  --cpu 0.5       a busy runtime using more than half a core per second, and
 #                  no throttling counted
 #  edit            a limit changed on a running runtime that waits for a restart
@@ -108,6 +109,9 @@ check '[ "$(cat $ROOT/rt-spin/memory.max)" = 134217728 ]' "memory.max is $(cat $
 check '[ "$(cat $ROOT/rt-spin/memory.high)" = max ]' "memory.high is $(cat $ROOT/rt-spin/memory.high), not max"
 check '[ "$(cat $ROOT/rt-spin/cpu.max)" = "50000 100000" ]' "cpu.max is $(cat $ROOT/rt-spin/cpu.max), not 50000 100000"
 check '[ "$(field spin memory_limit)" = 128M ] && [ "$(field spin cpu_limit)" = 0.5 ]' "stats does not say the limits: $(sl stats spin | grep limit)"
+# What the cgroup holds, split: the worker's own memory and the page cache, never more than the whole.
+check '[ "$(field spin cgroup_memory_anon)" -gt 0 ] && [ $(( $(field spin cgroup_memory_anon) + $(field spin cgroup_memory_file) )) -le $(( $(field spin cgroup_memory) + 1048576 )) ]' \
+    "stats does not split the cgroup's memory into anon and file: $(sl stats spin | grep cgroup_memory)"
 usage() { sed -n 's/^usage_usec //p' "$ROOT/rt-spin/cpu.stat"; }
 throttled() { sed -n 's/^throttled_usec //p' "$ROOT/rt-spin/cpu.stat"; }
 u0=$(usage); h0=$(throttled); sleep 4; u1=$(usage); h1=$(throttled)
