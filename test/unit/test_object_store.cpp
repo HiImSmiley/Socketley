@@ -3129,6 +3129,45 @@ TEST_CASE("a body given up while the pool is still reading it leaves no temporar
     }
 }
 
+TEST_CASE("an object's path is the first two digits of its key's hash, a slash and the hash")
+{
+    for (const char* k : {"", "a", "key-7", "photos/2026/12/10/IMG_0001.jpg"})
+    {
+        const std::string h = key_hash(k);
+        CHECK(object_rel_path(k) == h.substr(0, 2) + "/" + h);
+    }
+}
+
+TEST_CASE("a full hot cache trades the coldest copy's storage for the new one and holds each copy exactly")
+{
+    tmpdir d;
+    ::setenv("SOCKETLEY_STORAGE_HOT_BYTES", "10000", 1);
+    rig r(d.path);
+    ::unsetenv("SOCKETLEY_STORAGE_HOT_BYTES");
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+
+    // Sizes that shrink and grow, so a traded buffer is larger, smaller or the same as the copy put in it.
+    const size_t sizes[] = {3000, 3000, 3000, 1000, 2500, 3000, 400, 2900, 3000, 3000, 100, 3000};
+    std::vector<std::string> keys, bodies;
+    for (size_t i = 0; i < std::size(sizes); ++i)
+    {
+        keys.push_back("t" + std::to_string(i));
+        bodies.push_back(pattern(sizes[i], static_cast<unsigned>(i + 7)));
+        REQUIRE(r.put("bkt", keys[i], bodies[i]).status == st::ok);
+        r.store->hot_put("bkt", keys[i], *r.store->find("bkt", keys[i]), bodies[i]);
+        CHECK(r.store->hot_bytes() <= 10000);
+        for (size_t j = 0; j <= i; ++j)
+            if (const std::string* hot = r.store->hot_get("bkt", keys[j], *r.store->find("bkt", keys[j])))
+                CHECK(*hot == bodies[j]);
+        const std::string* now = r.store->hot_get("bkt", keys[i], *r.store->find("bkt", keys[i]));
+        REQUIRE(now != nullptr);
+        CHECK(*now == bodies[i]);
+    }
+    for (const auto& k : keys)
+        REQUIRE(r.del("bkt", k) == st::ok);
+    CHECK(r.store->hot_bytes() == 0);
+}
+
 TEST_CASE("a hot copy answers only the version the index names, and keeps within its budget")
 {
     tmpdir d;

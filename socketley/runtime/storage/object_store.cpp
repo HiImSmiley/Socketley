@@ -36,6 +36,7 @@
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/number_parse.h"
 #include "../../shared/util/settings.h"
+#include "../../shared/util/spare_buffers.h"
 #include "../../shared/util/utf8.h"
 #include "../../shared/util/unicode.h"
 
@@ -206,12 +207,30 @@ void object_store::hot_insert(const std::string& id, const object_meta& read, st
             return;
         m_hot_bytes -= held_bytes(id, e);
     }
+    // A full cache trades the coldest copy's storage for this one's, rather than freeing one and allocating the other.
+    std::string kept_body, kept_head;
+    if (m_hot_bytes + body.size() + id.size() > m_hot_budget && !m_hot.empty())
+    {
+        const auto [old_id, old] = m_hot.coldest();
+        if (old && *old_id != id && old->body.capacity() >= body.size())
+        {
+            m_hot_bytes -= held_bytes(*old_id, *old);
+            kept_body = std::move(old->body);
+            kept_head = std::move(old->head);
+            m_hot.pop_coldest();
+        }
+    }
+    kept_body.assign(body);
+    kept_head.clear();
     hot_entry& e = *m_hot.use(id).first;
-    e = hot_entry{std::string(body), read, {}, live};
+    e = hot_entry{std::move(kept_body), read, std::move(kept_head), live};
     m_hot_bytes += held_bytes(id, e);
     while (m_hot_bytes > m_hot_budget && !m_hot.empty())
     {
+        // Every entry pinned leaves the cache over its budget until one is unpinned.
         const auto [old_id, old] = m_hot.coldest();
+        if (!old_id)
+            break;
         m_hot_bytes -= held_bytes(*old_id, *old);
         m_hot.pop_coldest();
     }
@@ -3812,9 +3831,21 @@ struct object_store::open_file_state
 {
     std::string key;
     std::function<void(open_result)> cb;
+    // Taken from the thread's kept buffers and given back, so a header read neither allocates nor zeroes 64 KiB.
     std::string buf;
     size_t prefetch{0};
     int fd{-1};
+    ~open_file_state() { spare::give_back(std::move(buf)); }
+
+    // `n` bytes of room whose old contents the read overwrites.
+    void room(size_t n)
+    {
+        spare::take(buf, std::max(n, kept_read));
+        buf.reserve(std::max(n, kept_read));
+        buf.resize_and_overwrite(n, [](char*, size_t len) { return len; });
+    }
+    // The size the thread's kept buffers come in, which covers the header and the largest object read whole.
+    static constexpr size_t kept_read = 64u << 10;
 };
 
 void object_store::open_file(int dir_fd, std::string rel, std::string key, size_t prefetch,
@@ -3835,7 +3866,7 @@ void object_store::open_file(int dir_fd, std::string rel, std::string key, size_
             return;
         }
         s->fd = static_cast<int>(r);
-        s->buf.resize(object_header_align + s->prefetch);
+        s->room(object_header_align + s->prefetch);
         open_file_read(s, s->buf.size());
     });
     if (!q)
@@ -3861,7 +3892,7 @@ void object_store::open_file_read(const std::shared_ptr<open_file_state>& s, siz
         decoded_header d = decode_object_header(got);
         if (d.status == header_status::need_more && d.need > got.size() && d.need <= 64 * 1024)
         {
-            s->buf.resize(d.need);
+            s->room(d.need);
             open_file_read(s, d.need);
             return;
         }
