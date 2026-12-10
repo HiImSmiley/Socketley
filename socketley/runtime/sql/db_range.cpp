@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -352,6 +353,36 @@ bool is_multirange(type_oid t)
 
 type_ref range_subtype(const range_shape& s) { return type_ref{s.subtype, -1, s.collation}; }
 
+namespace
+{
+
+// The bytes of a built-in subtype that is stored as a signed integer and ordered as one, 0 for any other.
+inline size_t fixed_width(type_oid t)
+{
+    switch (t)
+    {
+    case types::int4: case types::date: return 4;
+    case types::int8: case types::timestamp: case types::timestamptz: return 8;
+    default: return 0;
+    }
+}
+
+// Two bounds of such a subtype in range_bound_cmp's order, inline: infinities outside, then the value, then an
+// exclusive upper bound before the inclusive one and an exclusive lower bound after it.
+inline int fixed_bound_cmp(size_t w, const range_bound& a, const range_bound& b)
+{
+    const int ca = a.inf ? (a.lower ? -1 : 1) : 0, cb = b.inf ? (b.lower ? -1 : 1) : 0;
+    if (ca != cb || ca)
+        return (ca > cb) - (ca < cb);
+    const int64_t x = w == 4 ? a.v.i32 : a.v.i64, y = w == 4 ? b.v.i32 : b.v.i64;
+    if (x != y)
+        return x < y ? -1 : 1;
+    const int ra = a.inc ? 0 : a.lower ? 1 : -1, rb = b.inc ? 0 : b.lower ? 1 : -1;
+    return (ra > rb) - (ra < rb);
+}
+
+}   // namespace
+
 // ── datums ──────────────────────────────────────────────────────────────────
 
 bool range_read(type_oid subtype, bytes_view d, arena& a, range_value& out)
@@ -367,6 +398,25 @@ bool range_read(type_oid subtype, bytes_view d, arena& a, range_value& out)
     size_t at = 1;
     out.lo = range_bound{{}, (f & range_flags::lb_inf) != 0, (f & range_flags::lb_inc) != 0, true};
     out.hi = range_bound{{}, (f & range_flags::ub_inf) != 0, (f & range_flags::ub_inc) != 0, false};
+    // The built-in subtypes of 4 and 8 bytes read in place, without their type's lookup.
+    if (const size_t w = fixed_width(subtype))
+    {
+        const size_t n = 1 + (out.lo.inf ? 0 : w) + (out.hi.inf ? 0 : w);
+        if (s.size() != n)
+            return false;
+        const auto get = [&](datum& v) {
+            if (w == 4)
+                std::memcpy(&v.i32, s.data() + at, 4);
+            else
+                std::memcpy(&v.i64, s.data() + at, 8);
+            at += w;
+        };
+        if (!out.lo.inf)
+            get(out.lo.v);
+        if (!out.hi.inf)
+            get(out.hi.v);
+        return true;
+    }
     if (!out.lo.inf && !value_read(subtype, s, at, a, out.lo.v))
         return false;
     if (!out.hi.inf && !value_read(subtype, s, at, a, out.hi.v))
@@ -467,6 +517,8 @@ bool range_make(const range_shape& s, range_value& v, arena& a, db_error& e)
 
 int range_bound_cmp(type_ref sub, const range_bound& a, const range_bound& b)
 {
+    if (const size_t w = fixed_width(sub.oid))
+        return fixed_bound_cmp(w, a, b);
     if (a.inf && b.inf)
         return a.lower == b.lower ? 0 : a.lower ? -1 : 1;
     if (a.inf)
@@ -858,8 +910,14 @@ bytes_view multirange_write(type_ref sub, std::vector<range_value> ranges, arena
 {
     // multirange_canonicalize: sorted, empties dropped, ranges that overlap or touch merged into one.
     std::erase_if(ranges, [](const range_value& r) { return r.empty; });
-    std::sort(ranges.begin(), ranges.end(),
-              [&](const range_value& x, const range_value& y) { return range_cmp(sub, x, y) < 0; });
+    if (const size_t w = fixed_width(sub.oid))
+        std::sort(ranges.begin(), ranges.end(), [w](const range_value& x, const range_value& y) {
+            const int c = fixed_bound_cmp(w, x.lo, y.lo);
+            return c != 0 ? c < 0 : fixed_bound_cmp(w, x.hi, y.hi) < 0;
+        });
+    else
+        std::sort(ranges.begin(), ranges.end(),
+                  [&](const range_value& x, const range_value& y) { return range_cmp(sub, x, y) < 0; });
     std::vector<range_value> merged;
     merged.reserve(ranges.size());
     for (const range_value& r : ranges)

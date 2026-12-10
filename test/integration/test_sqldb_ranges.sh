@@ -164,6 +164,17 @@ SQL
    '{(,)}  [5,9) 0|{[1,4),[5,9)} 1|{(,)}' \
    'range_agg and range_intersect_agg'
 
+# Ranges of an 8-byte subtype whose bounds keep their kind: at an equal value an inclusive lower bound sorts before an
+# exclusive one and an exclusive upper bound before an inclusive one, an infinite bound outside both.
+ok "$(s <<'SQL'
+SELECT range_agg(r) FROM (VALUES (tsrange('2024-01-01','2024-01-02','()')), (tsrange('2024-01-02','2024-01-03','[]')), (tsrange('2024-01-05','2024-01-06','(]')), (tsrange(NULL,'2024-01-01','()'))) v(r);
+SELECT string_agg(r::text, ' ' ORDER BY r) FROM (VALUES ('("2024-01-01","2024-01-02")'::tsrange), ('["2024-01-01","2024-01-02"]'), ('(,"2024-01-01")'), ('["2024-01-01",)'), ('["2024-01-01","2024-01-02")')) v(r);
+SELECT tstzrange('2024-01-01','2024-01-02','()') && tstzrange('2024-01-02','2024-01-03','[]'), tstzrange('2024-01-01','2024-01-02','(]') && tstzrange('2024-01-02','2024-01-03','[]'), tstzrange(NULL,'2024-01-01') && tstzrange('2024-01-01',NULL), int8range(1,10) @> int8range(9,10), daterange('2024-01-01','2024-01-05') && daterange('2024-01-05','2024-01-07');
+SQL
+)" \
+   '{(,"2024-01-01 00:00:00"),("2024-01-01 00:00:00","2024-01-03 00:00:00"],("2024-01-05 00:00:00","2024-01-06 00:00:00"]} (,"2024-01-01 00:00:00") ["2024-01-01 00:00:00","2024-01-02 00:00:00") ["2024-01-01 00:00:00","2024-01-02 00:00:00"] ["2024-01-01 00:00:00",) ("2024-01-01 00:00:00","2024-01-02 00:00:00") f|t|f|t|f' \
+   'timestamp ranges: exclusive and inclusive bounds at one value, infinities, in range_agg, ORDER BY and the operators'
+
 ok "$(s <<'SQL'
 SELECT pg_typeof(int4range(1,2)), pg_typeof('{}'::datemultirange), format_type(3910, -1), format_type(4534, -1);
 SELECT typname, typtype, typcategory, typarray::regtype FROM pg_type WHERE oid IN (3904, 4451) ORDER BY oid;
