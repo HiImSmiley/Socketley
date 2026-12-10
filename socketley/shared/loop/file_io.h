@@ -113,6 +113,9 @@ public:
 private:
     struct op;
     bool submit(op* o);
+    // Makes an open, a mkdir, an unlink, a rename, a link or a short file write here while the ring's disk gate is
+    // open (inline_gate.h); false leaves it to the ring.
+    bool run_here(op* o);
     void finish(op* o, int64_t res);
     op* acquire();
     void release(op* o);

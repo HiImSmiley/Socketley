@@ -8,6 +8,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cerrno>
@@ -21,6 +22,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@
 #include "shared/loop/event_loop.h"
 #include "shared/loop/file_io.h"
 #include "shared/loop/hash_pool.h"
+#include "shared/loop/inline_gate.h"
 
 namespace
 {
@@ -167,6 +170,171 @@ TEST_CASE("operations past one chunk of the pool all complete, and a finished on
     foreign.buffer = other;
     CHECK_FALSE(r.io->owns(&foreign));
     ::close(fd);
+}
+
+TEST_CASE("the disk gate keeps the loop for slow calls within 10 ms a second, gives the ring 100 ms once they spend it, "
+          "doubles that while it recurs, and starts small after ten quiet seconds")
+{
+    using socketley::inline_gate;
+    constexpr uint64_t ms = 1'000'000;
+    inline_gate g;
+    CHECK_FALSE(g.took(1000 * ms, ms / 20));
+    // Slow, but within the second's budget: the loop keeps it.
+    CHECK(g.took(1000 * ms, 2 * ms));
+    CHECK(g.spells() == 0);
+    CHECK(g.off_ns() == 0);
+    // The second's slow calls past 10 ms: a spell.
+    CHECK(g.took(1100 * ms, 9 * ms));
+    CHECK(g.spells() == 1);
+    CHECK(g.off_ns() == 100 * ms);
+    CHECK(g.took(1300 * ms, 20 * ms));
+    CHECK(g.spells() == 2);
+    CHECK(g.off_ns() == 200 * ms);
+    // A slow call a second, each under the budget, never spends it.
+    for (uint64_t t = 3000; t < 9000; t += 1100)
+        CHECK(g.took(t * ms, 5 * ms));
+    CHECK(g.spells() == 2);
+    for (uint64_t t = 9000; t < 16500; t += 500)
+        g.took(t * ms, 20 * ms);
+    CHECK(g.off_ns() == inline_gate::max_off_ns);
+    // Ten seconds without a spell, and the next is the first again.
+    CHECK(g.took(30000 * ms, 20 * ms));
+    CHECK(g.off_ns() == 100 * ms);
+    CHECK(g.slow_calls() == 2 + 1 + 6 + 15 + 1);
+    CHECK(g.inline_calls() == g.slow_calls() + 1);
+}
+
+TEST_CASE("a write that blocks the loop sends the next ones to the ring, and after the spell the loop writes again")
+{
+    ring r;
+    socketley::inline_gate& gate = r.loop.disk_gate();
+    char path[] = "/tmp/file_io_ops_XXXXXX";
+    const int fd = ::mkstemp(path);
+    REQUIRE(fd >= 0);
+    ::unlink(path);
+
+    int done = 0;
+    auto write_one = [&](uint64_t off)
+    {
+        const int want = done + 1;
+        REQUIRE(r.io->pwrite(fd, "x", 1, off, [&done](int64_t res) { done += res == 1; }));
+        REQUIRE(r.turn_until([&] { return done == want; }));
+    };
+
+    // A write of its own on the loop, then one that waits on the file's lock while a thread holds it with a large
+    // write: a call into the page cache that blocks, as a throttled one does, on any file system, past the budget.
+    write_one(0);
+    CHECK(gate.inline_calls() == 1);
+    // The holder's write grows from 16 MiB until the wait spends the budget, and stays short of the spell it starts.
+    const std::string big(128u << 20, 'b');
+    bool closed = false;
+    for (int attempt = 0; attempt < 20 && !closed; ++attempt)
+    {
+        gate.reopen();
+        const uint64_t spells = gate.spells();
+        const size_t len = std::min<size_t>(big.size(), size_t{16} << 20 << std::min(attempt, 3));
+        REQUIRE(::ftruncate(fd, 0) == 0);
+        std::atomic<bool> began{false};
+        std::thread holder([&]
+        {
+            began = true;
+            if (::pwrite(fd, big.data(), len, 1 << 20) < 0) {}
+        });
+        while (!began)
+            std::this_thread::yield();
+        struct stat st{};
+        for (int i = 0; i < 1000000 && ::fstat(fd, &st) == 0 && st.st_size <= (1 << 20); ++i) {}
+        write_one(0);
+        holder.join();
+        closed = gate.spells() > spells && !gate.open();
+    }
+    REQUIRE(closed);
+
+    // The spell's writes go to the ring: the gate runs none of them.
+    const uint64_t here = gate.inline_calls();
+    for (int i = 0; i < 3; ++i)
+        write_one(static_cast<uint64_t>(i));
+    CHECK(gate.inline_calls() == here);
+
+    // After the spell, and a turn that reads the clock, the loop writes again.
+    std::this_thread::sleep_for(std::chrono::nanoseconds(gate.off_ns()) + std::chrono::milliseconds(50));
+    bool ticked = false;
+    REQUIRE(r.io->after(std::chrono::milliseconds(1), [&ticked](int64_t) { ticked = true; }));
+    REQUIRE(r.turn_until([&] { return ticked; }));
+    CHECK(gate.open());
+    write_one(0);
+    CHECK(gate.inline_calls() == here + 1);
+    char c = 0;
+    REQUIRE(::pread(fd, &c, 1, 0) == 1);
+    CHECK(c == 'x');
+    ::close(fd);
+}
+
+TEST_CASE("an open, a rename and an unlink made on the loop answer from a completion, as the ring's do")
+{
+    ring r;
+    char dir[] = "/tmp/file_io_ops_XXXXXX";
+    REQUIRE(::mkdtemp(dir));
+    const int dfd = ::open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(dfd >= 0);
+    socketley::inline_gate& gate = r.loop.disk_gate();
+    gate.reopen();
+    const uint64_t before = gate.inline_calls();
+
+    int64_t opened = -1;
+    bool answered = false;
+    REQUIRE(r.io->openat(dfd, "a", O_WRONLY | O_CREAT | O_EXCL, 0600,
+                         [&](int64_t res) { opened = res; answered = true; }));
+    // Not inside the call that queued it, though the open is already made.
+    CHECK_FALSE(answered);
+    REQUIRE(r.turn_until([&] { return answered; }));
+    REQUIRE(opened >= 0);
+    CHECK((::fcntl(static_cast<int>(opened), F_GETFL) & O_NONBLOCK) == 0);
+    CHECK((::fcntl(static_cast<int>(opened), F_GETFD) & FD_CLOEXEC) != 0);
+    ::close(static_cast<int>(opened));
+    // One that may find a file is opened non-blocking here, and the caller's own flags are put back.
+    answered = false;
+    REQUIRE(r.io->openat(dfd, "c", O_WRONLY | O_CREAT | O_TRUNC, 0600, [&](int64_t res) { opened = res; answered = true; }));
+    REQUIRE(r.turn_until([&] { return answered; }));
+    REQUIRE(opened >= 0);
+    CHECK((::fcntl(static_cast<int>(opened), F_GETFL) & O_NONBLOCK) == 0);
+    ::close(static_cast<int>(opened));
+    ::unlinkat(dfd, "c", 0);
+
+    int64_t res = 1;
+    answered = false;
+    REQUIRE(r.io->renameat(dfd, "a", dfd, "b", [&](int64_t x) { res = x; answered = true; }));
+    REQUIRE(r.turn_until([&] { return answered; }));
+    CHECK(res == 0);
+    answered = false;
+    // An open that makes nothing stays on the ring, which tries it without waiting itself.
+    const uint64_t plain = gate.inline_calls();
+    REQUIRE(r.io->openat(dfd, "a", O_RDONLY, 0, [&](int64_t x) { res = x; answered = true; }));
+    REQUIRE(r.turn_until([&] { return answered; }));
+    CHECK(res == -ENOENT);
+    CHECK(gate.inline_calls() == plain);
+    answered = false;
+    REQUIRE(r.io->unlinkat(dfd, "b", 0, [&](int64_t x) { res = x; answered = true; }));
+    REQUIRE(r.turn_until([&] { return answered; }));
+    CHECK(res == 0);
+    CHECK(gate.inline_calls() == before + 4);
+
+    // A FIFO nobody reads would hold a blocking open on the loop for good: it goes to the ring, which waits on it there.
+    REQUIRE(::mkfifoat(dfd, "f", 0600) == 0);
+    answered = false;
+    const uint64_t at = gate.inline_calls();
+    REQUIRE(r.io->openat(dfd, "f", O_WRONLY | O_CREAT, 0600, [&](int64_t x) { res = x; answered = true; }));
+    CHECK(gate.inline_calls() == at + 1);
+    const int reader = ::open((std::string(dir) + "/f").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    REQUIRE(r.turn_until([&] { return answered; }));
+    CHECK(res >= 0);
+    if (res >= 0)
+        ::close(static_cast<int>(res));
+    ::close(reader);
+    ::unlinkat(dfd, "f", 0);
+    ::close(dfd);
+    ::rmdir(dir);
 }
 
 TEST_CASE("a socket's recv and send wait on a non-blocking socket rather than answer -EAGAIN")

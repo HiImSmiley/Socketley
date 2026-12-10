@@ -4,7 +4,11 @@
 #include <cstring>
 #include <utility>
 
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace socketley
 {
@@ -40,6 +44,9 @@ struct file_io::op
     uint64_t    len64{0};
     // What a write has put on disk so far, because a short write continues.
     uint32_t    written{0};
+    // The result of a call the loop made itself, which a nop's completion hands to the callback.
+    int64_t     inline_res{0};
+    bool        inlined{false};
 
     struct sockaddr_storage addr{};
     socklen_t   addr_len{0};
@@ -102,12 +109,102 @@ bool file_io::pooled(const void* p) const
     return false;
 }
 
+bool file_io::run_here(op* o)
+{
+    inline_gate& gate = m_loop->disk_gate();
+    if (!gate.open())
+        return false;
+    int64_t r = 0;
+    const uint64_t began = turn_clock::read_ns();
+    switch (o->kind)
+    {
+        case op_openat:
+        {
+            // The ring tries an open that makes nothing without waiting itself (cached lookup, O_NONBLOCK taken off in
+            // the kernel) and sends only one that creates or truncates to io-wq: that one alone is worth making here.
+            constexpr int tmpfile = O_TMPFILE & ~O_DIRECTORY;
+            if (!(o->flags & (O_CREAT | O_TRUNC | tmpfile)))
+                return false;
+            // A file made new is no FIFO and holds no lease, so only an open of what may exist is made non-blocking,
+            // and the caller's own status flags are put back on what it opened.
+            const bool fresh = (o->flags & O_CREAT && o->flags & O_EXCL) || (o->flags & tmpfile);
+            r = ::openat(o->fd, o->path.c_str(), o->flags | O_CLOEXEC | (fresh ? 0 : O_NONBLOCK), o->mode);
+            if (r >= 0 && !fresh && !(o->flags & O_NONBLOCK) && ::fcntl(static_cast<int>(r), F_SETFL, o->flags) < 0)
+            {
+                ::close(static_cast<int>(r));
+                r = -1;
+                errno = EAGAIN;
+            }
+            else if (r < 0 && errno == ENXIO)
+                errno = EAGAIN;
+            break;
+        }
+        case op_mkdir:
+            r = ::mkdirat(o->fd, o->path.c_str(), o->mode);
+            break;
+        case op_unlink:
+            r = ::unlinkat(o->fd, o->path.c_str(), o->flags);
+            break;
+        case op_rename:
+            r = ::renameat2(o->fd, o->path.c_str(), o->fd2, o->path2.c_str(), static_cast<unsigned>(o->flags));
+            break;
+        case op_link:
+            r = ::linkat(o->fd, o->path.c_str(), o->fd2, o->path2.c_str(), 0);
+            break;
+        case op_file_write:
+        {
+            // A socket's write and a large one stay on the ring: the one waits on a peer, the other costs more here.
+            const uint32_t left = o->len - o->written;
+            if (o->net || o->off == at_stream || left > inline_gate::write_max)
+                return false;
+            struct iovec v{const_cast<char*>(o->wbuf + o->written), left};
+            r = ::pwritev2(o->fd, &v, 1, static_cast<off_t>(o->off + o->written), o->rw_flags);
+            break;
+        }
+        default:
+            return false;
+    }
+    const int e = errno;
+    gate.took(began, turn_clock::read_ns() - began);
+    if (r < 0)
+    {
+        // One the kernel would not do without waiting goes to the ring as before.
+        if (e == EAGAIN || e == EINTR)
+            return false;
+        r = -e;
+    }
+    else if (o->kind == op_file_write)
+    {
+        o->written += static_cast<uint32_t>(r);
+        // The rest of a short one from the ring, from where this one stopped.
+        if (o->written < o->len && r > 0)
+            return false;
+        r = o->written == o->len ? static_cast<int64_t>(o->len) : -EIO;
+    }
+    o->inline_res = r;
+    o->inlined = true;
+    return true;
+}
+
 bool file_io::submit(op* o)
 {
     o->req        = io_request{};
     o->req.owner  = m_owner;
     o->req.type   = o->kind;
     o->req.buffer = reinterpret_cast<char*>(o);
+
+    // A call the loop made itself answers through a nop, so its callback still runs from a completion as every
+    // other's does and never inside the call that queued it.
+    // The nop's room is taken first, so a call made here is never one the caller is then told did not happen.
+    if (!o->inlined && m_loop->reserve_sqes(1) && run_here(o))
+    {
+        if (m_loop->submit_nop(&o->req))
+            return true;
+        // A descriptor opened here and never handed over is closed again, the caller told nothing was done.
+        if (o->kind == op_openat && o->inline_res >= 0)
+            ::close(static_cast<int>(o->inline_res));
+        return false;
+    }
 
     bool queued = false;
     switch (o->kind)
@@ -484,7 +581,11 @@ void file_io::on_cqe(struct io_uring_cqe* cqe)
     if (!pooled(req->buffer))
         return;
     auto* o = reinterpret_cast<op*>(req->buffer);
-
+    if (o->inlined)
+    {
+        finish(o, o->inline_res);
+        return;
+    }
     const int64_t res = cqe->res;
     if (o->kind == op_file_write && res >= 0)
     {

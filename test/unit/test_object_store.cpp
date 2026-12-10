@@ -3634,9 +3634,12 @@ TEST_CASE("a put with a condition or a committer never takes a pooled file")
     REQUIRE(op);
     op->set_create_only(true);
     CHECK(op->failed());
-    CHECK(count_pool_files(d.path, "bkt") == pool_before);
     op->abort();
     r.settle();
+    // The file it took is let go, never rolled forward: one fewer in pool/ and no "k".
+    CHECK(count_pool_files(d.path, "bkt") == pool_before - 1);
+    std::string none;
+    CHECK(r.get("bkt", "k", none) == st::no_such_key);
     // And one that says so at the start writes to a file of its own.
     r.settle();
     const size_t pooled = count_pool_files(d.path, "bkt");

@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 
 #include "event_loop_definitions.h"
+#include "inline_gate.h"
 #include "op_timing.h"
 
 namespace socketley { class orderly_close; }
@@ -429,6 +430,11 @@ public:
     // distinguishes not asked from asked and refused.
     bool affinity_applied() const { return m_affinity_applied; }
 
+    // Whether a short disk call of any writer on this ring runs on the loop now (inline_gate.h), one per ring so a
+    // disk that blocks one writer hands every writer of the shard to the ring.
+    socketley::inline_gate& disk_gate() { return m_disk_gate; }
+    const socketley::inline_gate& disk_gate() const { return m_disk_gate; }
+
 
 private:
     struct io_uring_sqe* get_sqe();
@@ -582,6 +588,8 @@ private:
     // Submit-to-complete histogram, -DSOCKETLEY_TIMING only.
     SKL_TIMING_MEMBER
     bool m_timing_dumped{false};
+
+    socketley::inline_gate m_disk_gate;
 
     uint64_t m_fixed_free_deferred[BITMAP_WORDS]{};
 

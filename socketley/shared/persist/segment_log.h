@@ -88,6 +88,7 @@ public:
     ~ring_owner() override;
     void on_cqe(struct io_uring_cqe* cqe) override;
     event_loop& loop() { return m_loop; }
+    const event_loop& loop() const { return m_loop; }
     // A log let go while its chain is in flight, freed once the ring has answered it.
     void retire(std::unique_ptr<log> l);
     void reap();
@@ -117,11 +118,8 @@ public:
     index_pages pages;
     uint64_t rooms{0};
     uint64_t write_errors{0};
-    // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
-    // which the ring writes them all for inline_off_ms: 100 ms, doubled to ten seconds by each slow one within ten
-    // seconds of the last.
+    // Appends written from the loop, those left to the ring, and inline ones the loop's disk gate counted as slow.
     uint64_t inline_writes{0}, ring_writes{0}, slow_inline{0};
-    int64_t inline_off_until_ms{0}, inline_off_ms{0}, last_slow_ms{0};
     // What this shard's logs take a second, counted over windows of rate_window_ms: the last whole window's, or the
     // current one's once it is larger, as a rate a second. A short window, so a burst past room_rate_max is let go of
     // within half a second after it and the rooms of the quieter writes after it begin again (the 16 KB fsync tail

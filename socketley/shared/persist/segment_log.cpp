@@ -1220,9 +1220,6 @@ void log::when_durable(int64_t end, std::function<void(bool)> fn)
     m_waiters.emplace_back(end, std::move(fn));
 }
 
-// The bytes of a turn's appends written from the loop rather than by the ring.
-static constexpr uint64_t inline_max = 64u << 10;
-
 void log::end_of_turn(int64_t now_ms)
 {
     if (m_offline || m_destroyed || in_flight())
@@ -1281,29 +1278,21 @@ void log::end_of_turn(int64_t now_ms)
             m_queued.insert(m_queued.begin(), std::move(f->writes[i]));
         return;
     }
-    // A small append is written here: ext4 takes no RWF_NOWAIT buffered write, so the ring would hand each to an
-    // io-wq thread and wait 8-32 us for it, where a write into the page cache takes a few.
+    // A small append is written here while the ring's gate is open (shared/loop/inline_gate.h).
     size_t first_ring = 0;
     uint64_t small = 0;
     for (const auto& w : f->writes)
         small += w.len;
-    if (small <= inline_max && now_ms >= m_ring.inline_off_until_ms)
+    inline_gate& gate = loop.disk_gate();
+    if (small <= inline_gate::write_max && gate.open())
         for (; first_ring < f->writes.size(); ++first_ring)
         {
             pending& w = f->writes[first_ring];
-            const auto began = std::chrono::steady_clock::now();
+            const uint64_t began = turn_clock::read_ns();
             const ssize_t r = ::pwrite(w.fd, w.data, w.len, static_cast<off_t>(w.pos));
             const int e = errno;
-            // One that blocked (dirty pages throttled, a journal waited on) hands the ring a while: a segment's first
-            // write blocks once and costs 100 ms of punts, a throttled disk blocks again and again and gets ten seconds.
-            if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(1))
-            {
+            if (gate.took(began, turn_clock::read_ns() - began))
                 ++m_ring.slow_inline;
-                const bool again = now_ms - m_ring.last_slow_ms < 10000;
-                m_ring.inline_off_ms = again ? std::clamp<int64_t>(m_ring.inline_off_ms * 2, 100, 10000) : 100;
-                m_ring.last_slow_ms = now_ms;
-                m_ring.inline_off_until_ms = now_ms + m_ring.inline_off_ms;
-            }
             if (r == static_cast<ssize_t>(w.len))
             {
                 ++m_ring.inline_writes;

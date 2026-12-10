@@ -5521,6 +5521,8 @@ std::string stream_run::stats() const
     st::put(out, "log_inline_writes", m_ring.inline_writes);
     st::put(out, "log_ring_writes", m_ring.ring_writes);
     st::put(out, "log_slow_inline", m_ring.slow_inline);
+    // The spells this shard's disk gate gave the ring (shared/loop/inline_gate.h), for every writer on it.
+    st::put(out, "disk_gate_spells", m_ring.loop().disk_gate().spells());
     st::put(out, "groups", m_groups.all().size());
     // The groups this shard coordinates, every partition they committed for, as of the last few seconds.
     st::put(out, "consumer_lag_sum", m_lag_sum);

@@ -328,7 +328,7 @@ TEST_CASE("retention lets go of whole old segments, never the one written last, 
     for (int i = 0; i < 12; ++i)
     {
         // A write slower than 1 ms on a loaded machine hands the next 10 s to the ring; each append here asks anew.
-        h.ring->inline_off_until_ms = 0;
+        h.loop.disk_gate().reopen();
         sl::log::appended out;
         REQUIRE(l->append_copy(batch_of({"old" + std::to_string(i)}, 1000), 0, out));
         h.settle(*l);
