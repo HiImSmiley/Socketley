@@ -5,6 +5,7 @@
 // Pure encoding with no I/O, so a unit test and a fuzz target reach it without a ring.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <initializer_list>
 #include <cstdint>
@@ -274,6 +275,23 @@ struct object_meta
             e += std::to_string(parts);
         }
         return e;
+    }
+    // The same ETag written into `out`, for a caller that writes it out before `out` goes.
+    std::string_view etag_to(std::array<char, 48>& out) const
+    {
+        static constexpr char digits[] = "0123456789abcdef";
+        for (size_t i = 0; i < md5.size(); ++i)
+        {
+            out[2 * i]     = digits[md5[i] >> 4];
+            out[2 * i + 1] = digits[md5[i] & 15];
+        }
+        size_t n = 2 * md5.size();
+        if (parts)
+        {
+            out[n++] = '-';
+            n = static_cast<size_t>(std::to_chars(out.data() + n, out.data() + out.size(), parts).ptr - out.data());
+        }
+        return {out.data(), n};
     }
 
     bool operator==(const object_meta&) const = default;

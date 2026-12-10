@@ -1192,7 +1192,7 @@ void amqp_front::exchange_bind(const std::shared_ptr<aconn>& c, achannel& ch, a:
 
 bool amqp_front::make_queue_topic(queue& q, std::string& why)
 {
-    std::map<std::string, std::string> tc;
+    topic_configs tc;
     tc["amqp"] = q.vhost + "/" + q.name;
     tc["max.message.bytes"] = std::to_string(max_message + 4096);
     if (q.stream)

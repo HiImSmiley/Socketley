@@ -45,6 +45,8 @@ inline bool same_share_name(std::string_view a, std::string_view b)
 // The path under /~dav/ (or the view's root) of `key` in `bucket`, each name percent-encoded; under the share `v` names
 // when the key is in its folder.
 std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v = nullptr);
+// The same href into `h`, its room kept.
+void dav_href_to(std::string& h, std::string_view bucket, std::string_view key, const dav_view* v = nullptr);
 // What follows the view's root (or /~dav/) in a Destination's or an If tag's URL, percent-decoded; false for none.
 bool dav_url_rest(std::string_view url, const dav_view* v, std::string& rest);
 // The bucket and key of a path under /~dav/, the key's names checked and made NFC; false for a name no file may have.

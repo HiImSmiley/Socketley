@@ -213,10 +213,18 @@ void session::finished()
 
 void session::reply(std::string body)
 {
-    std::string pkt;
-    pkt.reserve(4 + body.size());
-    bytes::append_be32(pkt, static_cast<uint32_t>(body.size()));
-    pkt += body;
+    m_pkt.clear();
+    bytes::append_be32(m_pkt, static_cast<uint32_t>(body.size()));
+    m_pkt += body;
+    m_out.send(m_pkt);
+    if (m_pkt.capacity() > pkt_room_kept)
+        std::string().swap(m_pkt);
+    finished();
+}
+
+void session::reply_framed(std::string pkt)
+{
+    bytes::store_be32(pkt.data(), static_cast<uint32_t>(pkt.size() - 4));
     m_out.send(pkt);
     finished();
 }
@@ -720,15 +728,17 @@ void session::do_read(const req_ptr& q)
         status(q, fx_permission_denied);
         return;
     }
-    // The reply is made around the bytes: its header, then the data read straight into place.
+    // The reply is made around the bytes: room for its length, its header, then the data read straight into place.
     auto buf = std::make_shared<std::string>();
     ssh::wire_writer head;
+    head.u32(0);
     head.byte(fxp_data);
     head.u32(q->id);
     head.u32(0);
     const size_t at = head.size();
     *buf = head.take();
-    buf->resize(at + len);
+    // The data's room is left as it is: the read writes it, and a short read shrinks it.
+    buf->resize_and_overwrite(at + len, [](char*, size_t n) { return n; });
     auto alive = m_alive;
     const auto got = [this, alive, q, buf, at](fs::fs_err e, uint32_t n)
     {
@@ -746,7 +756,7 @@ void session::do_read(const req_ptr& q)
         }
         buf->resize(at + n);
         bytes::store_be32(buf->data() + at - 4, n);
-        reply(std::move(*buf));
+        reply_framed(std::move(*buf));
     };
     if (len == 0)
     {

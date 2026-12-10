@@ -76,7 +76,8 @@ void dir_response(std::string& x, std::string_view href, std::string_view name, 
 void file_response(std::string& x, std::string_view href, std::string_view name, const object_meta& m,
                    std::string_view locks = {})
 {
-    http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag(), shown_mtime_ns(m) / 1000000, locks);
+    std::array<char, 48> etag;
+    http::dav::file_response(x, href, name, m.size, m.content_type.str(), m.etag_to(etag), shown_mtime_ns(m) / 1000000, locks);
 }
 
 // A key whose last name is `._` and more: macOS's AppleDouble of the file of the rest of the name.
@@ -320,23 +321,32 @@ void dav_quota_status(response& resp)
 
 }   // namespace
 
-std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v)
+void dav_href_to(std::string& h, std::string_view bucket, std::string_view key, const dav_view* v)
 {
-    if (v && !v->name.empty() && bucket == v->bucket && (key.starts_with(v->prefix) || std::string(key) + "/" == v->prefix))
+    const auto is_prefix_folder = [&] {
+        return v->prefix.size() == key.size() + 1 && v->prefix.back() == '/' && std::string_view(v->prefix).starts_with(key);
+    };
+    if (v && !v->name.empty() && bucket == v->bucket && (key.starts_with(v->prefix) || is_prefix_folder()))
     {
-        std::string h = v->root;
+        h.assign(v->root);
         url_encode_to(h, v->name, true);
         h += '/';
         url_encode_to(h, key.size() > v->prefix.size() ? key.substr(v->prefix.size()) : std::string_view{}, true);
-        return h;
+        return;
     }
-    std::string h = v ? v->root : std::string("/~dav/");
+    h.assign(v ? std::string_view(v->root) : std::string_view("/~dav/"));
     if (!bucket.empty())
     {
         url_encode_to(h, bucket, true);
         h += '/';
     }
     url_encode_to(h, key, true);
+}
+
+std::string dav_href(std::string_view bucket, std::string_view key, const dav_view* v)
+{
+    std::string h;
+    dav_href_to(h, bucket, key, v);
     return h;
 }
 
@@ -1850,9 +1860,11 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                     for (size_t i = 0; i < pg.prefixes.size(); ++i)
                         dir_response(x, dav_href(bucket, pg.prefixes[i], v), last_name(pg.prefixes[i]), folder_ms, {},
                                      locks(pg.prefixes[i]) + nc_dir(i + 1, pg.prefixes[i]));
+                    // One href's room for every entry.
+                    std::string href;
                     for (const list_entry& e : pg.objects)
                         if (e.key != prefix)
-                            file_response(x, dav_href(bucket, e.key, v), last_name(e.key), e.meta,
+                            file_response(x, (dav_href_to(href, bucket, e.key, v), href), last_name(e.key), e.meta,
                                           locks(e.key) + (c2->nextcloud ? nextcloud::oc_props(file_id_of(e.meta, bucket, e.key), false,
                                                                                               writable, e.meta.size,
                                                                                               nextcloud::previewable(e.meta.content_type.str()))

@@ -610,6 +610,12 @@ TEST_CASE("parts are assembled into one object with the multipart ETag and the m
                                           std::string(reinterpret_cast<const char*>(md5_of(p2).data()), 16) +
                                           std::string(reinterpret_cast<const char*>(md5_of(p3).data()), 16)));
     CHECK(done.meta.etag() == joined + "-3");
+    // The ETag written without an allocation (a PROPFIND's entries) is the same, the part count too.
+    std::array<char, 48> room;
+    CHECK(done.meta.etag_to(room) == joined + "-3");
+    object_meta single;
+    single.md5 = md5_of(p1);
+    CHECK(single.etag_to(room) == single.etag());
 
     std::string body;
     object_meta got;

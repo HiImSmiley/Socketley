@@ -89,6 +89,8 @@ private:
     void status(const req_ptr& q, uint32_t code, std::string_view msg = {});
     void status_of(const req_ptr& q, fs::fs_err e);
     void reply(std::string body);
+    // A packet whose first 4 bytes are room for its length: sent as it is.
+    void reply_framed(std::string pkt);
     void name_one(const req_ptr& q, std::string_view name, std::string_view longname, const std::string& attrs);
 
     // Paths and attributes.
@@ -139,6 +141,9 @@ private:
     std::function<void()> m_kick;
     std::shared_ptr<bool> m_alive;
     std::string m_in;
+    // A small reply's packet, its room kept from the one before up to pkt_room_kept.
+    std::string m_pkt;
+    static constexpr size_t pkt_room_kept = 64u << 10;
     std::deque<req_ptr> m_queue;
     bool m_running{false};
     bool m_in_data{false};

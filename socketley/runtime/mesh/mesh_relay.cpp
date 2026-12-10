@@ -324,7 +324,7 @@ bool relay_run::deliver_here(uint32_t to_id, std::string_view to_key, uint32_t f
             }
     if (to_key.size() != 32 || from_key.size() != 32)
         return false;
-    if (const auto d = m_derp.find(std::string(to_key)); d != m_derp.end())
+    if (const auto d = m_derp.find(to_key); d != m_derp.end())
         if (const auto dc = d->second.lock(); dc && !dc->dead)
         {
             noise::key from{};
@@ -1305,7 +1305,7 @@ void relay_run::derp_gone(http::server_conn& c)
     auto& f = static_cast<relay_conn&>(c);
     if (!f.derp || !f.derp->ready())
         return;
-    const auto it = m_derp.find(key_bytes(f.derp->client()));
+    const auto it = m_derp.find(derp::key_view(f.derp->client()));
     if (it == m_derp.end())
         return;
     const auto held = it->second.lock();
@@ -1318,7 +1318,7 @@ void relay_run::derp_gone(http::server_conn& c)
 
 void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::string_view bytes)
 {
-    const std::string key = key_bytes(to);
+    const std::string_view key = derp::key_view(to);
     // To another DERP client under the sender's key; or to a linked node, under the sender's id as the node knows it.
     if (const auto it = m_derp.find(key); it != m_derp.end())
         if (const auto c = it->second.lock(); c && !c->dead)
@@ -1327,7 +1327,7 @@ void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::
             return;
         }
     const auto dest = m_by_node.find(key);
-    const auto from = m_by_node.find(key_bytes(s.client()));
+    const auto from = m_by_node.find(derp::key_view(s.client()));
     if (dest != m_by_node.end() && from != m_by_node.end())
         if (const auto it = m_links.find(dest->second); it != m_links.end())
             if (const auto c = it->second.lock(); c && static_cast<relay_conn&>(*c).l)
@@ -1342,7 +1342,7 @@ void relay_run::derp_packet(derp::server_session& s, const noise::key& to, std::
                     ++m_c.dropped;
                 return;
             }
-    if ((sharded() || !m_peers.empty()) && to_sibling(dest != m_by_node.end() ? dest->second : 0, key,
+    if ((sharded() || !m_peers.empty()) && to_sibling(dest != m_by_node.end() ? dest->second : 0, std::string(key),
                                 from != m_by_node.end() ? from->second : 0, s.client(), bytes))
         return;
     ++m_c.unknown;
@@ -1362,7 +1362,7 @@ void relay_run::datagram(link& l, uint32_t flow, std::string_view bytes)
         // A node that is here as a DERP client is given the packet under the sender's WireGuard key.
         const auto node = m_node_of.find(flow), sender = m_node_of.find(l.node_id);
         if (node != m_node_of.end() && sender != m_node_of.end())
-            if (const auto d = m_derp.find(key_bytes(node->second)); d != m_derp.end())
+            if (const auto d = m_derp.find(derp::key_view(node->second)); d != m_derp.end())
                 if (const auto dc = d->second.lock(); dc && !dc->dead)
                 {
                     derp_deliver(dc, sender->second, bytes);

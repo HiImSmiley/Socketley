@@ -1423,7 +1423,7 @@ void nats_front::js_api(const std::shared_ptr<nconn>& c, const std::string& subj
             if (!config.empty() && config.back() == '}' && config.find("\"created_ms\"") == std::string::npos)
                 config.insert(config.size() - 1, ",\"created_ms\":" + std::to_string(created));
             const std::string topic = "nats." + name;
-            std::map<std::string, std::string> tc;
+            topic_configs tc;
             tc["nats"] = config;
             // A JetStream mirror of a stream at another site: the topic mirrors nats.<name> of the --replicate source
             // its "domain" names, with the same sequences.

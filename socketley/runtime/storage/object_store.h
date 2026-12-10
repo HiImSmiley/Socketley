@@ -1258,6 +1258,9 @@ public:
     // A change left its syncs to sync_names; the sweep is woken for the group sync that makes them within a second.
     void names_unsynced_now()
     {
+        // Under interval the syncer's rounds cover the change and under never the kernel's writeback: no group sync.
+        if (m_opts.sync != sync_mode::always)
+            return;
         const bool first = !names_unsynced();
         m_names.changed();
         ++m_totals.names_unsynced;

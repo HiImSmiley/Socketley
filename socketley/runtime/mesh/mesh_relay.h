@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../shared/util/transparent_string.h"
 #include "mesh_join.h"
 #include "mesh_link.h"
 #include "mesh_run.h"
@@ -222,8 +223,8 @@ private:
     std::unordered_map<uint32_t, std::weak_ptr<http::server_conn>> m_links;
     // A member's WireGuard key by its id and its id by that key, and each DERP client's connection by its key.
     std::unordered_map<uint32_t, noise::key> m_node_of;
-    std::unordered_map<std::string, uint32_t> m_by_node;
-    std::unordered_map<std::string, std::weak_ptr<http::server_conn>> m_derp;
+    std::unordered_map<std::string, uint32_t, string_hash, string_equal> m_by_node;
+    std::unordered_map<std::string, std::weak_ptr<http::server_conn>, string_hash, string_equal> m_derp;
     // The connection whose bytes are being read, which the session's events are of.
     std::shared_ptr<http::server_conn> m_derp_now;
     // Any key taken as a DERP client (SOCKETLEY_MESH_DERP_OPEN), for a probe or a measurement; such a client reaches

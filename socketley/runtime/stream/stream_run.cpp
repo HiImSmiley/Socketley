@@ -212,7 +212,7 @@ bool stream_run::start(std::string& why)
         m_cluster->on_snapshot = [this](const std::vector<std::string>& records) {
             for (const auto& [name, t] : std::map<std::string, topic_meta>(m_topics.all()))
                 m_topics.erase(name);
-            for (const auto& [key, value] : std::map<std::string, std::string>(m_topics.broker()))
+            for (const auto& [key, value] : topic_configs(m_topics.broker()))
                 m_topics.set_broker(key, {});
             m_meta_lines.clear();
             for (const auto& rec : records)
@@ -1135,7 +1135,7 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
     while (!c->dead && !c->waiting && c->unsent() <= socketley::http::conn_server::out_max)
     {
         // A throttled client's next request waits out its throttle, which its answer told it (KIP-219).
-        if (c->muted_until_ms > wall::now_ms())
+        if (c->muted_until_ms && c->muted_until_ms > wall::now_ms())
         {
             const int64_t ms = c->muted_until_ms - wall::now_ms();
             c->waiting = true;
@@ -1194,10 +1194,11 @@ void stream_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         ++m_c.requests;
         if (const int16_t api = static_cast<int16_t>(seglog::load_be16(frame.data())); api >= 0 && api < 128)
             ++m_api_requests[static_cast<size_t>(api)];
-        const auto began = std::chrono::steady_clock::now();
+        const bool quotas = !m_quota.all().empty();
+        const auto began = quotas ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool now = handle(c, frame);
         // request_percentage: the milliseconds of the loop's time a request took, against a percentage of each second.
-        if (!c->dead && c->authed && !m_quota.all().empty())
+        if (quotas && !c->dead && c->authed)
             if (const int64_t t = quota_record(*c, quota_kind::request,
                                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
                 t > 0)
@@ -2733,7 +2734,7 @@ std::vector<int32_t> stream_run::place_replicas(int32_t leader, int32_t rf, std:
 }
 
 int16_t stream_run::create_topic(std::string_view name, int32_t partitions,
-                                 const std::map<std::string, std::string>& configs, bool validate_only, std::string& why,
+                                 const topic_configs& configs, bool validate_only, std::string& why,
                                  int32_t replication)
 {
     if (replication < 0)
@@ -4468,7 +4469,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
                 }
                 return;
             }
-            std::map<std::string, std::string> configs;
+            topic_configs configs;
             for (size_t at = 0; at < conf.size();)
             {
                 size_t nl = conf.find('\n', at);
@@ -4637,7 +4638,7 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             topic_meta* tm = m_topics.find_mut(name);
             if (!tm)
                 return answer("error: no topic named " + name);
-            std::map<std::string, std::string> next = tm->configs;
+            topic_configs next = tm->configs;
             for (size_t at = 0; at < conf.size();)
             {
                 const size_t nl = std::min(conf.find('\n', at), conf.size());
@@ -5449,7 +5450,7 @@ void stream_run::publish(uint64_t ticket, std::string_view payload)
             return relay(0, std::string(payload));
         std::string why;
         // The daemon's tables of runtimes and alerts keep the newest record of each: compacted.
-        std::map<std::string, std::string> configs;
+        topic_configs configs;
         if (topic == "socketley.runtimes" || topic == "socketley.alerts")
             configs["cleanup.policy"] = "compact";
         if (create_topic(topic, -1, configs, false, why) != err::none)

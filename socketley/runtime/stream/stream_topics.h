@@ -44,6 +44,8 @@ inline bool config_is_operators(std::string_view name)
 std::string config_value_refusal(const config_key& k, std::string_view value);
 
 struct topic_meta;
+// A topic's settings, looked up by a literal key without a std::string made for it on every request.
+using topic_configs = std::map<std::string, std::string, std::less<>>;
 // The codec compression.type names for batches the stream builds itself (none for producer and uncompressed).
 socketley::seglog::codec built_codec(const topic_meta& t);
 // compression.type=uncompressed: a produced compressed batch is kept opened.
@@ -67,7 +69,7 @@ struct topic_meta
     // which hold every record up to the watermark and may lead cleanly when no in-sync replica lives.
     std::vector<std::vector<int32_t>> elr;
     // The settings given explicitly; the rest are the broker's.
-    std::map<std::string, std::string> configs;
+    topic_configs configs;
     bool internal{false};
 };
 
@@ -78,6 +80,14 @@ inline std::vector<int32_t> replicas_of(const topic_meta& t, size_t p)
 inline std::vector<int32_t> isr_of(const topic_meta& t, size_t p)
 {
     return p < t.isr.size() && !t.isr[p].empty() ? t.isr[p] : std::vector<int32_t>{t.owners[p]};
+}
+inline size_t replica_count(const topic_meta& t, size_t p)
+{
+    return p < t.replicas.size() && !t.replicas[p].empty() ? t.replicas[p].size() : 1;
+}
+inline size_t isr_count(const topic_meta& t, size_t p)
+{
+    return p < t.isr.size() && !t.isr[p].empty() ? t.isr[p].size() : 1;
 }
 inline int32_t epoch_of(const topic_meta& t, size_t p) { return p < t.epochs.size() ? t.epochs[p] : 0; }
 inline std::vector<int32_t> adding_of(const topic_meta& t, size_t p)
@@ -165,7 +175,7 @@ public:
     const std::map<std::string, topic_meta>& all() const { return m_topics; }
     // The broker's settings a client changed (leader.replication.throttled.rate and the follower's), kept with the
     // topics as `broker <key>=<value>` lines so every shard and node reads the same.
-    const std::map<std::string, std::string>& broker() const { return m_broker; }
+    const topic_configs& broker() const { return m_broker; }
     void set_broker(const std::string& key, std::string value)
     {
         if (value.empty())
@@ -204,7 +214,7 @@ public:
 private:
     std::string m_path;
     std::map<std::string, topic_meta> m_topics;
-    std::map<std::string, std::string> m_broker;
+    topic_configs m_broker;
     uint64_t m_generation{next_generation()};
 };
 
@@ -218,7 +228,7 @@ struct declared_topic
     int32_t partitions{0};   // 0: the broker's --partitions when made, unchanged after
     int32_t replicas{0};     // 0: the broker's --replicas
     bool remove{false};
-    std::map<std::string, std::string> configs;
+    topic_configs configs;
     size_t line{0};
 };
 // The file's topics; false with `why` naming the line, the first refused.

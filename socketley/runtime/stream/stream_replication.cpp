@@ -343,7 +343,7 @@ void stream_run::advance_hw(partition& p)
     if (!t || !p.leader || static_cast<size_t>(p.index) >= t->owners.size())
         return;
     std::vector<std::function<void(int16_t)>> due;
-    if (replicas_of(*t, static_cast<size_t>(p.index)).size() <= 1)
+    if (replica_count(*t, static_cast<size_t>(p.index)) <= 1)
     {
         // A partition of one replica reads to its log's end and has no watermark of its own. One that had one -- a
         // move to another node made its new copy a follower first, which took its leader's -- lets go of it, or its
@@ -365,7 +365,7 @@ void stream_run::advance_hw(partition& p)
     // KIP-966: the high watermark moves only while the in-sync set holds min.insync.replicas (or every replica, where
     // there are fewer). Else a record no acks=all producer was told of became readable on the leader alone, and the
     // eligible replica elected after it may never have had it: read once, then gone.
-    const auto replicas = replicas_of(*t, static_cast<size_t>(p.index)).size();
+    const auto replicas = replica_count(*t, static_cast<size_t>(p.index));
     if (static_cast<int64_t>(in_sync.size()) < std::min<int64_t>(min_insync(*t), static_cast<int64_t>(replicas)))
     {
         // A leader that knows no watermark (it started with this in-sync set) reads to where its log ends now, which

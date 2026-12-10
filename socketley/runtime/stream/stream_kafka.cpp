@@ -28,6 +28,7 @@
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/small_vector.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/segment_log_codec.h"
 #include "../../shared/runtime/runtime_manager.h"
@@ -1125,7 +1126,7 @@ bool stream_run::add_implicitly(const std::shared_ptr<kconn>& c, int16_t v, int3
 bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)
 {
     const std::string_view body = r.rest();
-    k::ProduceRequest q;
+    k::ProduceRequest& q = m_produce_req;
     if (!q.decode(r, v))
         return bad_request(c);
     // KIP-890 part 2: a transactional Produce v12 adds its partitions to the transaction at the coordinator first.
@@ -1204,12 +1205,12 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 e = err::not_leader_or_follower;
             // A replicated partition is written only while the node's lease holds: one cut off from the controller
             // stops before the controller leads it elsewhere.
-            else if (m_clustered && replicas_of(*tm, static_cast<size_t>(pq.index)).size() > 1 &&
+            else if (m_clustered && replica_count(*tm, static_cast<size_t>(pq.index)) > 1 &&
                      wall::now_ms_coarse() > m_lease_until_ms)
                 e = err::not_leader_or_follower;
             // acks=all with fewer in-sync replicas than min.insync.replicas is refused before it is written.
-            else if (q.acks == -1 && replicas_of(*tm, static_cast<size_t>(pq.index)).size() > 1 &&
-                     static_cast<int64_t>(isr_of(*tm, static_cast<size_t>(pq.index)).size()) < min_insync(*tm))
+            else if (q.acks == -1 && replica_count(*tm, static_cast<size_t>(pq.index)) > 1 &&
+                     static_cast<int64_t>(isr_count(*tm, static_cast<size_t>(pq.index))) < min_insync(*tm))
                 e = err::not_enough_replicas;
             else if (part->log->offline())
                 e = err::kafka_storage_error;
@@ -1239,7 +1240,12 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             // Every batch checked before any is appended, so a partition takes all of a request's or none.
             const char* data = pq.records.mem.data();
             const size_t n = pq.records.mem.size();
-            std::vector<std::pair<size_t, uint32_t>> batches;
+            struct batch_at
+            {
+                size_t at;
+                uint32_t len;
+            };
+            socketley::small_vector<batch_at, 8> batches;
             for (size_t at = 0; at < n;)
             {
                 seglog::batch_view b;
@@ -1318,7 +1324,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                 // or further ahead than message.timestamp.after.max.ms (an hour) refuses its batch.
                 const bool create_time = !log_append_time(*tm);
                 int64_t bad_ts_index = -1;
-                const int64_t now_wall = create_time ? wall::now_ms() : 0;
+                const int64_t now_wall = create_time ? now : 0;
                 const int64_t ts_low = create_time ? now_wall - std::min(now_wall, ts_before) : 0;
                 const int64_t ts_high = create_time && ts_after < INT64_MAX - now_wall ? now_wall + ts_after : INT64_MAX;
                 int64_t newest_ts = INT64_MIN;
@@ -1379,7 +1385,7 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
                     seglog::store_be64(head + 35, newest_ts);
                     seglog::reseal(head, b.size());
                 }
-                batches.emplace_back(at, b.size());
+                batches.push_back({at, static_cast<uint32_t>(b.size())});
                 at += b.size();
             }
             if (!e)
@@ -3855,7 +3861,7 @@ bool stream_run::create_topics(const std::shared_ptr<kconn>& c, int16_t v, int32
             e = err::invalid_topic_exception;
             why = "a topic named __ or socketley. is the broker's own";
         }
-        std::map<std::string, std::string> configs;
+        topic_configs configs;
         for (const auto& cf : t.configs)
         {
             if (!e && config_is_operators(cf.name))
@@ -4365,7 +4371,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
             res.error = err::topic_authorization_failed;
         else
         {
-            std::map<std::string, std::string> next = incremental ? tm->configs : std::map<std::string, std::string>{};
+            topic_configs next = incremental ? tm->configs : topic_configs{};
             // A whole new set keeps the operator's settings, which no client sets, changes or removes.
             if (!incremental)
                 for (const auto& [k, val] : tm->configs)
@@ -4631,7 +4637,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
             }
             else
             apply(res.resource_type, res.resource_name, q.validate_only,
-                  [&](std::map<std::string, std::string>& next, std::string& why) {
+                  [&](topic_configs& next, std::string& why) {
                       for (const auto& cf : res.configs)
                           if (config_is_operators(cf.name))
                           {
@@ -4683,7 +4689,7 @@ bool stream_run::alter_configs(const std::shared_ptr<kconn>& c, int16_t v, int32
         }
         else
         apply(res.resource_type, res.resource_name, q.validate_only,
-              [&](std::map<std::string, std::string>& next, std::string& why) {
+              [&](topic_configs& next, std::string& why) {
                   for (const auto& cf : res.configs)
                       if (config_is_operators(cf.name))
                       {

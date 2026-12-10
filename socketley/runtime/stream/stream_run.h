@@ -477,7 +477,9 @@ private:
     template <class M>
     void respond(const std::shared_ptr<kconn>& c, int16_t api, int16_t version, int32_t correlation, const M& body)
     {
-        socketley::kafka::writer w;
+        // One writer for every answer, its room kept from the last one (send_frame copies the bytes out).
+        socketley::kafka::writer& w = m_reply;
+        w.clear();
         body.encode(w, version);
         if constexpr (requires { body.throttle_time_ms; })
             if (!c->forwarded && !m_quota.all().empty())
@@ -496,7 +498,13 @@ private:
             }
         const bool flexible = api != 18 && M::first_flexible >= 0 && version >= M::first_flexible;
         send_frame(c, api, version, correlation, w, flexible);
+        if (w.out().capacity() > reply_room_kept)
+            w = socketley::kafka::writer();
     }
+    socketley::kafka::writer m_reply;
+    static constexpr size_t reply_room_kept = 1u << 20;
+    // A produce request decoded into the room of the one before (produce is not entered again while it decodes).
+    socketley::kafka::ProduceRequest m_produce_req;
     // Quotas: `amount` of `kind` metered against the bound that applies to the connection, and the throttle it asks.
     int64_t quota_record(const kconn& c, quota_kind kind, double amount);
     // No request of the connection is read for `ms` once its answer has gone (KIP-219).
@@ -685,7 +693,7 @@ private:
     bool open_partitions(std::string& why);
     partition* local(std::string_view topic, int32_t index);
     // The topic created with its partitions spread over the shards; an error code, with `why` for the client.
-    int16_t create_topic(std::string_view name, int32_t partitions, const std::map<std::string, std::string>& configs,
+    int16_t create_topic(std::string_view name, int32_t partitions, const topic_configs& configs,
                          bool validate_only, std::string& why, int32_t replication = -1);
     // A partition's replicas in a cluster: its leader, then `rf` - 1 brokers on other nodes, a rack not yet used
     // first, the fewest replicas first; `load` counts each broker's replicas and is moved.
