@@ -1,0 +1,169 @@
+#!/bin/bash
+# suite: isolated -- its own daemon, socket and port window
+# PL/pgSQL expressions the session computes in place: an assignment, IF, WHILE or EXIT WHEN whose expression reads only
+# the block's variables runs without a statement, and the step after it starts at once instead of on a later turn.
+# The values must be the ones a statement gives, and the block must still yield to other sessions and to a timeout.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * steps run back to back without bound: a long loop overflows the stack, or holds the engine so another session
+#     waits for the whole block
+#   * a reg* value written as its OID instead of its name, a NULL or a type's text form that differs from a statement's
+#   * a volatile call (nextval, random) computed once and reused, or taken out of its statement
+#   * a record field or loop variable read from the wrong slot, a slot the expression does not read made its type anyway
+#   * an error inside such an expression without its SQLSTATE, or a block statement_timeout no longer stops
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+PSQL=$(pg_tool psql)
+
+daemon_isolate sqldb_plpgsql_simple
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 2412))
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1))
+        if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: PL/pgSQL simple expressions ==="
+sql_users "$T/users" postgres postgres --admin || { echo "  FAIL: no users line written"; exit 1; }
+chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
+sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
+
+export PGPASSWORD=postgres PGCONNECT_TIMEOUT=5 PGSSLMODE=disable
+s() { timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 |
+      sed 's/^psql:<stdin>:[0-9]*: //' | tr '\n' ' ' | sed 's/ $//'; }
+e() { timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 |
+      sed 's/^psql:<stdin>:[0-9]*: //' | grep -E '^(ERROR|NOTICE)' | tr '\n' ' ' | sed 's/ $//'; }
+
+# A long loop of assignments, an IF and EXIT WHEN, all over variables: deep enough to overflow a stack run unbounded.
+ok "$(s <<'SQL'
+CREATE TABLE out1 (k text, v text);
+DO $$
+DECLARE s bigint := 0; odd int := 0; i int := 0;
+BEGIN
+  LOOP
+    i := i + 1;
+    EXIT WHEN i > 300000;
+    s := s + i;
+    IF i % 2 = 1 THEN odd := odd + 1; END IF;
+  END LOOP;
+  INSERT INTO out1 VALUES ('long', s || '/' || odd);
+END $$;
+SELECT v FROM out1 WHERE k = 'long';
+SQL
+)" '45000150000/150000' 'a 300000-turn loop of in-place steps ends with the right sums'
+
+# Another session is served while a block of in-place steps runs.
+( echo "DO \$\$ DECLARE i bigint := 0; BEGIN WHILE i < 3000000 LOOP i := i + 1; END LOOP; END \$\$;" | s >/dev/null ) &
+bg=$!
+sleep 0.3
+t0=$(date +%s%N)
+got=$(echo "SELECT 41 + 1" | s)
+t1=$(date +%s%N)
+wait $bg
+ms=$(( (t1 - t0) / 1000000 ))
+ok "$got" '42' 'another session answers while a long block runs'
+ok "$([ "$ms" -lt 1000 ] && echo fast || echo "slow ${ms}ms")" 'fast' 'and does not wait for the block to end'
+
+# Values as a statement gives them: reg* by name, NULLs, dates, numerics, text, booleans, arrays.
+ok "$(e <<'SQL'
+CREATE TABLE named (a int);
+DO $$
+DECLARE c regclass; ty regtype; d date := '2024-02-28'; n numeric := 1.10; t text; b boolean; x int; y int; a int[];
+BEGIN
+  c := 'named'::regclass;
+  ty := 'int4'::regtype;
+  d := d + 1;
+  n := n * 3;
+  t := 'a' || null;
+  y := coalesce(x, 7);
+  b := y > 6 AND t IS NULL;
+  a := ARRAY[y, y + 1];
+  RAISE NOTICE '% % % % % % % %', c, ty, d, n, coalesce(t, '<null>'), y, b, a;
+END $$;
+SQL
+)" 'NOTICE:  named integer 2024-02-29 3.30 <null> 7 t {7,8}' 'reg*, dates, numerics, NULLs, booleans and arrays as a statement writes them'
+
+# A volatile call stays a statement's: each turn a new value.
+ok "$(s <<'SQL'
+CREATE SEQUENCE sq;
+CREATE TABLE got (v bigint);
+DO $$
+DECLARE v bigint; r float8; seen int := 0; last float8 := -1;
+BEGIN
+  FOR i IN 1..10 LOOP
+    v := nextval('sq');
+    INSERT INTO got VALUES (v);
+    r := random();
+    IF r <> last THEN seen := seen + 1; END IF;
+    last := r;
+  END LOOP;
+  INSERT INTO got VALUES (seen * 1000);
+END $$;
+SELECT string_agg(v::text, ',' ORDER BY v) FROM got;
+SQL
+)" '1,2,3,4,5,6,7,8,9,10,10000' 'nextval and random run on every turn'
+
+# Record fields and the loop variable read from their own slots.
+ok "$(s <<'SQL'
+CREATE TABLE src (n int, w text);
+INSERT INTO src VALUES (1, 'a'), (2, 'bb'), (3, NULL);
+CREATE TABLE out2 (v text);
+DO $$
+DECLARE r record; s int := 0; l int := 0; nulls int := 0;
+BEGIN
+  FOR r IN SELECT n, w FROM src ORDER BY n LOOP
+    s := s + r.n * 10;
+    l := l + coalesce(length(r.w), 0);
+    IF r.w IS NULL THEN nulls := nulls + 1; END IF;
+  END LOOP;
+  INSERT INTO out2 VALUES (s || ':' || l || ':' || nulls);
+END $$;
+SELECT v FROM out2;
+SQL
+)" '60:3:1' 'record fields in expressions take each row'
+
+# An error inside such an expression, a timeout over a loop of them, and the session after.
+ok "$(e <<'SQL'
+DO $$ DECLARE x int; BEGIN x := 1 / 0; END $$;
+DO $$ DECLARE x int := 2147483647; BEGIN x := x + 1; END $$;
+SET statement_timeout = '300ms';
+DO $$ DECLARE n bigint := 0; BEGIN WHILE n >= 0 LOOP n := n + 1; END LOOP; END $$;
+RESET statement_timeout;
+SQL
+)" 'ERROR:  division by zero ERROR:  integer out of range ERROR:  canceling statement due to statement timeout' 'errors and the timeout as a statement gives them'
+
+# A procedure and an AFTER trigger run their bodies the same way.
+ok "$(s <<'SQL'
+CREATE TABLE tr (n int);
+CREATE TABLE tr_log (v int);
+CREATE FUNCTION tr_after() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE k int := 0;
+BEGIN
+  WHILE k < NEW.n LOOP k := k + 2; END LOOP;
+  INSERT INTO tr_log VALUES (k);
+  RETURN NULL;
+END $$;
+CREATE TRIGGER tr_a AFTER INSERT ON tr FOR EACH ROW EXECUTE FUNCTION tr_after();
+CREATE PROCEDURE p_sum(n int, INOUT s bigint) LANGUAGE plpgsql AS $$
+BEGIN s := 0; FOR i IN 1..n LOOP s := s + i * i; END LOOP; END $$;
+INSERT INTO tr VALUES (5), (8);
+CALL p_sum(100, NULL);
+SELECT string_agg(v::text, ',' ORDER BY v) FROM tr_log;
+SQL
+)" '338350 6,8' 'a procedure and an AFTER ROW trigger compute their loops'
+
+echo ""
+echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]
