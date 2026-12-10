@@ -4,6 +4,9 @@
 // CDATA and a processing instruction past the declaration are refused, as no client of ours sends them.
 #include <cstdint>
 #include <string>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -36,16 +39,60 @@ struct node
     }
 };
 
+#if defined(__SSE2__)
+// The scan sixteen bytes a test, out of line and entered only with sixteen or more, so a short literal escaped never
+// has these loads inlined against its own bytes (GCC 16's -Warray-bounds on json::first_to_escape).
+[[gnu::noipa]] inline size_t first_special_wide(const char* p, size_t n)
+{
+    size_t i = 0;
+    const __m128i ctl = _mm_set1_epi8(0x1f);
+    for (; i + 16 <= n; i += 16)
+    {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        // Unsigned x <= 0x1f is max(x, 0x1f) == 0x1f.
+        const __m128i hit = _mm_or_si128(
+            _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(x, _mm_set1_epi8('&')), _mm_cmpeq_epi8(x, _mm_set1_epi8('<'))),
+                         _mm_or_si128(_mm_cmpeq_epi8(x, _mm_set1_epi8('>')), _mm_cmpeq_epi8(x, _mm_set1_epi8('"')))),
+            _mm_or_si128(_mm_cmpeq_epi8(x, _mm_set1_epi8('\'')), _mm_cmpeq_epi8(_mm_max_epu8(x, ctl), ctl)));
+        if (const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(hit)))
+            return i + static_cast<size_t>(__builtin_ctz(m));
+    }
+    for (; i < n; ++i)
+    {
+        const auto c = static_cast<unsigned char>(p[i]);
+        if (c < 0x20 || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'')
+            return i;
+    }
+    return n;
+}
+#endif
+
+// Where in [p, p + n) the first byte that may need a reference is -- &, <, >, ", ' or one below 0x20 -- or n.
+inline size_t first_special(const char* p, size_t n)
+{
+#if defined(__SSE2__)
+    if (n >= 16)
+        return first_special_wide(p, n);
+#endif
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto c = static_cast<unsigned char>(p[i]);
+        if (c < 0x20 || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'')
+            return i;
+    }
+    return n;
+}
+
 // `in` after `out` with &, <, >, " and ' written as references, and a control character XML may not carry dropped,
 // or with `references` written as &#xN; as S3 writes it, a CR among them, which a reader would take for a LF.
 inline void escape_to(std::string& out, std::string_view in, bool references = false)
 {
     size_t run = 0;
-    for (size_t i = 0; i < in.size(); ++i)
+    for (size_t i = first_special(in.data(), in.size()); i < in.size();
+         i += 1 + first_special(in.data() + i + 1, in.size() - i - 1))
     {
         const unsigned char c = static_cast<unsigned char>(in[i]);
-        const bool control = c < 0x20 && c != '\t' && c != '\n' && (c != '\r' || references);
-        if (!control && c != '&' && c != '<' && c != '>' && c != '"' && c != '\'')
+        if (c == '\t' || c == '\n' || (c == '\r' && !references))
             continue;
         out.append(in, run, i - run);
         run = i + 1;

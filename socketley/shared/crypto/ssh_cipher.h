@@ -38,9 +38,10 @@ public:
     // Whether the four length bytes stand outside what the padding rounds (an AEAD or encrypt-then-MAC cipher).
     virtual bool length_apart() const = 0;
 
-    // `payload` made a packet (its length, padding length, payload and random padding) and sealed onto `out` as the
-    // sequence number `seq` says.
-    virtual bool seal(uint32_t seq, std::string_view payload, std::string& out) = 0;
+    // `head` and `body` made one packet's payload (with its length, padding length and random padding) and sealed onto
+    // `out` as the sequence number `seq` says; the body is encrypted from where it lies, never copied first.
+    virtual bool seal(uint32_t seq, std::string_view head, std::string_view body, std::string& out) = 0;
+    bool seal(uint32_t seq, std::string_view payload, std::string& out) { return seal(seq, payload, {}, out); }
     // The packet length its first four wire bytes give.
     virtual bool length(uint32_t seq, const char* first4, uint32_t& len) = 0;
     // The packet of `4 + len + trailer()` wire bytes at `wire` checked and opened: its payload into `payload`.

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "../util/byte_codec.h"
+
 namespace socketley::ssh
 {
 
@@ -22,8 +24,13 @@ void channel_out::send(std::string_view data)
     const auto it = m_c.m_channels.find(m_id);
     if (it == m_c.m_channels.end() || it->second.exit_pending || data.empty())
         return;
-    it->second.waiting.append(data);
-    m_c.flush(m_id, it->second);
+    auto& ch = it->second;
+    // With nothing ahead of it, what the window takes is sealed from the program's own bytes, not kept first.
+    if (ch.waiting.empty() && ch.waiting_err.empty() && !ch.closed_sent)
+        data.remove_prefix(m_c.put(ch, false, data));
+    if (!data.empty())
+        ch.waiting.append(data);
+    m_c.flush(m_id, ch);
 }
 
 void channel_out::send_stderr(std::string_view data)
@@ -63,6 +70,31 @@ connection_layer::~connection_layer()
         ch.app.reset();
 }
 
+size_t connection_layer::put(channel& ch, bool err, std::string_view data)
+{
+    size_t at = 0;
+    while (at < data.size() && ch.remote_window > 0)
+    {
+        const size_t n = std::min<size_t>({data.size() - at, ch.remote_window, ch.remote_max});
+        // The message's type, channel, stderr's code and the data's length; the data itself is sealed where it lies.
+        char head[13];
+        head[0] = static_cast<char>(err ? msg_channel_extended_data : msg_channel_data);
+        bytes::store_be32(head + 1, ch.remote);
+        size_t h = 5;
+        if (err)
+        {
+            bytes::store_be32(head + h, 1);
+            h += 4;
+        }
+        bytes::store_be32(head + h, static_cast<uint32_t>(n));
+        h += 4;
+        m_t.send(std::string_view(head, h), data.substr(at, n));
+        ch.remote_window -= static_cast<uint32_t>(n);
+        at += n;
+    }
+    return at;
+}
+
 void connection_layer::flush(uint32_t id, channel& ch)
 {
     if (ch.closed_sent)
@@ -70,23 +102,8 @@ void connection_layer::flush(uint32_t id, channel& ch)
     // stderr first: it is short (a refusal), and says why before the end.
     for (in_buffer* buf : {&ch.waiting_err, &ch.waiting})
     {
-        const bool err = buf == &ch.waiting_err;
-        size_t at = 0;
-        while (at < buf->size() && ch.remote_window > 0)
-        {
-            const size_t n = std::min<size_t>({buf->size() - at, ch.remote_window, ch.remote_max});
-            wire_writer w;
-            w.byte(err ? msg_channel_extended_data : msg_channel_data);
-            w.u32(ch.remote);
-            if (err)
-                w.u32(1);
-            w.string(buf->view(at, n));
-            m_t.send(w.out());
-            ch.remote_window -= static_cast<uint32_t>(n);
-            at += n;
-        }
         // Taken by an offset: a program's MiB backlog sent a window at a time was moved down once per window.
-        buf->consume(at);
+        buf->consume(put(ch, buf == &ch.waiting_err, buf->view()));
     }
     if (ch.exit_pending && ch.waiting.empty() && ch.waiting_err.empty() && !ch.eof_sent)
     {
@@ -205,7 +222,7 @@ bool connection_layer::take(std::string_view payload)
     const auto it = m_channels.find(id);
     if (!r.ok() || it == m_channels.end())
         return bad("no such channel");
-    channel& ch = it->second;
+    auto& ch = it->second;
     switch (type)
     {
         case msg_channel_window_adjust:

@@ -193,6 +193,8 @@ private:
     event_loop& m_loop;
     std::vector<std::unique_ptr<log>> m_retired;
     std::vector<log*> m_turn;
+    // The turn's logs while they are visited, kept with its room for the next turn.
+    std::vector<log*> m_turning;
 };
 
 struct segment
@@ -495,6 +497,9 @@ private:
     uint64_t m_durable_pos{0};
     std::vector<pending> m_queued;
     std::unique_ptr<flight> m_flight;
+    // The last flight once it landed, its vectors' room kept for the next.
+    std::unique_ptr<flight> m_spare_flight;
+    std::vector<int> m_sync_fds;
     std::deque<std::pair<int64_t, std::function<void(bool)>>> m_waiters;
     // Batch boundaries of the active segment, offset after a batch and its end position, the newest last.
     std::deque<std::pair<int64_t, uint64_t>> m_recent;

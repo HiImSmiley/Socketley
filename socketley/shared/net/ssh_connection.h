@@ -102,6 +102,8 @@ private:
         bool eof_sent{false};
     };
     void flush(uint32_t id, channel& ch);
+    // As much of `data` as the client's window takes sent as CHANNEL_DATA (or EXTENDED_DATA for stderr); how much.
+    size_t put(channel& ch, bool err, std::string_view data);
     void close(uint32_t id, channel& ch);
     bool request(uint32_t id, channel& ch, std::string_view rest);
 

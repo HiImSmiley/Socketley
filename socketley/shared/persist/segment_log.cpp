@@ -236,16 +236,16 @@ void ring_owner::end_of_turn(int64_t now_ms)
     if (m_turn.empty())
         return;
     // Taken out first: a log asks to be visited again by want_turn(), during its turn or later.
-    std::vector<log*> turn;
-    turn.swap(m_turn);
-    for (log* l : turn)
+    m_turning.swap(m_turn);
+    for (log* l : m_turning)
         l->m_in_turn = false;
-    for (log* l : turn)
+    for (log* l : m_turning)
     {
         l->end_of_turn(now_ms);
         if (l->needs_turn())
             want_turn(l);
     }
+    m_turning.clear();
 }
 
 // ─── open and recovery ──────────────────────────────────────────────────────
@@ -1252,13 +1252,14 @@ void log::end_of_turn(int64_t now_ms)
         if (waits_for_room(end))
             return;
     }
-    auto f = std::make_unique<flight>();
+    auto f = m_spare_flight ? std::move(m_spare_flight) : std::make_unique<flight>();
     f->owner = this;
     f->writes.reserve(n);
     for (size_t i = 0; i < n; ++i)
         f->writes.push_back(std::move(m_queued[i]));
     m_queued.erase(m_queued.begin(), m_queued.begin() + static_cast<std::ptrdiff_t>(n));
-    std::vector<int> fds;
+    std::vector<int>& fds = m_sync_fds;
+    fds.clear();
     if (always || sync_due)
     {
         for (const auto& w : f->writes)
@@ -1484,6 +1485,11 @@ void log::flight_done(flight* f)
         m_synced = done->end;
     }
     (void)f;
+    // What its writes kept alive goes now; the room of its vectors stays for the next flight.
+    done->writes.clear();
+    done->reqs.clear();
+    done->remaining = 0;
+    m_spare_flight = std::move(done);
     if (m_destroyed)
     {
         destroy();
@@ -1627,8 +1633,18 @@ void log::cut_room(segment& s)
 
 void log::answer_waiters()
 {
-    // Taken out first, so a callback that lets the log go leaves nothing here to read.
+    if (m_waiters.empty() || m_waiters.front().first > m_durable)
+        return;
+    // Taken out first, so a callback that lets the log go leaves nothing here to read; one alone needs no vector.
+    auto first = std::move(m_waiters.front().second);
+    m_waiters.pop_front();
+    if (m_waiters.empty() || m_waiters.front().first > m_durable)
+    {
+        first(true);
+        return;
+    }
     std::vector<std::function<void(bool)>> ready;
+    ready.push_back(std::move(first));
     while (!m_waiters.empty() && m_waiters.front().first <= m_durable)
     {
         ready.push_back(std::move(m_waiters.front().second));

@@ -311,7 +311,7 @@ bool transport::next(std::string& payload, uint32_t& seq)
     return true;
 }
 
-void transport::seal(std::string_view payload)
+void transport::seal(std::string_view head, std::string_view body)
 {
     std::string packed;
     if (m_zout)
@@ -322,18 +322,26 @@ void transport::seal(std::string_view payload)
             packed.assign("\x78\x01", 2);
             m_zout_head = true;
         }
-        m_zout->compress(payload, packed);
-        payload = packed;
+        std::string whole;
+        if (!body.empty())
+        {
+            whole.reserve(head.size() + body.size());
+            whole.append(head).append(body);
+            head = whole;
+            body = {};
+        }
+        m_zout->compress(head, packed);
+        head = packed;
     }
-    if (!m_tx->seal(m_tx_seq++, payload, m_out))
+    if (!m_tx->seal(m_tx_seq++, head, body, m_out))
     {
         m_closed = true;
         return;
     }
-    m_bytes += payload.size();
+    m_bytes += head.size() + body.size();
 }
 
-void transport::send(std::string_view payload)
+void transport::send(std::string_view head, std::string_view body)
 {
     if (m_closed)
         return;
@@ -341,10 +349,10 @@ void transport::send(std::string_view payload)
     // KEXINIT goes out at once, so nothing of the layers above leaves before the first keys.
     if (m_kex == kex_state::sent_init || m_kex == kex_state::got_init)
     {
-        m_held.emplace_back(payload);
+        m_held.emplace_back(head).append(body);
         return;
     }
-    seal(payload);
+    seal(head, body);
 }
 
 void transport::unimplemented(uint32_t seq)

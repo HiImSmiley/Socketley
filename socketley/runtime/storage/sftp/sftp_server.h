@@ -146,6 +146,8 @@ private:
     static constexpr size_t pkt_room_kept = 64u << 10;
     std::deque<req_ptr> m_queue;
     bool m_running{false};
+    // A READ's answer buffer once sent, the next READ's to fill; let go when the session has nothing to do.
+    std::string m_spare;
     bool m_in_data{false};
     bool m_inited{false};
     // The channel ended by the session (a length that cannot be one): nothing the client sends after is a request.

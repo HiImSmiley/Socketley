@@ -63,8 +63,8 @@ inline std::string etag_of(const file_stamp& s)
     return std::string(tag, static_cast<size_t>(p - tag));
 }
 
-// Mon, 02 Jan 2006 15:04:05 GMT, the HTTP date of the second `secs` since the epoch.
-inline std::string http_date_of(int64_t secs)
+// Mon, 02 Jan 2006 15:04:05 GMT, the HTTP date of the second `secs` since the epoch, after `out`.
+inline void http_date_append(std::string& out, int64_t secs)
 {
     static constexpr const char* days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static constexpr const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -109,18 +109,27 @@ inline std::string http_date_of(int64_t secs)
             b[22] = ':';
             two(23, sod % 60);
             std::memcpy(b + 25, " GMT", 4);
-            return std::string(b, sizeof b);
+            out.append(b, sizeof b);
+            return;
         }
     }
     const time_t t = static_cast<time_t>(secs);
     std::tm tm{};
     if (!::gmtime_r(&t, &tm))
-        return {};
+        return;
     char buf[64];
     const int n = std::snprintf(buf, sizeof buf, "%s, %02d %s %04lld %02d:%02d:%02d GMT", days[tm.tm_wday], tm.tm_mday,
                                 months[tm.tm_mon], static_cast<long long>(tm.tm_year) + 1900, tm.tm_hour, tm.tm_min,
                                 tm.tm_sec);
-    return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+    if (n > 0)
+        out.append(buf, static_cast<size_t>(n));
+}
+
+inline std::string http_date_of(int64_t secs)
+{
+    std::string out;
+    http_date_append(out, secs);
+    return out;
 }
 
 // Seconds since the epoch of an HTTP date, or -1 when it is not one.

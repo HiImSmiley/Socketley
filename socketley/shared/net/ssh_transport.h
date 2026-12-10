@@ -67,8 +67,10 @@ public:
     std::string& out() { return m_out; }
     // The next message of the layers above (50 and up), its sequence number for an UNIMPLEMENTED.
     bool next(std::string& payload, uint32_t& seq);
-    // A message of the layers above sent, or kept until a key exchange under way is done.
-    void send(std::string_view payload);
+    // A message of the layers above sent, or kept until a key exchange under way is done; one of two parts has its
+    // body encrypted from where it lies.
+    void send(std::string_view payload) { send(payload, {}); }
+    void send(std::string_view head, std::string_view body);
     void unimplemented(uint32_t seq);
     // A DISCONNECT sent; nothing more is taken or sent after it.
     void disconnect(uint32_t reason, std::string_view why);
@@ -99,7 +101,7 @@ private:
     bool take_version();
     bool take_packets(int64_t now_ms);
     bool packet(std::string payload, uint32_t seq, int64_t now_ms);
-    void seal(std::string_view payload);
+    void seal(std::string_view head, std::string_view body = {});
     void send_kexinit();
     bool on_kexinit(std::string_view payload);
     bool on_ecdh_init(std::string_view payload);

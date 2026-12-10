@@ -1031,6 +1031,67 @@ TEST_CASE("xml: elements know their namespace through prefixes and defaults, att
     CHECK(s3 == "<k&#xD;&#x1;&#x1F;&apos;");
 }
 
+TEST_CASE("dav: an entry's XML is written byte for byte, and escape_to matches a byte-at-a-time escape at every position")
+{
+    namespace dav = socketley::http::dav;
+    std::string f;
+    dav::file_response(f, "/a/b c&d.txt", "b c&d.txt", 1234, "text/plain", "ab\"c", 1700000000123, "<x/>");
+    CHECK(f == "<D:response><D:href>/a/b c&amp;d.txt</D:href><D:propstat><D:prop><D:displayname>b c&amp;d.txt"
+               "</D:displayname><D:resourcetype/><D:getcontentlength>1234</D:getcontentlength><D:getcontenttype>"
+               "text/plain</D:getcontenttype><D:getetag>&quot;ab&quot;c&quot;</D:getetag><D:getlastmodified>"
+               "Tue, 14 Nov 2023 22:13:20 GMT</D:getlastmodified><D:creationdate>2023-11-14T22:13:20.123Z"
+               "</D:creationdate><x/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+    std::string c;
+    dav::collection_response(c, "/a/", "a", 1700000000999, "");
+    CHECK(c == "<D:response><D:href>/a/</D:href><D:propstat><D:prop><D:displayname>a</D:displayname><D:resourcetype>"
+               "<D:collection/></D:resourcetype><D:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</D:getlastmodified>"
+               "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+    CHECK(dav::iso8601_ms(0) == "1970-01-01T00:00:00.000Z");
+    CHECK(dav::iso8601_ms(-1) == "1969-12-31T23:59:59.999Z");
+    CHECK(dav::iso8601_ms(253402300799999) == "9999-12-31T23:59:59.999Z");
+
+    // The same escape a byte at a time, against which the 16-byte scan is checked with specials at every position.
+    const auto slow = [](std::string_view in, bool refs)
+    {
+        std::string out;
+        for (const char ch : in)
+        {
+            const auto u = static_cast<unsigned char>(ch);
+            if (ch == '&') out += "&amp;";
+            else if (ch == '<') out += "&lt;";
+            else if (ch == '>') out += "&gt;";
+            else if (ch == '"') out += "&quot;";
+            else if (ch == '\'') out += "&apos;";
+            else if (u >= 0x20 || ch == '\t' || ch == '\n' || (ch == '\r' && !refs)) out += ch;
+            else if (refs)
+            {
+                static constexpr char hex[] = "0123456789ABCDEF";
+                out += "&#x";
+                if (u >= 0x10)
+                    out += hex[u >> 4];
+                out += hex[u & 15];
+                out += ';';
+            }
+        }
+        return out;
+    };
+    const std::string pick = std::string("&<>\"'\t\n\r\x01\x1f\x20\x7f\x80\xff", 15) + "abcdefgh";
+    std::mt19937 rng(7);
+    for (int round = 0; round < 4000; ++round)
+    {
+        std::string in(rng() % 70, 'x');
+        for (char& ch : in)
+            if (rng() % 4 == 0)
+                ch = pick[rng() % pick.size()];
+        for (const bool refs : {false, true})
+        {
+            std::string got = "pre";
+            socketley::xml::escape_to(got, in, refs);
+            REQUIRE(got == "pre" + slow(in, refs));
+        }
+    }
+}
+
 TEST_CASE("reports: a DMARC report goes to another domain's address only where that domain says it takes them")
 {
     struct table : socketley::mail::check_resolver
