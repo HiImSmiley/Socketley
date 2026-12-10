@@ -393,6 +393,8 @@ private:
     const prepared* pl_simple_at(pl_run& r, const void* site);
     // A condition at `site` computed by pl_eval: false when it has no such plan yet; else `truth`, or `err`.
     bool pl_test(pl_run& r, const void* site, bool& truth, db_error& err);
+    // An assignment whose expression pl_eval runs, done in place: false to take the statement's way (an error too).
+    bool pl_assign_now(pl_run& r, const pl_stmt& st);
     // The loops: LOOP, WHILE, FOR over integers, a query's rows or EXECUTE's, FOREACH; each turn of the body on a later
     // turn of the engine, until it ends, an EXIT or CONTINUE of an outer one passes, or a RETURN.
     struct pl_loop_state;

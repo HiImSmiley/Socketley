@@ -8738,42 +8738,46 @@ void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>*
 
 void db_session::pl_seq_run(std::shared_ptr<pl_run> r, std::shared_ptr<pl_seq> q, size_t i)
 {
-    if (i == q->steps->size())
+    // `q` is held here while its `done` runs, which may drop the last other hold of it.
+    for (;; ++i)
     {
-        auto done = std::move(q->done);
-        return done({}, false);
-    }
-    const pl_stmt& st = (*q->steps)[i];
-    // A cancel is seen as a statement starts, as Postgres' exec_stmts sees it, and names that statement.
-    if (pl_late(*r))
-    {
-        db_error e = cancelled();
-        pl_place(*r, st, e);
-        auto done = std::move(q->done);
-        return done(e, false);
+        if (i == q->steps->size())
+            return q->done({}, false);
+        const pl_stmt& st = (*q->steps)[i];
+        // A cancel is seen as a statement starts, as Postgres' exec_stmts sees it, and names that statement.
+        if (pl_late(*r))
+        {
+            db_error e = cancelled();
+            pl_place(*r, st, e);
+            return q->done(e, false);
+        }
+        if (st.k == pl_stmt::kind::assign && pl_assign_now(*r, st))
+        {
+            r->fast = true;
+            continue;
+        }
+        break;
     }
     // The next step on a later turn, so a run never starts inside the callback of the one before; after a step that
     // ran none, at once.
     std::weak_ptr<bool> alive = m_alive;
     r->fast = false;
     ++r->nest;
-    pl_step(r, st, [this, alive, r, q, i](db_error e, bool returned) {
+    pl_step(r, (*q->steps)[i], [this, alive, r, q, i](db_error e, bool returned) {
         pl_place(*r, (*q->steps)[i], e);
         const bool end = !e.sqlstate.empty() || returned;
         if (r->sync())
         {
             if (!end)
                 return pl_seq_run(r, q, i + 1);
-            auto done = std::move(q->done);
-            return done(std::move(e), returned);
+            return q->done(std::move(e), returned);
         }
         m_engine.later([this, alive, r, q, i, e = std::move(e), returned, end] {
             if (alive.expired())
                 return;
             if (!end)
                 return pl_seq_run(r, q, i + 1);
-            auto done = std::move(q->done);
-            done(e, returned);
+            q->done(e, returned);
         });
     });
     --r->nest;
@@ -9051,6 +9055,28 @@ const db_session::prepared* db_session::pl_simple_at(pl_run& r, const void* site
     if (!ensure_txn().sqlstate.empty() || it->second.second->made_at != catalog_for_statement())
         return nullptr;
     return it->second.second.get();
+}
+
+bool db_session::pl_assign_now(pl_run& r, const pl_stmt& st)
+{
+    const prepared* p = pl_simple_at(r, &st.text);
+    if (!p || st.targets.empty())
+        return false;
+    const int at = pl_target(*r.frame, st.targets[0]);
+    if (at < 0)
+        return false;
+    const size_t slot = static_cast<size_t>(at);
+    const pl_var* var = slot >= r.vars_first && slot - r.vars_first < r.block->vars.size()
+                            ? &r.block->vars[slot - r.vars_first]
+                            : nullptr;
+    if (var && var->constant)
+        return false;
+    db_error e;
+    std::optional<std::string> v;
+    if (!pl_eval(r, *p, e, v) || (!v && var && var->not_null))
+        return false;
+    r.values[slot] = std::move(v);
+    return true;
 }
 
 bool db_session::pl_test(pl_run& r, const void* site, bool& truth, db_error& err)
@@ -9536,7 +9562,10 @@ void db_session::pl_body(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_stat
 {
     using K = pl_stmt::kind;
     std::weak_ptr<bool> alive = m_alive;
-    pl_steps(r, &l->st->body, 0, [this, alive, r, l](db_error e, bool returned) {
+    const std::vector<pl_stmt>* body = &l->st->body;
+    // A body that ends inside this call counts as a step on the stack for the turn after it.
+    ++r->nest;
+    pl_steps(r, body, 0, [this, alive, r, l](db_error e, bool returned) {
         if (alive.expired())
             return;
         if (!e.sqlstate.empty())
@@ -9568,6 +9597,7 @@ void db_session::pl_body(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_stat
                 pl_turn(r, l, {});
         });
     });
+    --r->nest;
 }
 
 void db_session::pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l,
