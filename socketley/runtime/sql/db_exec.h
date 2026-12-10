@@ -123,6 +123,7 @@ enum class opcode : uint8_t
 struct instruction
 {
     opcode op{opcode::copy};
+    bool once{false};                     // reads only what no row changes: one row computes it, the batch copies it
     reg a{0};
     // subplans: d's bit 0 ALL, bit 1 run again per row, bits 8 up the stack Postgres spends on the level (pg_depth)
     uint32_t b{0}, c{0}, d{0};
@@ -183,6 +184,10 @@ struct domain_program
 // program, and for one that fails, whose error is left to the run (Postgres' eval_const_expressions).  True: `p` is
 // now the one constant.
 bool fold_constant(program& p, const zone* tz, db_error* err = nullptr);
+
+// Marks `once` on each step of a call, cast or typed operator whose inputs are constants, parameters, the outer row or
+// other such steps, and whose function is not volatile: stable `'...'::timestamptz + :m * interval` in a scan.
+void mark_row_free(program& p);
 
 // ── plans ───────────────────────────────────────────────────────────────────
 

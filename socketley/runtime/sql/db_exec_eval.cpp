@@ -478,7 +478,21 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             return eval_status::error;
         const instruction& in = p.code[pc];
         const uint16_t first_row = resuming && pc == start ? ev.resume_row : 0;
-        const mask& m = masks.back();
+        // A row-free step runs on the first row of its mask alone, and that row's value is copied below.
+        uint16_t once_row = rows;
+        const mask* mp = &masks.back();
+        mask one;
+        if (in.once && rows > 1 && first_row == 0)
+            for (uint16_t i = 0; i < rows; ++i)
+                if (on(masks.back(), i))
+                {
+                    once_row = i;
+                    one = mask{};
+                    set(one, once_row);
+                    mp = &one;
+                    break;
+                }
+        const mask& m = *mp;
         column& dst = ev.regs[in.a];
         cx.coll = in.coll;
         switch (in.op)
@@ -1455,6 +1469,15 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             e.fail("0A000", "this expression is not supported by the executor yet");
             return eval_status::error;
         }
+        if (once_row < rows)
+        {
+            const datum v = dst.values[once_row];
+            const bool null = dst.null(once_row);
+            each(masks.back(), rows, static_cast<uint16_t>(once_row + 1), [&](uint16_t i) {
+                dst.values[i] = v;
+                dst.set_null(i, null);
+            });
+        }
     }
     return eval_status::ok;
 }
@@ -1549,6 +1572,51 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
     c.type = p.type;
     p = std::move(c);
     return true;
+}
+
+void mark_row_free(program& p)
+{
+    if (p.code.size() < 2)
+        return;
+    // A register is row-free when one step alone writes it and that step is: CASE's merges write theirs more than once.
+    std::vector<uint8_t> writes(p.regs.size(), 0);
+    for (const instruction& i : p.code)
+        if (i.a < writes.size() && writes[i.a] < 2)
+            ++writes[i.a];
+    std::vector<bool> free(p.regs.size(), false);
+    const auto is_free = [&](reg r) { return r < free.size() && free[r]; };
+    for (instruction& i : p.code)
+    {
+        bool f = false;
+        switch (i.op)
+        {
+        case opcode::constant:
+        case opcode::param:
+        case opcode::outer:
+            f = true;
+            break;
+        case opcode::call:
+            f = i.func && i.func->func && i.func->func->vol != volatility::volatile_ && !i.func->func->agg &&
+                !i.func->func->window && !i.func->func->set_returning;
+            for (const reg r : i.args)
+                f = f && is_free(r);
+            i.once = f;
+            break;
+        case opcode::cast:
+        case opcode::neg:
+            i.once = f = is_free(i.b);
+            break;
+        case opcode::eq: case opcode::ne: case opcode::lt: case opcode::le: case opcode::gt: case opcode::ge:
+        case opcode::add: case opcode::sub: case opcode::mul: case opcode::div: case opcode::mod:
+        case opcode::is_distinct: case opcode::is_not_distinct:
+            i.once = f = is_free(i.b) && is_free(i.c);
+            break;
+        default:
+            break;
+        }
+        if (i.a < free.size())
+            free[i.a] = f && writes[i.a] == 1;
+    }
 }
 
 }   // namespace socketley::sql::db
