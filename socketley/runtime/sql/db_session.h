@@ -381,6 +381,9 @@ private:
     void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
                   std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
                   const pl_shown* shown = nullptr, bool all = false);
+    // pl_query of a plan that is one expression over the frame: computed here, on this turn, without a statement run.
+    void pl_simple(pl_run& r, const prepared& p,
+                   const std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)>& done);
     // The loops: LOOP, WHILE, FOR over integers, a query's rows or EXECUTE's, FOREACH; each turn of the body on a later
     // turn of the engine, until it ends, an EXIT or CONTINUE of an outer one passes, or a RETURN.
     struct pl_loop_state;

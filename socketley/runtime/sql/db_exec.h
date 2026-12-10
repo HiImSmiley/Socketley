@@ -185,6 +185,14 @@ struct domain_program
 // now the one constant.
 bool fold_constant(program& p, const zone* tz, db_error* err = nullptr);
 
+// A program over parameters that needs no statement around it: no input column, subplan, setting, domain rule or
+// volatile, aggregate, window or set-returning call (Postgres' exec_simple_check_plan).
+bool simple_program(const program& p);
+// A simple_program over `params` ($1 ...) in context `cx` (its `out` takes the value's bytes): false with `err` when
+// it fails, cx.deadline_us bounding it.
+bool eval_simple(const program& p, std::span<const std::pair<datum, bool>> params, const eval_context& cx, datum& out,
+                 bool& null, db_error& err);
+
 // Marks `once` on each step of a call, cast or typed operator whose inputs are constants, parameters, the outer row or
 // other such steps, and whose function is not volatile: stable `'...'::timestamptz + :m * interval` in a scan.
 void mark_row_free(program& p);

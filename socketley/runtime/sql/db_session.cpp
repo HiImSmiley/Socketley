@@ -812,6 +812,9 @@ struct db_session::prepared
     plan_error fold_error;             // a constant of the query that does not compute, Bind's error
     const ast::statement* borrowed{nullptr};   // a simple query's tree, the query's own, while its statement runs
     std::shared_ptr<prepared> was;   // the statement this one was planned again from, whose tree it borrows
+    // A PL/pgSQL expression's one value over the frame, when the plan is nothing more (pl_simple_of).
+    const program* simple{nullptr};
+    bool simple_checked{false};
     const ast::statement* tree() const { return ast.empty() ? borrowed : ast[0].get(); }
 };
 
@@ -8411,6 +8414,34 @@ struct cursor_sink final : pg::result_sink
     void finished() override {}
 };
 
+// The one expression of a plan that is SELECT expr and nothing more, over parameters alone, whose text needs no
+// catalog: what Postgres' exec_simple_check_plan lets exec_eval_simple_expr compute without the executor.
+const program* pl_simple_of(const plan& pl)
+{
+    if (!pl.root || pl.root->kind != node_kind::project || pl.root->children.size() != 1 || !pl.subplans.empty() ||
+        !pl.first.empty() || !pl.after.empty() || pl.writes || pl.writes_temp || !pl.part_slots.empty() ||
+        !pl.before_statement.empty() || !pl.after_statement.empty() || !pl.unpopulated.empty())
+        return nullptr;
+    const auto& pr = static_cast<const project_node&>(*pl.root);
+    const node& in = *pl.root->children[0];
+    if (pr.exprs.size() != 1 || in.kind != node_kind::values || !in.children.empty())
+        return nullptr;
+    const auto& vs = static_cast<const values_node&>(in);
+    if (vs.rows.size() != 1 || !vs.rows[0].empty() || !simple_program(pr.exprs[0]))
+        return nullptr;
+    // reg* values are written as names through the catalog, records may hold them.
+    const type_oid t = pr.exprs[0].type.oid;
+    const type_info* ti = type_of(t);
+    if (!ti || is_row_type(t) || (ti->cat == category::array && is_row_type(ti->element)))
+        return nullptr;
+    for (const type_oid r : {type_oid{24}, type_oid{2202}, type_oid{2203}, type_oid{2204}, type_oid{2205},
+                             type_oid{2206}, type_oid{3734}, type_oid{3769}, type_oid{4089}, type_oid{4096},
+                             type_oid{4191}, type_oid{6490}})
+        if (t == r || (ti->cat == category::array && ti->element == r))
+            return nullptr;
+    return &pr.exprs[0];
+}
+
 // A PL/pgSQL statement's rows: how many, and the first one's values.
 struct pl_rows_sink final : pg::result_sink
 {
@@ -8857,6 +8888,13 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
             p->shape = {};
         r->plans[sql] = {r->shape, p};
     }
+    if (!p->simple_checked)
+    {
+        p->simple = pl_simple_of(*p->p);
+        p->simple_checked = true;
+    }
+    if (p->simple && !command && !all)
+        return pl_simple(*r, *p, done);
     // The frame's values made the slots' types, each statement's parameters.
     auto args = std::make_shared<arena>();
     std::vector<std::pair<datum, bool>> params;
@@ -8888,6 +8926,45 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
         r->rows = std::move(c->kept);
         done(std::move(e), std::move(tag), c->rows, std::move(c->first));
     });
+}
+
+void db_session::pl_simple(pl_run& r, const prepared& p,
+                           const std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)>& done)
+{
+    const program& prog = *p.simple;
+    // Only the slots the expression reads are made their types, the rest stay NULL.
+    arena args;
+    std::vector<std::pair<datum, bool>> params(r.values.size(), {datum{}, true});
+    for (const instruction& in : prog.code)
+        if (in.op == opcode::param && in.b < r.values.size() && params[in.b].second && r.values[in.b])
+        {
+            db_error e;
+            if (!from_text(r.frame->slots[in.b].type, *r.values[in.b], args, params[in.b].first, e, &m_zone))
+                return done(e, {}, 0, {});
+            params[in.b].second = false;
+        }
+    static const std::function<uint64_t()> clock = [] { return mono_us(); };
+    arena out;
+    eval_context cx{&out, &m_zone, m_xact_start, m_id};
+    cx.statement_ts = pg_now_us();
+    cx.mysql = m_mysql;
+    cx.host = this;
+    if (r.timeout_us > 0)
+    {
+        cx.deadline_us = r.started_us + static_cast<uint64_t>(r.timeout_us);
+        cx.now_us = &clock;
+    }
+    datum v{};
+    bool null = true;
+    db_error err;
+    if (!eval_simple(prog, params, cx, v, null, err))
+        return done(std::move(err), {}, 0, {});
+    r.cols = p.shape.columns;
+    r.rows.clear();
+    std::vector<std::optional<std::string>> first(1);
+    if (!null)
+        to_text(prog.type, v, first[0].emplace(), &m_zone);
+    done({}, "SELECT 1", 1, std::move(first));
 }
 
 void db_session::pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::function<void(db_error, bool)> done)

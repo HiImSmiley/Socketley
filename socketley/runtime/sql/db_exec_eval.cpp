@@ -1574,6 +1574,70 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
     return true;
 }
 
+bool simple_program(const program& p)
+{
+    if (p.volatile_)
+        return false;
+    for (const instruction& i : p.code)
+        switch (i.op)
+        {
+        case opcode::column:
+        case opcode::subplan_exists:
+        case opcode::subplan_scalar:
+        case opcode::subplan_any:
+        case opcode::subplan_array:
+        case opcode::current_setting:
+        case opcode::domain_check:
+        case opcode::field_domains:
+            return false;
+        case opcode::call:
+        case opcode::any_op:
+        case opcode::all_op:
+        case opcode::in_list:
+            if (i.func && i.func->func &&
+                (i.func->func->vol == volatility::volatile_ || i.func->func->agg || i.func->func->window ||
+                 i.func->func->set_returning))
+                return false;
+            break;
+        default:
+            break;
+        }
+    return true;
+}
+
+bool eval_simple(const program& p, std::span<const std::pair<datum, bool>> params, const eval_context& cx, datum& out,
+                 bool& null, db_error& err)
+{
+    exec::env e;
+    e.cx = cx;
+    e.opt.deadline_us = cx.deadline_us;
+    if (cx.now_us)
+    {
+        e.opt.now_us = *cx.now_us;
+        e.cx.now_us = &e.opt.now_us;
+    }
+    e.params.values.reserve(params.size());
+    e.params.nulls.reserve(params.size());
+    for (const auto& [v, n] : params)
+    {
+        e.params.values.push_back(v);
+        e.params.nulls.push_back(n);
+    }
+    exec::evaluator ev;
+    if (exec::run_scalar(p, nullptr, e, ev, out, null) != exec::eval_status::ok || e.failed())
+    {
+        err = e.failed() ? std::move(e.err) : db_error{"XX000", "an expression waited outside a statement"};
+        return false;
+    }
+    // The evaluator's registers go with it: the value's bytes into the caller's arena.
+    if (!null)
+    {
+        const datum v = out;
+        exec::copy_value(p.type, v, *cx.out, out);
+    }
+    return true;
+}
+
 void mark_row_free(program& p)
 {
     if (p.code.size() < 2)
