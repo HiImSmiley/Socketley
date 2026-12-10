@@ -117,9 +117,10 @@ public:
     uint64_t rooms{0};
     uint64_t write_errors{0};
     // Appends written from the loop, those left to the ring, and inline ones that took past a millisecond, after
-    // which the ring writes them all for ten seconds.
+    // which the ring writes them all for inline_off_ms: 100 ms, doubled to ten seconds by each slow one within ten
+    // seconds of the last.
     uint64_t inline_writes{0}, ring_writes{0}, slow_inline{0};
-    int64_t inline_off_until_ms{0};
+    int64_t inline_off_until_ms{0}, inline_off_ms{0}, last_slow_ms{0};
     // What this shard's logs take a second, counted over windows of rate_window_ms: the last whole window's, or the
     // current one's once it is larger, as a rate a second. A short window, so a burst past room_rate_max is let go of
     // within half a second after it and the rooms of the quieter writes after it begin again (the 16 KB fsync tail

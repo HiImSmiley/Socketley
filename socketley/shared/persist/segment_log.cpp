@@ -1294,11 +1294,15 @@ void log::end_of_turn(int64_t now_ms)
             const auto began = std::chrono::steady_clock::now();
             const ssize_t r = ::pwrite(w.fd, w.data, w.len, static_cast<off_t>(w.pos));
             const int e = errno;
-            // One that blocked (dirty pages throttled, a journal waited on) hands the next ten seconds to the ring.
+            // One that blocked (dirty pages throttled, a journal waited on) hands the ring a while: a segment's first
+            // write blocks once and costs 100 ms of punts, a throttled disk blocks again and again and gets ten seconds.
             if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(1))
             {
                 ++m_ring.slow_inline;
-                m_ring.inline_off_until_ms = now_ms + 10000;
+                const bool again = now_ms - m_ring.last_slow_ms < 10000;
+                m_ring.inline_off_ms = again ? std::clamp<int64_t>(m_ring.inline_off_ms * 2, 100, 10000) : 100;
+                m_ring.last_slow_ms = now_ms;
+                m_ring.inline_off_until_ms = now_ms + m_ring.inline_off_ms;
             }
             if (r == static_cast<ssize_t>(w.len))
             {
