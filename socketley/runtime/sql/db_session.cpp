@@ -8552,6 +8552,11 @@ struct db_session::pl_run
     // statement_timeout from the run's start, read at its first check (-1 before it).
     uint64_t started_us{mono_us()};
     int64_t timeout_us{-1};
+    // The steps on the stack, and whether the last one ended inside its own call with no statement run (pl_simple):
+    // then the next starts at once, up to 32 deep, instead of on a later turn.
+    uint32_t nest{0};
+    bool fast{false};
+    bool sync() const { return fast && nest && nest < 32; }
 };
 
 namespace
@@ -8650,7 +8655,15 @@ void db_session::run_do(const ast::statement& st, std::function<void(db_error, s
             return;
         if (!e.sqlstate.empty())
             return finish(e, false);
-        pl_steps(r, &r->block->body, 0, finish);
+        pl_steps(r, &r->block->body, 0, [this, alive, r, finish](db_error e, bool returned) {
+            // Never inside a step's own call: the body's end on a turn of its own then.
+            if (!r->nest)
+                return finish(e, returned);
+            m_engine.later([alive, finish, e = std::move(e), returned] {
+                if (!alive.expired())
+                    finish(e, returned);
+            });
+        });
     });
 }
 
@@ -8708,17 +8721,24 @@ void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>*
         place(e);
         return done(e, false);
     }
-    // The next step on a later turn, so a run never starts inside the callback of the one before.
+    // The next step on a later turn, so a run never starts inside the callback of the one before; after a step that
+    // ran none, at once.
+    r->fast = false;
+    ++r->nest;
     pl_step(r, (*steps)[i], [this, alive, r, steps, i, done, place](db_error e, bool returned) {
         place(e);
-        m_engine.later([this, alive, r, steps, i, done, e, returned] {
+        auto next = [this, alive, r, steps, i, done, e, returned] {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty() || returned)
                 return done(e, returned);
             pl_steps(r, steps, i + 1, done);
-        });
+        };
+        if (r->sync())
+            return next();
+        m_engine.later(std::move(next));
     });
+    --r->nest;
 }
 
 namespace
@@ -8833,6 +8853,7 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
         {
             auto tp = std::make_shared<prepared>();
             tp->ast = std::move(stmts);
+            r->fast = false;
             return routine_tx(*tp->ast[0], [tp, done](db_error e, std::string tag) {
                 done(std::move(e), std::move(tag), 0, {});
             });
@@ -8845,6 +8866,7 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
             cp->ast = std::move(stmts);
             const std::string text = std::exchange(m_query_text, sql);
             const bool was = std::exchange(m_pl_command, true);
+            r->fast = false;
             return run_statement(*cp->ast[0], [this, cp, text, was, done](db_error e, std::string tag) {
                 m_query_text = text;
                 m_pl_command = was;
@@ -8907,6 +8929,7 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
             return done(e, {}, 0, {});
         params.emplace_back(d, !r->values[i]);
     }
+    r->fast = false;
     auto c = std::make_shared<pl_rows_sink>();
     c->all = all;
     c->room = cursor_bytes_max;
@@ -8964,6 +8987,7 @@ void db_session::pl_simple(pl_run& r, const prepared& p,
     std::vector<std::optional<std::string>> first(1);
     if (!null)
         to_text(prog.type, v, first[0].emplace(), &m_zone);
+    r.fast = true;
     done({}, "SELECT 1", 1, std::move(first));
 }
 
@@ -9123,7 +9147,7 @@ void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t bran
     const pl_shown shown{"PL/pgSQL expression", st->branches[branch].first, 0, 8};
     pl_query(r, "SELECT (" + st->branches[branch].first + ")::boolean", false,
              [this, alive, r, st, branch, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
-                 m_engine.later([this, alive, r, st, branch, done, e, truth = !v.empty() && v[0] && *v[0] == "t"] {
+                 auto next = [this, alive, r, st, branch, done, e, truth = !v.empty() && v[0] && *v[0] == "t"] {
                      if (alive.expired())
                          return;
                      if (!e.sqlstate.empty())
@@ -9131,7 +9155,10 @@ void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t bran
                      if (truth)
                          return pl_steps(r, &st->branches[branch].second, 0, done);
                      pl_if(r, st, branch + 1, done);
-                 });
+                 };
+                 if (r->sync())
+                     return next();
+                 m_engine.later(std::move(next));
              }, &shown);
 }
 
@@ -9425,11 +9452,14 @@ void db_session::pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_stat
                     return finish(done, {}, false);
                 l->i += l->st->strict ? -l->step : l->step;
             }
-            m_engine.later([this, alive, r, l, done] {
+            auto next = [this, alive, r, l, done] {
                 if (alive.expired())
                     return;
                 pl_turn(r, l, done);
-            });
+            };
+            if (r->sync())
+                return next();
+            m_engine.later(std::move(next));
         });
     };
     switch (st->k)
@@ -9836,7 +9866,15 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
             return;
         if (!e.sqlstate.empty())
             return end(e, false);
-        pl_steps(r, &r->block->body, 0, end);
+        pl_steps(r, &r->block->body, 0, [this, alive, r, end](db_error e, bool returned) {
+            // Never inside a step's own call: the body's end on a turn of its own then.
+            if (!r->nest)
+                return end(e, returned);
+            m_engine.later([alive, end, e = std::move(e), returned] {
+                if (!alive.expired())
+                    end(e, returned);
+            });
+        });
     });
 }
 
@@ -10544,7 +10582,15 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
                 return;
             if (!e.sqlstate.empty())
                 return finish(e, false);
-            pl_steps(r, &r->block->body, 0, finish);
+            pl_steps(r, &r->block->body, 0, [this, alive, r, finish](db_error e, bool returned) {
+            // Never inside a step's own call: the body's end on a turn of its own then.
+            if (!r->nest)
+                return finish(e, returned);
+            m_engine.later([alive, finish, e = std::move(e), returned] {
+                if (!alive.expired())
+                    finish(e, returned);
+            });
+        });
         });
     }
     if (f.language != "sql")
