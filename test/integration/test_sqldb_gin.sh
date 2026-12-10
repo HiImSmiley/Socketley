@@ -353,6 +353,23 @@ ok "$(err "CREATE INDEX ON j USING gin (d) WITH (gin_pending_list_limit = 10)")"
    "gin_pending_list_limit below its bound"
 ok "$(err "CREATE INDEX ON j USING gin (d) WITH (fastupdate = maybe)")" "ERROR: invalid value for boolean option \"fastupdate\": maybe" "fastupdate not a boolean"
 
+# ── a partial index: read where the query's WHERE holds its WHERE, rechecked with it, never otherwise ──────────────
+s >/dev/null <<'SQL'
+CREATE TABLE jp (id int, tags text[], live bool);
+INSERT INTO jp SELECT g, ARRAY['a' || (g % 5)], g % 3 = 0 FROM generate_series(1, 900) g;
+CREATE INDEX jp_live ON jp USING gin (tags) WHERE live AND id > 10;
+INSERT INTO jp SELECT g, ARRAY['a' || (g % 5)], g % 3 = 0 FROM generate_series(901, 1200) g;
+UPDATE jp SET live = NOT live WHERE id % 50 = 0;
+SQL
+ok "$(plan "SELECT id FROM jp WHERE tags @> '{a1}' AND id > 10 AND live")" \
+   "Bitmap Heap Scan on jp Recheck Cond: ((tags @> '{a1}'::text[]) AND live AND (id > 10)) -> Bitmap Index Scan on jp_live Index Cond: (tags @> '{a1}'::text[])" \
+   "a partial index read where the query holds its predicate, which joins the Recheck Cond"
+ok "$(plan "SELECT id FROM jp WHERE tags @> '{a1}' AND live")" "Seq Scan on jp Filter: ((tags @> '{a1}'::text[]) AND live)" \
+   "and not where the query holds only part of it"
+ok "$(q "SELECT count(*), sum(id) FROM jp WHERE tags @> '{a1}' AND id > 10 AND live")" \
+   "$(q "SELECT count(*), sum(id) FROM jp WHERE array_position(tags, 'a1') IS NOT NULL AND id > 10 AND live")" \
+   "the partial index finds what a scan finds after inserts and updates"
+
 # ── the index after a restart of the runtime ─────────────────────────────────
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" || echo "  FAIL: the runtime does not answer after its restart"

@@ -311,3 +311,53 @@ TEST_CASE("relations stored before row format 8 get a row type of their database
     db::catalog::own_row_types(*v2, 7, again);
     CHECK(again.empty());
 }
+
+TEST_CASE("an enum, a domain, a range or a composite on the OID a dropped base type had takes none of its hooks")
+{
+    // The type OIDs come round again after 32767 types, so a later type of another kind can take a dropped one's.
+    const db::type_oid id = 0x40000000u | (77u << 16) | (5u << 1);
+    const auto hooks = [id] {
+        auto h = std::make_shared<db::base_type_hooks>();
+        h->oid = id;
+        h->in = [](std::string_view, db::arena&, db::datum&, db::db_error&) { return false; };
+        db::register_base_type(std::move(h));
+        REQUIRE(db::base_type_of(id) != nullptr);
+    };
+    hooks();
+    db::enum_desc e;
+    e.id = id;
+    e.array_id = id | 1;
+    e.name = "mood";
+    e.labels = {"sad", "happy"};
+    db::register_enum(e);
+    CHECK(db::base_type_of(id) == nullptr);
+    hooks();
+    db::domain_desc d;
+    d.id = id;
+    d.array_id = id | 1;
+    d.name = "posint";
+    d.base = {db::types::int4, -1};
+    db::register_domain(d);
+    CHECK(db::base_type_of(id) == nullptr);
+    hooks();
+    db::range_desc r;
+    r.id = id;
+    r.array_id = id | 1;
+    r.multi_id = id + 2;
+    r.multi_array_id = id + 3;
+    r.name = "floatrange";
+    r.multi_name = "floatmultirange";
+    r.subtype = {db::types::float8, -1};
+    db::register_range_type(r);
+    CHECK(db::base_type_of(id) == nullptr);
+    hooks();
+    auto s = std::make_shared<db::composite_shape>();
+    s->oid = id;
+    s->name = "pair";
+    s->names = {"a"};
+    s->types = {{db::types::int4, -1}};
+    s->domains = {0};
+    s->attnums = {1};
+    db::register_composite(std::move(s), id | 1);
+    CHECK(db::base_type_of(id) == nullptr);
+}

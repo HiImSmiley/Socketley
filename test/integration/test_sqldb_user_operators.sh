@@ -58,7 +58,7 @@ SQL
    'CREATE OPERATOR over a sql function, its own commutator, operands cast implicitly, and pg_operator'
 
 ok "$(s <<'SQL'
-CREATE FUNCTION fact(int) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ DECLARE r bigint; BEGIN IF $1 < 2 THEN RETURN 1; END IF; SELECT round(exp(sum(ln(g))))::bigint INTO r FROM generate_series(2, $1) g; RETURN r; END $$;
+CREATE FUNCTION fact(int) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ DECLARE r bigint := 1; BEGIN FOR i IN 2..$1 LOOP r := r * i; END LOOP; RETURN r; END $$;
 CREATE OPERATOR !!! (FUNCTION = fact, RIGHTARG = int);
 SELECT !!! 5, !!! 0;
 CREATE TABLE nums (n int);

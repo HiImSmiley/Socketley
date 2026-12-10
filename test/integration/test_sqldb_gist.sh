@@ -475,6 +475,19 @@ SQL
    'ERROR:  conflicting key value violates exclusion constraint "exb_k_v_excl" DETAIL:  Key (k)=(a) conflicts with existing key (k)=(a). ERROR:  conflicting key value violates exclusion constraint "exb_k_v_excl" DETAIL:  Key (k)=(b) conflicts with existing key (k)=(b). ERROR:  conflicting key value violates exclusion constraint "exh_k_excl" DETAIL:  Key (k)=(1) conflicts with existing key (k)=(1). 1/1,1/2 exb2_a_b_excl|EXCLUDE USING btree (a DESC WITH =, b WITH =) DEFERRABLE INITIALLY DEFERRED exb_k_v_excl|EXCLUDE USING btree (k WITH =) INCLUDE (v) WITH (fillfactor='\''70'\'') exh_k_excl|EXCLUDE USING hash (k WITH =) exb_k_v_excl|btree exh_k_excl|hash CREATE INDEX exb_k_v_excl ON public.exb USING btree (k) INCLUDE (v) WITH (fillfactor='\''70'\'') 1' \
    'EXCLUDE USING btree and hash: 23P01 on equal keys, NULLs apart, DEFERRABLE, shown with their method'
 
+# pg_get_constraintdef prints a part's collation, order and NULLS placement, and GiST's INCLUDE, as Postgres does.
+ok "$(s <<'SQL'
+CREATE TABLE exc (k text, j text, r int4range, id int,
+  EXCLUDE USING btree (k COLLATE "C" DESC NULLS LAST WITH =, j NULLS FIRST WITH =),
+  EXCLUDE USING gist (r WITH &&) INCLUDE (id));
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'exc'::regclass AND contype = 'x' ORDER BY conname;
+INSERT INTO exc VALUES ('a', 'b', '[1,3)', 1);
+INSERT INTO exc VALUES ('a', 'b', '[5,6)', 2);
+SELECT count(*) FROM exc;
+SQL
+)" 'EXCLUDE USING btree (k COLLATE "C" DESC NULLS LAST WITH =, j NULLS FIRST WITH =) EXCLUDE USING gist (r WITH &&) INCLUDE (id) ERROR:  conflicting key value violates exclusion constraint "exc_k_j_excl" DETAIL:  Key (k, j)=(a, b) conflicts with existing key (k, j)=(a, b). 1' \
+   'pg_get_constraintdef with COLLATE, DESC, NULLS FIRST/LAST and a GiST INCLUDE'
+
 ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
 CREATE TABLE exr1 (a int, b int, EXCLUDE USING hash (a WITH =, b WITH =));
 CREATE TABLE exr2 (a int, EXCLUDE USING hash (a DESC WITH =));
@@ -617,6 +630,7 @@ CREATE OPERATOR CLASS span_ops DEFAULT FOR TYPE span USING gist AS
   OPERATOR 1 &&, OPERATOR 2 @>, OPERATOR 15 <-> (span, span) FOR ORDER BY float_ops,
   FUNCTION 1 span_consistent, FUNCTION 2 span_union, FUNCTION 5 span_penalty, FUNCTION 6 span_picksplit,
   FUNCTION 7 span_same, FUNCTION 8 span_dist;
+CREATE FUNCTION mkspan(int, int) RETURNS span LANGUAGE lua IMMUTABLE STRICT AS 'local a, b = ... return a .. "," .. b';
 SELECT opcname, opcmethod = (SELECT oid FROM pg_am WHERE amname = 'gist') FROM pg_opclass WHERE opcname = 'span_ops';
 SQL
 )" \
@@ -660,16 +674,80 @@ SQL
    '313 293 84,88,88,92,92,92 313 293 84,88,88,92,92,92' \
    'changes after the index: inserts that split, deletes, updates, a rollback'
 
-ok "$(s <<'SQL'
+ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
 CREATE OPERATOR CLASS bad1 FOR TYPE span USING gist AS OPERATOR 1 &&, FUNCTION 1 span_consistent;
 CREATE OPERATOR CLASS bad2 FOR TYPE span USING gist AS OPERATOR 1 &&, FUNCTION 1 span_union;
 CREATE OPERATOR CLASS bad3 FOR TYPE int4 USING gist AS OPERATOR 1 =;
-CREATE INDEX ON sp USING gist (s) WHERE id > 3;
-CREATE TABLE sp2 (a span, b span, EXCLUDE USING gist (a WITH &&));
+CREATE INDEX ON sp USING gist (s, s);
+CREATE TABLE sp2 (a span, b span, EXCLUDE USING gist (a WITH &&, b WITH &&));
+CREATE OPERATOR <<<< (FUNCTION = span_overlaps, LEFTARG = span, RIGHTARG = span, COMMUTATOR = <<<<);
+CREATE TABLE sp3 (a span, EXCLUDE USING gist (a WITH <<<<));
 SQL
 )" \
-   'ERROR:  operator class "bad1" of access method gist is missing support function 2 ERROR:  gist support function 1 of a class in Lua is consistent(key, query, strategy, leaf) returns boolean over span ERROR:  operator classes for access method "gist" are supported for base types CREATE TYPE made ERROR:  an index of operator class "span_ops" is over one column of every row LINE 1: CREATE INDEX ON sp USING gist (s) WHERE id > 3;                                        ^ ERROR:  EXCLUDE over operator class "span_ops" in Lua is not supported yet LINE 1: ...TE TABLE sp2 (a span, b span, EXCLUDE USING gist (a WITH &&)...                                                              ^' \
+   'ERROR:  operator class "bad1" of access method gist is missing support function 2 ERROR:  gist support function 1 of a class in Lua is consistent(key, query, strategy, leaf) returns boolean over span ERROR:  operator classes for access method "gist" are supported for base types CREATE TYPE made ERROR:  an index of operator class "span_ops" in Lua is over one column or expression ERROR:  an index of operator class "span_ops" in Lua is over one column or expression ERROR:  operator <<<<(span,span) is not a member of operator family "span_ops" DETAIL:  The exclusion operator must be related to the index operator class for the constraint.' \
    'what a GiST class in Lua refuses'
+
+# EXCLUDE, a partial index and an expression index over a class in Lua, as Postgres runs them over a class in C.
+ok "$(s <<'SQL' | sed 's/LINE [^^]*^ *//g'
+CREATE TABLE lx (id int, s span, EXCLUDE USING gist (s WITH &&));
+INSERT INTO lx VALUES (1, '1,5'), (2, '10,20');
+INSERT INTO lx VALUES (3, '4,8');
+INSERT INTO lx VALUES (3, '6,8');
+UPDATE lx SET s = '15,30' WHERE id = 3;
+UPDATE lx SET s = '0,5' WHERE id = 1;
+INSERT INTO lx VALUES (4, '100,200') ON CONFLICT DO NOTHING;
+INSERT INTO lx VALUES (5, '150,160') ON CONFLICT DO NOTHING;
+INSERT INTO lx SELECT 1000 + g, ((g * 300)::text || ',' || (g * 300 + 100)::text)::span FROM generate_series(1, 300) g;
+INSERT INTO lx VALUES (6, '45050,45060');
+SELECT string_agg(id || ':' || s::text, ' ' ORDER BY id) FROM lx WHERE id < 1000;
+SELECT count(*) FROM lx;
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'lx'::regclass;
+CREATE TABLE lxd (id int, s span, EXCLUDE USING gist (s WITH &&) DEFERRABLE INITIALLY DEFERRED);
+BEGIN; INSERT INTO lxd VALUES (1, '1,5'), (2, '3,4'); UPDATE lxd SET s = '7,9' WHERE id = 2; COMMIT;
+BEGIN; INSERT INTO lxd VALUES (3, '8,8'); COMMIT;
+SELECT string_agg(s::text, ' ' ORDER BY id) FROM lxd;
+ALTER TABLE lxd ADD CONSTRAINT lxd_twice EXCLUDE USING gist (s WITH &&);
+INSERT INTO lxd VALUES (4, '1,1');
+CREATE TABLE lxe (lo int, hi int);
+INSERT INTO lxe VALUES (1, 5), (3, 9);
+ALTER TABLE lxe ADD EXCLUDE USING gist (mkspan(lo, hi) WITH &&);
+DELETE FROM lxe WHERE lo = 3;
+ALTER TABLE lxe ADD EXCLUDE USING gist (mkspan(lo, hi) WITH &&);
+INSERT INTO lxe VALUES (4, 7);
+INSERT INTO lxe VALUES (6, 7);
+SQL
+)" \
+   'ERROR:  conflicting key value violates exclusion constraint "lx_s_excl" DETAIL:  Key (s)=(4,8) conflicts with existing key (s)=(1,5). ERROR:  conflicting key value violates exclusion constraint "lx_s_excl" DETAIL:  Key (s)=(15,30) conflicts with existing key (s)=(10,20). ERROR:  conflicting key value violates exclusion constraint "lx_s_excl" DETAIL:  Key (s)=(45050,45060) conflicts with existing key (s)=(45000,45100). 1:0,5 2:10,20 3:6,8 4:100,200 304 EXCLUDE USING gist (s WITH &&) ERROR:  conflicting key value violates exclusion constraint "lxd_s_excl" DETAIL:  Key (s)=(8,8) conflicts with existing key (s)=(7,9). 1,5 7,9 ERROR:  conflicting key value violates exclusion constraint "lxd_twice" DETAIL:  Key (s)=(1,1) conflicts with existing key (s)=(1,5). ERROR:  could not create exclusion constraint "lxe_mkspan_excl" DETAIL:  Key (mkspan(lo, hi))=(1,5) conflicts with key (mkspan(lo, hi))=(3,9). ERROR:  conflicting key value violates exclusion constraint "lxe_mkspan_excl" DETAIL:  Key (mkspan(lo, hi))=(4,7) conflicts with existing key (mkspan(lo, hi))=(1,5).' \
+   'EXCLUDE over a class in Lua: 23P01 on overlap, an UPDATE against itself, ON CONFLICT DO NOTHING, deferred, added later, over an expression'
+
+ok "$(s <<'SQL'
+CREATE TABLE lp (id int, lo int, hi int, s span);
+INSERT INTO lp SELECT i, i * 7 % 1000, i * 7 % 1000 + i % 15, ((i * 7 % 1000)::text || ',' || (i * 7 % 1000 + i % 15)::text)::span FROM generate_series(1, 1500) i;
+CREATE INDEX lp_s ON lp USING gist (s) WHERE id % 2 = 0;
+CREATE INDEX lp_e ON lp USING gist (mkspan(lo, hi));
+INSERT INTO lp VALUES (2000, 120, 121, '120,121'), (2001, 120, 121, '120,121');
+UPDATE lp SET id = id + 1, lo = lo + 1 WHERE id IN (2, 3, 40, 41);
+DELETE FROM lp WHERE id % 13 = 0;
+SET enable_seqscan = off;
+SELECT count(*) FROM lp WHERE s && '100,140' AND id % 2 = 0;
+SELECT count(*) FROM lp WHERE mkspan(lo, hi) && '100,140';
+EXPLAIN (COSTS OFF) SELECT count(*) FROM lp WHERE s && '100,140' AND id % 2 = 0;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM lp WHERE mkspan(lo, hi) && '100,140';
+RESET enable_seqscan; SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM lp WHERE s && '100,140' AND id % 2 = 0;
+SELECT count(*) FROM lp WHERE mkspan(lo, hi) && '100,140';
+SQL
+)" "$(s <<'SQL'
+SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM lp WHERE s && '100,140' AND id % 2 = 0;
+SELECT count(*) FROM lp WHERE mkspan(lo, hi) && '100,140';
+SELECT 'Aggregate   ->  Bitmap Heap Scan on lp         Recheck Cond: ((s && ''100,140''::span) AND ((id % 2) = 0))         ->  Bitmap Index Scan on lp_s               Index Cond: (s && ''100,140''::span)';
+SELECT 'Aggregate   ->  Bitmap Heap Scan on lp         Recheck Cond: (mkspan(lo, hi) && ''100,140''::span)         ->  Bitmap Index Scan on lp_e               Index Cond: (mkspan(lo, hi) && ''100,140''::span)';
+SELECT count(*) FROM lp WHERE s && '100,140' AND id % 2 = 0;
+SELECT count(*) FROM lp WHERE mkspan(lo, hi) && '100,140';
+SQL
+)" 'a partial and an expression index over a class in Lua: used, and finding what a scan finds after changes'
+
 
 
 # ── a restart: the gist indexes, the exclusion and the class in Lua come back ──────────────────────────────────────
@@ -761,6 +839,57 @@ ok "$(waits xb "(1, '[1,5)')" COMMIT "(2, '[1,5)')")" 'direct ' 'another room in
 ok "$(waits xb "(3, '[1,5)')" COMMIT "(3, '[4,9)')")" \
    'waited ERROR:  conflicting key value violates exclusion constraint "xb_room_r_excl" ' \
    'the same room, overlapping: waits, then 23P01'
+ok "$(waits lx "(20, '500,505')" COMMIT "(21, '503,509')")" \
+   'waited ERROR:  conflicting key value violates exclusion constraint "lx_s_excl" ' \
+   'EXCLUDE over a class in Lua: an overlapping writer waits for the holder, then 23P01'
+ok "$(waits lx "(22, '820,825')" ROLLBACK "(23, '823,829')")" 'waited ' 'and inserts after a rollback'
+
+
+# ── writers of one Lua index at once: none waits for another's open transaction, the tree finds what a scan finds ──
+s <<'SQL' >/dev/null
+CREATE TABLE lc (id int, s span);
+CREATE INDEX lc_s ON lc USING gist (s);
+INSERT INTO lc SELECT i, ((i * 7 % 3000)::text || ',' || (i * 7 % 3000 + i % 9)::text)::span FROM generate_series(1, 200) i;
+SQL
+ok "$(waits lc "(90001, '500,505')" COMMIT "(90002, '501,503')")" 'direct ' \
+   'an insert into a Lua class'\''s index does not wait for another open insert there'
+ok "$(waits lc "(90003, '1500,1505')" ROLLBACK "(90004, '2900,2903')")" 'direct ' \
+   'nor for one far from it'
+# Eight writers, each inserting one row at a time, five in a transaction now and then, and deleting and updating some.
+pids=()
+for w in 1 2 3 4 5 6 7 8; do
+    for i in $(seq 1 150); do
+        id=$((w * 10000 + i)); lo=$(( (w * 137 + i * 31) % 3000 )); hi=$((lo + i % 25))
+        if [ $((i % 10)) = 0 ]; then
+            echo "BEGIN; INSERT INTO lc SELECT $id * 10 + g, '$lo,$hi' FROM generate_series(1, 5) g; COMMIT;"
+        else
+            echo "INSERT INTO lc VALUES ($id, '$lo,$hi');"
+        fi
+        [ $((i % 7)) = 0 ] && echo "DELETE FROM lc WHERE id = $((id - 3));"
+        [ $((i % 11)) = 0 ] && echo "UPDATE lc SET s = '$hi,$((hi + 40))' WHERE id = $((id - 5));"
+    done | timeout 120 "$PSQL" -XAtq "$CONN" > "$T/lc.$w" 2>&1 &
+    pids+=($!)
+done
+wait "${pids[@]}"
+ok "$(cat "$T"/lc.? | grep -c ERROR)" 0 'eight writers at once: no error'
+ok "$(s <<'SQL'
+SET enable_seqscan = off;
+SELECT count(*) FROM lc WHERE s && '100,140'; SELECT count(*) FROM lc WHERE s && '1700,1790'; SELECT count(*) FROM lc WHERE s @> '2500,2501'; SELECT count(*) FROM lc WHERE s && '-5,99999';
+SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc ORDER BY s <-> '1234,1234', id LIMIT 5) x;
+RESET enable_seqscan; SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM lc WHERE s && '100,140'; SELECT count(*) FROM lc WHERE s && '1700,1790'; SELECT count(*) FROM lc WHERE s @> '2500,2501'; SELECT count(*) FROM lc WHERE s && '-5,99999';
+SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc ORDER BY s <-> '1234,1234', id LIMIT 5) x;
+SELECT count(*) FROM lc;
+SQL
+)" "$(s <<'SQL'
+SET enable_indexscan = off; SET enable_bitmapscan = off;
+SELECT count(*) FROM lc WHERE s && '100,140'; SELECT count(*) FROM lc WHERE s && '1700,1790'; SELECT count(*) FROM lc WHERE s @> '2500,2501'; SELECT count(*) FROM lc;
+SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc ORDER BY s <-> '1234,1234', id LIMIT 5) x;
+SELECT count(*) FROM lc WHERE s && '100,140'; SELECT count(*) FROM lc WHERE s && '1700,1790'; SELECT count(*) FROM lc WHERE s @> '2500,2501'; SELECT count(*) FROM lc;
+SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM lc ORDER BY s <-> '1234,1234', id LIMIT 5) x;
+SELECT count(*) FROM lc;
+SQL
+)" 'eight writers at once: the Lua tree finds what a scan finds, nearest included'
 
 # ── kill -9 in the middle of inserts that split the gist trees: every acknowledged batch whole, the indexes whole ────
 s <<'SQL' >/dev/null
@@ -772,14 +901,19 @@ SQL
 whole=1
 for round in 1 2 3; do
     base=$((round * 1000))
-    for k in $(seq "$base" $((base + 299))); do
-        echo "INSERT INTO kc SELECT $k, int4range(g * 41 % 5000 + $k % 7, g * 41 % 5000 + $k % 7 + g % 30 + 1), ((g * 41 % 5000 + $k % 7)::text || ',' || (g * 41 % 5000 + $k % 7 + g % 30)::text)::span FROM generate_series(1, 100) g; SELECT 'acked $k';"
-    done | timeout 120 "$PSQL" -XAtq "$CONN" > "$T/acked.$round" 2>&1 &
-    L=$!
+    # Four writers at once, so the kill also finds splits of one transaction beside inserts of others.
+    pids=()
+    for w in 0 1 2 3; do
+        for k in $(seq $((base + w * 100)) $((base + w * 100 + 74))); do
+            echo "INSERT INTO kc SELECT $k, int4range(g * 41 % 5000 + $k % 7, g * 41 % 5000 + $k % 7 + g % 30 + 1), ((g * 41 % 5000 + $k % 7)::text || ',' || (g * 41 % 5000 + $k % 7 + g % 30)::text)::span FROM generate_series(1, 100) g; SELECT 'acked $k';"
+        done | timeout 120 "$PSQL" -XAtq "$CONN" > "$T/acked.$round.$w" 2>&1 &
+        pids+=($!)
+    done
     sleep "1.$((RANDOM % 9))"
     WPID=$("$BIN" stats db 2>/dev/null | sed -n 's/^pid://p')
     [ -n "$WPID" ] && kill -9 "$WPID"
-    wait "$L"
+    wait "${pids[@]}"
+    cat "$T/acked.$round".? > "$T/acked.$round"
     "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
     sql_ready "$P" >/dev/null || { echo "  FAIL: no runtime after kill -9 round $round"; exit 1; }
     acked=$(sed -n 's/^acked //p' "$T/acked.$round" | paste -sd, -)
@@ -801,7 +935,7 @@ SQL
         whole=0
     fi
 done
-ok "$whole" 1 'kill -9 inside inserts that split: every acknowledged batch whole, the gist and Lua trees find what a scan finds'
+ok "$whole" 1 'kill -9 inside inserts of four writers that split: every acknowledged batch whole, the gist and Lua trees find what a scan finds'
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
