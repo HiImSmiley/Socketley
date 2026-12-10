@@ -155,14 +155,18 @@ ok "$(q "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE MATERIALIZ
 sql_ready "$P" || { echo "  FAIL: the runtime does not answer after its restart"; exit 1; }
 ok "$(q "SELECT string_agg(region || total, ',' ORDER BY region) FROM tot" "SELECT relispopulated FROM pg_class WHERE relname = 'empty'")" \
    "x5,y12,z24 f" "a restart keeps its rows and the unpopulated one unpopulated"
-DUMP=$(timeout 60 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>"$T/dump.err")
-ok "$(grep -c '^CREATE MATERIALIZED VIEW public.tot' <<<"$DUMP") $(grep -c '^REFRESH MATERIALIZED VIEW public.tot;' <<<"$DUMP") $(grep -c 'REFRESH MATERIALIZED VIEW public.empty' <<<"$DUMP")" \
-   "1 1 0" "pg_dump writes it WITH NO DATA and a REFRESH for a populated one only"
-q "CREATE DATABASE restored" >/dev/null
-timeout 60 "$PSQL" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" <<<"$DUMP" >"$T/restore.out" 2>&1
-ok "$? $(DB=restored q "SELECT string_agg(region || total, ',' ORDER BY region) FROM tot" "SELECT matviewname || ispopulated FROM pg_matviews ORDER BY 1")" \
-   "0 x5,y12,z24 emptyfalse extrue nodatatrue tottrue" "the dump restores each with its rows and its state"
-grep -m3 -B2 'ERROR' "$T/restore.out" | sed 's/^/    restore: /'
+if why=$(pg_dump_unfit); [ -n "$why" ]; then
+    echo "  SKIP: pg_dump of the materialized views and its restore: $why"
+else
+    DUMP=$(timeout 60 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>"$T/dump.err")
+    ok "$(grep -c '^CREATE MATERIALIZED VIEW public.tot' <<<"$DUMP") $(grep -c '^REFRESH MATERIALIZED VIEW public.tot;' <<<"$DUMP") $(grep -c 'REFRESH MATERIALIZED VIEW public.empty' <<<"$DUMP")" \
+       "1 1 0" "pg_dump writes it WITH NO DATA and a REFRESH for a populated one only"
+    q "CREATE DATABASE restored" >/dev/null
+    timeout 60 "$PSQL" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" <<<"$DUMP" >"$T/restore.out" 2>&1
+    ok "$? $(DB=restored q "SELECT string_agg(region || total, ',' ORDER BY region) FROM tot" "SELECT matviewname || ispopulated FROM pg_matviews ORDER BY 1")" \
+       "0 x5,y12,z24 emptyfalse extrue nodatatrue tottrue" "the dump restores each with its rows and its state"
+    grep -m3 -B2 'ERROR' "$T/restore.out" | sed 's/^/    restore: /'
+fi
 
 echo ""
 echo "=== Results: $PASS/$TOTAL passed ==="

@@ -115,9 +115,13 @@ ok "$(q "SELECT pg_column_compression(f1), pg_column_compression(f2), pg_column_
    "lz4|lz4||||" "pg_column_compression of stored, short, fixed-length and computed values"
 ok "$(timeout 60 "$PSQL" -X "host=127.0.0.1 port=$P user=postgres dbname=postgres" -c '\d+ cm' 2>&1 | awk -F'|' '$1 ~ /^ f[0-9]/ {gsub(/ /, "", $1); gsub(/ /, "", $7); printf "%s=%s,", $1, $7}')" \
    "f1=,f2=lz4,f3=lz4,f4=,f5=," "psql's \\d+ shows each column's compression"
-ok "$(PGPASSWORD=postgres timeout 60 "$(pg_tool pg_dump)" --schema-only -t cm "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 | grep -i 'SET COMPRESSION' | tr '\n' ' ' | sed 's/ $//')" \
-   "ALTER TABLE ONLY public.cm ALTER COLUMN f2 SET COMPRESSION lz4; ALTER TABLE ONLY public.cm ALTER COLUMN f3 SET COMPRESSION lz4;" \
-   "pg_dump writes each column's compression"
+if why=$(pg_dump_unfit); [ -n "$why" ]; then
+    echo "  SKIP: pg_dump of the column compression: $why"
+else
+    ok "$(PGPASSWORD=postgres timeout 60 "$(pg_tool pg_dump)" --schema-only -t cm "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 | grep -i 'SET COMPRESSION' | tr '\n' ' ' | sed 's/ $//')" \
+       "ALTER TABLE ONLY public.cm ALTER COLUMN f2 SET COMPRESSION lz4; ALTER TABLE ONLY public.cm ALTER COLUMN f3 SET COMPRESSION lz4;" \
+       "pg_dump writes each column's compression"
+fi
 
 # ── after a restart: every row from the pages ────────────────────────────────
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1

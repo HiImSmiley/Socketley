@@ -189,23 +189,28 @@ ok "$(check h)|$(q "SELECT count(*) FROM (SELECT id FROM h ORDER BY k, id LIMIT 
 out=$(q "ALTER TABLE h DROP CONSTRAINT h_pkey; ALTER TABLE h ADD PRIMARY KEY (k)")
 ok "$(echo "$out" | grep -c 'could not create unique index "h_pkey"')" 1 "ADD PRIMARY KEY over repeated values fails"
 q "DROP TABLE h" >/dev/null
-q "CREATE DATABASE src" >/dev/null
-q "CREATE TABLE big (id int PRIMARY KEY, k int, name text, d date)" 30 src >/dev/null
-q "\\copy big FROM '$T/rows.tsv'" 300 src >/dev/null
-q "CREATE INDEX big_k ON big (k)" 300 src >/dev/null
-PGPASSWORD=app-pw timeout 600 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=app dbname=src sslmode=disable" -Fc -f "$T/big.dump" 2>"$T/dump.err"
-rc=$?
-ok "$rc" 0 "pg_dump -Fc of the loaded table"
-[ "$rc" = 0 ] || head -5 "$T/dump.err" | sed 's/^/    /'
-q "CREATE DATABASE dst" >/dev/null
-s=$(date +%s%N)
-err=$(PGPASSWORD=app-pw timeout 900 "$(pg_tool pg_restore)" -d "host=127.0.0.1 port=$P user=app dbname=dst sslmode=disable" "$T/big.dump" 2>&1 | head -3)
-ms=$(( ($(date +%s%N) - s) / 1000000 ))
-echo "    pg_restore of $N rows: ${ms} ms"
-ok "${err:-none}" none "pg_restore of the dump"
-ok "$(q "SELECT count(*) || ' ' || sum(id) || ' ' || md5(string_agg(name, ',' ORDER BY id)) FROM big" 300 dst)" \
-   "$(q "SELECT count(*) || ' ' || sum(id) || ' ' || md5(string_agg(name, ',' ORDER BY id)) FROM big" 300 src)" \
-   "what pg_restore restored is the source's"
+why=$(pg_dump_unfit); [ -z "$why" ] && why=$(pg_dump_unfit pg_restore)
+if [ -n "$why" ]; then
+    echo "  SKIP: pg_dump -Fc and pg_restore of the loaded table: $why"
+else
+    q "CREATE DATABASE src" >/dev/null
+    q "CREATE TABLE big (id int PRIMARY KEY, k int, name text, d date)" 30 src >/dev/null
+    q "\\copy big FROM '$T/rows.tsv'" 300 src >/dev/null
+    q "CREATE INDEX big_k ON big (k)" 300 src >/dev/null
+    PGPASSWORD=app-pw timeout 600 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=app dbname=src sslmode=disable" -Fc -f "$T/big.dump" 2>"$T/dump.err"
+    rc=$?
+    ok "$rc" 0 "pg_dump -Fc of the loaded table"
+    [ "$rc" = 0 ] || head -5 "$T/dump.err" | sed 's/^/    /'
+    q "CREATE DATABASE dst" >/dev/null
+    s=$(date +%s%N)
+    err=$(PGPASSWORD=app-pw timeout 900 "$(pg_tool pg_restore)" -d "host=127.0.0.1 port=$P user=app dbname=dst sslmode=disable" "$T/big.dump" 2>&1 | head -3)
+    ms=$(( ($(date +%s%N) - s) / 1000000 ))
+    echo "    pg_restore of $N rows: ${ms} ms"
+    ok "${err:-none}" none "pg_restore of the dump"
+    ok "$(q "SELECT count(*) || ' ' || sum(id) || ' ' || md5(string_agg(name, ',' ORDER BY id)) FROM big" 300 dst)" \
+       "$(q "SELECT count(*) || ' ' || sum(id) || ' ' || md5(string_agg(name, ',' ORDER BY id)) FROM big" 300 src)" \
+       "what pg_restore restored is the source's"
+fi
 
 # ANALYZE waits for a DDL that holds its table and reads the table again after it, as a stale row of it written by the
 # automatic ANALYZE after the big COPY undid ADD PRIMARY KEY's rewrite.

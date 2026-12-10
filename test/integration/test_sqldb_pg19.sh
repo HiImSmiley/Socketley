@@ -40,8 +40,16 @@ for _ in $(seq 100); do
     sleep 0.1
 done
 
+# psql's major: a display only psql 19 makes (oid8 aligned as a number, \dRp's columns of 19) is skipped by an older one.
+PSQL_MAJOR=$("$PSQL" --version | awk '{print $3}')
+PSQL_MAJOR=${PSQL_MAJOR%%[!0-9]*}
+SKIP=0
+
 check() {
     local sql=$2 want=$3 got
+    if [ "$1" = psql19 ] && [ "${PSQL_MAJOR:-0}" -lt 19 ]; then
+        SKIP=$((SKIP+1)); echo "  SKIP [$sql]: psql $PSQL_MAJOR shows it otherwise than psql 19"; return
+    fi
     got=$(PGPASSWORD=app-pw PGTZ=UTC timeout 30 "$PSQL" -X -q -c "$sql" \
           "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" 2>&1)
     TOTAL=$((TOTAL+1))
@@ -1431,7 +1439,7 @@ check iso 'SELECT 1::oid8 < '\''18446744073709551615'\''::oid8 a, '\''-1'\''::oi
 (1 row)
 WANT
 )"
-check iso 'SELECT pg_typeof(1::int2::oid8), 5::int8::oid8, (-5)::int8::oid8, '\''18446744073709551615'\''::oid8::int8' "$(cat <<'WANT'
+check psql19 'SELECT pg_typeof(1::int2::oid8), 5::int8::oid8, (-5)::int8::oid8, '\''18446744073709551615'\''::oid8::int8' "$(cat <<'WANT'
  pg_typeof | oid8 |         oid8         | int8 
 -----------+------+----------------------+------
  oid8      |    5 | 18446744073709551611 |   -1
@@ -1439,21 +1447,21 @@ check iso 'SELECT pg_typeof(1::int2::oid8), 5::int8::oid8, (-5)::int8::oid8, '\'
 
 WANT
 )"
-check iso 'SELECT 42::oid::oid8, oid8(7::oid), pg_typeof(oid8(7::oid))' "$(cat <<'WANT'
+check psql19 'SELECT 42::oid::oid8, oid8(7::oid), pg_typeof(oid8(7::oid))' "$(cat <<'WANT'
  oid8 | oid8 | pg_typeof 
 ------+------+-----------
    42 |    7 | oid8
 (1 row)
 WANT
 )"
-check iso 'SELECT max(x), min(x) FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x)' "$(cat <<'WANT'
+check psql19 'SELECT max(x), min(x) FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x)' "$(cat <<'WANT'
          max          | min 
 ----------------------+-----
  18446744073709551615 |   3
 (1 row)
 WANT
 )"
-check iso 'SELECT x FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x) ORDER BY x' "$(cat <<'WANT'
+check psql19 'SELECT x FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x) ORDER BY x' "$(cat <<'WANT'
           x           
 ----------------------
                     3
@@ -1509,7 +1517,7 @@ LINE 1: SELECT 1.5::oid8
                   ^
 WANT
 )"
-check iso 'SELECT '\''1'\''::oid8::text, '\''1'\''::text::oid8' "$(cat <<'WANT'
+check psql19 'SELECT '\''1'\''::oid8::text, '\''1'\''::text::oid8' "$(cat <<'WANT'
  text | oid8 
 ------+------
  1    |    1
@@ -1553,7 +1561,7 @@ check iso 'SELECT '\''0x10'\''::oid8 a, '\''010'\''::oid8 b, '\''+7'\''::oid8 c'
 (1 row)
 WANT
 )"
-check iso 'SELECT oid8larger(1, '\''-1'\''), oid8smaller(1, '\''-1'\''), btoid8cmp(1, '\''-1'\''), btoid8cmp(2, 2)' "$(cat <<'WANT'
+check psql19 'SELECT oid8larger(1, '\''-1'\''), oid8smaller(1, '\''-1'\''), btoid8cmp(1, '\''-1'\''), btoid8cmp(2, 2)' "$(cat <<'WANT'
       oid8larger      | oid8smaller | btoid8cmp | btoid8cmp 
 ----------------------+-------------+-----------+-----------
  18446744073709551615 |           1 |        -1 |         0
@@ -1582,7 +1590,7 @@ check iso 'INSERT INTO pg19_o8 VALUES ('\''-1'\'', 1), (5, 2), ('\''922337203685
 
 WANT
 )"
-check iso 'SELECT * FROM pg19_o8 ORDER BY k' "$(cat <<'WANT'
+check psql19 'SELECT * FROM pg19_o8 ORDER BY k' "$(cat <<'WANT'
           k           | v 
 ----------------------+---
                     0 | 4
@@ -1592,7 +1600,7 @@ check iso 'SELECT * FROM pg19_o8 ORDER BY k' "$(cat <<'WANT'
 (4 rows)
 WANT
 )"
-check iso 'SELECT * FROM pg19_o8 WHERE k > '\''9223372036854775807'\'' ORDER BY k' "$(cat <<'WANT'
+check psql19 'SELECT * FROM pg19_o8 WHERE k > '\''9223372036854775807'\'' ORDER BY k' "$(cat <<'WANT'
           k           | v 
 ----------------------+---
   9223372036854775808 | 3
@@ -3647,7 +3655,7 @@ check iso 'ALTER PUBLICATION pg19_qa SET (publish = '\''insert'\'')' "$(cat <<'W
 NOTICE:  publication parameters are not applicable to sequence synchronization and will be ignored for sequences
 WANT
 )"
-check iso '\dRp pg19_q*' "$(cat <<'WANT'
+check psql19 '\dRp pg19_q*' "$(cat <<'WANT'
                                                  List of publications
   Name   | Owner | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root 
 ---------+-------+------------+---------------+---------+---------+---------+-----------+-------------------+----------
@@ -3671,5 +3679,5 @@ WANT
 )"
 
 echo ""
-echo "  $PASS/$TOTAL passed, $FAIL failed"
+echo "  $PASS/$TOTAL passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ]

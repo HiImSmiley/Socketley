@@ -167,7 +167,24 @@ print(" ".join(out))
 PYEOF
 )" "(42, 'v42') x,y py,dflt" "psycopg's CALL with parameters, prepared and not"
 else
-    echo "  NOT RUN: psycopg (SQL_PYTHON names a python that has it)"; FAIL=$((FAIL+1))
+    # Without psycopg the same messages from the tests' own client: Parse with no types, Bind, Describe, Execute, Sync.
+    ok "$(PYTHONPATH="$HERE" python3 - "$P" <<'PYEOF' 2>&1
+import sys
+from lib_sql_pg import Raw
+c = Raw(int(sys.argv[1]), "postgres", "postgres", "postgres")
+out = []
+rows, err = c.extended("CALL ldbl($1, NULL)", [b"21"])
+out.append(err or "(%s, '%s') %s" % (rows[0][0].decode(), rows[0][1].decode(), ",".join(c.columns)))
+# A Python int goes as int2, as psycopg sends it, so ins(int, text DEFAULT) is chosen over ins(text).
+for sql, ps, ts in (("CALL ins($1, $2)", [b"70", b"py"], [21, 0]), ("CALL ins($1)", [b"71"], [21])):
+    _, err = c.extended(sql, ps, types=ts)
+    if err:
+        out.append(err)
+rows, err = c.query("SELECT v FROM t WHERE id IN (70, 71) ORDER BY id")
+out.append(err or ",".join(r[0] for r in rows))
+print(" ".join(out))
+PYEOF
+)" "(42, 'v42') x,y py,dflt" "CALL with parameters over the extended protocol, from the tests' own client (no psycopg)"
 fi
 
 # ── defaults and named arguments of Lua functions ───────────────────────────

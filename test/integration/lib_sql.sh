@@ -101,6 +101,17 @@ pg_tool() {
 
 psql_bin() { pg_tool psql; }
 
+# pg_dump and pg_restore abort on a server of a newer major than their own, and socketley answers as 19: why the tool
+# named cannot be used here, or nothing when it can.
+pg_dump_unfit() {
+    local tool=${1:-pg_dump} t v
+    t=$(pg_tool "$tool")
+    [ -n "$t" ] || { echo "$tool is not installed"; return; }
+    v=$("$t" --version | awk '{print $3}')
+    v=${v%%[!0-9]*}
+    [ "${v:-0}" -ge 19 ] || echo "$tool ${v:-?} aborts on a server of major 19"
+}
+
 # A sanitized build runs a statement tens of times slower: each psql's bound is ten times its Release one there.
 SQL_PSQL_SLOW=$(build_sanitized 2>/dev/null && echo 10 || echo 1)
 

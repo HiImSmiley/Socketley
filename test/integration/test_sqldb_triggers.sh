@@ -201,14 +201,18 @@ ok "$(err "DO \$\$ DECLARE n int := 2; BEGIN n := n * 3; RAISE NOTICE 'x % %', n
 sql_ready "$P" || { echo "  FAIL: the runtime does not answer after its restart"; exit 1; }
 ok "$(q "UPDATE item SET note = 'r' WHERE id = 2" "SELECT updated FROM item WHERE id = 2" "SELECT n FROM counts WHERE k = 'stmt:STATEMENT'" \
         "SELECT count(*) FROM pg_trigger")" "6 7 17" "a restart keeps the triggers and their functions"
-DUMP=$(timeout 60 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>"$T/dump.err")
-ok "$(grep -c '^CREATE FUNCTION public\.' <<<"$DUMP") $(grep -c '^CREATE TRIGGER ' <<<"$DUMP")" "11 17" \
-   "pg_dump writes each function and each trigger"
-q "CREATE DATABASE restored" >/dev/null
-timeout 60 "$PSQL" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" <<<"$DUMP" >"$T/restore.out" 2>&1
-ok "$? $(DB=restored q "UPDATE item SET note = 'z' WHERE id = 2" "SELECT updated FROM item WHERE id = 2" "SELECT count(*) FROM pg_trigger")" \
-   "0 7 17" "the dump restores them, and they fire"
-grep -m3 -B2 'ERROR' "$T/restore.out" | sed 's/^/    restore: /'
+if why=$(pg_dump_unfit); [ -n "$why" ]; then
+    echo "  SKIP: pg_dump of the triggers and its restore: $why"
+else
+    DUMP=$(timeout 60 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>"$T/dump.err")
+    ok "$(grep -c '^CREATE FUNCTION public\.' <<<"$DUMP") $(grep -c '^CREATE TRIGGER ' <<<"$DUMP")" "11 17" \
+       "pg_dump writes each function and each trigger"
+    q "CREATE DATABASE restored" >/dev/null
+    timeout 60 "$PSQL" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" <<<"$DUMP" >"$T/restore.out" 2>&1
+    ok "$? $(DB=restored q "UPDATE item SET note = 'z' WHERE id = 2" "SELECT updated FROM item WHERE id = 2" "SELECT count(*) FROM pg_trigger")" \
+       "0 7 17" "the dump restores them, and they fire"
+    grep -m3 -B2 'ERROR' "$T/restore.out" | sed 's/^/    restore: /'
+fi
 
 echo ""
 echo "=== Results: $PASS/$TOTAL passed ==="
