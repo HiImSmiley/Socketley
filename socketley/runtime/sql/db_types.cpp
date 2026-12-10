@@ -211,6 +211,7 @@ struct user_types
     std::atomic<size_t> pending_count{0};
     std::map<type_oid, std::shared_ptr<const base_type_hooks>> bases;
     std::atomic<size_t> base_count{0};   // read without the lock: no base type, no lookup of one
+    std::atomic<uint64_t> base_gen{1};   // moved on each change of `bases`: is_base_type's answers older than it are stale
 };
 
 user_types& users()
@@ -975,6 +976,7 @@ void register_base_type(std::shared_ptr<const base_type_hooks> h)
     std::lock_guard<std::mutex> g(u.m);
     u.bases[h->oid] = std::move(h);
     u.base_count.store(u.bases.size(), std::memory_order_relaxed);
+    u.base_gen.fetch_add(1, std::memory_order_release);
 }
 
 void unregister_base_type(type_oid t)
@@ -983,6 +985,7 @@ void unregister_base_type(type_oid t)
     std::lock_guard<std::mutex> g(u.m);
     u.bases.erase(t);
     u.base_count.store(u.bases.size(), std::memory_order_relaxed);
+    u.base_gen.fetch_add(1, std::memory_order_release);
 }
 
 std::shared_ptr<const base_type_hooks> base_type_of(type_oid t)
@@ -993,6 +996,27 @@ std::shared_ptr<const base_type_hooks> base_type_of(type_oid t)
     std::lock_guard<std::mutex> g(u.m);
     const auto it = u.bases.find(t);
     return it == u.bases.end() ? nullptr : it->second;
+}
+
+bool is_base_type(type_oid t)
+{
+    user_types& u = users();
+    if (t < 8192 || u.base_count.load(std::memory_order_relaxed) == 0)
+        return false;
+    // The thread's last answers, good while `bases` has not changed since: a Lua call asks per argument.
+    struct seen
+    {
+        type_oid t;
+        uint64_t gen;
+        bool yes;
+    };
+    thread_local seen cache[4]{};
+    seen& c = cache[t & 3];
+    if (const uint64_t g = u.base_gen.load(std::memory_order_acquire); c.t == t && c.gen == g)
+        return c.yes;
+    std::lock_guard<std::mutex> g(u.m);
+    c = {t, u.base_gen.load(std::memory_order_relaxed), u.bases.contains(t)};
+    return c.yes;
 }
 
 namespace

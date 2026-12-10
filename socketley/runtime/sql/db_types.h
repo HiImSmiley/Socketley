@@ -546,6 +546,8 @@ void register_base_type(std::shared_ptr<const base_type_hooks> h);
 void unregister_base_type(type_oid t);
 // The hooks of a base type or a shell; null for any other type.
 std::shared_ptr<const base_type_hooks> base_type_of(type_oid t);
+// Whether `t` is a base type or a shell, without taking its hooks.
+bool is_base_type(type_oid t);
 // The first error a base type's output or order met where its caller returns none (to_text, compare, hash, a key),
 // taken: true with `out` set (where it holds none yet) when there was one.
 bool take_base_type_error(db_error& out);
