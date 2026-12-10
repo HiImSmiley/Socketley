@@ -74,13 +74,51 @@ mask all_rows(uint16_t rows)
     return m;
 }
 
-// For each row of the top mask, from `from` on.
+// The bits of word `w` of `m` that stand for rows `from` .. `rows - 1`.
+uint64_t word_of(const mask& m, uint16_t rows, uint16_t from, unsigned w)
+{
+    uint64_t b = m[w];
+    if (w == from >> 6u)
+        b &= ~uint64_t{0} << (from & 63u);
+    if (rows < (w + 1) * 64u)
+        b &= rows > w * 64u ? (uint64_t{1} << (rows - w * 64u)) - 1 : 0;
+    return b;
+}
+
+// For each row of the top mask, from `from` on, a word of the mask at a time.
 template <typename F>
 void each(const mask& m, uint16_t rows, uint16_t from, F&& f)
 {
-    for (uint16_t i = from; i < rows; ++i)
-        if (on(m, i))
-            f(i);
+    for (unsigned w = from >> 6u; w * 64u < rows; ++w)
+        for (uint64_t b = word_of(m, rows, from, w); b; b &= b - 1)
+            f(static_cast<uint16_t>(w * 64u + static_cast<unsigned>(__builtin_ctzll(b))));
+}
+
+// `src`'s values and NULLs at the rows of `m` into `dst`, a word of rows at a time.
+void copy_rows(column& dst, const column& src, const mask& m, uint16_t rows, uint16_t from)
+{
+    for (unsigned w = from >> 6u; w * 64u < rows; ++w)
+    {
+        const uint64_t b = word_of(m, rows, from, w);
+        dst.nulls[w] = (dst.nulls[w] & ~b) | (src.nulls[w] & b);
+        if (b == ~uint64_t{0})
+            std::memcpy(&dst.values[w * 64u], &src.values[w * 64u], 64 * sizeof(datum));
+        else
+            for (uint64_t r = b; r; r &= r - 1)
+                dst.values[w * 64u + static_cast<unsigned>(__builtin_ctzll(r))] = src.values[w * 64u + static_cast<unsigned>(__builtin_ctzll(r))];
+    }
+}
+
+// One value, or NULL, at the rows of `m` of `dst`.
+void fill_rows(column& dst, const datum& v, bool null, const mask& m, uint16_t rows, uint16_t from)
+{
+    for (unsigned w = from >> 6u; w * 64u < rows; ++w)
+    {
+        const uint64_t b = word_of(m, rows, from, w);
+        dst.nulls[w] = null ? dst.nulls[w] | b : dst.nulls[w] & ~b;
+        for (uint64_t r = b; r; r &= r - 1)
+            dst.values[w * 64u + static_cast<unsigned>(__builtin_ctzll(r))] = v;
+    }
 }
 
 // A value held to its column's typmod: varchar(n) and char(n) cut (explicit) or refused (22001), numeric(p, s)
@@ -499,11 +537,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         {
         case opcode::column:
         {
-            const column& src = input->cols[in.b];
-            each(m, rows, first_row, [&](uint16_t i) {
-                dst.values[i] = src.values[i];
-                dst.set_null(i, src.null(i));
-            });
+            copy_rows(dst, input->cols[in.b], m, rows, first_row);
             break;
         }
         case opcode::outer:
@@ -533,10 +567,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 v = p.constants[in.b].first;
                 null = p.constants[in.b].second;
             }
-            each(m, rows, first_row, [&](uint16_t i) {
-                dst.values[i] = v;
-                dst.set_null(i, null);
-            });
+            fill_rows(dst, v, null, m, rows, first_row);
             break;
         }
         case opcode::call:
@@ -552,75 +583,109 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const size_t fixed = variadic ? in.args.size() - 1 : in.args.size();
             bool failed = false;
             uint16_t at_row = 0;
-            each(m, rows, first_row, [&](uint16_t i) {
-                if (failed)
-                    return;
-                at_row = i;
-                args.clear();
-                anulls.clear();
+            // A call of a few arguments and no domain to check: its arguments gathered on the stack per row.
+            constexpr size_t few = 8;
+            if (!variadic && fixed <= few && in.domains_to <= in.domains_from)
+            {
+                const column* from[few];
                 for (size_t k = 0; k < fixed; ++k)
-                {
-                    args.push_back(ev.regs[in.args[k]].values[i]);
-                    anulls.push_back(ev.regs[in.args[k]].null(i));
-                }
-                // VARIADIC arr: its elements in order (a NULL array gives NULL, but format() reads no arguments),
-                // their bytes in the batch's output arena, since a function may answer one of them as it is.
-                std::vector<type_oid> vtypes;
-                if (variadic)
-                {
-                    const column& arr = ev.regs[in.args.back()];
-                    if (arr.null(i) && in.func->func->name != "format")
+                    from[k] = &ev.regs[in.args[k]];
+                datum av[few];
+                bool an[few];
+                const std::span<const type_oid> ts(atypes);
+                each(m, rows, first_row, [&](uint16_t i) {
+                    if (failed)
+                        return;
+                    at_row = i;
+                    for (size_t k = 0; k < fixed; ++k)
                     {
-                        dst.set_null(i, true);
+                        av[k] = from[k]->values[i];
+                        an[k] = from[k]->null(i);
+                    }
+                    datum out{};
+                    bool null = false;
+                    if (!call_fn(in.func, std::span<const datum>(av, fixed), std::span<const bool>(an, fixed), ts, cx, out,
+                                 null, err))
+                    {
+                        failed = true;
                         return;
                     }
-                    vtypes.assign(atypes.begin(), atypes.begin() + static_cast<std::ptrdiff_t>(fixed));
-                    if (!arr.null(i))
+                    dst.values[i] = out;
+                    dst.set_null(i, null);
+                });
+            }
+            else
+            {
+                each(m, rows, first_row, [&](uint16_t i) {
+                    if (failed)
+                        return;
+                    at_row = i;
+                    args.clear();
+                    anulls.clear();
+                    for (size_t k = 0; k < fixed; ++k)
                     {
-                        array_value v;
-                        array_read(arr.values[i].s, *cx.out, v);
-                        for (size_t k = 0; k < v.items.size(); ++k)
+                        args.push_back(ev.regs[in.args[k]].values[i]);
+                        anulls.push_back(ev.regs[in.args[k]].null(i));
+                    }
+                    // VARIADIC arr: its elements in order (a NULL array gives NULL, but format() reads no arguments),
+                    // their bytes in the batch's output arena, since a function may answer one of them as it is.
+                    std::vector<type_oid> vtypes;
+                    if (variadic)
+                    {
+                        const column& arr = ev.regs[in.args.back()];
+                        if (arr.null(i) && in.func->func->name != "format")
                         {
-                            args.push_back(v.items[k]);
-                            anulls.push_back(v.nulls[k]);
-                            vtypes.push_back(vt ? vt->element : types::text);
+                            dst.set_null(i, true);
+                            return;
+                        }
+                        vtypes.assign(atypes.begin(), atypes.begin() + static_cast<std::ptrdiff_t>(fixed));
+                        if (!arr.null(i))
+                        {
+                            array_value v;
+                            array_read(arr.values[i].s, *cx.out, v);
+                            for (size_t k = 0; k < v.items.size(); ++k)
+                            {
+                                args.push_back(v.items[k]);
+                                anulls.push_back(v.nulls[k]);
+                                vtypes.push_back(vt ? vt->element : types::text);
+                            }
                         }
                     }
-                }
-                bool small[32];
-                std::unique_ptr<bool[]> large;
-                bool* nb = small;
-                if (anulls.size() > 32)
-                {
-                    large.reset(new bool[anulls.size()]);
-                    nb = large.get();
-                }
-                for (size_t k = 0; k < anulls.size(); ++k)
-                    nb[k] = anulls[k];
-                datum out{};
-                bool null = false;
-                domain_set ds;
-                const domain_checker* was = cx.domains;
-                if (in.domains_to > in.domains_from)
-                {
-                    ds.result = in.b;
-                    ds.e = &e;
-                    ds.rules = std::span<const std::shared_ptr<const domain_program>>(p.domains).subspan(
-                        in.domains_from, in.domains_to - in.domains_from);
-                    cx.domains = &ds;
-                }
-                const bool called = call_fn(in.func, args, std::span<const bool>(nb, anulls.size()),
-                                            variadic ? std::span<const type_oid>(vtypes) : std::span<const type_oid>(atypes),
-                                            cx, out, null, err);
-                cx.domains = was;
-                if (!called)
-                {
-                    failed = true;
-                    return;
-                }
-                dst.values[i] = out;
-                dst.set_null(i, null);
-            });
+                    bool small[32];
+                    std::unique_ptr<bool[]> large;
+                    bool* nb = small;
+                    if (anulls.size() > 32)
+                    {
+                        large.reset(new bool[anulls.size()]);
+                        nb = large.get();
+                    }
+                    for (size_t k = 0; k < anulls.size(); ++k)
+                        nb[k] = anulls[k];
+                    datum out{};
+                    bool null = false;
+                    domain_set ds;
+                    const domain_checker* was = cx.domains;
+                    if (in.domains_to > in.domains_from)
+                    {
+                        ds.result = in.b;
+                        ds.e = &e;
+                        ds.rules = std::span<const std::shared_ptr<const domain_program>>(p.domains).subspan(
+                            in.domains_from, in.domains_to - in.domains_from);
+                        cx.domains = &ds;
+                    }
+                    const bool called = call_fn(in.func, args, std::span<const bool>(nb, anulls.size()),
+                                                variadic ? std::span<const type_oid>(vtypes) : std::span<const type_oid>(atypes),
+                                                cx, out, null, err);
+                    cx.domains = was;
+                    if (!called)
+                    {
+                        failed = true;
+                        return;
+                    }
+                    dst.values[i] = out;
+                    dst.set_null(i, null);
+                });
+            }
             if (failed)
             {
                 if (err.sqlstate == "!wait")
@@ -1472,11 +1537,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         if (once_row < rows)
         {
             const datum v = dst.values[once_row];
-            const bool null = dst.null(once_row);
-            each(masks.back(), rows, static_cast<uint16_t>(once_row + 1), [&](uint16_t i) {
-                dst.values[i] = v;
-                dst.set_null(i, null);
-            });
+            fill_rows(dst, v, dst.null(once_row), masks.back(), rows, static_cast<uint16_t>(once_row + 1));
         }
     }
     return eval_status::ok;
