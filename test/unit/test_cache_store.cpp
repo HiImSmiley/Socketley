@@ -2454,6 +2454,82 @@ TEST_CASE("zskiplist agrees with an ordered set through inserts, moves and remov
     CHECK(moved.size() == z.size());
 }
 
+TEST_CASE("zskiplist keeps order, rank and score bounds while it grows and shrinks through tree levels")
+{
+    zskiplist z;
+    std::set<std::pair<double, std::string>> ref;
+    std::vector<std::pair<double, std::string>> live;
+    uint32_t r = 4242;
+    auto rnd = [&] { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return r; };
+    const auto check = [&]
+    {
+        REQUIRE(z.size() == ref.size());
+        size_t i = 0;
+        auto rit = ref.begin();
+        for (auto zit = z.begin(); zit != z.end(); ++zit, ++rit, ++i)
+        {
+            REQUIRE(same_entry(*zit, *rit));
+            if (i % 97 == 0)
+            {
+                CHECK(z.rank(rit->first, rit->second) == i);
+                CHECK(same_entry(*z.at(i), *rit));
+            }
+        }
+        REQUIRE(i == ref.size());
+        for (int k = 0; k < 200; ++k)
+        {
+            const double lo = static_cast<double>(rnd() % 3000);
+            const bool incl = rnd() % 2;
+            auto want = incl ? ref.lower_bound({ lo, std::string() }) : ref.upper_bound({ lo, std::string(64, '\xff') });
+            auto got = z.lower_bound_score(lo, incl);
+            if (want == ref.end()) CHECK(got == z.end());
+            else { REQUIRE(got != z.end()); CHECK(same_entry(*got, *want)); }
+        }
+    };
+    // Many members to a score, so ties are decided by name inside and across leaves.
+    for (int k = 0; k < 150000; ++k)
+    {
+        const double sc = static_cast<double>(rnd() % 3000);
+        std::string m = "m" + std::to_string(k);
+        z.emplace(sc, m);
+        ref.insert({ sc, m });
+        live.emplace_back(sc, std::move(m));
+        if (k % 50000 == 0) check();
+    }
+    check();
+    // Moves that stay among their neighbours and ones that cross the set.
+    for (int k = 0; k < 20000; ++k)
+    {
+        auto& [sc, m] = live[rnd() % live.size()];
+        const double to = (k % 2) ? sc + 0.25 : static_cast<double>(rnd() % 3000);
+        REQUIRE(z.rescore(sc, m, to));
+        ref.erase({ sc, m });
+        ref.insert({ to, m });
+        sc = to;
+    }
+    check();
+    // Out in random order down to a few, so leaves and inner nodes merge and the root gives way.
+    while (live.size() > 10)
+    {
+        const size_t at = rnd() % live.size();
+        REQUIRE(z.erase(live[at].first, live[at].second) == 1);
+        CHECK(z.erase(live[at].first, live[at].second) == 0);
+        ref.erase(live[at]);
+        live[at] = std::move(live.back());
+        live.pop_back();
+        if (live.size() % 40000 == 0) check();
+    }
+    check();
+    // And back up from the front, which splits the leftmost leaf each time it fills.
+    for (int k = 0; k < 5000; ++k)
+    {
+        const std::string m = "p" + std::to_string(k);
+        z.emplace(-1.0 - k, m);
+        ref.insert({ -1.0 - k, m });
+    }
+    check();
+}
+
 TEST_CASE("zskiplist orders scores a float cannot tell apart")
 {
     // Every group rounds to one float, so only the double itself orders it.
@@ -2515,29 +2591,48 @@ TEST_CASE("zskiplist orders scores a float cannot tell apart")
     }
 }
 
-TEST_CASE("zskiplist moves a member without allocating, so a refused allocation cannot lose it")
+TEST_CASE("zskiplist moves a member or refuses with it where it was, never losing it")
 {
     zskiplist z;
     for (int i = 0; i < 2000; ++i)
         z.emplace(i, "member-" + std::to_string(i));
     REQUIRE(z.big());
-    // Each one past the other end, so every move passes its neighbours.
+    // Each one past the other end, so every move leaves its leaf, and one into a full leaf has to split it.
+    size_t refused = 0;
     for (int i = 0; i < 2000; i += 7)
     {
         const std::string m = "member-" + std::to_string(i);
         const double to = 5000.0 - i;
         g_refuse_new = true;
-        bool moved = false;
+        bool moved = false, threw = false;
         try { moved = z.rescore(i, m, to); }
-        catch (const std::bad_alloc&) {}
+        catch (const std::bad_alloc&) { threw = true; }
         g_refuse_new = false;
-        REQUIRE(moved);
         double got = -1.0;
+        if (threw)
+        {
+            ++refused;
+            REQUIRE(z.score_of(m, got));
+            CHECK(got == i);
+            CHECK(z.rank(i, m) != zskiplist::npos);
+            CHECK(z.size() == 2000);
+            moved = z.rescore(i, m, to);
+        }
+        REQUIRE(moved);
         REQUIRE(z.score_of(m, got));
         CHECK(got == to);
         CHECK(z.rank(to, m) == 2000 - 1 - static_cast<size_t>(i / 7));
     }
+    CHECK(refused > 0);
     CHECK(z.size() == 2000);
+    size_t n = 0;
+    double prev = -1.0;
+    for (auto it = z.begin(); it != z.end(); ++it, ++n)
+    {
+        CHECK(it->first > prev);
+        prev = it->first;
+    }
+    CHECK(n == 2000);
 }
 
 TEST_CASE("field_map agrees with a map, packed and after it moves to the table")

@@ -32,12 +32,12 @@ using hash_inner = field_map;
 using hash_map = key_table<hash_inner>;
 
 // A sorted set is two views of one thing: members in score order, and scores
-// by member.  The ordered half is a skiplist carrying spans, because the
+// by member.  The ordered half is a B+tree counted by subtree, because the
 // std::set it used to be had the right order and no way to ask WHERE a member
-// sits -- see zskiplist.h for the sweep that settled it.  The by-member half
-// exists only once the skiplist has outgrown its small vector: below that a
-// member's score is found by walking at most SMALL_MAX entries, and the index
-// cost more than the members it indexed.
+// sits -- see zskiplist.h for what settled it.  The by-member half exists
+// only once the set has outgrown its packed form: below that a member's score
+// is found by walking at most SMALL_MAX entries, and the index cost more than
+// the members it indexed.
 class zset_inner
 {
 public:
@@ -46,7 +46,7 @@ public:
     size_t size()  const { return order.size(); }
     bool   empty() const { return order.empty(); }
 
-    // The skiplist answers it: a walk while small, its member index once big.
+    // The set answers it: a walk while small, its member index once big.
     bool score_of(std::string_view member, double& out) const { return order.score_of(member, out); }
 
     // A member that is not in the set yet.
@@ -779,8 +779,8 @@ private:
     // The table form's; a packed hash (field_map.h) costs less, so it is
     // charged more than it holds, which is the safe side of a memory bound.
     static constexpr size_t hash_field_overhead   = 74;
-    // A member sits in two containers: an unordered_map node and a skiplist
-    // node in the ordered view, whose entry also carries a copy of the name.
+    // A member of a big set is its block, a leaf entry and an index slot, under
+    // this even in a leaf a quarter full; a packed one is charged the same.
     static constexpr size_t zset_member_overhead  = 74 + 64;
 
     // Longest string libstdc++ keeps inside the string object, derived rather

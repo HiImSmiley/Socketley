@@ -2,27 +2,18 @@
 
 // The ordered half of a sorted set, with a rank you can ask for.
 //
-// It was a std::set<pair<double,string>>, which gives the right order and the
-// right O(log n) insert, and the comment saying so was correct about
-// everything except the question nobody had measured: WHERE a member sits.
-// std::set has no order statistic, so ZRANK walked from the front and ZRANGE
-// by index walked to `start`.
+// It was a std::set<pair<double,string>>, which has no order statistic, so
+// ZRANK walked from the front: at fifty thousand members thirty-three times
+// slower than Redis.  Then a skiplist carrying spans, Redis's structure, which
+// made rank O(log n) -- and cost about 25 cache misses an insert at a million
+// members, one for each node the walk lands on.
 //
-// Profiled at a hundred members, std::_Rb_tree_increment was 39% of the
-// worker.  Swept against a real redis-server, ZRANK by set size:
-//
-//     members     100      1000     10000     50000
-//     ratio      1.86x     0.50x     0.10x     0.03x
-//
-// Redis is flat across all four.  We fell by a factor of 61, and at fifty
-// thousand members we were thirty-three times slower -- on a command that is
-// O(log n) there and was O(n) here.  A hundred members is what the benchmark
-// loads, which is why the table said 2.42x and meant "at this size".
-//
-// So: a skiplist carrying a SPAN on every forward pointer -- how many nodes it
-// jumps over -- which is what turns a search into a rank.  Redis's structure,
-// for Redis's reason.  Insert, erase, rank and index are all O(log n), and the
-// ordered walk the rest of the store does is unchanged: follow level 0.
+// Now a B+tree counted by subtree: a node of 64 keys is a few lines, so an
+// insert walks four nodes where the skiplist landed on about 25.  Each inner
+// node keeps how many entries each child holds, which is the rank.  A leaf
+// holds the scores beside pointers to each member's block, so a search
+// compares doubles and reads a name only on a tie; the member index maps a
+// name to its block.
 
 #include "../../shared/util/nh_hash.h"
 #include <algorithm>
@@ -41,16 +32,20 @@
 
 #include "pack_buf.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 class zskiplist
 {
 public:
     using value_type = std::pair<double, std::string>;
 
     // A small set is one sorted buffer of [tag][score][length][member][size]
-    // and has no head at all: the head's 32 links alone were 512 bytes, three times
-    // what Redis spends on a whole five-member set, and a vector of pairs was
-    // still 40 bytes a member before its name.  Past SMALL_MAX members, or a
-    // member past SMALL_MAX_LEN bytes, it becomes the skiplist for good.
+    // and has no tree at all: what Redis spends on a five-member set is about
+    // 150 bytes, and a vector of pairs was 40 bytes a member before its name.
+    // Past SMALL_MAX members, or a member past SMALL_MAX_LEN bytes, it becomes
+    // the tree for good.
     static constexpr size_t SMALL_MAX     = 128;
     static constexpr size_t SMALL_MAX_LEN = 64;
 
@@ -73,7 +68,7 @@ public:
         return *this;
     }
 
-    bool big() const { return m_level != 0; }
+    bool big() const { return m_big_form; }
 
     // A member's score: a walk of the pack while the set is small, the member
     // index once it is big.
@@ -83,7 +78,7 @@ public:
         {
             const size_t i = ix_locate(member, mhash(member));
             if (i == npos) return false;
-            out = ix_node(ix()->slots[i])->score;
+            out = ix_block(ix()->slots[i])->score;
             return true;
         }
         for (size_t off = 0; off < m_pack.size(); off = next_off(off))
@@ -99,72 +94,58 @@ public:
     {
         const uint64_t w = ix()->slots[b];
         if (w <= IX_TOMB) return false;
-        const node* n = ix_node(w);
+        const block* n = ix_block(w);
         out = { n->score, n->member() };
         return true;
     }
 
-private:
-    // 32 levels carries four billion members at p=1/4, which is more than the
-    // process can hold; the level is per node, so the cost of the ceiling is
-    // one pointer array in the head and nothing anywhere else.
-    static constexpr int      max_level = 32;
-    static constexpr uint32_t p_quarter = 0x3FFFFFFFu;   // 1/4 of the 32-bit range
+    static constexpr size_t npos = static_cast<size_t>(-1);
 
-    struct node;
-    // A link carries its node's score rounded to a float, in the half of the
-    // span word a 32-bit count leaves free, so a step compares without reading
-    // a node it may not move onto; rounding is monotonic, so only a tie does.
-    struct link
-    {
-        node*    fwd{nullptr};
-        uint32_t span{0};        // nodes this pointer jumps over, 1 for adjacent
-        float    next{0.0f};     // fwd's score, rounded
-    };
-    static_assert(sizeof(link) == 16);
-    // The links sit in front of the node in the same block, level 0 nearest,
-    // so a step down the list reads the score it compares and the link it
-    // takes next from one line or two adjacent ones.
-    // The member's bytes follow the node in the same block, where a
-    // std::string took 32 bytes of it and, past 15 bytes of name, a heap block
-    // of its own: 186 bytes a member of a million-member set against Redis's
-    // 125, which shares one sds between its skiplist and its dict.
-    struct node
+private:
+    // A member of a big set: its score and its name's bytes after it, one block.
+    struct block
     {
         double   score;
-        node*    back{nullptr};
-        int      level{1};
-        uint32_t len{0};
-
+        uint32_t len;
         std::string_view member() const { return { reinterpret_cast<const char*>(this + 1), len }; }
-        link&       L(int i)       { return reinterpret_cast<link*>(this)[-1 - i]; }
-        const link& L(int i) const { return reinterpret_cast<const link*>(this)[-1 - i]; }
     };
-    static_assert(sizeof(link) % alignof(node) == 0 && alignof(link) <= alignof(node));
-
-    static node* make_node(int level, double score, std::string_view member)
+    static block* make_block(double score, std::string_view member)
     {
-        const size_t front = sizeof(link) * static_cast<size_t>(level);
-        char* mem = static_cast<char*>(::operator new(front + sizeof(node) + member.size()));
-        for (int i = 0; i < level; ++i)
-            ::new (mem + front - sizeof(link) * static_cast<size_t>(i + 1)) link{};
-        node* n = ::new (mem + front) node{ score, nullptr, level, static_cast<uint32_t>(member.size()) };
+        void* mem = ::operator new(sizeof(block) + member.size());
+        block* b = ::new (mem) block{ score, static_cast<uint32_t>(member.size()) };
         if (!member.empty())
-            std::memcpy(n + 1, member.data(), member.size());
-        return n;
+            std::memcpy(b + 1, member.data(), member.size());
+        return b;
     }
-    static void destroy(node* n)
+    static void free_block(block* b) { ::operator delete(static_cast<void*>(b)); }
+
+    // 64 a node: a leaf's scores are eight lines a binary search touches three
+    // of, and 32 or 128 measured no better (1,090 and 1,094-1,142 ns a ZADD).
+    static constexpr int LEAF_MAX  = 64;
+    static constexpr int INNER_MAX = 64;
+    static constexpr int MAX_HEIGHT = 8;
+    struct leaf
     {
-        char* mem = reinterpret_cast<char*>(n) - sizeof(link) * static_cast<size_t>(n->level);
-        n->~node();
-        ::operator delete(static_cast<void*>(mem));
-    }
+        uint16_t n{0};
+        leaf*    prev{nullptr};
+        leaf*    next{nullptr};
+        double   s[LEAF_MAX];
+        block*   m[LEAF_MAX];
+    };
+    // Child i holds cnt[i] entries; key i (from 1) is the least key under child
+    // i, and key 0 is never read.
+    struct inner
+    {
+        uint16_t n{0};
+        uint32_t cnt[INNER_MAX];
+        double   s[INNER_MAX];
+        block*   m[INNER_MAX];
+        void*    kid[INNER_MAX];
+    };
 
     // The member index of a big set: open addressing over one-word slots, each
-    // a node's address with the top 16 bits of its name's hash above it -- the
-    // slot key_table uses, keyed by the name the node already holds.  A
-    // key_table<double> kept a second copy of every name, about 50 of the 138
-    // bytes a member of a million-member set cost.
+    // a block's address with the top 16 bits of its name's hash above it -- the
+    // slot key_table uses, keyed by the name the block already holds.
     struct member_index
     {
         uint64_t* slots{nullptr};
@@ -174,13 +155,22 @@ private:
         uint32_t  epoch{0};
         ~member_index() { std::free(slots); }
     };
+    // Everything a big set has besides its members, one block.
+    struct big_state
+    {
+        member_index ix;
+        void*        root{nullptr};
+        leaf*        first{nullptr};
+        leaf*        last{nullptr};
+        uint32_t     height{0};    // inner levels above the leaves
+    };
     static constexpr uint64_t IX_EMPTY = 0;
     static constexpr uint64_t IX_TOMB  = 1;
     static constexpr uint64_t IX_ADDR  = (uint64_t{1} << 48) - 1;
 
     static uint64_t mhash(std::string_view m) { return socketley::nh_hash(m); }
-    static node* ix_node(uint64_t w) { return reinterpret_cast<node*>(w & IX_ADDR); }
-    member_index* ix() const { return static_cast<member_index*>(m_big.aux); }
+    static block* ix_block(uint64_t w) { return reinterpret_cast<block*>(w & IX_ADDR); }
+    member_index* ix() const { return &m_st->ix; }
 
     size_t ix_locate(std::string_view m, uint64_t h) const
     {
@@ -191,7 +181,7 @@ private:
         for (size_t i = h & mask;; i = (i + 1) & mask)
         {
             const uint64_t w = x->slots[i];
-            if (w > IX_TOMB && (w & ~IX_ADDR) == tag && ix_node(w)->member() == m) return i;
+            if (w > IX_TOMB && (w & ~IX_ADDR) == tag && ix_block(w)->member() == m) return i;
             if (w == IX_EMPTY) return npos;
         }
     }
@@ -205,7 +195,7 @@ private:
         {
             const uint64_t w = x->slots[i];
             if (w <= IX_TOMB) continue;
-            size_t j = mhash(ix_node(w)->member()) & (cap - 1);
+            size_t j = mhash(ix_block(w)->member()) & (cap - 1);
             while (fresh[j] != IX_EMPTY) j = (j + 1) & (cap - 1);
             fresh[j] = w;
         }
@@ -230,7 +220,7 @@ private:
         return want < cap ? cap : want;
     }
 
-    void ix_insert(node* n)
+    void ix_insert(block* n)
     {
         member_index* x = ix();
         if (!ix_room(x->cap, x->size, x->tombs))
@@ -281,42 +271,47 @@ public:
         using pointer           = arrow;
 
         const_iterator() = default;
-        explicit const_iterator(const node* p, const zskiplist* owner) : m_p(p), m_owner(owner) {}
+        const_iterator(const leaf* l, uint32_t i, const zskiplist* owner) : m_leaf(l), m_owner(owner), m_i(i) {}
         const_iterator(size_t i, size_t off, const zskiplist* owner) : m_owner(owner), m_i(i), m_off(off) {}
 
         entry operator*() const
         {
-            if (m_owner->big()) return { m_p->score, m_p->member() };
+            if (m_owner->big()) return { m_leaf->s[m_i], m_leaf->m[m_i]->member() };
             return { m_owner->score_at(m_off), m_owner->member_at(m_off) };
         }
         arrow operator->() const { return { **this }; }
         const_iterator& operator++()
         {
-            if (m_owner->big()) m_p = m_p->L(0).fwd;
+            if (m_owner->big())
+            {
+                if (++m_i == m_leaf->n) { m_leaf = m_leaf->next; m_i = 0; }
+            }
             else { m_off = m_owner->next_off(m_off); ++m_i; }
             return *this;
         }
         const_iterator  operator++(int) { const_iterator t = *this; ++*this; return t; }
-        // Decrementing end() is what `std::prev(order.end())` did, so the tail
-        // has to be reachable from a null cursor; that is why the iterator
-        // carries its list.
+        // Decrementing end() is what `std::prev(order.end())` did, so the last
+        // entry has to be reachable from a null leaf; that is why the iterator
+        // carries its set.
         const_iterator& operator--()
         {
-            if (m_owner && !m_owner->big()) { m_off = m_owner->prev_off(m_off); --m_i; return *this; }
-            m_p = m_p ? m_p->back : (m_owner ? m_owner->tail() : nullptr);
+            if (!m_owner->big()) { m_off = m_owner->prev_off(m_off); --m_i; return *this; }
+            if (!m_leaf) { m_leaf = m_owner->m_st->last; m_i = m_leaf->n - 1u; }
+            else if (m_i == 0) { m_leaf = m_leaf->prev; m_i = m_leaf->n - 1u; }
+            else --m_i;
             return *this;
         }
         const_iterator  operator--(int) { const_iterator t = *this; --*this; return t; }
         bool operator==(const const_iterator& o) const
         {
-            return (m_owner && !m_owner->big()) ? m_i == o.m_i : m_p == o.m_p;
+            return (m_owner && !m_owner->big()) ? m_i == o.m_i : (m_leaf == o.m_leaf && m_i == o.m_i);
         }
         bool operator!=(const const_iterator& o) const { return !(*this == o); }
 
     private:
-        const node*      m_p{nullptr};
+        const leaf*      m_leaf{nullptr};
         const zskiplist* m_owner{nullptr};
-        size_t           m_i{0};     // small: position
+        size_t           m_i{0};     // small: position; big: place in the leaf
         size_t           m_off{0};   // small: byte offset of that position
         friend class zskiplist;
     };
@@ -325,28 +320,30 @@ public:
 
     const_iterator begin() const
     {
-        return big() ? const_iterator(m_big.head->L(0).fwd, this) : const_iterator(0, 0, this);
+        if (!big()) return const_iterator(size_t{0}, size_t{0}, this);
+        return m_count ? const_iterator(m_st->first, 0, this) : end();
     }
     const_iterator end() const
     {
-        return big() ? const_iterator(nullptr, this) : const_iterator(m_count, m_pack.size(), this);
+        return big() ? const_iterator(static_cast<const leaf*>(nullptr), 0, this)
+                     : const_iterator(size_t{m_count}, m_pack.size(), this);
     }
     const_iterator last() const
     {
         if (empty()) return end();
-        return big() ? const_iterator(tail(), this)
-                     : const_iterator(m_count - 1, prev_off(m_pack.size()), this);
+        return big() ? const_iterator(m_st->last, m_st->last->n - 1u, this)
+                     : const_iterator(size_t{m_count - 1}, prev_off(m_pack.size()), this);
     }
 
     size_t size()  const { return m_count; }
     bool   empty() const { return size() == 0; }
 
-    // A big set's head node and member index, a block each.
-    static constexpr size_t head_bytes  = sizeof(link) * static_cast<size_t>(max_level) + sizeof(node);
-    static constexpr size_t index_bytes = sizeof(member_index);
+    // A big set's first leaf and the block of its state, index included.
+    static constexpr size_t head_bytes  = sizeof(leaf);
+    static constexpr size_t index_bytes = sizeof(big_state);
 
-    // What the set's own blocks are: its packed buffer, or its head, index and
-    // the index's slots, beside the members they hold.
+    // What the set's own blocks are: its packed buffer, or its state, first
+    // leaf and the index's slots, beside the members they hold.
     struct footprint
     {
         size_t n{0};
@@ -375,18 +372,19 @@ public:
         return { m_count + 1, 0, 0, cap, true };
     }
 
-    // Back to small and empty, head and all.
+    // Back to small and empty, tree and all.
     void clear()
     {
         destroy_all();
         ::new (&m_pack) pack_buf();
-        m_level = 0;
+        m_big_form = false;
         m_count = 0;
     }
 
     // Named emplace because that is what zset_inner and the tests say.
     void emplace(double score, std::string_view member) { insert(score, member); }
 
+    // A member not in the set yet.
     void insert(double score, std::string_view member)
     {
         if (!big())
@@ -401,143 +399,6 @@ public:
         insert_big(score, member);
     }
 
-private:
-    void insert_big(double score, std::string_view member)
-    {
-        // The index grows before anything is linked, so a failed allocation leaves the list as it was.
-        grow_index();
-        node* n = make_node(random_level(), score, member);
-        node*  update[max_level];
-        size_t rank[max_level];
-        walk(score, member, update, rank);
-        link_at(n, update, rank);
-        ix_insert(n);
-    }
-
-    // Room in the index for one more member.
-    void grow_index()
-    {
-        member_index* x = ix();
-        if (!ix_room(x->cap, x->size, x->tombs))
-            ix_rebuild(ix_cap_after_insert(x->cap, x->size, x->tombs));
-    }
-
-    // The last node before (score, member) on every level, and its rank
-    // counting the head as 0.
-    void walk(double score, std::string_view member, node** update, size_t* rank) const
-    {
-        node*  x = m_big.head;
-        size_t r = 0;
-        for (int i = m_level - 1; i >= 0; --i)
-        {
-            while (x->L(i).fwd && before(x->L(i), score, member))
-            {
-                r += x->L(i).span;
-                x = x->L(i).fwd;
-            }
-            update[i] = x;
-            rank[i]   = r;
-        }
-    }
-
-    // walk() for two positions at once: neither chain of loads waits on the
-    // other, so their cache misses overlap where one after the other they add.
-    void walk2(double sa, double sb, std::string_view member,
-               node** ua, size_t* ra, node** ub, size_t* rb) const
-    {
-        node*  a = m_big.head;
-        node*  b = m_big.head;
-        size_t na = 0, nb = 0;
-        for (int i = m_level - 1; i >= 0; --i)
-        {
-            for (;;)
-            {
-                const link& la = a->L(i);
-                const link& lb = b->L(i);
-                const bool ga = la.fwd && before(la, sa, member);
-                const bool gb = lb.fwd && before(lb, sb, member);
-                if (!ga && !gb) break;
-                if (ga) { na += la.span; a = la.fwd; }
-                if (gb) { nb += lb.span; b = lb.fwd; }
-            }
-            ua[i] = a; ra[i] = na;
-            ub[i] = b; rb[i] = nb;
-        }
-        // The caller writes the back link of the node after b.
-        __builtin_prefetch(b->L(0).fwd, 1);
-    }
-
-    // Puts `n`, linked nowhere, after update[] as walk() left it for n's score
-    // and member, and counts it.
-    void link_at(node* n, node** update, size_t* rank)
-    {
-        const double score = n->score;
-        const int lvl = n->level;
-        if (lvl > m_level)
-        {
-            for (int i = m_level; i < lvl; ++i)
-            {
-                rank[i]   = 0;
-                update[i] = m_big.head;
-                update[i]->L(i).span = m_count;
-            }
-            m_level = static_cast<uint8_t>(lvl);
-        }
-
-        for (int i = 0; i < lvl; ++i)
-        {
-            link& u = update[i]->L(i);
-            n->L(i) = { u.fwd, static_cast<uint32_t>(u.span - (rank[0] - rank[i])), u.next };
-            u       = { n, static_cast<uint32_t>(rank[0] - rank[i] + 1), static_cast<float>(score) };
-        }
-        // Every level ABOVE the new node's still jumps one more node than it did.
-        for (int i = lvl; i < m_level; ++i)
-            update[i]->L(i).span++;
-
-        n->back = (update[0] == m_big.head) ? nullptr : update[0];
-        if (n->L(0).fwd) n->L(0).fwd->back = n;
-        else              m_big.head->back = n;
-        ++m_count;
-    }
-
-    // The node holding (score, member), with the last node before it on every
-    // level in `update`; null when it is not there.
-    node* find(double score, std::string_view member, node** update) const
-    {
-        node* x = m_big.head;
-        for (int i = m_level - 1; i >= 0; --i)
-        {
-            while (x->L(i).fwd && before(x->L(i), score, member))
-                x = x->L(i).fwd;
-            update[i] = x;
-        }
-        x = x->L(0).fwd;
-        return (x && x->score == score && x->member() == member) ? x : nullptr;
-    }
-
-    // Takes `x` out of the order and leaves it whole, index entry and all.
-    void link_out(node* x, node* const* update)
-    {
-        for (int i = 0; i < m_level; ++i)
-        {
-            if (update[i]->L(i).fwd == x)
-            {
-                update[i]->L(i).span += x->L(i).span - 1;
-                update[i]->L(i).fwd   = x->L(i).fwd;
-                update[i]->L(i).next  = x->L(i).next;
-            }
-            else
-            {
-                update[i]->L(i).span--;
-            }
-        }
-        if (x->L(0).fwd) x->L(0).fwd->back = x->back;
-        else              m_big.head->back = x->back;
-        while (m_level > 1 && !m_big.head->L(m_level - 1).fwd) --m_level;
-        --m_count;
-    }
-
-public:
     size_t erase(const value_type& v) { return erase(v.first, v.second); }
 
     size_t erase(double score, std::string_view member)
@@ -551,19 +412,19 @@ public:
             --m_count;
             return 1;
         }
-        node* update[max_level];
-        node* x = find(score, member, update);
-        if (!x) return 0;
-        link_out(x, update);
-        ix_erase(x->member());
-        destroy(x);
+        block* const b = tree_erase(score, member);
+        if (!b) return 0;
+        ix_erase(b->member());
+        free_block(b);
+        --m_count;
         return 1;
     }
 
-    // A member moved from `old` to `score`.  Like zslUpdateScore, a score that
-    // does not pass a neighbour is written in place, which spares the second
-    // walk; one that does moves its node, so a move allocates nothing and
-    // cannot lose the member to a refused allocation.
+    // A member moved from `old` to `score`.  A move that keeps its place among
+    // its leaf's neighbours is written in place; any other goes in at its new
+    // place first, which may allocate and then throws with nothing changed, and
+    // out of its old one after, which never allocates: a refused allocation
+    // leaves the member where it was and never loses it.
     bool rescore(double old, std::string_view member, double score)
     {
         if (!big())
@@ -580,52 +441,38 @@ public:
             small_insert(small_lower(score, m).second, score, m);
             return true;
         }
-        // The node from the index, which says before any walk whether it moves.
         const size_t slot = ix_locate(member, mhash(member));
         if (slot == npos) return false;
-        node* const x = ix_node(ix()->slots[slot]);
-        if (x->score != old) return false;
-        // The next node's back link is written whichever way this goes.
-        __builtin_prefetch(x->L(0).fwd, 1);
-        const std::string_view m = x->member();
-        node* update[max_level];
-        if ((!x->back || less(x->back, score, m)) && (!x->L(0).fwd || !not_after(x->L(0), score, m)))
+        block* const b = ix_block(ix()->slots[slot]);
+        if (b->score != old) return false;
+        const std::string_view m = b->member();
+        step path[MAX_HEIGHT];
+        leaf* lf = find_leaf(old, m, path);
+        const int i = leaf_lower(lf, old, m);
+        // An equal score keeps its place; only its sign may change, as -0 for 0.
+        if (score == old)
         {
-            // In place: the links reaching x carry its score, and only a taller
-            // node needs a walk to find them, made while x still holds the old one.
-            if (x->level == 1)
-                (x->back ? x->back : m_big.head)->L(0).next = static_cast<float>(score);
-            else
-            {
-                find(old, m, update);
-                for (int i = 0; i < x->level; ++i)
-                    update[i]->L(i).next = static_cast<float>(score);
-            }
-            x->score = score;
+            lf->s[i] = score;
+            b->score = score;
             return true;
         }
-        // Both places walked at once with x still listed, so a new place at x
-        // is x's predecessor and a rank past x is one less once x is out.
-        size_t rank_old[max_level], rank[max_level];
-        node*  at[max_level];
-        walk2(old, score, m, update, rank_old, at, rank);
-        const size_t rank_x = rank_old[0] + 1;
-        for (int i = 0; i < m_level; ++i)
+        // Neither the first nor the last of its leaf, so no key above names it and no neighbour lives elsewhere.
+        if (i > 0 && i + 1 < lf->n && key_less(lf->s[i - 1], lf->m[i - 1]->member(), score, m) &&
+            key_less(score, m, lf->s[i + 1], lf->m[i + 1]->member()))
         {
-            if (at[i] == x)              { at[i] = update[i]; rank[i] = rank_old[i]; }
-            else if (rank[i] > rank_x)   --rank[i];
+            lf->s[i] = score;
+            b->score = score;
+            return true;
         }
-        // The node keeps its level and name, so its index slot still names it.
-        link_out(x, update);
-        x->score = score;
-        link_at(x, at, rank);
+        // The way down to the old place holds unless the insert split a node; in its own leaf it may have shifted.
+        if (tree_insert(score, b)) lf = find_leaf(old, m, path);
+        erase_at(path, lf, leaf_lower(lf, old, m));
+        b->score = score;
         return true;
     }
 
-    // 0-based, and the whole point of the structure: the spans crossed on the
-    // way down ARE the rank.  npos when the member is not there.
-    static constexpr size_t npos = static_cast<size_t>(-1);
-
+    // 0-based; the counts crossed on the way down are the rank.  npos when the
+    // member is not there.
     size_t rank(double score, std::string_view member) const
     {
         if (!big())
@@ -636,21 +483,22 @@ public:
             return i;
         }
         size_t r = 0;
-        const node* x = m_big.head;
-        for (int i = m_level - 1; i >= 0; --i)
+        const void* nd = m_st->root;
+        for (uint32_t h = m_st->height; h > 0; --h)
         {
-            while (x->L(i).fwd && not_after(x->L(i), score, member))
-            {
-                r += x->L(i).span;
-                x = x->L(i).fwd;
-            }
+            const inner* x = static_cast<const inner*>(nd);
+            const int ci = route(x, score, member);
+            for (int k = 0; k < ci; ++k) r += x->cnt[k];
+            nd = x->kid[ci];
         }
-        if (x != m_big.head && x->score == score && x->member() == member)
-            return r - 1;
+        const leaf* lf = static_cast<const leaf*>(nd);
+        const int i = leaf_lower(lf, score, member);
+        if (i < lf->n && lf->s[i] == score && lf->m[i]->member() == member)
+            return r + static_cast<size_t>(i);
         return npos;
     }
 
-    // The node at a 0-based index, end() past the last.
+    // The entry at a 0-based index, end() past the last.
     const_iterator at(size_t index) const
     {
         if (index >= size()) return end();
@@ -670,76 +518,456 @@ public:
             for (size_t k = 0; k < index; ++k) off = next_off(off);
             return const_iterator(index, off, this);
         }
-        size_t traversed = 0;
-        const node* x = m_big.head;
-        for (int i = m_level - 1; i >= 0; --i)
+        const void* nd = m_st->root;
+        for (uint32_t h = m_st->height; h > 0; --h)
         {
-            while (x->L(i).fwd && traversed + x->L(i).span <= index + 1)
-            {
-                traversed += x->L(i).span;
-                x = x->L(i).fwd;
-            }
-            if (traversed == index + 1)
-                return const_iterator(x, this);
+            const inner* x = static_cast<const inner*>(nd);
+            int k = 0;
+            while (k + 1 < x->n && index >= x->cnt[k]) index -= x->cnt[k++];
+            nd = x->kid[k];
         }
-        return end();
+        return const_iterator(static_cast<const leaf*>(nd), static_cast<uint32_t>(index), this);
     }
 
-    // First node with a score at or past `min`, honouring exclusivity.  O(log n)
-    // where the old std::set::lower_bound was, so nothing regressed here.
+    // First entry with a score at or past `min`, honouring exclusivity, in O(log n).
     const_iterator lower_bound_score(double min, bool inclusive) const
     {
+        const auto past = [&](double s) { return inclusive ? s < min : s <= min; };
         if (!big())
         {
             size_t i = 0, off = 0;
             for (; off < m_pack.size(); off = next_off(off), ++i)
-            {
-                const double sc = score_at(off);
-                if (inclusive ? sc >= min : sc > min) break;
-            }
+                if (!past(score_at(off))) break;
             return const_iterator(i, off, this);
         }
-        // The rounded score decides unless it ties, as before() below.
-        const float k = static_cast<float>(min);
-        const auto past = [&](const link& l)
+        // Exclusive is the first score past `min`, as Upper finds it.
+        const auto bound = [&](const double* s, int lo, int hi)
+        { return inclusive ? score_bound<false>(s, lo, hi, min) : score_bound<true>(s, lo, hi, min); };
+        const void* nd = m_st->root;
+        for (uint32_t h = m_st->height; h > 0; --h)
         {
-            if (l.next != k) return l.next < k;
-            return inclusive ? l.fwd->score < min : l.fwd->score <= min;
-        };
-        const node* x = m_big.head;
-        for (int i = m_level - 1; i >= 0; --i)
-        {
-            while (x->L(i).fwd && past(x->L(i)))
-                x = x->L(i).fwd;
+            const inner* x = static_cast<const inner*>(nd);
+            nd = x->kid[bound(x->s, 1, x->n) - 1];
         }
-        return const_iterator(x->L(0).fwd, this);
+        const leaf* lf = static_cast<const leaf*>(nd);
+        const int lo = bound(lf->s, 0, lf->n);
+        if (lo < lf->n) return const_iterator(lf, static_cast<uint32_t>(lo), this);
+        return lf->next ? const_iterator(lf->next, 0, this) : end();
     }
 
 private:
-    // Ordered by score, then by member -- the same order the pair gave, and the
-    // reason two members with one score stay apart and stay stable.
-    static bool less(const node* a, double score, std::string_view member)
+    // Ordered by score, then by member: the reason two members with one score
+    // stay apart and stay stable.
+    static bool key_less(double s1, std::string_view m1, double s2, std::string_view m2)
     {
-        if (a->score != score) return a->score < score;
-        return a->member() < member;
+        if (s1 != s2) return s1 < s2;
+        return m1 < m2;
     }
-    static bool less_eq(const node* a, double score, std::string_view member)
+    // The first place in s[lo, hi) whose score is not below `key`, or with
+    // Upper not at or below it: halves chosen by a move, not a branch, since
+    // random scores make each step a coin toss the predictor loses.
+    template <bool Upper>
+    static int score_bound(const double* s, int lo, int hi, double key)
     {
-        if (a->score != score) return a->score < score;
-        return a->member() <= member;
+        // Whole blocks of eight below the key by their last score, every load
+        // independent, then the one block it falls in, two scores a compare.
+        int b = lo;
+        for (int i = lo + 7; i < hi; i += 8)
+            b += (Upper ? s[i] <= key : s[i] < key) ? 8 : 0;
+        const int e = std::min(hi, b + 8);
+        int c = 0, i = b;
+#if defined(__SSE2__)
+        const __m128d k = _mm_set1_pd(key);
+        for (; i + 2 <= e; i += 2)
+        {
+            const __m128d v = _mm_loadu_pd(s + i);
+            c += __builtin_popcount(static_cast<unsigned>(_mm_movemask_pd(Upper ? _mm_cmple_pd(v, k) : _mm_cmplt_pd(v, k))));
+        }
+#endif
+        for (; i < e; ++i) c += (Upper ? s[i] <= key : s[i] < key) ? 1 : 0;
+        return b + c;
     }
-    // less() and less_eq() for a link's node, read from the node only on a tie.
-    static bool before(const link& l, double score, std::string_view member)
+    // The first place in a leaf not ordered before (s, m); a name is read only among equal scores.
+    static int leaf_lower(const leaf* x, double s, std::string_view m)
     {
-        const float k = static_cast<float>(score);
-        if (l.next != k) return l.next < k;
-        return less(l.fwd, score, member);
+        int lo = score_bound<false>(x->s, 0, x->n, s);
+        if (lo == x->n || x->s[lo] != s) return lo;
+        int hi = score_bound<true>(x->s, lo, x->n, s);
+        while (lo < hi)
+        {
+            const int mid = (lo + hi) >> 1;
+            if (x->m[mid]->member() < m) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
-    static bool not_after(const link& l, double score, std::string_view member)
+    // The child of an inner node whose keys (s, m) belongs among: the one
+    // before the first key past it.
+    static int route(const inner* x, double s, std::string_view m)
     {
-        const float k = static_cast<float>(score);
-        if (l.next != k) return l.next < k;
-        return less_eq(l.fwd, score, member);
+        int lo = score_bound<false>(x->s, 1, x->n, s);
+        if (lo == x->n || x->s[lo] != s) return lo - 1;
+        int hi = score_bound<true>(x->s, lo, x->n, s);
+        while (lo < hi)
+        {
+            const int mid = (lo + hi) >> 1;
+            if (m < x->m[mid]->member()) hi = mid;
+            else lo = mid + 1;
+        }
+        return lo - 1;
+    }
+
+    struct step { inner* x; int ci; };
+
+    // The leaf (s, m) belongs in, with the way down in `path` (root first) when asked.
+    leaf* find_leaf(double s, std::string_view m, step* path) const
+    {
+        void* nd = m_st->root;
+        for (uint32_t h = 0; h < m_st->height; ++h)
+        {
+            inner* x = static_cast<inner*>(nd);
+            const int ci = route(x, s, m);
+            if (path) path[h] = { x, ci };
+            nd = x->kid[ci];
+        }
+        return static_cast<leaf*>(nd);
+    }
+
+    // Room in the index for one more member.
+    void grow_index()
+    {
+        member_index* x = ix();
+        if (!ix_room(x->cap, x->size, x->tombs))
+            ix_rebuild(ix_cap_after_insert(x->cap, x->size, x->tombs));
+    }
+
+    void insert_big(double score, std::string_view member)
+    {
+        // The index grows and the block is made before the tree changes, so a refused allocation leaves it whole.
+        grow_index();
+        block* const b = make_block(score, member);
+        try { tree_insert(score, b); }
+        catch (...) { free_block(b); throw; }
+        ix_insert(b);
+        ++m_count;
+    }
+
+    // Nodes a split takes, all made before the tree is touched.
+    struct spare
+    {
+        leaf*  lf{nullptr};
+        inner* in[MAX_HEIGHT + 1]{};
+        int    n_in{0};
+        ~spare()
+        {
+            delete lf;
+            for (int i = 0; i < n_in; ++i) delete in[i];
+        }
+        inner* take_inner() { inner* x = in[--n_in]; in[n_in] = nullptr; return x; }
+    };
+
+    // (s, b) into the tree, true when a node split; throws std::bad_alloc with the tree as it was.
+    bool tree_insert(double s, block* b)
+    {
+        big_state* st = m_st;
+        step path[MAX_HEIGHT];
+        const std::string_view m = b->member();
+        leaf* lf = find_leaf(s, m, path);
+        const int i = leaf_lower(lf, s, m);
+        const int height = static_cast<int>(st->height);
+
+        spare sp;
+        if (lf->n == LEAF_MAX)
+        {
+            sp.lf = new leaf;
+            int full = 0;
+            while (full < height && path[height - 1 - full].x->n == INNER_MAX) ++full;
+            const int inners = full + (full == height ? 1 : 0);
+            if (height + (full == height ? 1 : 0) > MAX_HEIGHT) throw std::bad_alloc();
+            for (int k = 0; k < inners; ++k) { sp.in[k] = new inner; sp.n_in = k + 1; }
+        }
+
+        for (int h = 0; h < height; ++h) ++path[h].x->cnt[path[h].ci];
+        if (lf->n < LEAF_MAX)
+        {
+            leaf_put(lf, i, s, b);
+            return false;
+        }
+
+        // The leaf splits: in order at either end of the set fills it whole, so a sorted load leaves no half leaves.
+        leaf* r = sp.lf;
+        sp.lf = nullptr;
+        int keep = LEAF_MAX / 2;
+        if (i == LEAF_MAX && !lf->next) keep = LEAF_MAX;
+        else if (i == 0 && !lf->prev) keep = 0;
+        r->n = static_cast<uint16_t>(LEAF_MAX - keep);
+        std::memcpy(r->s, lf->s + keep, sizeof(double) * r->n);
+        std::memcpy(r->m, lf->m + keep, sizeof(block*) * r->n);
+        lf->n = static_cast<uint16_t>(keep);
+        r->next = lf->next;
+        r->prev = lf;
+        (lf->next ? lf->next->prev : st->last) = r;
+        lf->next = r;
+        // keep == 0 leaves the new key alone in the left leaf, the leftmost, which no key above names.
+        if (i < keep || keep == 0) leaf_put(lf, i, s, b);
+        else leaf_put(r, i - keep, s, b);
+
+        // Up the path: the right half's least key and its count go into the parent, which may split in turn.
+        void*    right     = r;
+        double   right_s   = r->s[0];
+        block*   right_m   = r->m[0];
+        uint32_t right_cnt = r->n;
+        uint32_t left_cnt  = lf->n;
+        for (int h = height - 1; h >= 0; --h)
+        {
+            inner* x = path[h].x;
+            const int at = path[h].ci + 1;
+            x->cnt[at - 1] = left_cnt;
+            if (x->n < INNER_MAX)
+            {
+                inner_put(x, at, right_s, right_m, right, right_cnt);
+                return true;
+            }
+            inner* xr = sp.take_inner();
+            const int half = INNER_MAX / 2;
+            xr->n = static_cast<uint16_t>(INNER_MAX - half);
+            std::memcpy(xr->cnt, x->cnt + half, sizeof(uint32_t) * xr->n);
+            std::memcpy(xr->s, x->s + half, sizeof(double) * xr->n);
+            std::memcpy(xr->m, x->m + half, sizeof(block*) * xr->n);
+            std::memcpy(xr->kid, x->kid + half, sizeof(void*) * xr->n);
+            x->n = static_cast<uint16_t>(half);
+            if (at <= half) inner_put(x, at, right_s, right_m, right, right_cnt);
+            else inner_put(xr, at - half, right_s, right_m, right, right_cnt);
+            right = xr;
+            right_s = xr->s[0];
+            right_m = xr->m[0];
+            right_cnt = left_cnt = 0;
+            for (int k = 0; k < xr->n; ++k) right_cnt += xr->cnt[k];
+            for (int k = 0; k < x->n; ++k) left_cnt += x->cnt[k];
+        }
+        // The root split: a new root over the two halves.
+        inner* root = sp.take_inner();
+        root->n = 2;
+        root->kid[0] = st->root;
+        root->cnt[0] = left_cnt;
+        root->s[0] = 0.0;
+        root->m[0] = nullptr;
+        root->kid[1] = right;
+        root->cnt[1] = right_cnt;
+        root->s[1] = right_s;
+        root->m[1] = right_m;
+        st->root = root;
+        ++st->height;
+        return true;
+    }
+
+    static void leaf_put(leaf* x, int i, double s, block* b)
+    {
+        std::memmove(x->s + i + 1, x->s + i, sizeof(double) * static_cast<size_t>(x->n - i));
+        std::memmove(x->m + i + 1, x->m + i, sizeof(block*) * static_cast<size_t>(x->n - i));
+        x->s[i] = s;
+        x->m[i] = b;
+        ++x->n;
+    }
+    static void inner_put(inner* x, int i, double s, block* b, void* kid, uint32_t cnt)
+    {
+        const size_t k = static_cast<size_t>(x->n - i);
+        std::memmove(x->cnt + i + 1, x->cnt + i, sizeof(uint32_t) * k);
+        std::memmove(x->s + i + 1, x->s + i, sizeof(double) * k);
+        std::memmove(x->m + i + 1, x->m + i, sizeof(block*) * k);
+        std::memmove(x->kid + i + 1, x->kid + i, sizeof(void*) * k);
+        x->cnt[i] = cnt;
+        x->s[i] = s;
+        x->m[i] = b;
+        x->kid[i] = kid;
+        ++x->n;
+    }
+    static void inner_drop(inner* x, int i)
+    {
+        const size_t k = static_cast<size_t>(x->n - i - 1);
+        std::memmove(x->cnt + i, x->cnt + i + 1, sizeof(uint32_t) * k);
+        std::memmove(x->s + i, x->s + i + 1, sizeof(double) * k);
+        std::memmove(x->m + i, x->m + i + 1, sizeof(block*) * k);
+        std::memmove(x->kid + i, x->kid + i + 1, sizeof(void*) * k);
+        --x->n;
+    }
+
+    // Where the subtree at path level `h` (its node path[h].x's child, or the
+    // leaf below the last) now starts: the key above it that names it.
+    static void name_least(step* path, int h, double s, block* b)
+    {
+        for (; h >= 0; --h)
+            if (path[h].ci > 0)
+            {
+                path[h].x->s[path[h].ci] = s;
+                path[h].x->m[path[h].ci] = b;
+                return;
+            }
+    }
+
+    // (s, m) out of the tree, its block answered and not freed; null when it is not there.  Never allocates.
+    block* tree_erase(double s, std::string_view m)
+    {
+        step path[MAX_HEIGHT];
+        leaf* lf = find_leaf(s, m, path);
+        const int i = leaf_lower(lf, s, m);
+        if (i >= lf->n || lf->s[i] != s || lf->m[i]->member() != m) return nullptr;
+        return erase_at(path, lf, i);
+    }
+
+    // The entry at place i of lf, reached by `path`, out of the tree; its block answered.  Never allocates.
+    block* erase_at(step* path, leaf* lf, int i)
+    {
+        block* const b = lf->m[i];
+        const int height = static_cast<int>(m_st->height);
+        std::memmove(lf->s + i, lf->s + i + 1, sizeof(double) * static_cast<size_t>(lf->n - i - 1));
+        std::memmove(lf->m + i, lf->m + i + 1, sizeof(block*) * static_cast<size_t>(lf->n - i - 1));
+        --lf->n;
+        for (int h = 0; h < height; ++h) --path[h].x->cnt[path[h].ci];
+        if (i == 0 && lf->n > 0) name_least(path, height - 1, lf->s[0], lf->m[0]);
+        if (height > 0 && lf->n < LEAF_MAX / 4) rebalance_leaf(path, height);
+        return b;
+    }
+
+    // A leaf under a quarter full joins its neighbour, or takes from it what
+    // evens the two.  A join stays under full, so no node a later move goes
+    // into becomes full by it.
+    void rebalance_leaf(step* path, int height)
+    {
+        big_state* st = m_st;
+        inner* p = path[height - 1].x;
+        const int ci = path[height - 1].ci;
+        if (p->n < 2) return;
+        const int j = ci > 0 ? ci : 1;    // the right one of the pair
+        leaf* a = static_cast<leaf*>(p->kid[j - 1]);
+        leaf* b = static_cast<leaf*>(p->kid[j]);
+        const bool a_was_empty = a->n == 0;
+        if (a->n + b->n < LEAF_MAX)
+        {
+            std::memcpy(a->s + a->n, b->s, sizeof(double) * b->n);
+            std::memcpy(a->m + a->n, b->m, sizeof(block*) * b->n);
+            a->n = static_cast<uint16_t>(a->n + b->n);
+            a->next = b->next;
+            (b->next ? b->next->prev : st->last) = a;
+            delete b;
+            p->cnt[j - 1] = a->n;
+            inner_drop(p, j);
+        }
+        else
+        {
+            const int total = a->n + b->n, want = total / 2;
+            if (a->n < want)
+            {
+                const int k = want - a->n;
+                std::memcpy(a->s + a->n, b->s, sizeof(double) * static_cast<size_t>(k));
+                std::memcpy(a->m + a->n, b->m, sizeof(block*) * static_cast<size_t>(k));
+                std::memmove(b->s, b->s + k, sizeof(double) * static_cast<size_t>(b->n - k));
+                std::memmove(b->m, b->m + k, sizeof(block*) * static_cast<size_t>(b->n - k));
+                a->n = static_cast<uint16_t>(want);
+                b->n = static_cast<uint16_t>(total - want);
+            }
+            else
+            {
+                const int k = a->n - want;
+                std::memmove(b->s + k, b->s, sizeof(double) * b->n);
+                std::memmove(b->m + k, b->m, sizeof(block*) * b->n);
+                std::memcpy(b->s, a->s + want, sizeof(double) * static_cast<size_t>(k));
+                std::memcpy(b->m, a->m + want, sizeof(block*) * static_cast<size_t>(k));
+                a->n = static_cast<uint16_t>(want);
+                b->n = static_cast<uint16_t>(total - want);
+            }
+            p->cnt[j - 1] = a->n;
+            p->cnt[j] = b->n;
+            p->s[j] = b->s[0];
+            p->m[j] = b->m[0];
+        }
+        // An emptied left leaf starts at what it took, and the key naming it lives further up.
+        if (a_was_empty && a->n > 0 && j - 1 == 0) name_least(path, height - 2, a->s[0], a->m[0]);
+        rebalance_inner(path, height - 1);
+    }
+
+    // The inner node at path level h, after it lost a child.
+    void rebalance_inner(step* path, int h)
+    {
+        big_state* st = m_st;
+        inner* x = path[h].x;
+        if (h == 0)
+        {
+            // A root with one child gives way to it.
+            while (st->height > 0 && static_cast<inner*>(st->root)->n == 1)
+            {
+                inner* r = static_cast<inner*>(st->root);
+                st->root = r->kid[0];
+                delete r;
+                --st->height;
+            }
+            return;
+        }
+        if (x->n >= INNER_MAX / 4) return;
+        inner* p = path[h - 1].x;
+        const int ci = path[h - 1].ci;
+        if (p->n < 2) { rebalance_inner(path, h - 1); return; }
+        const int j = ci > 0 ? ci : 1;
+        inner* a = static_cast<inner*>(p->kid[j - 1]);
+        inner* b = static_cast<inner*>(p->kid[j]);
+        if (a->n + b->n < INNER_MAX)
+        {
+            // b's first child is named by the key above b, which comes down.
+            const int at = a->n;
+            std::memcpy(a->cnt + at, b->cnt, sizeof(uint32_t) * b->n);
+            std::memcpy(a->s + at, b->s, sizeof(double) * b->n);
+            std::memcpy(a->m + at, b->m, sizeof(block*) * b->n);
+            std::memcpy(a->kid + at, b->kid, sizeof(void*) * b->n);
+            a->s[at] = p->s[j];
+            a->m[at] = p->m[j];
+            a->n = static_cast<uint16_t>(a->n + b->n);
+            p->cnt[j - 1] += p->cnt[j];
+            delete b;
+            inner_drop(p, j);
+            rebalance_inner(path, h - 1);
+            return;
+        }
+        // Even them through the parent: the key above b turns into b's old first child's, and back.
+        const int total = a->n + b->n, want = total / 2;
+        b->s[0] = p->s[j];
+        b->m[0] = p->m[j];
+        uint32_t moved = 0;
+        if (a->n < want)
+        {
+            const int k = want - a->n;
+            std::memcpy(a->cnt + a->n, b->cnt, sizeof(uint32_t) * static_cast<size_t>(k));
+            std::memcpy(a->s + a->n, b->s, sizeof(double) * static_cast<size_t>(k));
+            std::memcpy(a->m + a->n, b->m, sizeof(block*) * static_cast<size_t>(k));
+            std::memcpy(a->kid + a->n, b->kid, sizeof(void*) * static_cast<size_t>(k));
+            for (int q = 0; q < k; ++q) moved += b->cnt[q];
+            std::memmove(b->cnt, b->cnt + k, sizeof(uint32_t) * static_cast<size_t>(b->n - k));
+            std::memmove(b->s, b->s + k, sizeof(double) * static_cast<size_t>(b->n - k));
+            std::memmove(b->m, b->m + k, sizeof(block*) * static_cast<size_t>(b->n - k));
+            std::memmove(b->kid, b->kid + k, sizeof(void*) * static_cast<size_t>(b->n - k));
+            a->n = static_cast<uint16_t>(want);
+            b->n = static_cast<uint16_t>(total - want);
+            p->cnt[j - 1] += moved;
+            p->cnt[j] -= moved;
+        }
+        else
+        {
+            const int k = a->n - want;
+            std::memmove(b->cnt + k, b->cnt, sizeof(uint32_t) * b->n);
+            std::memmove(b->s + k, b->s, sizeof(double) * b->n);
+            std::memmove(b->m + k, b->m, sizeof(block*) * b->n);
+            std::memmove(b->kid + k, b->kid, sizeof(void*) * b->n);
+            std::memcpy(b->cnt, a->cnt + want, sizeof(uint32_t) * static_cast<size_t>(k));
+            std::memcpy(b->s, a->s + want, sizeof(double) * static_cast<size_t>(k));
+            std::memcpy(b->m, a->m + want, sizeof(block*) * static_cast<size_t>(k));
+            std::memcpy(b->kid, a->kid + want, sizeof(void*) * static_cast<size_t>(k));
+            for (int q = 0; q < k; ++q) moved += b->cnt[q];
+            a->n = static_cast<uint16_t>(want);
+            b->n = static_cast<uint16_t>(total - want);
+            p->cnt[j - 1] -= moved;
+            p->cnt[j] += moved;
+        }
+        p->s[j] = b->s[0];
+        p->m[j] = b->m[0];
     }
 
     // ─── The packed form, per member: [tag][score][length][member][size].
@@ -819,7 +1047,7 @@ private:
         ++m_count;
     }
 
-    // The packed members, in order, into a skiplist with a head of its own.
+    // The packed members, in order, into a tree of one leaf.
     void promote()
     {
         // Read out through the helpers while the pack is still the member.
@@ -827,27 +1055,37 @@ private:
         items.reserve(m_count);
         for (size_t off = 0; off < m_pack.size(); off = next_off(off))
             items.emplace_back(score_at(off), std::string(member_at(off)));
-        node* head = make_node(max_level, 0.0, {});
-        member_index* index = nullptr;
-        try { index = new member_index(); }
-        catch (...) { destroy(head); throw; }
+        auto st = std::make_unique<big_state>();
+        leaf* const lf = new leaf;
+        st->root = st->first = st->last = lf;
         m_pack.~pack_buf();
-        m_big.head = head;
-        m_big.aux  = index;
+        m_st = st.release();
         m_count = 0;
-        m_level = 1;
+        m_big_form = true;
         for (auto& [sc, member] : items)
             insert_big(sc, member);
+    }
+
+    static void free_nodes(void* nd, uint32_t h) noexcept
+    {
+        if (h == 0)
+        {
+            leaf* lf = static_cast<leaf*>(nd);
+            for (int i = 0; i < lf->n; ++i) free_block(lf->m[i]);
+            delete lf;
+            return;
+        }
+        inner* x = static_cast<inner*>(nd);
+        for (int i = 0; i < x->n; ++i) free_nodes(x->kid[i], h - 1);
+        delete x;
     }
 
     // Everything this holds, leaving neither form alive.
     void destroy_all() noexcept
     {
         if (!big()) { m_pack.~pack_buf(); return; }
-        node* n = m_big.head->L(0).fwd;
-        while (n) { node* next = n->L(0).fwd; destroy(n); n = next; }
-        destroy(m_big.head);
-        delete ix();
+        free_nodes(m_st->root, m_st->height);
+        delete m_st;
     }
 
     // Into a zskiplist holding neither form, leaving `o` small and empty.
@@ -855,42 +1093,23 @@ private:
     {
         if (o.big())
         {
-            m_big = o.m_big;
+            m_st = o.m_st;
             ::new (&o.m_pack) pack_buf();
         }
         else
             ::new (&m_pack) pack_buf(std::move(o.m_pack));
-        m_count = o.m_count; m_level = o.m_level;
-        o.m_count = 0; o.m_level = 0;
+        m_count = o.m_count;
+        m_big_form = o.m_big_form;
+        o.m_count = 0;
+        o.m_big_form = false;
     }
 
-    int random_level()
-    {
-        int lvl = 1;
-        while (lvl < max_level && next_random() < p_quarter) ++lvl;
-        return lvl;
-    }
-    static uint32_t next_random()
-    {
-        // xorshift32, seeded fixed: the level pattern is then the same on every
-        // run, so a test that fails once fails again.  One per thread rather
-        // than per set, where it was four bytes of every small set.
-        static thread_local uint32_t rng = 0x9E3779B9u;
-        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-        return rng;
-    }
-
-    // A small set is its pack and a big one its head, never both, so the two
-    // share their bytes; m_level is 0 while the set is small.  The tail lives
-    // in the head's back link, which nothing else uses, and that frees the
-    // word beside the head for the member index.
-    struct big_t { node* head; void* aux; };
-    node* tail() const { return m_big.head->back; }
+    // A small set is its pack and a big one its state, never both, so the two share their bytes.
     union
     {
-        pack_buf m_pack;
-        big_t    m_big;
+        pack_buf   m_pack;
+        big_state* m_st;
     };
-    uint32_t m_count{0};     // members, in either form
-    uint8_t  m_level{0};
+    uint32_t m_count{0};         // members, in either form
+    bool     m_big_form{false};
 };
