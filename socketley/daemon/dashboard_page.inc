@@ -98,6 +98,135 @@ pre.out{font-family:var(--mono);font-size:12.5px;background:rgba(0,0,0,.35);bord
 .logbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
 .logbar .inp{height:34px}
 textarea.inp{height:auto;min-height:260px;padding:12px;font-family:var(--mono);font-size:12.5px;line-height:1.5;width:100%;resize:vertical}
+/* ── the fleet: its topology, its nodes, a plan of cluster commands ── */
+.fb-head{display:flex;align-items:flex-end;gap:16px;margin-bottom:14px;flex-wrap:wrap}
+.fb-head .chips{margin:0}
+.fb-sp{flex:1}
+.fb-seg{display:inline-flex;padding:3px;border-radius:11px;background:rgba(255,255,255,.06);border:1px solid var(--line)}
+.fb-seg button{padding:7px 14px;border-radius:8px;font-size:13px;font-weight:600;color:var(--mut);display:inline-flex;gap:7px;align-items:center}
+.fb-seg button .i{width:15px;height:15px}
+.fb-seg button.on{background:rgba(255,255,255,.12);color:var(--fg)}
+.fb-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:18px;overflow-x:auto}
+.fb-tabs button{padding:11px 16px;font-weight:600;color:var(--mut);border-bottom:2px solid transparent;display:inline-flex;gap:8px;align-items:center;font-size:14px;white-space:nowrap}
+.fb-tabs button .i{width:16px;height:16px}
+.fb-tabs button.on{color:var(--fg);border-color:var(--a1)}
+.fb-tabs .n{font-size:11px;background:rgba(255,255,255,.08);padding:1px 7px;border-radius:999px;color:var(--mut)}
+.fb-grid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:18px;align-items:start}
+@media (max-width:1100px){.fb-grid{grid-template-columns:minmax(0,1fr)}.fb-ins{position:static}}
+.fb-pal{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:10px 12px;border:1px dashed var(--line2);border-radius:12px;margin-bottom:14px}
+.fb-pal .lab{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin-right:6px}
+.fb-pal button{display:inline-flex;align-items:center;gap:6px;padding:5px 10px 5px 7px;border-radius:9px;background:rgba(255,255,255,.05);border:1px solid var(--line);font-size:12.5px;color:var(--fg)}
+.fb-pal button .i{width:15px;height:15px;color:var(--a1)}
+.fb-pal button:hover{background:rgba(255,255,255,.1)}
+.fb-cv{position:relative;border:1px solid var(--line);border-radius:var(--r);background:rgba(10,9,18,.45);padding:16px;margin-bottom:16px}
+.fb-cv h3{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);margin:0 0 12px;display:flex;align-items:center;gap:10px;font-weight:700;flex-wrap:wrap}
+.fb-cv h3 .leg{margin-left:auto;display:flex;gap:14px;text-transform:none;letter-spacing:0;font-weight:500;font-size:12px;color:var(--mut);flex-wrap:wrap}
+.fb-cv h3 .leg span{display:inline-flex;align-items:center;gap:6px}
+.fb-cv h3 .leg i{display:inline-block;width:22px;height:0;border-top:2px solid}
+.fb-cv h3 .leg .i{width:13px;height:13px}
+.fb-svcwrap{position:relative}
+.fb-svc{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:30px 48px;position:relative;z-index:1}
+.fb-svg{position:absolute;inset:0;pointer-events:none;z-index:0;overflow:visible;width:100%;height:100%}
+.fb-rt{position:relative;border-radius:14px;padding:12px 12px 11px;background:var(--card);border:1px solid var(--line);cursor:pointer;transition:border-color .15s,transform .15s,opacity .15s;text-align:left;color:var(--fg)}
+.fb-rt::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;border-radius:0 3px 3px 0;background:var(--c)}
+.fb-rt:hover{border-color:var(--line2);transform:translateY(-1px)}
+.fb-rt.sel{border-color:rgba(var(--glow),.75);box-shadow:0 0 0 3px rgba(var(--glow),.18)}
+.fb-rt.new{border-style:dashed;border-color:rgba(var(--glow),.6);background:rgba(var(--glow),.06)}
+.fb-rt .top{display:flex;align-items:center;gap:9px}
+.fb-rt .top>div:last-child{min-width:0}
+.fb-rt .ic,.fb-ins .ic{width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.06);color:var(--c);flex:none}
+.fb-rt .ic .i{width:17px;height:17px}
+.fb-rt b{font:600 14px var(--mono)}
+.fb-rt .ty{font-size:11px;color:var(--mut);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fb-rt .bot{display:flex;align-items:center;gap:6px;margin-top:10px;flex-wrap:wrap}
+.fb-dots{display:flex;gap:3px;margin-right:2px}
+.fb-dots i{width:9px;height:9px;border-radius:50%;background:var(--c)}
+.fb-dots i.cu{background:transparent;border:1.5px solid var(--c)}
+.fb-dots i.pl{background:transparent;border:1.5px dashed var(--c)}
+.fb-mini{font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.07);color:var(--mut);display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.fb-mini .i{width:11px;height:11px}
+.fb-mini.hot{background:rgba(251,146,60,.16);color:#fdba74}
+.fb-mini.new{background:rgba(var(--glow),.18);color:var(--fg)}
+.fb-mini.warn{background:rgba(251,191,36,.12);color:#fde68a}
+.fb-elab{font:11px var(--mono);fill:var(--fg);paint-order:stroke;stroke:rgba(10,9,18,.9);stroke-width:4px;stroke-linejoin:round}
+.fb-lanes{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.fb-lane{border-radius:14px;border:1px solid var(--line);background:var(--card);padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.fb-lane.down{border-color:rgba(248,113,113,.5)}
+.fb-lane.ghost{border-style:dashed;background:transparent;align-items:center;justify-content:center;text-align:center;color:var(--mut);font-size:12.5px;gap:10px;cursor:pointer;min-height:120px}
+.fb-lane .lh{display:flex;align-items:center;gap:8px}
+.fb-lane .lh .i{width:17px;height:17px;color:var(--mut)}
+.fb-lane .lh b{font:600 14.5px var(--mono);overflow:hidden;text-overflow:ellipsis}
+.fb-lane .lh .st{margin-left:auto;width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
+.fb-lane .lh .st.up{background:#4ade80;box-shadow:0 0 10px #4ade80}
+.fb-lane .lh .st.down{background:#f87171;box-shadow:0 0 10px #f87171}
+.fb-lane .tags{display:flex;gap:5px;flex-wrap:wrap}
+.fb-meter{font-size:11px;color:var(--mut);display:grid;grid-template-columns:30px 1fr auto;gap:8px;align-items:center}
+.fb-meter .tr{height:6px;border-radius:99px;background:rgba(255,255,255,.07);position:relative;overflow:hidden}
+.fb-meter .tr i{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:var(--grad)}
+.fb-meter .tr i.hot{background:var(--bad)}
+.fb-meter .tr u{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--fg);border-radius:2px;opacity:.85}
+.fb-meter .v{font:11px var(--mono);color:var(--fg)}
+.fb-reps{display:flex;flex-direction:column;gap:5px;margin-top:2px}
+.fb-rep{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:9px;background:rgba(255,255,255,.035);border:1px solid transparent;font:12.5px var(--mono);transition:opacity .15s,border-color .15s;cursor:pointer;color:var(--fg);text-align:left}
+.fb-rep i.d{width:8px;height:8px;border-radius:50%;background:var(--c);flex:none}
+.fb-rep>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fb-rep .x{margin-left:auto;display:flex;gap:4px;align-items:center}
+.fb-rep .x .i{width:13px;height:13px}
+.fb-rep.new{border:1px dashed rgba(var(--glow),.55);background:rgba(var(--glow),.06)}
+.fb-rep.new i.d{background:transparent;border:1.5px dashed var(--c)}
+.fb-rep.gone{opacity:.55;text-decoration:line-through}
+.fb-rep .star{color:#fde047}
+.fb-rep .fl{color:#fb923c}
+.fb-cvwrap.focus .fb-rep:not(.hl){opacity:.28}
+.fb-cvwrap.focus .fb-rt:not(.hl){opacity:.4}
+.fb-rep.hl{border-color:var(--c);background:rgba(255,255,255,.07)}
+.fb-ins{position:sticky;top:0;border:1px solid var(--line);border-radius:var(--r);background:var(--card);overflow:hidden}
+.fb-ins .ih{padding:16px 16px 12px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,rgba(var(--glow),.12),transparent)}
+.fb-ins .ih .top{display:flex;align-items:center;gap:10px}
+.fb-ins .ih b{font:700 17px var(--mono);word-break:break-all}
+.fb-ins .ih .tags{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.fb-sec{padding:14px 16px;border-bottom:1px solid var(--line)}
+.fb-sec:last-child{border:0}
+.fb-sec h4{margin:0 0 10px;font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--dim);display:flex;align-items:center;gap:8px}
+.fb-sec h4 .flag{margin-left:auto;text-transform:none;letter-spacing:0;font:11px var(--mono);color:var(--mut)}
+.fb-row{display:flex;align-items:center;gap:10px;font-size:13px;margin:7px 0;flex-wrap:wrap}
+.fb-row .k{color:var(--mut);width:92px;flex:none;font-size:12.5px}
+.fb-step{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.fb-step button{width:28px;height:28px;color:var(--mut);font-size:16px}
+.fb-step button:hover{color:var(--fg);background:rgba(255,255,255,.06)}
+.fb-step span{min-width:30px;text-align:center;font:600 13px var(--mono)}
+.fb-hint{font-size:12px;color:var(--mut);line-height:1.5;margin-top:8px}
+.fb-cmd{font:12px/1.55 var(--mono);background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pre-wrap;word-break:break-word}
+.fb-warn{display:flex;gap:9px;align-items:flex-start;padding:9px 11px;border-radius:10px;background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.25);font-size:12.5px;color:#fde68a;line-height:1.45;margin-top:10px}
+.fb-warn .i{width:15px;height:15px;flex:none;margin-top:1px}
+.fb-acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.fb-plan{border:1px solid rgba(var(--glow),.45);border-radius:var(--r);background:linear-gradient(180deg,rgba(var(--glow),.09),rgba(255,255,255,.02));padding:14px 16px;margin-bottom:16px}
+.fb-plan .ph{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.fb-plan .ph b{font-size:15px}
+.fb-plan .ph .n{font-size:11px;background:rgba(255,255,255,.1);padding:2px 8px;border-radius:999px}
+.fb-pi{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:10px;align-items:start;padding:10px 0;border-top:1px solid var(--line)}
+.fb-pi .op{width:26px;height:26px;border-radius:8px;display:flex;align-items:center;justify-content:center;font:700 14px var(--mono)}
+.fb-pi .op.add{background:rgba(74,222,128,.14);color:#86efac}
+.fb-pi .op.chg{background:rgba(96,165,250,.14);color:#93c5fd}
+.fb-pi .op.del{background:rgba(248,113,113,.14);color:#fca5a5}
+.fb-pi .t{font-size:13.5px}
+.fb-pi .t b{font-family:var(--mono)}
+.fb-pi .s{font-size:12px;color:var(--mut);margin-top:3px}
+.fb-pi code{display:block;margin-top:6px;font:11.5px var(--mono);background:rgba(0,0,0,.3);padding:6px 9px;border-radius:8px;white-space:pre-wrap;word-break:break-word}
+.fb-pi .r{font-size:12px;display:flex;align-items:center;gap:6px;white-space:nowrap}
+.fb-pi .r.ok{color:#86efac}.fb-pi .r.no{color:#fde68a}
+.fb-pi .r .i{width:14px;height:14px}
+.fb-pf{display:flex;gap:10px;align-items:center;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
+.fb-form{display:grid;grid-template-columns:110px minmax(0,1fr);gap:10px 12px;align-items:center}
+.fb-form label{font-size:12.5px;color:var(--mut)}
+.fb-form .inp{width:100%}
+.fb-form .mono{font-family:var(--mono);font-size:12.5px}
+.fb-opts{display:flex;flex-wrap:wrap;gap:5px;max-height:150px;overflow:auto;grid-column:1/-1}
+.fb-opts button{font:11.5px var(--mono);padding:3px 8px;border-radius:7px;border:1px solid var(--line);color:var(--mut)}
+.fb-opts button:hover{color:var(--fg);border-color:var(--line2)}
+.fb-picks{display:flex;flex-wrap:wrap;gap:6px}
+.fb-pf .btn:disabled{opacity:.45;cursor:default}
+.fb-picks label{display:inline-flex;gap:5px;align-items:center;font:12px var(--mono);padding:4px 9px;border-radius:8px;border:1px solid var(--line);color:var(--fg);cursor:pointer}
 </style>
 </head>
 <body>
@@ -692,62 +821,479 @@ function alertsView() {
   if (alerts.recent.length) C.append(el('section', { class: 'sec', style: 'margin-top:22px' }, el('h2', {}, el('span', { class: 'hb' }, ico('text')), el('span', { text: 'Recently' })),
     ...alerts.recent.slice(0, 30).map(e => alertRow(e.alert, e))));
 }
-// The fleet as the node serving this page has applied its log: its nodes, its runtimes and what happened lately.
+// ─── the fleet ──────────────────────────────────────────────────────────────
+// The fleet as the node serving this page has applied its log. In build mode a plan of the cluster commands the CLI
+// sends: `cluster plan` checks it on the daemon, and it is applied as those commands, one after the other.
+const FB = { mode: 'view', tab: 'topo', sel: null, plan: [], check: null, checking: 0, data: null };
+try { FB.mode = localStorage.getItem('skl_fleet_mode') === 'build' ? 'build' : 'view'; } catch (e) {}
+const FB_COL = ['#67e8f9', '#60a5fa', '#f472b6', '#34d399', '#fb923c', '#a78bfa', '#c084fc', '#fbbf24', '#f87171', '#4ade80', '#38bdf8', '#e879f9'];
+const fbCol = n => FB_COL[[...n].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % FB_COL.length];
+const fbMem = b => b >= 1073741824 ? (b / 1073741824).toFixed(b % 1073741824 ? 1 : 0) + 'G' : Math.round(b / 1048576) + 'M';
+const fbCores = m => (m / 1000).toFixed(m % 1000 ? (m % 100 ? 2 : 1) : 0);
+// A word as the daemon's cluster verbs take it (quote_arg), and as a shell takes it in a script.
+const fbQa = w => String(w).replace(/[%\x00-\x20\x7f]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+const fbSh = w => /^[A-Za-z0-9_@%+=:,.\/{}-]+$/.test(w) ? w : "'" + String(w).replace(/'/g, "'\\''") + "'";
+const fbLine = words => 'socketley cluster ' + words.map(fbSh).join(' ');
+// A line of flags as a shell splits it: quotes keep a space inside a word.
+function fbWords(line) {
+  const out = []; let cur = null, q = null;
+  for (const ch of line) {
+    if (q) { if (ch === q) q = null; else cur += ch; }
+    else if (ch === '"' || ch === "'") { q = ch; cur = cur || ''; }
+    else if (/\s/.test(ch)) { if (cur !== null) { out.push(cur); cur = null; } }
+    else cur = (cur || '') + ch;
+  }
+  if (cur !== null) out.push(cur);
+  return out;
+}
+const fbLabel = n => String(n).replace(/[^A-Za-z0-9_.-]/g, '_');
+// What --replicas says of a runtime, as cluster create takes it.
+const fbCount = r => r.every ? 'all' : r.range ? r.range[0] + '..' + r.range[1] : String(r.replicas);
+// The words of cluster create for a runtime as it is, its secrets as *** (which an edit keeps as they were).
+function fbSpec(r) {
+  const w = [...r.args, '--replicas', fbCount(r)];
+  if (r.on.length) w.push('--on', r.on.join(','));
+  if (r.spread) w.push('--spread', 'zone');
+  if (r.near) w.push('--near', r.near);
+  return w;
+}
+// What one runtime's flags connect it to: another runtime of the fleet named in a value, and --near.
+function fbEdges(f) {
+  const names = new Set(f.runtimes.map(r => r.name)), out = [], seen = new Set();
+  const add = (a, b, label, kind) => { const k = a + '|' + b + '|' + label; if (a !== b && names.has(b) && !seen.has(k)) { seen.add(k); out.push([a, b, label, kind]); } };
+  for (const r of f.runtimes) {
+    const a = r.args;
+    for (let i = 0; i < a.length; i++) {
+      if (!a[i].startsWith('-')) continue;
+      const eq = a[i].indexOf('=');
+      const flag = eq > 0 ? a[i].slice(0, eq) : a[i];
+      const val = eq > 0 ? a[i].slice(eq + 1) : (i + 1 < a.length && !a[i + 1].startsWith('-') ? a[i + 1] : '');
+      for (let v of val.split(',')) {
+        v = v.trim();
+        const at = v.startsWith('@');
+        const target = (at ? v.slice(1) : v).split('/')[0];
+        if (!target || (!at && !names.has(target))) continue;
+        const kind = flag === '--backend' || at ? 'traffic' : flag === '--idp' ? 'auth' : flag === '--storage' ? 'off' : 'uses';
+        add(r.name, target, at ? '@' + target : flag, kind);
+      }
+    }
+    if (r.near) add(r.name, r.near, '--near', 'near');
+  }
+  return out;
+}
+// A button that may be off, as the plan's are while there is nothing to check or apply.
+const fbBtn = (n, label, fn, cls, off) => { const b = btn(n, label, fn, cls); b.disabled = !!off; return b; };
+const FB_ECOL = { traffic: '#67e8f9', auth: '#fdba74', off: '#c084fc', uses: '#93c5fd', near: '#9ca3af' };
+
 async function fleet() {
   crumbs([['Fleet', '#/fleet']]);
   const C = $('#content');
   let f;
   try { f = await (await must(await api('GET', '/api/fleet'))).json(); } catch (e) { C.textContent = ''; C.append(el('p', { class: 'mut', text: e.message })); return; }
   if (view.at !== 'fleet') return;
+  FB.data = f;
+  fbPaint();
+  clearTimeout(fleet.t);
+  fleet.t = setTimeout(() => { if (view.at === 'fleet') fleet(); }, 3000);
+}
+
+function fbPaint() {
+  const f = FB.data, C = $('#content');
+  if (!f) return;
+  const keep = $('#scroll') ? $('#scroll').scrollTop : 0;
   C.textContent = '';
   if (!f.enabled) { C.append(el('p', { class: 'mut', text: 'This daemon is no node of a fleet: start it with --raft-listen and --raft-init, or --raft-join on the others.' })); return; }
-  const mem = b => b >= 1073741824 ? (b / 1073741824).toFixed(b % 1073741824 ? 1 : 0) + 'G' : Math.round(b / 1048576) + 'M';
-  const cores = m => (m / 1000).toFixed(m % 1000 ? (m % 100 ? 2 : 1) : 0);
-  const bar = (used, cap) => { const p = cap ? Math.min(100, used * 100 / cap) : 0; return el('div', { class: 'fbar' }, el('i', { class: p > 90 ? 'hot' : '', style: 'width:' + p.toFixed(1) + '%' })); };
-  const may = me && me.user;
-  const head = (icon, text, n) => el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico(icon)), el('span', { text }), el('span', { class: 'n', text: String(n) })));
-  // ── nodes
-  C.append(head('server', 'Nodes', f.nodes.length));
+  const may = !!(me && me.user);
+  const build = may && FB.mode === 'build';
+  if (FB.sel && !f.runtimes.some(r => r.name === FB.sel)) FB.sel = null;
+  const up = f.nodes.filter(n => n.state === 'up').length, leading = f.role === 'leader';
+  const replicas = f.runtimes.reduce((a, r) => a + r.nodes.length, 0);
+  C.append(el('div', { class: 'fb-head' },
+    el('div', { class: 'chips' },
+      el('span', {}, el('b', { text: String(f.nodes.length) }), document.createTextNode(f.nodes.length === 1 ? ' node' : ' nodes'),
+        document.createTextNode(leading ? (up === f.nodes.length ? ' · all up' : ' · ' + (f.nodes.length - up) + ' down') : '')),
+      el('span', {}, document.createTextNode('leader '), el('b', { text: f.leader || 'none' })),
+      el('span', {}, el('b', { text: String(f.runtimes.length) }), document.createTextNode(' runtimes · '), el('b', { text: String(replicas) }), document.createTextNode(' replicas'))),
+    el('span', { class: 'fb-sp' }),
+    may ? el('div', { class: 'fb-seg' },
+      el('button', { class: build ? '' : 'on', onclick: () => fbMode('view') }, ico('eye'), el('span', { text: 'View' })),
+      el('button', { class: build ? 'on' : '', onclick: () => fbMode('build') }, ico('edit'), el('span', { text: 'Build' }))) : null));
+  const tab = (k, icon, label, n) => el('button', { class: FB.tab === k ? 'on' : '', onclick: () => { FB.tab = k; fbPaint(); } }, ico(icon), el('span', { text: label }), n != null ? el('span', { class: 'n', text: String(n) }) : null);
+  C.append(el('div', { class: 'fb-tabs' }, tab('topo', 'grid', 'Topology'), tab('nodes', 'server', 'Nodes', f.nodes.length), tab('events', 'text', 'Events', f.events.length)));
+  if (FB.tab === 'nodes') fbNodes(C, f, may);
+  else if (FB.tab === 'events') fbEvents(C, f);
+  else fbTopo(C, f, build);
+  if ($('#scroll')) $('#scroll').scrollTop = keep;
+}
+function fbMode(m) {
+  FB.mode = m;
+  try { localStorage.setItem('skl_fleet_mode', m); } catch (e) {}
+  fbPaint();
+}
+
+// Where each planned item would put its runtime, by name, from the last check.
+function fbPlanned() {
+  const by = {};
+  if (FB.check && FB.check.runtimes) for (const r of FB.check.runtimes) by[r.name] = r;
+  return by;
+}
+
+function fbTopo(C, f, build) {
+  const planned = build ? fbPlanned() : {};
+  const left = el('div', { class: 'fb-cvwrap' });
+  if (build && schema) left.append(el('div', { class: 'fb-pal' }, el('span', { class: 'lab', text: 'Add' }),
+    ...schema.types.map(t => el('button', { title: (TYPES[t] || [])[2] || t, onclick: () => fbForm({ type: t }) }, ico(t), el('span', { text: t })))));
+  // Runtimes a plan creates are drawn too, dashed, from the check's answer.
+  const rows = f.runtimes.map(r => ({ r, fresh: false }));
+  if (build) for (const it of FB.plan) if (it.words[0] === 'create' && !f.runtimes.some(r => r.name === it.words[2]))
+    rows.push({ r: { name: it.words[2], type: it.words[1], class: 'planned', args: [], nodes: [], on: [], replicas: 0 }, fresh: true });
+  const edges = fbEdges(f);
+  const svc = el('div', { class: 'fb-svc' }, ...rows.map(x => fbCard(x.r, x.fresh, planned[x.r.name])));
+  const svg = document.createElementNS(SVGNS, 'svg'); svg.setAttribute('class', 'fb-svg');
+  const leg = (kind, label, dash) => el('span', {}, el('i', { style: 'border-top:2px ' + (dash || 'solid') + ' ' + FB_ECOL[kind] }), el('span', { text: label }));
+  left.append(el('div', { class: 'fb-cv' },
+    el('h3', {}, el('span', { text: 'Runtimes and what their flags connect' }), el('span', { class: 'leg' },
+      leg('traffic', 'traffic'), leg('auth', 'sign-in'), leg('off', 'offload', 'dashed'), leg('uses', 'uses'), leg('near', 'near', 'dotted'))),
+    rows.length ? el('div', { class: 'fb-svcwrap' }, svc, svg)
+      : el('p', { class: 'mut', text: build ? 'No fleet runtime yet: pick a type above.' : 'No fleet runtime yet: socketley cluster create <type> <name> ... --replicas N' }),
+    edges.length || !rows.length ? null : el('div', { class: 'fb-hint', text: 'Only what a flag names is drawn: a script that reaches a cache is not.' })));
+  const lanes = el('div', { class: 'fb-lanes' }, ...f.nodes.map(n => fbLane(n, f, planned)));
+  if (build) lanes.append(el('div', { class: 'fb-lane ghost', onclick: () => fbJoin(f) }, ico('plus'), el('div', { text: 'Add a machine' }),
+    el('div', { style: 'font:11px var(--mono);color:var(--dim)', text: 'shows the command it runs' })));
+  left.append(el('div', { class: 'fb-cv' }, el('h3', {}, el('span', { text: 'Where the replicas run' }), el('span', { class: 'leg' },
+      el('span', {}, el('span', { class: 'star', style: 'color:#fde047;display:inline-flex' }, ico('spark')), el('span', { text: 'primary' })),
+      el('span', {}, el('span', { style: 'color:#fb923c;display:inline-flex' }, ico('fire')), el('span', { text: 'at its limit' })),
+      build ? el('span', {}, el('span', { class: 'fb-mini new', text: 'planned' }), el('span', { text: 'after the plan' })) : null)), lanes));
+  if (build) left.append(fbPlan(f));
+  C.append(el('div', { class: 'fb-grid' }, left, fbInspector(f, build)));
+  requestAnimationFrame(() => fbDraw(edges));
+}
+
+function fbCard(r, fresh, pl) {
+  const dots = fresh ? (pl ? pl.after : []).map(() => el('i', { class: 'pl' })) : r.nodes.map(x => el('i', { class: x.ready ? '' : 'cu' }));
+  const tight = (r.tight || []).length;
+  const scaled = pl && !fresh && !pl.removed && pl.after.length !== pl.before.length ? pl.before.length + ' → ' + pl.after.length : '';
+  return el('button', { class: 'fb-rt' + (fresh ? ' new' : '') + (FB.sel === r.name ? ' sel' : ''), style: '--c:' + fbCol(r.name), 'data-k': r.name,
+      onclick: () => { if (!fresh) { FB.sel = FB.sel === r.name ? null : r.name; fbPaint(); } }, onmouseenter: () => fbFocus(r.name), onmouseleave: () => fbFocus(null) },
+    el('div', { class: 'top' }, el('div', { class: 'ic' }, ico(r.type)), el('div', {}, el('b', { text: r.name }), el('div', { class: 'ty', text: r.type + ' · ' + r['class'] }))),
+    el('div', { class: 'bot' }, el('span', { class: 'fb-dots' }, ...dots),
+      fresh ? el('span', { class: 'fb-mini new', text: 'new' })
+        : el('span', { class: 'fb-mini', text: r.every ? 'on every node' : r.replicas + (r.range ? ' (' + r.range[0] + '–' + r.range[1] + ')' : '') + (r.replicas === 1 ? ' replica' : ' replicas') }),
+      scaled ? el('span', { class: 'fb-mini new', text: scaled }) : null,
+      pl && pl.removed ? el('span', { class: 'fb-mini warn', text: 'removed' }) : null,
+      pl && pl.edited ? el('span', { class: 'fb-mini new', text: 'new flags' }) : null,
+      (r.stale || []).length ? el('span', { class: 'fb-mini warn', title: 'Replicas still on the flags before the last edit', text: 'old flags on ' + r.stale.length }) : null,
+      tight ? el('span', { class: 'fb-mini hot', title: 'Runs at its --memory or --cpu on ' + r.tight.join(', ') }, ico('fire'), el('span', { text: 'tight' })) : null,
+      r.note ? el('span', { class: 'fb-mini warn', title: r.note, text: 'unplaced' }) : null));
+}
+
+function fbLane(n, f, planned) {
+  const mine = f.runtimes.filter(r => r.nodes.some(x => x.name === n.name));
+  const reps = mine.map(r => {
+    const x = r.nodes.find(y => y.name === n.name), pl = planned[r.name];
+    const goes = pl && !pl.after.includes(n.name), leaves = pl && pl.leaving.includes(n.name);
+    return el('button', { class: 'fb-rep' + (goes ? ' gone' : ''), style: '--c:' + fbCol(r.name), 'data-k': r.name, onclick: () => { FB.sel = r.name; fbPaint(); } },
+      el('i', { class: 'd' }), el('span', { text: r.name }),
+      el('span', { class: 'x' },
+        r.primary === n.name ? el('span', { class: 'star', title: 'primary' }, ico('spark')) : null,
+        (r.tight || []).includes(n.name) ? el('span', { class: 'fl', title: 'runs at its --memory or --cpu' }, ico('fire')) : null,
+        (r.stale || []).includes(n.name) ? el('span', { class: 'fb-mini warn', title: 'still on the flags before the last edit', text: 'old flags' }) : null,
+        !x.ready ? el('span', { class: 'fb-mini', text: 'starting' }) : null,
+        leaves ? el('span', { class: 'fb-mini warn', text: 'leaves' }) : null));
+  });
+  // What the plan adds here, from the check.
+  for (const [name, pl] of Object.entries(planned))
+    if (pl.after.includes(n.name) && !pl.before.includes(n.name))
+      reps.push(el('div', { class: 'fb-rep new', style: '--c:' + fbCol(name), 'data-k': name }, el('i', { class: 'd' }), el('span', { text: name }),
+        el('span', { class: 'x' }, el('span', { class: 'fb-mini new', text: 'planned' }))));
+  const meter = (lab, pl, giv, used, fmt) => {
+    const p = giv ? Math.min(100, pl * 100 / giv) : 0, u = giv ? Math.min(100, used * 100 / giv) : 0;
+    return el('div', { class: 'fb-meter', title: 'planned ' + fmt(pl) + (giv ? ' of ' + fmt(giv) + ' given' : '') + (used ? ', uses ' + fmt(used) : '') },
+      el('span', { text: lab }),
+      el('div', { class: 'tr' }, el('i', { class: p > 90 ? 'hot' : '', style: 'width:' + p.toFixed(1) + '%' }), used ? el('u', { style: 'left:' + u.toFixed(1) + '%' }) : null),
+      el('span', { class: 'v', text: fmt(pl) + '/' + (giv ? fmt(giv) : '?') }));
+  };
+  const st = n.state === 'up' ? 'up' : n.state === 'down' ? 'down' : '';
+  return el('div', { class: 'fb-lane' + (st === 'down' ? ' down' : '') },
+    el('div', { class: 'lh' }, ico('server'), el('b', { text: n.name, title: n.addr || n.name }), el('span', { class: 'st ' + st, title: n.state + (n.heard_ms != null ? ', heard ' + n.heard_ms + ' ms ago' : '') })),
+    el('div', { class: 'tags' }, n.leader ? el('span', { class: 'fb-mini new', text: 'leader' }) : null, n.zone ? el('span', { class: 'fb-mini', text: 'zone ' + n.zone }) : null,
+      n.self ? el('span', { class: 'fb-mini', text: 'this page' }) : null, n.version ? el('span', { class: 'fb-mini', text: n.version }) : null,
+      n.drain ? el('span', { class: 'fb-mini warn', text: n.replicas ? 'draining' : 'drained' }) : null),
+    meter('RAM', n.planned_ram, n.ram, n.used_ram, fbMem), meter('CPU', n.planned_cpu, n.cpu, n.used_cpu, fbCores),
+    el('div', { class: 'fb-reps' }, ...(reps.length ? reps : [el('div', { class: 'mut', style: 'font-size:12px', text: 'no replica' })])));
+}
+
+function fbDraw(edges) {
+  const host = $('.fb-svcwrap'), svg = $('.fb-svg');
+  if (!host || !svg) return;
+  const hb = host.getBoundingClientRect();
+  svg.textContent = '';
+  const defs = document.createElementNS(SVGNS, 'defs');
+  for (const [k, c] of Object.entries(FB_ECOL)) {
+    const m = document.createElementNS(SVGNS, 'marker');
+    for (const [a, v] of [['id', 'fbar-' + k], ['viewBox', '0 0 10 10'], ['refX', '8'], ['refY', '5'], ['markerWidth', '7'], ['markerHeight', '7'], ['orient', 'auto-start-reverse']]) m.setAttribute(a, v);
+    const p = document.createElementNS(SVGNS, 'path'); p.setAttribute('d', 'M0,0 L10,5 L0,10 z'); p.setAttribute('fill', c);
+    m.append(p); defs.append(m);
+  }
+  svg.append(defs);
+  for (const [a, b, lab, kind] of edges) {
+    const ea = host.querySelector('[data-k="' + CSS.escape(a) + '"]'), eb = host.querySelector('[data-k="' + CSS.escape(b) + '"]');
+    if (!ea || !eb) continue;
+    const A = ea.getBoundingClientRect(), B = eb.getBoundingClientRect();
+    const flat = Math.abs(A.top - B.top) < 4, back = A.left > B.left, up = A.top > B.top;
+    let x1, y1, x2, y2;
+    if (flat) { x1 = (back ? A.left : A.right) - hb.left; y1 = A.top + A.height / 2 - hb.top; x2 = (back ? B.right + 6 : B.left - 6) - hb.left; y2 = B.top + B.height / 2 - hb.top; }
+    else { x1 = A.left + A.width / 2 - hb.left; y1 = (up ? A.top : A.bottom) - hb.top; x2 = B.left + B.width / 2 - hb.left; y2 = (up ? B.bottom + 6 : B.top - 6) - hb.top; }
+    const p = document.createElementNS(SVGNS, 'path');
+    p.setAttribute('d', flat ? `M${x1},${y1} L${x2},${y2}` : `M${x1},${y1} C${x1},${(y1 + y2) / 2} ${x2},${(y1 + y2) / 2} ${x2},${y2}`);
+    p.setAttribute('fill', 'none'); p.setAttribute('stroke', FB_ECOL[kind]); p.setAttribute('stroke-width', kind === 'near' ? '1.5' : '2');
+    if (kind === 'near') p.setAttribute('stroke-dasharray', '2 5');
+    if (kind === 'off') p.setAttribute('stroke-dasharray', '9 5');
+    p.setAttribute('marker-end', 'url(#fbar-' + kind + ')');
+    svg.append(p);
+    const t = document.createElementNS(SVGNS, 'text');
+    t.setAttribute('x', flat ? (x1 + x2) / 2 : x1 + 8); t.setAttribute('y', flat ? y1 - 7 : (y1 + y2) / 2 + 4);
+    t.setAttribute('text-anchor', flat ? 'middle' : 'start'); t.setAttribute('class', 'fb-elab'); t.textContent = lab;
+    svg.append(t);
+  }
+}
+window.addEventListener('resize', () => { if (view.at === 'fleet' && FB.data && FB.tab === 'topo') requestAnimationFrame(() => fbDraw(fbEdges(FB.data))); });
+
+function fbFocus(k) {
+  const w = $('.fb-cvwrap');
+  if (!w) return;
+  w.classList.toggle('focus', !!k);
+  for (const x of w.querySelectorAll('[data-k]')) x.classList.toggle('hl', x.dataset.k === k);
+}
+
+function fbInspector(f, build) {
+  const r = f.runtimes.find(x => x.name === FB.sel);
+  if (!r) return el('aside', { class: 'fb-ins' }, el('div', { class: 'fb-sec' }, el('h4', { text: 'Runtime' }),
+    el('p', { class: 'mut', style: 'font-size:13px;margin:0', text: f.runtimes.length ? 'Pick a runtime to see its flags, where it may run and what it is doing.' : 'Nothing to show yet.' }),
+    build ? el('div', { class: 'fb-hint', text: 'Every change goes into the plan first; the plan is checked by the leader’s own placement and applied as the commands it lists.' }) : null));
+  const ready = r.nodes.filter(x => x.ready).length;
+  const I = el('aside', { class: 'fb-ins', style: '--c:' + fbCol(r.name) });
+  I.append(el('div', { class: 'ih' },
+    el('div', { class: 'top' }, el('div', { class: 'ic' }, ico(r.type)), el('div', { style: 'min-width:0' }, el('b', { text: r.name }), el('div', { class: 'mut', style: 'font-size:12.5px', text: r.type + ' · ' + r['class'] })),
+      el('span', { style: 'flex:1' }), ibtn('close', 'Close', () => { FB.sel = null; fbPaint(); })),
+    el('div', { class: 'tags' }, el('span', { class: 'fb-mini', text: ready + ' of ' + r.nodes.length + ' ready' }), el('span', { class: 'fb-mini', text: fbMem(r.ram) + ' · ' + fbCores(r.cpu) + ' CPU each' }),
+      r.primary ? el('span', { class: 'fb-mini' }, ico('spark'), el('span', { text: 'primary ' + r.primary })) : null)));
+  const count = r.every ? 'one on every node' : String(r.replicas);
+  const rep = el('div', { class: 'fb-sec' }, el('h4', {}, el('span', { text: 'Replicas' }), el('span', { class: 'flag', text: '--replicas ' + fbCount(r) })));
+  if (build && !r.every) {
+    const cur = fbPending(r.name, 'scale');
+    const n = cur ? +cur.words[2] : r.replicas;
+    const lo = r.range ? r.range[0] : 1, hi = r.range ? r.range[1] : 64;
+    const set = v => { v = Math.max(lo, Math.min(hi, v)); fbDrop(r.name, 'scale'); if (v !== r.replicas) fbAdd({ words: ['scale', r.name, String(v)] }); else fbChanged(); };
+    rep.append(el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Count' }),
+      el('span', { class: 'fb-step' }, el('button', { text: '−', onclick: () => set(n - 1) }), el('span', { text: String(n) }), el('button', { text: '+', onclick: () => set(n + 1) })),
+      r.range ? el('span', { class: 'mut', style: 'font-size:12px', text: 'the leader scales it within ' + r.range[0] + '–' + r.range[1] }) : null));
+  }
+  else rep.append(el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Count' }), el('span', { text: count + (r.range ? ', scaled by the leader within ' + r.range[0] + '–' + r.range[1] : '') })));
+  rep.append(el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Running on' }),
+    el('span', {}, ...(r.nodes.length ? r.nodes.map(x => el('span', { class: 'chip' + (x.ready ? ' ready' : ''), text: x.name + (r.primary === x.name ? ' ★' : '') + (x.ready ? '' : ' …') })) : [el('span', { class: 'mut', text: 'nowhere yet' })]))));
+  if (r.note) rep.append(el('div', { class: 'fb-warn' }, ico('info'), el('span', { text: r.note })));
+  if ((r.stale || []).length) rep.append(el('div', { class: 'fb-warn' }, ico('sync'), el('span', { text: 'Still on the flags before the last edit: ' + r.stale.join(', ') + '. Each is made again with the new ones once the one before is ready.' })));
+  I.append(rep);
+  I.append(el('div', { class: 'fb-sec' }, el('h4', { text: 'Placement' }),
+    el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Nodes' }), el('span', { class: 'mono', text: r.on.length ? r.on.join(', ') : 'any' })),
+    el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Over zones' }), el('span', { text: r.spread ? 'yes, --spread zone' : 'no' })),
+    el('div', { class: 'fb-row' }, el('span', { class: 'k', text: 'Near' }), el('span', { class: 'mono', text: r.near || '—' })),
+    el('div', { class: 'fb-hint', text: r['class'] === 'bound' ? 'Bound to the machine it runs on: it is never moved, only made on the nodes it may run on.'
+      : r['class'] === 'data cluster' ? 'A new replica joins its own data cluster and catches up before it counts as ready.' : 'Stateless: a replica starts anywhere it fits.' })));
+  const cmd = 'socketley cluster create ' + r.type + ' ' + r.name + ' ' + fbSpec(r).map(fbSh).join(' ');
+  const sec = el('div', { class: 'fb-sec' }, el('h4', {}, el('span', { text: 'Command' }), el('span', { class: 'flag', text: 'secrets as ***' })), el('div', { class: 'fb-cmd', text: cmd }));
+  const acts = el('div', { class: 'fb-acts' });
+  if (r.type === 'stream' && r.nodes.some(x => x.name === f.self) && (r.args.includes('--storage') || r.args.some(a => a.startsWith('--storage='))))
+    acts.append(btn('storage', 'Tiered storage', () => streamText(r, ['tier', 'status'], 'Tiered storage of ' + r.name, 'Nothing has been offloaded yet.'), 'sm'));
+  if (build) {
+    acts.append(btn('edit', 'Edit', () => fbForm({ edit: r }), 'sm'));
+    acts.append(btn('trash', 'Remove', () => { fbDrop(r.name); fbAdd({ words: ['remove', r.name] }); }, 'sm'));
+  }
+  if (acts.childNodes.length) sec.append(acts);
+  I.append(sec);
+  return I;
+}
+
+// ─── the plan ───
+const fbPending = (name, verb) => FB.plan.find(it => it.words[0] === verb && (verb === 'create' ? it.words[2] : it.words[1]) === name);
+function fbNameOf(it) { return it.words[0] === 'create' ? it.words[2] : it.words[0] === 'rebalance' ? '' : it.words[1]; }
+function fbDrop(name, verb) { FB.plan = FB.plan.filter(it => !(fbNameOf(it) === name && (!verb || it.words[0] === verb))); }
+function fbAdd(it) { FB.plan.push(it); fbChanged(); }
+function fbChanged() { FB.check = null; fbPaint(); fbCheck(); }
+async function fbCheck() {
+  const mine = ++FB.checking;
+  if (!FB.plan.length) { FB.check = null; return; }
+  const words = ['cluster-plan', '--json'];
+  FB.plan.forEach((it, i) => { if (i) words.push(';'); words.push(...it.words.map(fbQa)); });
+  try {
+    const x = await run(...words);
+    if (mine !== FB.checking) return;
+    try { FB.check = JSON.parse(x.out); FB.check.at = Date.now(); } catch (e) { FB.check = { error: (x.out || 'The check failed').trim() }; }
+  } catch (e) { if (mine === FB.checking) FB.check = { error: e.message }; }
+  if (view.at === 'fleet') fbPaint();
+}
+function fbPlan(f) {
+  const P = el('section', { class: 'fb-plan' });
+  const c = FB.check, steps = c && c.steps ? c.steps : [], by = fbPlanned();
+  const refused = steps.filter(s => !s.ok).length;
+  P.append(el('div', { class: 'ph' }, ico('list'), el('b', { text: 'Plan' }),
+    el('span', { class: 'n', text: FB.plan.length + (FB.plan.length === 1 ? ' change' : ' changes') + (refused ? ' · ' + refused + ' refused' : '') }), el('span', { style: 'flex:1' }),
+    el('span', { class: 'mut', style: 'font-size:12px', text: !FB.plan.length ? '' : !c ? 'checking…' : c.error ? c.error : 'checked by the ' + (c.judged_by === 'leader' ? 'leader' : 'follower serving this page') })));
+  if (!FB.plan.length) P.append(el('div', { class: 'mut', style: 'font-size:13px;padding:6px 0', text: 'Nothing planned. Add a runtime from the types above, or pick one and change it.' }));
+  const ops = { create: ['+', 'add'], edit: ['~', 'chg'], scale: ['↕', 'chg'], remove: ['−', 'del'], rebalance: ['⇄', 'chg'], drain: ['↓', 'chg'], undrain: ['↑', 'chg'] };
+  FB.plan.forEach((it, i) => {
+    const s = steps[i], name = fbNameOf(it), pl = by[name];
+    const [op, cls] = ops[it.words[0]] || ['?', 'chg'];
+    const title = it.words[0] === 'create' ? ['Create ', el('b', { text: name }), ', a ' + it.words[1]]
+      : it.words[0] === 'edit' ? ['New flags for ', el('b', { text: name })]
+      : it.words[0] === 'scale' ? [el('b', { text: name }), ' to ' + it.words[2] + ' replicas']
+      : it.words[0] === 'remove' ? ['Remove ', el('b', { text: name }), ' from every node']
+      : it.words[0] === 'rebalance' ? ['Even the fleet out'] : [it.words[0] + ' ', el('b', { text: name })];
+    let sub = '';
+    if (s && !s.ok) sub = s.why;
+    else if (pl && !pl.removed) sub = (pl.after.length ? 'placed on ' + pl.after.join(', ') : 'placed nowhere') + (pl.leaving.length ? '; leaves ' + pl.leaving.join(', ') + ' once replaced' : '') + (pl.why ? '. ' + pl.why : '');
+    if (it.words[0] === 'edit' && s && s.ok) sub += (sub ? '. ' : '') + 'Its replicas are made again with the new flags one at a time, each once the one before is ready.';
+    const ok = s ? s.ok && !(pl && pl.why) : null;
+    P.append(el('div', { class: 'fb-pi' }, el('span', { class: 'op ' + cls, text: op }),
+      el('div', {}, el('div', { class: 't' }, ...title), sub ? el('div', { class: 's', text: sub }) : null, el('code', { text: fbLine(it.words) })),
+      el('div', { style: 'display:flex;flex-direction:column;align-items:flex-end;gap:6px' },
+        ok == null ? el('span', { class: 'r', text: '…' }) : el('span', { class: 'r ' + (ok ? 'ok' : 'no') }, ico(ok ? 'check' : 'info'), el('span', { text: ok ? 'fits' : s && !s.ok ? 'refused' : 'short' })),
+        ibtn('close', 'Take out of the plan', () => { FB.plan.splice(i, 1); fbChanged(); }))));
+  });
+  const script = () => FB.plan.map(it => fbLine(it.words)).join('\n') + '\n';
+  P.append(el('div', { class: 'fb-pf' },
+    fbBtn('copy', 'Copy as script', async () => { try { await navigator.clipboard.writeText(script()); toast('Copied: ' + FB.plan.length + ' commands'); } catch (e) { modal('The plan as a script', [el('pre', { class: 'fb-cmd', text: script() })]); } }, '', !FB.plan.length),
+    fbBtn('eye', 'Check again', () => { FB.check = null; fbPaint(); fbCheck(); }, '', !FB.plan.length),
+    fbBtn('sync', 'Rebalance', () => { fbDrop('', 'rebalance'); fbAdd({ words: ['rebalance'] }); }),
+    el('span', { style: 'flex:1' }),
+    FB.plan.length ? fbBtn('trash', 'Clear', () => { FB.plan = []; fbChanged(); }, 'sm') : null,
+    fbBtn('play', 'Apply plan', fbApply, 'pri', !(FB.plan.length && c && !c.error && !refused))));
+  return P;
+}
+async function fbApply() {
+  if (!FB.plan.length) return;
+  if (!await ask({ title: 'Apply ' + FB.plan.length + (FB.plan.length === 1 ? ' change?' : ' changes?'), text: 'Each runs as the command shown, through the leader, in this order; the first that is refused stops the rest.', ok: 'Apply' })) return;
+  while (FB.plan.length) {
+    const it = FB.plan[0], w = it.words;
+    const args = w[0] === 'create' || w[0] === 'edit' ? ['cluster-' + w[0], ...w.slice(1).map(fbQa)] : w[0] === 'rebalance' ? ['cluster-rebalance'] : ['cluster-' + w[0], ...w.slice(1)];
+    let x;
+    try { x = await run(...args); } catch (e) { fail(e); break; }
+    if (x.code) { toast(fbLine(w) + ': ' + (x.out || 'refused').trim().split('\n')[0], 'bad', 9000); break; }
+    FB.plan.shift();
+  }
+  if (!FB.plan.length) toast('The plan is in the log; the leader places it now');
+  FB.check = null;
+  fleet();
+  fbCheck();
+}
+
+// Create a fleet runtime or edit one: the flags as cluster create takes them, plus where it may run.
+function fbForm({ type, edit }) {
+  const f = FB.data, t = edit ? edit.type : type;
+  const offered = schema ? schema.flags.filter(x => x.types.includes(t) && !x.hidden && x.flag !== '-s' && x.flag !== '--test') : [];
+  const name = el('input', { class: 'inp mono', placeholder: 'name', spellcheck: 'false', value: edit ? edit.name : '' });
+  if (edit) name.disabled = true;
+  const flags = el('input', { class: 'inp mono', spellcheck: 'false', placeholder: '-p 8080', value: edit ? edit.args.map(fbSh).join(' ') : '' });
+  const reps = el('input', { class: 'inp mono', spellcheck: 'false', placeholder: '1, all, or 2..4', value: edit ? fbCount(edit) : '1' });
+  const on = new Set(edit ? edit.on : []);
+  const picks = el('div', { class: 'fb-picks' }, ...f.nodes.map(n => {
+    const cb = el('input', { type: 'checkbox' }); cb.checked = on.has(fbLabel(n.name));
+    cb.onchange = () => cb.checked ? on.add(fbLabel(n.name)) : on.delete(fbLabel(n.name));
+    return el('label', {}, cb, el('span', { text: n.name }));
+  }));
+  const spread = el('input', { type: 'checkbox' }); spread.checked = !!(edit && edit.spread);
+  const zones = new Set(f.nodes.map(n => n.zone).filter(Boolean));
+  const near = el('select', { class: 'inp' }, el('option', { value: '', text: '—' }), ...f.runtimes.filter(r => !edit || r.name !== edit.name).map(r => el('option', { value: r.name, text: r.name })));
+  near.value = edit ? edit.near || '' : '';
+  const opts = el('div', { class: 'fb-opts' }, ...offered.map(x => el('button', { title: x.label + ': ' + x.help, text: x.flag, onclick: () => {
+    flags.value = (flags.value.trim() + ' ' + x.flag + (x.kind === 'switch' ? '' : ' ')).trimStart(); flags.focus(); } })));
+  const err = el('div', { class: 'fb-warn', hidden: true });
+  const body = el('div', { class: 'fb-form' },
+    el('label', { text: 'Name' }), name,
+    el('label', { text: 'Flags' }), flags,
+    offered.length ? el('label', { text: 'Offered' }) : null, offered.length ? el('div', { style: 'min-width:0' }, opts) : null,
+    el('label', { text: 'Replicas' }), reps,
+    el('label', { text: 'Only on' }), f.nodes.length ? picks : el('span', { class: 'mut', text: 'no node yet' }),
+    el('label', { text: 'Over zones' }), el('label', { style: 'display:flex;gap:6px;align-items:center;color:var(--fg)' }, spread, el('span', { text: zones.size ? '--spread zone, over ' + [...zones].join(', ') : '--spread zone (no node names a --raft-zone yet)' })),
+    el('label', { text: 'Near' }), near,
+    el('div', { style: 'grid-column:1/-1' }, err,
+      edit ? el('div', { class: 'fb-hint', text: 'The whole set of flags, as cluster create takes them; a secret left as *** keeps its value. Each replica is made again with them, one at a time.' })
+        : el('div', { class: 'fb-hint', text: 'Every node that runs a replica runs these flags; {node} stands for its name, {node.addr} for its address. A file a flag names must exist on each node.' })));
+  const add = () => {
+    const nm = name.value.trim(), w = fbWords(flags.value), rc = reps.value.trim() || '1';
+    if (!edit && !nm) { err.hidden = false; err.textContent = 'A runtime needs a name.'; return; }
+    if (!edit && f.runtimes.some(r => r.name === nm)) { err.hidden = false; err.textContent = nm + ' is a fleet runtime already: edit it instead.'; return; }
+    const words = edit ? ['edit', edit.name] : ['create', t, nm];
+    words.push(...w, '--replicas', rc);
+    if (on.size) words.push('--on', [...on].join(','));
+    if (spread.checked) words.push('--spread', 'zone');
+    if (near.value) words.push('--near', near.value);
+    if (edit && words.slice(2).join('\n') === fbSpec(edit).join('\n')) { D.close(); return; }
+    fbDrop(edit ? edit.name : nm, edit ? 'edit' : 'create');
+    D.close();
+    fbAdd({ words });
+  };
+  const D = modal(edit ? 'Edit ' + edit.name : 'New fleet runtime: ' + t, [body], [el('span', { style: 'flex:1' }), btn(null, 'Cancel', () => D.close()), btn('plus', edit ? 'Put in the plan' : 'Add to the plan', add, 'pri')], true);
+  setTimeout(() => (edit ? flags : name).focus(), 0);
+}
+
+// What a new machine runs to join: Raft over its mesh, or over its own address.
+function fbJoin(f) {
+  const lead = f.nodes.find(n => n.leader) || f.nodes[0] || {};
+  const addr = lead.addr || '<address of ' + (lead.name || 'a node') + '>';
+  const mesh = /^mesh:/.test(addr) || /^100\.|^fd/.test(addr);
+  const port = (/:(\d+)$/.exec(addr) || [])[1] || '7946';
+  const lines = [
+    '# over the mesh, with no public address of its own:',
+    'socketley daemon --raft-name <name> --raft-listen mesh:<its mesh node>:' + port + ' --raft-join ' + addr,
+    '',
+    '# or over its own address, with the certificates the others use:',
+    'socketley daemon --raft-name <name> --raft-listen <its address>:' + port + ' --raft-join ' + addr + ' \\',
+    '    --raft-cert <cert> --raft-key <key> --raft-ca <ca>',
+    '',
+    '# a rack, a site or a provider, for --spread zone:',
+    '#   --raft-zone <zone>'
+  ];
+  const D = modal('Add a machine', [el('p', { class: 'mut', style: 'margin-top:0', text: 'The page does not make nodes: run this on the new machine, and it joins the fleet as a voter. ' + (mesh ? 'This fleet runs Raft over its mesh.' : '') }), el('pre', { class: 'fb-cmd', text: lines.join('\n') })],
+    [el('span', { style: 'flex:1' }), btn('copy', 'Copy', async () => { try { await navigator.clipboard.writeText(lines.join('\n') + '\n'); toast('Copied'); } catch (e) {} }), btn(null, 'Close', () => D.close())], true);
+}
+
+function fbNodes(C, f, may) {
   const N = el('table', { class: 'mtbl', style: 'margin-bottom:26px' });
+  const bar = (used, cap) => { const p = cap ? Math.min(100, used * 100 / cap) : 0; return el('div', { class: 'fbar' }, el('i', { class: p > 90 ? 'hot' : '', style: 'width:' + p.toFixed(1) + '%' })); };
   N.append(el('tr', {}, el('th', { text: 'Node' }), el('th', { text: 'Version' }), el('th', { text: 'State' }), el('th', { text: 'Memory planned / given' }), el('th', { text: 'CPU planned / given' }), el('th', { text: 'Replicas' }), el('th')));
   for (const n of f.nodes) {
     const state = n.state + (n.leader ? ' (leader)' : '') + (n.drain ? (n.replicas ? ', draining' : ', drained') : '') + (n.heard_ms != null ? ' · ' + n.heard_ms + ' ms ago' : '');
-    N.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: n.name }), n.self ? el('span', { class: 'mut', text: ' this page' }) : null),
+    N.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: n.name }), n.self ? el('span', { class: 'mut', text: ' this page' }) : null, n.zone ? el('div', { class: 'mut', style: 'font-size:12px', text: 'zone ' + n.zone }) : null),
       el('td', { class: 'mut', text: n.version || '?' }),
       el('td', { class: n.state === 'down' ? 'bad2' : n.drain ? 'warn2' : '', text: state }),
-      el('td', {}, el('span', { class: 'num', text: mem(n.planned_ram) + ' / ' + (n.ram ? mem(n.ram) : '?') + (n.used_ram ? ' · uses ' + mem(n.used_ram) : '') }), bar(n.planned_ram, n.ram)),
-      el('td', {}, el('span', { class: 'num', text: cores(n.planned_cpu) + ' / ' + (n.cpu ? cores(n.cpu) : '?') + (n.used_cpu ? ' · uses ' + cores(n.used_cpu) : '') }), bar(n.planned_cpu, n.cpu)),
+      el('td', {}, el('span', { class: 'num', text: fbMem(n.planned_ram) + ' / ' + (n.ram ? fbMem(n.ram) : '?') + (n.used_ram ? ' · uses ' + fbMem(n.used_ram) : '') }), bar(n.planned_ram, n.ram)),
+      el('td', {}, el('span', { class: 'num', text: fbCores(n.planned_cpu) + ' / ' + (n.cpu ? fbCores(n.cpu) : '?') + (n.used_cpu ? ' · uses ' + fbCores(n.used_cpu) : '') }), bar(n.planned_cpu, n.cpu)),
       el('td', { class: 'num', text: String(n.replicas) }),
       el('td', { class: 'r' }, may ? (n.drain ? btn('play', 'Undrain', async () => { if (await act(['cluster-undrain', n.name], n.name + ' takes replicas again')) fleet(); }, 'sm')
                                              : btn('stop', 'Drain', async () => { if (await act(['cluster-drain', n.name], n.name + ' is being drained')) fleet(); }, 'sm')) : null)));
   }
   C.append(N);
-  // ── runtimes
-  C.append(head('pulse', 'Runtimes', f.runtimes.length));
   const R = el('table', { class: 'mtbl', style: 'margin-bottom:26px' });
-  R.append(el('tr', {}, el('th', { text: 'Runtime' }), el('th', { text: 'Type' }), el('th', { text: 'Replicas' }), el('th', { text: 'Demand' }), el('th', { text: 'Where' }), el('th')));
+  R.append(el('tr', {}, el('th', { text: 'Runtime' }), el('th', { text: 'Type' }), el('th', { text: 'Replicas' }), el('th', { text: 'Demand' }), el('th', { text: 'Where' })));
   for (const r of f.runtimes) {
     const where = r.nodes.map(x => el('span', { class: 'chip' + (x.ready ? ' ready' : ''), title: x.ready ? 'ready' : 'starting', text: x.name + (r.primary === x.name ? ' ★' : '') + (x.ready ? '' : ' …') }));
     R.append(el('tr', {}, el('td', { class: 'w' }, el('b', { text: r.name }), r.note ? el('div', { class: 'warn2', style: 'font-size:12px', text: r.note }) : null),
       el('td', { class: 'mut', text: r.type + ' · ' + r['class'] }),
-      el('td', { class: 'num', text: (r.every ? 'all (' + r.replicas + ')' : String(r.replicas)) + (r.on.length ? ' on ' + r.on.join(', ') : '') }),
-      el('td', { class: 'num mut', text: mem(r.ram) + ' · ' + cores(r.cpu) }),
-      el('td', {}, ...(where.length ? where : [el('span', { class: 'mut', text: 'nowhere yet' })])),
-      el('td', { class: 'r' }, may && !r.every ? btn('edit', 'Scale', async () => {
-        const n = await ask({ title: 'Replicas of ' + r.name, text: 'How many, 1 to 64.', input: true });
-        if (n && await act(['cluster-scale', r.name, String(n).trim()], r.name + ' scaled to ' + String(n).trim())) fleet();
-      }, 'sm') : null)));
+      el('td', { class: 'num', text: (r.every ? 'all (' + r.replicas + ')' : String(r.replicas)) + (r.range ? ' in ' + r.range[0] + '..' + r.range[1] : '') + (r.on.length ? ' on ' + r.on.join(', ') : '') }),
+      el('td', { class: 'num mut', text: fbMem(r.ram) + ' · ' + fbCores(r.cpu) }),
+      el('td', {}, ...(where.length ? where : [el('span', { class: 'mut', text: 'nowhere yet' })]))));
   }
-  if (!f.runtimes.length) R.append(el('tr', {}, el('td', { class: 'mut', colspan: '6', text: 'No fleet runtime yet: socketley cluster create <type> <name> ... --replicas N' })));
+  if (!f.runtimes.length) R.append(el('tr', {}, el('td', { class: 'mut', colspan: '5', text: 'No fleet runtime yet: socketley cluster create <type> <name> ... --replicas N' })));
   C.append(R);
-  // ── events
-  C.append(head('text', 'Events', f.events.length));
+}
+
+function fbEvents(C, f) {
   const E = el('div', { class: 'panel' });
   for (const e of f.events) E.append(el('div', { style: 'font-size:13px;padding:3px 0' }, el('span', { class: 'mut num', text: new Date(e.at * 1000).toLocaleTimeString() + '  ' }), el('span', { text: e.text })));
   if (!f.events.length) E.append(el('div', { class: 'mut', text: 'Nothing has moved since this daemon started.' }));
   C.append(E);
-  clearTimeout(fleet.t);
-  fleet.t = setTimeout(() => { if (view.at === 'fleet') fleet(); }, 3000);
 }
 async function domains() {
   crumbs([['Domains', '#/domains']]);

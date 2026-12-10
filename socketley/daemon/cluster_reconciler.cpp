@@ -255,7 +255,10 @@ void cluster_reconciler::report_status(const cl::want& want)
         // Ready: a cache holding the copy a drain may rely on, anything else once its worker listens.
         // A runtime of a data cluster says whether its copy has caught up (cluster_ready); without the field, its port is all.
         const std::string detail = m_handler.worker_detail(item.name);
-        const bool ready_now = want.serving && (item.cache ? cl::copy_ready(detail, item.epoch)
+        // A replica still on the flags an edit replaced is about to go, and is never what a refresh waits for.
+        const auto made = m_made.find(item.name);
+        const bool current = made == m_made.end() || made->second == signature(item);
+        const bool ready_now = want.serving && current && (item.cache ? cl::copy_ready(detail, item.epoch)
                                                            : inst->endpoint_live() && detail.find("\ncluster_ready:0") == std::string::npos
                                                                  && !detail.starts_with("cluster_ready:0"));
         if (ready_now)

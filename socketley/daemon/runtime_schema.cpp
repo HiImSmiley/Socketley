@@ -1,6 +1,7 @@
 #include "runtime_schema.h"
 #include "../shared/runtime/runtime_config_apply.h"
 #include "../shared/json/json_escape.h"
+#include "../runtime/mail/mail_instance.h"
 
 #include <iterator>
 #include <string_view>
@@ -709,6 +710,49 @@ std::string_view state_key(const row& r)
     return {};
 }
 
+namespace
+{
+
+// The flags whose value is the secret itself; test_dashboard_fleet holds a runtime's --secret-key out of /api/fleet.
+constexpr std::string_view secret_flags[] = {"--master-pw", "--secret-key", "--join"};
+
+}   // namespace
+
+bool is_secret_flag(std::string_view flag)
+{
+    for (std::string_view f : secret_flags)
+        if (f == flag)
+            return true;
+    return false;
+}
+
+std::vector<std::string> redacted(const std::vector<std::string>& args)
+{
+    std::vector<std::string> out;
+    out.reserve(args.size());
+    bool hide_next = false, relay_next = false;
+    for (const std::string& w : args)
+    {
+        const size_t eq = w.find('=');
+        const std::string_view flag = std::string_view(w).substr(0, eq);
+        if (hide_next)
+            out.emplace_back("***");
+        else if (relay_next)
+            out.push_back(mail_redacted_relay(w));
+        else if (eq != std::string::npos && w.starts_with("--") && is_secret_flag(flag))
+            out.push_back(w.substr(0, eq + 1) + "***");
+        else if (eq != std::string::npos && flag == "--relay")
+            out.push_back(w.substr(0, eq + 1) + mail_redacted_relay(std::string_view(w).substr(eq + 1)));
+        else
+            out.push_back(w);
+        // A value is never read as the flag before the next value.
+        const bool value = hide_next || relay_next;
+        hide_next  = !value && is_secret_flag(w);
+        relay_next = !value && w == "--relay";
+    }
+    return out;
+}
+
 bool is_path_flag(std::string_view flag)
 {
     // An empty argument is no flag, though it equals every row's empty alias.
@@ -824,6 +868,8 @@ const std::string& json()
             }
             if (r.hidden)
                 o += ",\"hidden\":true";
+            if (is_secret_flag(r.flag))
+                o += ",\"secret\":true";
             o += "}";
         }
         o += "\n],\"live\":[";

@@ -122,6 +122,17 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- cluster: `cluster edit <name> <flags>` changes a cluster runtime's flags and makes its replicas again with them one
+  at a time, each only once the others run, a cache's primary last; without `--replicas` the count stays, and a
+  secret flag's value sent back as `***` keeps the old one. `cluster plan <command> [; <command>...]` says what a
+  batch of create, edit, scale, remove, drain, undrain and rebalance would do before anything is applied: each command
+  taken or refused and why, and per runtime where it runs now and would run after. `cluster rebalance --dry-run`
+  names the moves without making them. An edit is refused while the nodes run different versions.
+- dashboard: the fleet page is a builder: the topology of nodes, zones and runtimes with the links between them, a
+  runtime's inspector (flags, replicas, the stream's tiered storage), and a build mode that collects create, edit,
+  scale, remove and drain into a plan, checks it with `cluster plan` and applies it command by command. `/api/fleet`
+  names each node's zone and address and each runtime's flags, spread, near and replica range, with the values of
+  `--master-pw`, `--secret-key`, `--join` and a relay's password shown as `***`.
 - db: `/_ui`, a page that browses the database in a browser: its collections with their access, indexes and expiry,
   each collection's documents in a grid with a filter (`level >= 3 and name ^= A`, or JSON), a sort and pages, a
   document read, changed, made or deleted in a JSON editor that writes at the version it read, and a collection's

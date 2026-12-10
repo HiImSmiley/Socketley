@@ -1736,7 +1736,7 @@ int daemon_handler::process_parsed(ipc_connection* conn, const parsed_args& pa)
         case fnv1a("create"): case fnv1a("start"): case fnv1a("stop"): case fnv1a("remove"): case fnv1a("edit"):
         case fnv1a("import"): case fnv1a("restart"): case fnv1a("reload"): case fnv1a("cluster-create"):
         case fnv1a("cluster-remove"): case fnv1a("cluster-scale"): case fnv1a("cluster-drain"): case fnv1a("cluster-undrain"):
-        case fnv1a("cluster-update"): case fnv1a("cluster-rebalance"):
+        case fnv1a("cluster-update"): case fnv1a("cluster-rebalance"): case fnv1a("cluster-edit"):
             m_image_trim_due = true;
             break;
         default:
@@ -1807,7 +1807,9 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("cluster-undrain"): return cmd_cluster_drain(conn, pa, false);
         case fnv1a("cluster-drained"): return cmd_cluster_drained(conn, pa);
         case fnv1a("cluster-update"):  return cmd_cluster_update(conn, pa);
-        case fnv1a("cluster-rebalance"): return cmd_cluster_rebalance(conn);
+        case fnv1a("cluster-rebalance"): return cmd_cluster_rebalance(conn, pa);
+        case fnv1a("cluster-edit"):   return cmd_cluster_edit(conn, pa);
+        case fnv1a("cluster-plan"):   return cmd_cluster_plan(conn, pa);
         case fnv1a("daemon-name"):    return cmd_daemon_name(conn, pa);
         case fnv1a("daemon-cluster"): return cmd_daemon_cluster(conn, pa);
         case fnv1a("dashboard"):     return cmd_dashboard(conn);
@@ -12125,68 +12127,56 @@ int submit_cluster_command(raft_host& raft, const socketley::cluster::command& c
 
 }   // namespace
 
-int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& pa)
+namespace {
+
+// Every word of a cluster command from `from` on, as the CLI's quote_arg sent it, so a flag with a space in it is one
+// argument here as on the command line.
+bool unquote_words(const parsed_args& pa, size_t from, std::vector<std::string>& out)
+{
+    for (size_t i = from; i < pa.count; ++i)
+    {
+        std::string w;
+        if (!socketley::cluster::unquote_arg(pa.args[i], w))
+            return false;
+        out.push_back(std::move(w));
+    }
+    return true;
+}
+
+// The spec `cluster create` and `cluster edit` take from the words after the name: --replicas, --on, --spread and
+// --near are the cluster's, every other word is the runtime's flags.  Empty, or the operator's reason.
+std::string parse_cluster_spec(const std::vector<std::string>& words, size_t from, socketley::cluster::spec& sp,
+                               bool& counted)
 {
     namespace cl = socketley::cluster;
-    if (!m_raft)
+    counted = false;
+    for (size_t i = from; i < words.size(); ++i)
     {
-        conn->write_buf = raft_needed;
-        return 1;
-    }
-    if (pa.count < 3)
-    {
-        conn->write_buf = "usage: cluster create <type> <name> [flags] [--replicas <n>]\n";
-        return 1;
-    }
-
-    cl::command c;
-    c.op          = cl::op::create;
-    c.sp.replicas = 1;
-    // Every word arrives quoted (the CLI's quote_arg), so a flag with a space in it is one argument here as on the command line.
-    auto word = [&](size_t i, std::string& out) { return cl::unquote_arg(pa.args[i], out); };
-    if (!word(1, c.sp.type) || !word(2, c.name))
-    {
-        conn->write_buf = "a word of the command is not correctly quoted\n";
-        return 1;
-    }
-    for (size_t i = 3; i < pa.count; ++i)
-    {
-        std::string arg;
-        if (!word(i, arg))
-        {
-            conn->write_buf = "a word of the command is not correctly quoted\n";
-            return 1;
-        }
+        const std::string& arg = words[i];
+        const bool has_value = i + 1 < words.size() && !words[i + 1].empty();
         // Its replicas over the nodes' --raft-zone first, and beside another runtime's.
         if (arg == "--spread" || arg == "--near")
         {
-            std::string v;
-            if (i + 1 >= pa.count || !word(i + 1, v) || v.empty() || (arg == "--spread" && v != "zone"))
-            {
-                conn->write_buf = arg == "--spread" ? "--spread takes zone: --spread zone\n" : "--near takes a runtime's name\n";
-                return 1;
-            }
+            if (!has_value || (arg == "--spread" && words[i + 1] != "zone"))
+                return arg == "--spread" ? "--spread takes zone: --spread zone" : "--near takes a runtime's name";
             if (arg == "--spread")
-                c.sp.spread = true;
+                sp.spread = true;
             else
-                c.sp.near = v;
+                sp.near = words[i + 1];
             ++i;
             continue;
         }
         // The nodes it may run on, as node names, which {node} would turn them into.
         if (arg == "--on")
         {
-            std::string list;
-            if (i + 1 >= pa.count || !word(i + 1, list) || list.empty())
-            {
-                conn->write_buf = "--on takes node names: --on vps1,vps2\n";
-                return 1;
-            }
+            if (!has_value)
+                return "--on takes node names: --on vps1,vps2";
+            const std::string& list = words[i + 1];
             for (size_t at = 0; at <= list.size();)
             {
                 const size_t comma = std::min(list.find(',', at), list.size());
                 if (comma > at)
-                    c.sp.on.push_back(cl::node_label(list.substr(at, comma - at)));
+                    sp.on.push_back(cl::node_label(list.substr(at, comma - at)));
                 at = comma + 1;
             }
             ++i;
@@ -12194,17 +12184,15 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
         }
         if (arg != "--replicas")
         {
-            c.sp.args.push_back(std::move(arg));
+            sp.args.push_back(arg);
             continue;
         }
-        uint32_t n = 0;
-        std::string count;
-        if (i + 1 < pa.count)
-            word(i + 1, count);
+        counted = true;
+        const std::string count = i + 1 < words.size() ? words[i + 1] : std::string();
+        ++i;
         if (count == "all")
         {
-            c.sp.every = true;
-            ++i;
+            sp.every = true;
             continue;
         }
         // <n>..<max>: started with n, and scaled up to max while every replica runs at its limit.
@@ -12216,27 +12204,170 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
             const auto [e2, c2] = std::from_chars(b.data(), b.data() + b.size(), hi);
             if (a.empty() || b.empty() || c1 != std::errc{} || c2 != std::errc{} || e1 != a.data() + a.size()
                 || e2 != b.data() + b.size())
-            {
-                conn->write_buf = "--replicas takes a count, <n>..<max>, or all\n";
-                return 1;
-            }
-            c.sp.replicas     = lo;
-            c.sp.replicas_min = lo;
-            c.sp.replicas_max = hi;
-            ++i;
+                return "--replicas takes a count, <n>..<max>, or all";
+            sp.replicas     = lo;
+            sp.replicas_min = lo;
+            sp.replicas_max = hi;
             continue;
         }
-        const std::string_view v = count;
-        const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
-        if (v.empty() || ec != std::errc{} || end != v.data() + v.size())
+        uint32_t n = 0;
+        const auto [end, ec] = std::from_chars(count.data(), count.data() + count.size(), n);
+        if (count.empty() || ec != std::errc{} || end != count.data() + count.size())
+            return "--replicas takes a count, or all for one on every node";
+        sp.replicas = n;
+    }
+    return {};
+}
+
+// The flags of a spec as one line, its secrets as ***.
+std::string spec_line(const socketley::cluster::spec& sp)
+{
+    std::string out;
+    for (const std::string& a : runtime_schema::redacted(sp.args))
+        out += (out.empty() ? "" : " ") + a;
+    out += std::string(out.empty() ? "" : " ") + "--replicas "
+         + (sp.every ? std::string("all") : sp.replicas_max ? std::to_string(sp.replicas_min) + ".." + std::to_string(sp.replicas_max)
+                                                            : std::to_string(sp.replicas));
+    if (!sp.on.empty())
+    {
+        out += " --on ";
+        for (size_t i = 0; i < sp.on.size(); ++i)
+            out += (i ? "," : "") + sp.on[i];
+    }
+    if (sp.spread)
+        out += " --spread zone";
+    if (!sp.near.empty())
+        out += " --near " + sp.near;
+    return out;
+}
+
+}   // namespace
+
+int daemon_handler::cluster_spec_of(const std::vector<std::string>& words, bool edit, socketley::cluster::command& c,
+                                    std::string& out)
+{
+    namespace cl = socketley::cluster;
+    // create <type> <name> [flags], edit <name> [flags]
+    if (words.size() < (edit ? 2u : 3u))
+    {
+        out = edit ? "usage: cluster edit <name> [flags] [--replicas <n>]\n" : "usage: cluster create <type> <name> [flags] [--replicas <n>]\n";
+        return 1;
+    }
+    c = {};
+    c.op          = edit ? cl::op::edit : cl::op::create;
+    c.name        = words[edit ? 1 : 2];
+    c.sp.replicas = 1;
+    const cl::spec* was = nullptr;
+    if (edit)
+    {
+        const auto it = m_raft->cluster().specs.find(c.name);
+        if (it == m_raft->cluster().specs.end())
         {
-            conn->write_buf = "--replicas takes a count, or all for one on every node\n";
+            out = "cluster runtime not found: " + c.name + "\n";
             return 1;
         }
-        c.sp.replicas = n;
+        was       = &it->second;
+        c.sp.type = was->type;
+    }
+    else
+        c.sp.type = words[1];
+    bool counted = false;
+    if (const std::string why = parse_cluster_spec(words, edit ? 2 : 3, c.sp, counted); !why.empty())
+    {
+        out = why + "\n";
+        return 1;
+    }
+    if (!edit)
+        return 0;
+    // The count is the fleet's, which scale and the autoscaler move, so an edit that names none keeps it.
+    if (!counted)
+    {
+        c.sp.replicas     = was->replicas;
+        c.sp.every        = was->every;
+        c.sp.replicas_min = was->replicas_min;
+        c.sp.replicas_max = was->replicas_max;
+    }
+    // A secret shown as *** keeps the value it had, so the flags a page or `cluster placement` showed can be sent back.
+    auto old_value = [&](std::string_view flag) -> const std::string* {
+        const std::string* v = nullptr;
+        for (size_t i = 0; i + 1 < was->args.size(); ++i)
+            if (was->args[i] == flag)
+                v = &was->args[i + 1];
+        return v;
+    };
+    for (size_t i = 0; i < c.sp.args.size(); ++i)
+    {
+        std::string& a = c.sp.args[i];
+        const bool next_hidden = i + 1 < c.sp.args.size() && (runtime_schema::is_secret_flag(a) || a == "--relay");
+        if (!next_hidden)
+            continue;
+        std::string& v = c.sp.args[i + 1];
+        const std::string* had = old_value(a);
+        const bool masked = a == "--relay" ? had && v == mail_redacted_relay(*had) && v != *had : v == "***";
+        if (!masked)
+            continue;
+        if (!had)
+        {
+            out = "*** stands for the value " + a + " had, and " + c.name + " had none\n";
+            return 1;
+        }
+        v = *had;
         ++i;
     }
+    return 0;
+}
 
+int daemon_handler::cluster_flags_check(const socketley::cluster::command& c, std::string& out)
+{
+    namespace cl = socketley::cluster;
+    // A runtime of this name here would keep the replica out, so it is said now and not found at the first tick.
+    runtime_instance* here = m_manager.get(c.name);
+    if (c.op == cl::op::create && here)
+    {
+        out = "a local runtime named " + c.name + " exists on this node, and a cluster runtime cannot take its name\n";
+        return 1;
+    }
+    // The flags are run through `create --test` as this node would run them, so a typo is refused here and not on
+    // every node at once; under a scratch name where this node runs a replica of it already.
+    std::string scratch = c.name;
+    if (here)
+    {
+        scratch = c.name.substr(0, std::min<size_t>(c.name.size(), 120)) + ".check";
+        while (m_manager.get(scratch))
+            scratch += '_';
+    }
+    std::vector<std::string> dry = {"create", c.sp.type, scratch};
+    // Without --memory and --cpu where this node has no cgroups to hold them, as its replica would run.
+    const std::vector<std::string> flags = socketley::cgroup::host().active() ? c.sp.args : cl::without_limits(c.sp.args);
+    for (std::string& a : m_raft->expand_addr(cl::expand_args(flags, m_raft->node_name(m_raft->self()))))
+        dry.push_back(std::move(a));
+    dry.push_back("--test");
+    std::string said;
+    if (const int rc = run_internal(dry, said, false); rc != 0)
+    {
+        out = said.empty() ? "the flags were refused\n" : said;
+        return rc;
+    }
+    return 0;
+}
+
+int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace cl = socketley::cluster;
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    std::vector<std::string> words = {"create"};
+    if (!unquote_words(pa, 1, words))
+    {
+        conn->write_buf = "a word of the command is not correctly quoted\n";
+        return 1;
+    }
+    cl::command c;
+    if (const int rc = cluster_spec_of(words, false, c, conn->write_buf); rc != 0)
+        return rc;
     if (const std::string why = cl::refusal(c); !why.empty())
     {
         conn->write_buf = why + "\n";
@@ -12247,26 +12378,216 @@ int daemon_handler::cmd_cluster_create(ipc_connection* conn, const parsed_args& 
         conn->write_buf = why + "\n";
         return 1;
     }
-    // A runtime of this name here would keep the replica out, so it is said now and not found at the first tick.
-    if (m_manager.get(c.name))
+    if (const int rc = cluster_flags_check(c, conn->write_buf); rc != 0)
+        return rc;
+    return submit_cluster_command(*m_raft, c, conn->write_buf);
+}
+
+// cluster edit <name> [flags]: the spec as cluster create takes it, rolled out a replica at a time.
+int daemon_handler::cmd_cluster_edit(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace cl = socketley::cluster;
+    if (!m_raft)
     {
-        conn->write_buf = "a local runtime named " + c.name + " exists on this node, and a cluster runtime cannot take its name\n";
+        conn->write_buf = raft_needed;
         return 1;
     }
-    // The flags are run through `create --test` as this node would run them, so a typo is refused here and not on every node at once.
-    std::string out;
-    std::vector<std::string> dry = {"create", c.sp.type, c.name};
-    // Without --memory and --cpu where this node has no cgroups to hold them, as its replica would run.
-    const std::vector<std::string> flags = socketley::cgroup::host().active() ? c.sp.args : cl::without_limits(c.sp.args);
-    for (std::string& a : m_raft->expand_addr(cl::expand_args(flags, m_raft->node_name(m_raft->self()))))
-        dry.push_back(std::move(a));
-    dry.push_back("--test");
-    if (const int rc = run_internal(dry, out, false); rc != 0)
+    std::vector<std::string> words = {"edit"};
+    if (!unquote_words(pa, 1, words))
     {
-        conn->write_buf = out.empty() ? "the flags were refused\n" : out;
+        conn->write_buf = "a word of the command is not correctly quoted\n";
+        return 1;
+    }
+    cl::command c;
+    if (const int rc = cluster_spec_of(words, true, c, conn->write_buf); rc != 0)
+        return rc;
+    if (const std::string why = cl::refusal(c); !why.empty())
+    {
+        conn->write_buf = why + "\n";
+        return 1;
+    }
+    const cl::state& st = m_raft->cluster();
+    if (const std::string why = cl::conflict(st, c); !why.empty())
+    {
+        conn->write_buf = why + "\n";
+        return 1;
+    }
+    // A node of an older version cannot read the edit, and would skip it while the others apply it.
+    for (const auto& [id, rec] : st.nodes)
+        if (rec.version != SOCKETLEY_VERSION)
+        {
+            conn->write_buf = "cluster edit needs every node on " SOCKETLEY_VERSION ", and " + rec.name + " runs "
+                            + (rec.version.empty() ? std::string("an older one") : rec.version)
+                            + "\n  `socketley cluster update` brings the fleet to one version first\n";
+            return 1;
+        }
+    if (const int rc = cluster_flags_check(c, conn->write_buf); rc != 0)
+        return rc;
+    const cl::spec was = st.specs.at(c.name);
+    const size_t held = st.placed(c.name);
+    if (const int rc = submit_cluster_command(*m_raft, c, conn->write_buf); rc != 0)
+        return rc;
+    conn->write_buf = c.name + ": " + spec_line(was) + "\n" + std::string(c.name.size() + 2, ' ') + spec_line(c.sp) + "\n";
+    if (was.args != c.sp.args && held)
+        conn->write_buf += held == 1 ? "its replica is made again with the new flags\n"
+                                     : "its " + std::to_string(held) + " replicas are made again with the new flags, one at a time, each once the one before is ready\n";
+    return 0;
+}
+
+// cluster plan [--json] <command> [; <command>]...: what the leader would do with the commands, proposed nowhere.
+int daemon_handler::cmd_cluster_plan(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace cl = socketley::cluster;
+    if (!m_raft)
+    {
+        conn->write_buf = raft_needed;
+        return 1;
+    }
+    std::vector<std::string> words;
+    if (!unquote_words(pa, 1, words))
+    {
+        conn->write_buf = "a word of the command is not correctly quoted\n";
+        return 1;
+    }
+    const bool json = !words.empty() && words[0] == "--json";
+    if (json)
+        words.erase(words.begin());
+    std::vector<std::vector<std::string>> lines(1);
+    for (std::string& w : words)
+        if (w == ";")
+            lines.emplace_back();
+        else
+            lines.back().push_back(std::move(w));
+    std::erase_if(lines, [](const auto& l) { return l.empty(); });
+    if (lines.empty())
+    {
+        conn->write_buf = "usage: cluster plan [--json] <create|edit|scale|remove|drain|undrain|rebalance ...> [; ...]\n";
+        return 1;
+    }
+    std::vector<cl::preview_step> steps;
+    std::vector<std::string> said;
+    for (const auto& l : lines)
+    {
+        cl::preview_step step;
+        cl::command c;
+        std::string why;
+        const std::string& verb = l[0];
+        said.push_back([&] {
+            std::string t = "cluster";
+            for (const std::string& w : verb == "create" || verb == "edit" ? runtime_schema::redacted(l) : l)
+                t += " " + w;
+            return t;
+        }());
+        if (verb == "create" || verb == "edit")
+        {
+            if (cluster_spec_of(l, verb == "edit", c, why) == 0)
+            {
+                why.clear();
+                if (std::string r = cl::refusal(c); !r.empty())
+                    why = r + "\n";
+                else if (cluster_flags_check(c, why) == 0)
+                    why.clear();
+            }
+            step.commands.push_back(c);
+        }
+        else if (verb == "scale" && l.size() == 3)
+        {
+            c.op   = cl::op::scale;
+            c.name = l[1];
+            const auto [end, ec] = std::from_chars(l[2].data(), l[2].data() + l[2].size(), c.sp.replicas);
+            if (ec != std::errc{} || end != l[2].data() + l[2].size())
+                why = "scale takes a count\n";
+            step.commands.push_back(c);
+        }
+        else if (verb == "remove" && l.size() == 2)
+        {
+            c.op   = cl::op::remove;
+            c.name = l[1];
+            step.commands.push_back(c);
+        }
+        else if ((verb == "drain" || verb == "undrain") && l.size() == 2)
+        {
+            c.op   = verb == "drain" ? cl::op::drain : cl::op::undrain;
+            c.node = m_raft->find_node(l[1]);
+            if (c.node == 0)
+                why = "no node of this cluster is named " + l[1] + "\n";
+            step.commands.push_back(c);
+        }
+        else if (verb == "rebalance" && l.size() == 1)
+            step.rebalance = true;
+        else
+            why = "a plan holds create, edit, scale, remove, drain, undrain and rebalance, each as its cluster command takes it\n";
+        while (!why.empty() && why.back() == '\n')
+            why.pop_back();
+        step.refused = std::move(why);
+        steps.push_back(std::move(step));
+    }
+    const auto live = m_raft->live_nodes();
+    const cl::preview p = cl::preview_of(m_raft->cluster(), live, steps);
+    const bool leader = m_raft->leader_id() == m_raft->self();
+    auto names = [&](const std::vector<cl::node_id>& ids) {
+        std::vector<std::string> v;
+        for (cl::node_id n : ids)
+            v.push_back(m_raft->node_name(n));
+        return v;
+    };
+    int rc = 0;
+    for (const std::string& w : p.steps)
+        rc = w.empty() ? rc : 1;
+    std::string out;
+    if (json)
+    {
+        using socketley::json::quote;
+        auto list = [&](const std::vector<cl::node_id>& ids) {
+            std::string o = "[";
+            for (const std::string& n : names(ids))
+                o += (o.size() > 1 ? "," : "") + quote(n);
+            return o + "]";
+        };
+        out = "{\"judged_by\":" + quote(leader ? "leader" : "follower") + ",\"steps\":[";
+        for (size_t i = 0; i < p.steps.size(); ++i)
+            out += std::string(i ? "," : "") + "{\"command\":" + quote(said[i]) + ",\"ok\":" + (p.steps[i].empty() ? "true" : "false")
+                 + ",\"why\":" + quote(p.steps[i]) + "}";
+        out += "],\"runtimes\":[";
+        for (size_t i = 0; i < p.runtimes.size(); ++i)
+        {
+            const cl::preview_runtime& r = p.runtimes[i];
+            out += std::string(i ? "," : "") + "{\"name\":" + quote(r.name) + ",\"before\":" + list(r.before) + ",\"after\":"
+                 + list(r.after) + ",\"leaving\":" + list(r.leaving) + ",\"why\":" + quote(r.why) + ",\"created\":"
+                 + (r.created ? "true" : "false") + ",\"removed\":" + (r.removed ? "true" : "false") + ",\"edited\":"
+                 + (r.edited ? "true" : "false") + "}";
+        }
+        out += "]}";
+        conn->write_buf = std::move(out);
         return rc;
     }
-    return submit_cluster_command(*m_raft, c, conn->write_buf);
+    for (size_t i = 0; i < p.steps.size(); ++i)
+        out += (p.steps[i].empty() ? "ok       " : "refused  ") + said[i] + (p.steps[i].empty() ? "" : "\n         " + p.steps[i]) + "\n";
+    if (!p.runtimes.empty())
+        out += "\n";
+    auto join = [](const std::vector<std::string>& v) {
+        std::string o;
+        for (const std::string& s : v)
+            o += (o.empty() ? "" : ", ") + s;
+        return o.empty() ? std::string("nowhere") : o;
+    };
+    for (const cl::preview_runtime& r : p.runtimes)
+    {
+        out += r.name + ": " + (r.removed ? "removed from " + join(names(r.before)) : join(names(r.after)));
+        if (!r.removed && !r.created && r.before != r.after)
+            out += " (now " + join(names(r.before)) + ")";
+        if (!r.leaving.empty())
+            out += "; leaves " + join(names(r.leaving)) + " once replaced";
+        if (r.edited)
+            out += "; new flags";
+        out += "\n";
+        if (!r.why.empty())
+            out += "  " + r.why + "\n";
+    }
+    if (!leader)
+        out += "\njudged on a follower, which takes every voter for live; the leader may know one is down\n";
+    conn->write_buf = std::move(out);
+    return rc;
 }
 
 int daemon_handler::cmd_cluster_remove(ipc_connection* conn, const parsed_args& pa)
@@ -12318,6 +12639,20 @@ int daemon_handler::cmd_cluster_has(ipc_connection* conn, const parsed_args& pa)
     {
         conn->write_buf = raft_needed;
         return 1;
+    }
+    // `cluster-has <name> edit <flags>`: the spec is the one this edit gives, which is how the CLI knows it is applied.
+    if (pa.count >= 3 && pa.args[2] == "edit")
+    {
+        std::vector<std::string> words = {"edit"};
+        socketley::cluster::command c;
+        std::string ignored;
+        if (!unquote_words(pa, 1, words))
+            return 1;
+        words.erase(words.begin() + 2);
+        if (cluster_spec_of(words, true, c, ignored) != 0)
+            return 1;
+        const auto it = m_raft->cluster().specs.find(c.name);
+        return it != m_raft->cluster().specs.end() && it->second == c.sp ? 0 : 1;
     }
     if (pa.count < 2 || pa.count > 3)
         return 1;
@@ -12426,7 +12761,7 @@ std::string first_line_of(const std::string& path, const char* arg)
 }   // namespace
 
 // The moves that even the fleet out, each a replica placed again elsewhere before it goes, said one a line.
-int daemon_handler::cmd_cluster_rebalance(ipc_connection* conn)
+int daemon_handler::cmd_cluster_rebalance(ipc_connection* conn, const parsed_args& pa)
 {
     namespace cl = socketley::cluster;
     if (!m_raft)
@@ -12434,10 +12769,34 @@ int daemon_handler::cmd_cluster_rebalance(ipc_connection* conn)
         conn->write_buf = raft_needed;
         return 1;
     }
+    const bool dry = pa.count == 2 && pa.args[1] == "--dry-run";
+    if (pa.count > 1 && !dry)
+    {
+        conn->write_buf = "usage: cluster rebalance [--dry-run]\n";
+        return 1;
+    }
     const auto moves = cl::rebalance_moves(m_raft->cluster(), m_raft->voters());
     if (moves.empty())
     {
         conn->write_buf = "nothing to move: no replica would leave its two nodes less full than the fullest is\n";
+        return 0;
+    }
+    if (dry)
+    {
+        // Where each would go is what the leader places it on next, as cluster plan works it out.
+        cl::preview_step step;
+        step.commands = moves;
+        const cl::preview p = cl::preview_of(m_raft->cluster(), m_raft->live_nodes(), {step});
+        for (const cl::command& c : moves)
+        {
+            std::string to;
+            for (const cl::preview_runtime& r : p.runtimes)
+                if (r.name == c.name)
+                    for (cl::node_id n : r.after)
+                        if (std::find(r.before.begin(), r.before.end(), n) == r.before.end())
+                            to += (to.empty() ? "" : ", ") + m_raft->node_name(n);
+            conn->write_buf += "would move " + c.name + " off " + m_raft->node_name(c.node) + (to.empty() ? "" : " to " + to) + "\n";
+        }
         return 0;
     }
     for (const cl::command& c : moves)

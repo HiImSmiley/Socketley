@@ -114,7 +114,8 @@ const std::string& page()
 // The commands the page may send; anything else is the CLI's alone.
 const std::set<std::string_view> verbs = {"create", "edit", "import", "start", "stop", "restart", "remove", "reload",
                                           "reload-lua", "show", "stats", "ls", "ps", "tunnel", "stream", "mesh", "verb",
-                                          "cluster-drain", "cluster-undrain", "cluster-scale"};
+                                          "cluster-drain", "cluster-undrain", "cluster-scale", "cluster-create", "cluster-edit",
+                                          "cluster-remove", "cluster-rebalance", "cluster-plan"};
 
 }   // namespace
 
@@ -879,14 +880,13 @@ void server::run(int fd, const request& r)
     std::string out;
     const int rc = ipc_send(command, out);
     if (args->items[0].s != "show" && args->items[0].s != "stats" && args->items[0].s != "ls" &&
-        args->items[0].s != "ps")
+        args->items[0].s != "ps" && args->items[0].s != "cluster-plan")
     {
         // What was run, without what it was run with where that is a secret: the value after a flag that holds
         // one, and an import's whole document, which may hold any of them.
         std::string said;
-        const auto secret_flag = [](std::string_view f) {
-            return f == "--master-pw" || f == "--secret-key" || f == "--password" || f == "--join";
-        };
+        // `idp <name> user add --password` is a verb's, not create's.
+        const auto secret_flag = [](std::string_view f) { return runtime_schema::is_secret_flag(f) || f == "--password"; };
         // `stream <name> user set|add <account> <password>`: the account's password is its last word.
         const bool account = args->items[0].s == "stream" && args->items.size() == 6 && args->items[2].s == "user" &&
                              (args->items[3].s == "set" || args->items[3].s == "add");

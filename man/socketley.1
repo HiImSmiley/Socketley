@@ -33910,7 +33910,87 @@ On a daemon that is not in Raft mode, every verb says so and exits 1.
 .B cluster scale
 changes the replica count.
 When the count shrinks, it takes a replica from the most loaded node.
-A cluster runtime has no edit: remove it and declare it again.
+.PP
+.B Editing.
+.BI "socketley cluster edit " "name flags"
+gives a cluster runtime a new spec: the words
+.B cluster create
+takes after the name, as a whole set, so a flag left out is dropped.
+Without
+.B \-\-replicas
+it keeps the count it has, which
+.B cluster scale
+and the leader move.
+The type stays.
+A value given as
+.B ***
+after
+.BR \-\-master\-pw ,
+.B \-\-secret\-key
+or
+.BR \-\-join ,
+and a
+.B \-\-relay
+URL with its password as
+.BR *** ,
+keeps the value it had, so the flags the dashboard shows can be sent back.
+The flags are checked with
+.B "create \-\-test"
+as for
+.BR create .
+It prints the spec before and after.
+Only new flags replace a replica: each keeps its old flags until the leader
+makes it again with the new ones, one replica at a time, and only once every
+replica already on the new flags is ready.
+A cache's primary goes last.
+Flags that never come up stop the edit with one replica down, not all of them;
+.B cluster placement
+says which replicas still run the old flags.
+A change to
+.BR \-\-on ,
+.BR \-\-spread ,
+.B \-\-near
+or the count moves replicas as a drain does, and restarts nothing.
+It is refused while a node runs another version, since that node could not read
+it.
+.PP
+.B Plans.
+.BI "socketley cluster plan " "command " "[\\; " "command" "]..."
+works out what the leader would do with a list of
+.BR create ,
+.BR edit ,
+.BR scale ,
+.BR remove ,
+.BR drain ,
+.B undrain
+and
+.B rebalance
+commands, each written as its cluster command takes it and separated by a lone
+.BR ; ,
+which a shell needs as
+.BR \\; .
+It proposes nothing.
+Each command is checked as the cluster would check it, with the flags through
+.BR "create \-\-test" ,
+and applied to a copy of the state in order.
+The copy is then placed as the leader places it.
+It prints
+.B ok
+or
+.B refused
+and the reason per command.
+Below that it prints, per runtime the plan changes, the nodes its replicas would
+be on, what leaves a node once replaced, and why a replica would fit nowhere.
+On a follower every voter counts as live, and it says so.
+.B \-\-json
+prints the same as
+.BR "{steps: [{command, ok, why}], runtimes: [{name, before, after, leaving, why, created, removed, edited}], judged_by}" .
+Exit 1 when a command would be refused.
+.IP
+.nf
+socketley cluster plan create server ws \-p 9010 \-\-replicas 2 \-\-spread zone \\; scale api 4
+socketley cluster edit api \-p 9000 \-\-memory 512M \-\-near sessions
+.fi
 .PP
 .B Placement.
 The leader alone decides placement, and writes each assignment to the log, so
@@ -34033,6 +34113,10 @@ and a cache's primary are not moved.
 It prints a line per move
 .RB ( "moving w1 off a" ),
 and says when nothing would gain.
+.B \-\-dry\-run
+prints the moves it would make, with where each replica would go
+.RB ( "would move w1 off a to b" ),
+and makes none.
 .PP
 .B Rolling updates.
 .B "socketley cluster update \-\-binary"

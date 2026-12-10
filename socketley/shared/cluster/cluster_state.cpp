@@ -19,7 +19,7 @@ namespace {
 constexpr size_t max_specs = 1024;
 
 // Version 3 adds the nodes and a spec's --replicas all and --on; version 2 is still read.
-constexpr uint8_t state_version = 3;
+constexpr uint8_t state_version = 4;
 constexpr char    state_tag     = 'S';
 // The most nodes a state keeps a record of, far above any fleet, so a snapshot stays bounded.
 constexpr size_t  max_nodes     = 1024;
@@ -296,6 +296,7 @@ std::string refusal(const command& c)
     switch (c.op)
     {
     case op::create:
+    case op::edit:
     {
         if (std::string why = type_refusal(c.sp); !why.empty())
             return why;
@@ -337,6 +338,7 @@ std::string refusal(const command& c)
         return {};
     case op::assign:
     case op::unassign:
+    case op::refresh:
         return c.node == 0 ? "node 0 is not a node" : std::string();
     case op::promote:
         if (c.node == 0)
@@ -372,6 +374,7 @@ std::string encode(const command& c)
     switch (c.op)
     {
     case op::create:
+    case op::edit:
         w.bytes(c.sp.type);
         put_args(w, c.sp.args);
         w.u32(c.sp.replicas);
@@ -386,6 +389,7 @@ std::string encode(const command& c)
         break;
     case op::assign:
     case op::unassign:
+    case op::refresh:
         w.u64(c.node);
         break;
     case op::promote:
@@ -428,7 +432,7 @@ bool decode(std::string_view data, command& out)
     bytes::reader r(data);
     uint8_t tag = 0, o = 0;
     if (!r.u8(tag) || tag != static_cast<uint8_t>(command_tag) || !r.u8(o) || o < 1
-        || o > static_cast<uint8_t>(op::move))
+        || o > static_cast<uint8_t>(op::refresh))
         return false;
     command c;
     c.op = static_cast<op>(o);
@@ -437,6 +441,7 @@ bool decode(std::string_view data, command& out)
     switch (c.op)
     {
     case op::create:
+    case op::edit:
         if (!r.bytes(c.sp.type, 16) || !get_args(r, c.sp.args) || !r.u32(c.sp.replicas))
             return false;
         if (r.left() != 0 && (!get_extension(r, c.sp) || !extended(c.sp)))
@@ -450,6 +455,7 @@ bool decode(std::string_view data, command& out)
         break;
     case op::assign:
     case op::unassign:
+    case op::refresh:
         if (!r.u64(c.node))
             return false;
         break;
@@ -574,6 +580,7 @@ bool state::apply(const command& c)
     case op::remove:
         primaries.erase(c.name);
         ready.erase(c.name);
+        stale.erase(c.name);
         std::erase_if(leaving, [&](const auto& l) { return l.first == c.name; });
         return specs.erase(c.name) + owners.erase(c.name) > 0;
 
@@ -586,6 +593,38 @@ bool state::apply(const command& c)
         if (it->second.replicas_max && (c.sp.replicas < it->second.replicas_min || c.sp.replicas > it->second.replicas_max))
             return false;
         it->second.replicas = c.sp.replicas;
+        return true;
+    }
+
+    case op::edit:
+    {
+        auto it = specs.find(c.name);
+        if (it == specs.end() || it->second.type != c.sp.type || it->second == c.sp)
+            return false;
+        // A replica keeps the flags it runs until the leader refreshes it, and one that already runs the new flags is done.
+        if (it->second.args != c.sp.args)
+        {
+            auto& left = stale[c.name];
+            for (node_id n : owners[c.name])
+                left.try_emplace(n, it->second.args);
+            std::erase_if(left, [&](const auto& e) { return e.second == c.sp.args; });
+            if (left.empty())
+                stale.erase(c.name);
+        }
+        it->second = c.sp;
+        return true;
+    }
+
+    case op::refresh:
+    {
+        auto st = stale.find(c.name);
+        if (st == stale.end() || !st->second.erase(c.node))
+            return false;
+        if (st->second.empty())
+            stale.erase(st);
+        // Its replica is made again with the new flags, and serves only once it says so again.
+        if (auto r = ready.find(c.name); r != ready.end() && r->second.erase(c.node) && r->second.empty())
+            ready.erase(r);
         return true;
     }
 
@@ -613,6 +652,8 @@ bool state::apply(const command& c)
         if (auto r = ready.find(c.name); r != ready.end() && r->second.erase(c.node) && r->second.empty())
             ready.erase(r);
         leaving.erase({c.name, c.node});
+        if (auto st = stale.find(c.name); st != stale.end() && st->second.erase(c.node) && st->second.empty())
+            stale.erase(st);
         // A primary that no longer holds a replica leads nothing, and the epoch stays where it was so the next one is above it.
         if (auto p = primaries.find(c.name); p != primaries.end() && p->second.node == c.node)
         {
@@ -768,6 +809,16 @@ size_t state::missing(const std::string& name) const
     return want > have ? want - have : 0;
 }
 
+const std::vector<std::string>& state::args_on(const std::string& name, node_id n) const
+{
+    if (auto st = stale.find(name); st != stale.end())
+        if (auto a = st->second.find(n); a != st->second.end())
+            return a->second;
+    static const std::vector<std::string> none;
+    auto sp = specs.find(name);
+    return sp == specs.end() ? none : sp->second.args;
+}
+
 std::string conflict(const state& s, const command& c)
 {
     switch (c.op)
@@ -789,12 +840,24 @@ std::string conflict(const state& s, const command& c)
             return c.name + " scales itself between " + std::to_string(sp.replicas_min) + " and " +
                    std::to_string(sp.replicas_max) + " replicas; give a count in that range, or create it again with another";
         return {};
+    case op::edit:
+    {
+        auto it = s.specs.find(c.name);
+        if (it == s.specs.end())
+            return "cluster runtime not found: " + c.name;
+        if (it->second.type != c.sp.type)
+            return c.name + " is a " + it->second.type + " runtime, and an edit keeps the type";
+        if (it->second == c.sp)
+            return c.name + " already runs with these flags";
+        return {};
+    }
     case op::assign:
     case op::unassign:
     case op::promote:
     case op::node_info:
     case op::ready:
     case op::move:
+    case op::refresh:
         return {};
     case op::rollout:
         // A new update only once the last one has ended, and a step of one only while it runs.
@@ -815,11 +878,13 @@ std::string conflict(const state& s, const command& c)
 std::string encode(const state& s)
 {
     // Version 2 while nothing of version 3 is held, so a state of before encodes as it did and an older node reads it.
-    const bool v3 = !s.nodes.empty() || !s.ready.empty() || s.rollout.now != rollout_record::step::none || !s.leaving.empty()
+    // Version 4 only while an edit is rolling, for the same reason.
+    const bool v4 = !s.stale.empty();
+    const bool v3 = v4 || !s.nodes.empty() || !s.ready.empty() || s.rollout.now != rollout_record::step::none || !s.leaving.empty()
                  || std::any_of(s.specs.begin(), s.specs.end(), [](const auto& e) { return extended(e.second); });
     bytes::writer w;
     w.u8(static_cast<uint8_t>(state_tag));
-    w.u8(v3 ? state_version : 2);
+    w.u8(v4 ? 4 : v3 ? 3 : 2);
     w.u32(static_cast<uint32_t>(s.specs.size()));
     for (const auto& [name, sp] : s.specs)
     {
@@ -857,6 +922,19 @@ std::string encode(const state& s)
         w.bytes(name);
         w.u64(n);
     }
+    if (!v4)
+        return w.take();
+    size_t pairs = 0;
+    for (const auto& e : s.stale)
+        pairs += e.second.size();
+    w.u32(static_cast<uint32_t>(pairs));
+    for (const auto& [name, left] : s.stale)
+        for (const auto& [n, args] : left)
+        {
+            w.bytes(name);
+            w.u64(n);
+            put_args(w, args);
+        }
     return w.take();
 }
 
@@ -936,10 +1014,31 @@ bool decode(std::string_view data, state& out)
             s.leaving.emplace(std::move(name), n);
         }
     }
+    if (version >= 4)
+    {
+        uint32_t pairs = 0;
+        if (!r.u32(pairs) || pairs > max_specs * max_replicas)
+            return false;
+        std::pair<std::string, node_id> last;
+        for (uint32_t i = 0; i < pairs; ++i)
+        {
+            std::string name;
+            node_id n = 0;
+            std::vector<std::string> args;
+            // An owner's, ascending, and never the flags the spec has now, as apply leaves them.
+            if (!r.bytes(name, max_name) || !r.u64(n) || !get_args(r, args) || !s.owners.count(name) || !s.owners.at(name).count(n)
+                || (i && std::pair{name, n} <= last) || args == s.specs.at(name).args)
+                return false;
+            last = {name, n};
+            s.stale[name].emplace(n, std::move(args));
+        }
+        if (s.stale.empty())
+            return false;
+    }
     if (r.left() != 0)
         return false;
     // Version 3 only for what version 2 cannot hold, as encode writes it, so one state has one encoding.
-    if (version >= 3 && s.nodes.empty() && s.ready.empty() && s.rollout.now == rollout_record::step::none && s.leaving.empty()
+    if (version == 3 && s.nodes.empty() && s.ready.empty() && s.rollout.now == rollout_record::step::none && s.leaving.empty()
         && std::none_of(s.specs.begin(), s.specs.end(), [](const auto& e) { return extended(e.second); }))
         return false;
     out = std::move(s);
@@ -1050,6 +1149,45 @@ std::vector<command> rebalance_moves(const state& s, const std::vector<node_id>&
         c.op   = op::move;
         c.name = pick;
         c.node = fullest;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::vector<command> refreshes(const state& s, const std::vector<node_id>& live_in)
+{
+    const std::set<node_id> live(live_in.begin(), live_in.end());
+    std::vector<command> out;
+    for (const auto& [name, left] : s.stale)
+    {
+        auto o = s.owners.find(name);
+        if (o == s.owners.end())
+            continue;
+        // The one refreshed last, or a replica placed since the edit, comes up on the new flags before the next goes.
+        auto rd = s.ready.find(name);
+        bool settled = true;
+        for (node_id n : o->second)
+            settled = settled && (left.count(n) || !live.count(n) || (rd != s.ready.end() && rd->second.count(n)));
+        if (!settled)
+            continue;
+        node_id leads = 0;
+        if (auto p = s.primaries.find(name); p != s.primaries.end())
+            leads = p->second.node;
+        node_id next = 0;
+        for (const auto& [n, args] : left)
+            if (live.count(n) && n != leads)
+            {
+                next = n;
+                break;
+            }
+        if (next == 0 && leads && left.count(leads) && live.count(leads))
+            next = leads;
+        if (next == 0)
+            continue;
+        command c;
+        c.op   = op::refresh;
+        c.name = name;
+        c.node = next;
         out.push_back(std::move(c));
     }
     return out;
@@ -1268,6 +1406,81 @@ std::vector<command> plan(const state& s, const std::vector<node_id>& live_in, c
             emit(op::unassign, name, n);
             take(n, d, -1);
         }
+    }
+    return out;
+}
+
+preview preview_of(const state& s, const std::vector<node_id>& live, const std::vector<preview_step>& steps)
+{
+    preview out;
+    state sim = s;
+    std::set<std::string> touched;
+    for (const preview_step& st : steps)
+    {
+        std::string why = st.refused;
+        std::vector<command> cmds = st.commands;
+        if (why.empty() && st.rebalance)
+        {
+            cmds = rebalance_moves(sim, live);
+            if (cmds.empty())
+                why = "nothing to move: no replica would leave its two nodes less full than the fullest is";
+        }
+        for (const command& c : cmds)
+        {
+            if (!why.empty())
+                break;
+            why = refusal(c);
+            if (why.empty())
+                why = conflict(sim, c);
+        }
+        if (why.empty())
+            for (const command& c : cmds)
+            {
+                sim.apply(c);
+                if (!c.name.empty())
+                    touched.insert(c.name);
+            }
+        out.steps.push_back(std::move(why));
+    }
+    // Placed as the leader's ticks would place it; the new replicas never say they are ready here, so what waits for
+    // them stays where it is.
+    std::vector<shortfall> missing;
+    for (size_t round = 0; round < 4 * max_replicas; ++round)
+    {
+        missing.clear();
+        bool moved = false;
+        for (const command& c : plan(sim, live, ready_of(sim), &missing))
+            moved = sim.apply(c) || moved;
+        if (!moved)
+            break;
+    }
+    std::map<std::string, std::string> short_of;
+    for (const shortfall& f : missing)
+        short_of[f.name] += (short_of[f.name].empty() ? "" : "; ") + f.why;
+    std::set<std::string> names = touched;
+    for (const auto& [name, held] : sim.owners)
+        if (auto was = s.owners.find(name); was == s.owners.end() || was->second != held || short_of.count(name))
+            names.insert(name);
+    for (const std::string& name : names)
+    {
+        preview_runtime r;
+        r.name = name;
+        if (auto o = s.owners.find(name); o != s.owners.end())
+            r.before.assign(o->second.begin(), o->second.end());
+        if (auto o = sim.owners.find(name); o != sim.owners.end())
+            r.after.assign(o->second.begin(), o->second.end());
+        for (const auto& [rt, n] : sim.leaving)
+            if (rt == name)
+                r.leaving.push_back(n);
+        for (node_id n : r.after)
+            if (sim.drained(n) && std::find(r.leaving.begin(), r.leaving.end(), n) == r.leaving.end())
+                r.leaving.push_back(n);
+        r.created = !s.specs.count(name) && sim.specs.count(name);
+        r.removed = s.specs.count(name) && !sim.specs.count(name);
+        r.edited  = s.specs.count(name) && sim.specs.count(name) && !(s.specs.at(name) == sim.specs.at(name));
+        if (auto w = short_of.find(name); w != short_of.end())
+            r.why = w->second;
+        out.runtimes.push_back(std::move(r));
     }
     return out;
 }

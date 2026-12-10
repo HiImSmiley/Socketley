@@ -418,10 +418,71 @@ int cluster_raft_verb(int argc, char** argv)
     std::string command;
     std::string applied;
 
-    if (sub == "raft-status" || sub == "placement" || sub == "nodes" || sub == "rebalance")
+    if (sub == "raft-status" || sub == "placement" || sub == "nodes")
     {
-        command = sub == "placement" ? "cluster-placement" : sub == "nodes" ? "cluster-nodes"
-                : sub == "rebalance" ? "cluster-rebalance" : "raft-status";
+        command = sub == "placement" ? "cluster-placement" : sub == "nodes" ? "cluster-nodes" : "raft-status";
+    }
+    else if (sub == "rebalance")
+    {
+        if (argc > 4 || (argc == 4 && std::string_view(argv[3]) != "--dry-run"))
+        {
+            std::cout << "usage: cluster rebalance [--dry-run]\n";
+            return 1;
+        }
+        command = argc == 4 ? "cluster-rebalance --dry-run" : "cluster-rebalance";
+    }
+    else if (sub == "plan")
+    {
+        // The commands it weighs, as the cluster verbs take them, apart by a lone ';' (\; in a shell).
+        if (argc < 4)
+        {
+            std::cout << "usage: cluster plan [--json] <create|edit|scale|remove|drain|undrain|rebalance ...> [\\; ...]\n";
+            return 1;
+        }
+        command = "cluster-plan";
+        std::string_view verb;
+        int at = 0;
+        for (int i = 3; i < argc; ++i)
+        {
+            const std::string_view a = argv[i];
+            if (a.empty())
+            {
+                std::cout << "an empty argument cannot be part of a cluster runtime's flags\n";
+                return 1;
+            }
+            if (a == ";" || (i == 3 && a == "--json"))
+                verb = {}, at = 0;
+            else if (verb.empty())
+                verb = a, at = 0;
+            else
+                ++at;
+            // A path is made absolute as create and edit make it, past the type and the name.
+            const bool flag = (verb == "create" && at > 2) || (verb == "edit" && at > 1);
+            command += ' ';
+            command += socketley::cluster::quote_arg(flag ? cli_caller_path(argv[i - 1], argv[i]) : std::string(a));
+        }
+    }
+    else if (sub == "edit")
+    {
+        if (argc < 4)
+        {
+            std::cout << "usage: cluster edit <name> [flags] [--replicas <n>|all] [--on <nodes>]\n";
+            return 1;
+        }
+        command = std::string("cluster-edit ") + socketley::cluster::quote_arg(argv[3]);
+        std::string flags;
+        for (int i = 4; i < argc; ++i)
+        {
+            if (argv[i][0] == '\0')
+            {
+                std::cout << "an empty argument cannot be part of a cluster runtime's flags\n";
+                return 1;
+            }
+            flags += ' ';
+            flags += socketley::cluster::quote_arg(i > 4 ? cli_caller_path(argv[i - 1], argv[i]) : std::string(argv[i]));
+        }
+        command += flags;
+        applied = std::string("cluster-has ") + socketley::cluster::quote_arg(argv[3]) + " edit" + flags;
     }
     else if (sub == "update")
     {
@@ -596,7 +657,8 @@ int cli_cluster(int argc, char** argv)
     {
         const std::string_view sub = argv[2];
         if (sub == "raft-status" || sub == "placement" || sub == "create" || sub == "remove" || sub == "scale"
-            || sub == "nodes" || sub == "drain" || sub == "undrain" || sub == "update" || sub == "rebalance")
+            || sub == "nodes" || sub == "drain" || sub == "undrain" || sub == "update" || sub == "rebalance"
+            || sub == "edit" || sub == "plan")
             return cluster_raft_verb(argc, argv);
     }
 

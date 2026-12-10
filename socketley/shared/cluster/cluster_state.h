@@ -116,13 +116,13 @@ struct rollout_record
 const char* step_name(rollout_record::step s);
 
 enum class op : uint8_t { create = 1, remove = 2, scale = 3, assign = 4, unassign = 5, promote = 6, node_info = 7, drain = 8,
-                          undrain = 9, ready = 10, rollout = 11, move = 12 };
+                          undrain = 9, ready = 10, rollout = 11, move = 12, edit = 13, refresh = 14 };
 
 struct command
 {
     cluster::op op = cluster::op::create;
     std::string name;
-    // The whole spec on create, only the replica count on scale.
+    // The whole spec on create and edit, only the replica count on scale.
     spec        sp;
     node_id     node = 0;
     // On promote, which incarnation of the replica on `node` leads and the epoch it leads, one past the last.
@@ -194,6 +194,8 @@ struct state
     rollout_record rollout;
     // Replicas asked to move by a rebalance: each is placed again elsewhere and goes once the new one is ready, as a drain's.
     std::set<std::pair<std::string, node_id>> leaving;
+    // The replicas an edit has not replaced yet, with the flags each still runs; the leader refreshes them one at a time.
+    std::map<std::string, std::map<node_id, std::vector<std::string>>> stale;
 
     // True when the command changed something, false when it was a repeat or named nothing, and identically on every node.
     bool apply(const command& c);
@@ -207,6 +209,8 @@ struct state
     size_t placed(const std::string& name) const;
     // Replicas wanted and not held by any node.
     size_t missing(const std::string& name) const;
+    // The flags the replica of `name` on `n` runs: the spec's, or the ones it had before an edit until it is refreshed.
+    const std::vector<std::string>& args_on(const std::string& name, node_id n) const;
 
     bool operator==(const state&) const = default;
 };
@@ -236,12 +240,48 @@ ready_set ready_of(const state& s);
 // that is then no fuller than the one it left, until the nodes are within a tenth of the mean (placement.h); at most `most`.
 std::vector<command> rebalance_moves(const state& s, const std::vector<node_id>& live, size_t most = 16);
 
+// The refresh that replaces the next replica an edit left on its old flags: one at a time per runtime, only while every
+// replica already on the new flags is ready, a cache's primary last; none while any is still coming up.
+std::vector<command> refreshes(const state& s, const std::vector<node_id>& live);
+
 // The assign and unassign commands that bring the owners in line with the specs on the nodes given, a pure function
 // so any node would choose the same: each new replica on the node it fits on and that is then the least full in its
 // scarcer resource, a drained node's replicas elsewhere first and away once their replacement is ready.  A scale-down
 // never takes the replica that leads a cache.  What fits nowhere is said in `missing`.
 std::vector<command> plan(const state& s, const std::vector<node_id>& live, const ready_set& ready = {},
                           std::vector<shortfall>* missing = nullptr);
+
+// One step of a plan the operator is weighing: the commands it would propose, a rebalance worked out on the state the
+// steps before it leave, or the reason it was refused before it got here.
+struct preview_step
+{
+    std::vector<command> commands;
+    bool        rebalance = false;
+    std::string refused;
+};
+
+// Where a runtime's replicas are before the plan and where the leader would put them after it, proposed nowhere.
+struct preview_runtime
+{
+    std::string name;
+    std::vector<node_id> before, after;
+    // Owners that stay until their replacement is ready: a drained node's, a rebalance's move.
+    std::vector<node_id> leaving;
+    // Why some replica would fit nowhere, empty when all would.
+    std::string why;
+    bool created = false, removed = false, edited = false;
+};
+
+struct preview
+{
+    // Per step, why it would not take effect, empty when it would.
+    std::vector<std::string> steps;
+    // Every runtime the plan touches or whose placement it changes, by name.
+    std::vector<preview_runtime> runtimes;
+};
+
+// The plan's steps applied in order to a copy of `s`, each checked as a proposal is, then placed as the leader places them.
+preview preview_of(const state& s, const std::vector<node_id>& live, const std::vector<preview_step>& steps);
 
 // A replica a promotion may choose: what it last said about its copy, which the leader hears on every lease request.
 struct candidate

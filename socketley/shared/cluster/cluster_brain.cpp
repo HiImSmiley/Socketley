@@ -85,6 +85,8 @@ void brain::tick(uint64_t now, const view& v, output& out)
                 out.proposals.push_back(encode(c));
             for (const command& c : autoscale(after, alive, now))
                 out.proposals.push_back(encode(c));
+            for (const command& c : refreshes(after, alive))
+                out.proposals.push_back(encode(c));
         }
         return;
     }
@@ -451,7 +453,7 @@ want brain::desired(uint64_t now) const
         want::item it;
         it.name = name;
         it.type = sp.type;
-        it.args = expand_args(sp.args, m_name);
+        it.args = expand_args(m_state.args_on(name, m_self), m_name);
         if (sp.type == "cache")
         {
             it.cache = true;

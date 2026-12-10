@@ -1,4 +1,5 @@
 #include "raft_host.h"
+#include "runtime_schema.h"
 
 #include "../shared/util/ascii.h"
 #include "../shared/util/byte_codec.h"
@@ -930,6 +931,14 @@ void raft_host::apply_command(const std::string& data, raft::index_t index)
     case cl::op::ready:
         debug("cluster runtime " + c.name + " on " + describe(c.node) + (c.up ? " is ready" : " no longer serves"));
         break;
+    case cl::op::edit:
+        info("cluster runtime " + c.name + " edited");
+        note_event(c.name + ": flags changed" + (m_brain->current().stale.count(c.name) ? ", its replicas are replaced one at a time" : ""));
+        break;
+    case cl::op::refresh:
+        info("cluster runtime " + c.name + " on " + describe(c.node) + " is made again with its new flags");
+        note_event(c.name + " on " + node_name(c.node) + " takes the new flags");
+        break;
     case cl::op::move:
         info("cluster runtime " + c.name + " moves off " + describe(c.node));
         note_event(c.name + " moves off " + node_name(c.node));
@@ -1726,7 +1735,7 @@ std::string raft_host::primary_address(const std::string& name) const
     const size_t colon = mb->addr.rfind(':');
     if (colon == std::string::npos)
         return {};
-    return cl::replica_address(cl::expand_args(sp->second.args, mb->name), mb->addr.substr(0, colon));
+    return cl::replica_address(cl::expand_args(st.args_on(name, lead->second.node), mb->name), mb->addr.substr(0, colon));
 }
 
 socketley::cluster::want raft_host::desired() const
@@ -1779,7 +1788,7 @@ std::map<std::string, std::vector<std::pair<std::string, uint16_t>>> raft_host::
         for (raft::node_id n : held)
             if (const member* mb = lookup(n))
                 if (const size_t colon = mb->addr.rfind(':'); colon != std::string::npos)
-                    add(name, cl::replica_address(cl::expand_args(sp->second.args, mb->name), mb->addr.substr(0, colon)));
+                    add(name, cl::replica_address(cl::expand_args(st.args_on(name, n), mb->name), mb->addr.substr(0, colon)));
     }
     return out;
 }
@@ -1839,6 +1848,13 @@ std::string raft_host::placement() const
                          + (f != short_of.end() ? f->second : std::string("no more live nodes to hold ") + (m == 1 ? "it" : "them"));
             else if (f != short_of.end())
                 l.note = f->second;
+            if (auto sl = st.stale.find(name); sl != st.stale.end())
+            {
+                std::string on;
+                for (const auto& entry : sl->second)
+                    on += (on.empty() ? "" : ", ") + node_name(entry.first);
+                l.note += (l.note.empty() ? "" : "; ") + std::string("old flags on ") + on + ", made again one at a time";
+            }
             if (auto t = tight.find(name); t != tight.end())
                 l.note += (l.note.empty() ? "" : "; ") + std::string("too tight on ") + t->second
                         + ": it runs at its --memory or --cpu";
@@ -1897,6 +1913,13 @@ std::string raft_host::placement() const
     return socketley::ascii::printable(out);
 }
 
+std::vector<raft::node_id> raft_host::live_nodes() const
+{
+    if (m_node->current_role() != raft::role::leader)
+        return m_node->voters();
+    return m_brain->live(now_ms(), socketley::cluster::view_of(*m_node, m_applied, m_last_proposed));
+}
+
 std::string raft_host::fleet_json() const
 {
     namespace cl = socketley::cluster;
@@ -1923,7 +1946,11 @@ std::string raft_host::fleet_json() const
              + ",\"planned_ram\":" + num(planned.ram) + ",\"planned_cpu\":" + num(planned.cpu)
              + ",\"used_ram\":" + num(stat ? stat->memory_used : 0) + ",\"used_cpu\":" + num(stat ? stat->cpu_used : 0)
              + ",\"replicas\":" + num(st.load(id)) + ",\"drain\":" + (rec != st.nodes.end() && rec->second.drain ? "true" : "false")
-             + ",\"force\":" + (rec != st.nodes.end() && rec->second.force ? "true" : "false");
+             + ",\"force\":" + (rec != st.nodes.end() && rec->second.force ? "true" : "false")
+             + ",\"zone\":" + quote(rec != st.nodes.end() ? rec->second.zone : std::string());
+        // Where its peers reach it, which a new machine's --raft-join names.
+        if (const member* mb = lookup(id))
+            out += ",\"addr\":" + quote(mb->addr);
         if (leader && id != m_id)
             if (auto age = m_brain->heard_ms_ago(id, at))
                 out += ",\"heard_ms\":" + num(*age);
@@ -1934,6 +1961,12 @@ std::string raft_host::fleet_json() const
     std::map<std::string, std::string> short_of;
     for (const cl::shortfall& f : m_brain->shortfalls())
         short_of[f.name] += (short_of[f.name].empty() ? "" : "; ") + f.why;
+    // The replicas their nodes say run at their --memory or --cpu.
+    std::map<std::string, std::vector<std::string>> tight;
+    for (raft::node_id id : m_node->voters())
+        if (auto stat = m_brain->status_of(id))
+            for (const std::string& n : stat->tight)
+                tight[n].push_back(node_name(id));
     first = true;
     for (const auto& [name, sp] : st.specs)
     {
@@ -1943,7 +1976,15 @@ std::string raft_host::fleet_json() const
              + quote(cl::class_name(cl::class_of(sp.type, sp.args))) + ",\"ram\":" + num(d.ram) + ",\"cpu\":" + num(d.cpu) + ",\"on\":[";
         for (size_t i = 0; i < sp.on.size(); ++i)
             out += (i ? "," : "") + quote(sp.on[i]);
-        out += "],\"nodes\":[";
+        // The flags as the dashboard may show them, which it also reads its edges from.
+        out += "],\"args\":[";
+        const std::vector<std::string> shown = runtime_schema::redacted(sp.args);
+        for (size_t i = 0; i < shown.size(); ++i)
+            out += (i ? "," : "") + quote(shown[i]);
+        out += "],\"spread\":" + std::string(sp.spread ? "true" : "false") + ",\"near\":" + quote(sp.near);
+        if (sp.replicas_max)
+            out += ",\"range\":[" + num(sp.replicas_min) + "," + num(sp.replicas_max) + "]";
+        out += ",\"nodes\":[";
         bool f2 = true;
         const auto held = st.owners.find(name);
         const auto ready = st.ready.find(name);
@@ -1957,6 +1998,25 @@ std::string raft_host::fleet_json() const
         out += "]";
         if (auto p = st.primaries.find(name); p != st.primaries.end() && p->second.node)
             out += ",\"primary\":" + quote(node_name(p->second.node));
+        if (auto t = tight.find(name); t != tight.end())
+        {
+            out += ",\"tight\":[";
+            for (size_t i = 0; i < t->second.size(); ++i)
+                out += (i ? "," : "") + quote(t->second[i]);
+            out += "]";
+        }
+        // The replicas an edit has not replaced yet.
+        if (auto sl = st.stale.find(name); sl != st.stale.end())
+        {
+            out += ",\"stale\":[";
+            bool f3 = true;
+            for (const auto& entry : sl->second)
+            {
+                out += std::string(f3 ? "" : ",") + quote(node_name(entry.first));
+                f3 = false;
+            }
+            out += "]";
+        }
         if (auto s = short_of.find(name); s != short_of.end())
             out += ",\"note\":" + quote(s->second);
         out += "}";

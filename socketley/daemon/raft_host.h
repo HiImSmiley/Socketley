@@ -120,6 +120,8 @@ public:
     // The flags with {node.addr} as the host this node advertises.
     std::vector<std::string> expand_addr(std::vector<std::string> args) const;
     std::vector<socketley::raft::node_id> voters() const { return m_node->voters(); }
+    // The nodes the leader would place on now: the live ones at the leader, every voter at a follower, which cannot judge.
+    std::vector<socketley::raft::node_id> live_nodes() const;
     socketley::raft::node_id leader_id() const { return m_node->leader(); }
     // The member a name, a label or a hex id names, or zero.
     socketley::raft::node_id find_node(const std::string& name) const;

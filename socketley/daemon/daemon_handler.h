@@ -36,6 +36,7 @@ class series_walk;
 class request_channel;
 class cluster_reconciler;
 struct cluster_event;
+namespace socketley::cluster { struct command; }
 
 struct ipc_connection
 {
@@ -287,7 +288,13 @@ private:
     int cmd_cluster_drain(ipc_connection* conn, const parsed_args& pa, bool drain);
     int cmd_cluster_drained(ipc_connection* conn, const parsed_args& pa);
     int cmd_cluster_update(ipc_connection* conn, const parsed_args& pa);
-    int cmd_cluster_rebalance(ipc_connection* conn);
+    int cmd_cluster_rebalance(ipc_connection* conn, const parsed_args& pa);
+    int cmd_cluster_edit(ipc_connection* conn, const parsed_args& pa);
+    int cmd_cluster_plan(ipc_connection* conn, const parsed_args& pa);
+    // The command `cluster create` (words: create <type> <name> ...) or `cluster edit` (edit <name> ...) declares, or 1 with the reason.
+    int cluster_spec_of(const std::vector<std::string>& words, bool edit, socketley::cluster::command& c, std::string& out);
+    // The spec's flags run through `create --test` on this node, or the refusal.
+    int cluster_flags_check(const socketley::cluster::command& c, std::string& out);
     // What to say to an operator who names a cluster replica in a verb that would change it from underneath the
     // cluster, and drops it from `names`; the number dropped.
     size_t withhold_cluster_names(std::vector<std::string>& names, const char* verb, ipc_connection* conn) const;

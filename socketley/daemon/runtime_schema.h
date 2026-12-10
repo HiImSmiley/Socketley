@@ -12,7 +12,7 @@ namespace runtime_schema
 {
 
 // The table as JSON: {"types": [...], "flags": [{"flag", "types", "kind", "label", "help", "section", "choices"?,
-// "placeholder"?}, ...]}; kind is switch, text, int, size, duration, choice, list or path.
+// "placeholder"?, "secret"?}, ...]}; kind is switch, text, int, size, duration, choice, list or path.
 const std::string& json();
 
 // Whether `flag`, or an alias of it, takes a file path, which a command makes absolute where it was typed.
@@ -29,5 +29,11 @@ std::vector<flag_entry> flags_for(runtime_type type);
 
 // Whether `create` takes `flag`, or an alias of it, for a runtime of `type`.
 bool offered(std::string_view flag, runtime_type type);
+
+// Whether the value of `flag` is a secret itself, such as --secret-key or --master-pw, and not a file that holds one.
+bool is_secret_flag(std::string_view flag);
+
+// The flags as anyone who may read them sees them: a secret flag's value as ***, a smarthost's URL without its password.
+std::vector<std::string> redacted(const std::vector<std::string>& args);
 
 }   // namespace runtime_schema
