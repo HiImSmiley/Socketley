@@ -5029,7 +5029,9 @@ http_request_parse proxy_instance::parse_http_request_line(proxy_client_connecti
     }
     conn->ex.head_scanned = 0;
 
-    const auto pos = conn->partial.find("\r\n");   // exists: "\r\n\r\n" contains it
+    const auto pos = conn->partial.find("\r\n");   // "\r\n\r\n" holds one, which the compiler cannot see
+    if (SOCKETLEY_UNLIKELY(pos == std::string::npos))
+        return http_request_parse::invalid;
     std::string_view line(conn->partial.data(), pos);
 
     // A miss here is not "read more", because the header block is already

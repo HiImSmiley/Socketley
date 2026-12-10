@@ -339,6 +339,8 @@ void stub_dns::send(tcp_client& cl, std::string_view msg)
 
 void stub_dns::servfail(tcp_client& cl, std::string_view query)
 {
+    if (query.size() < dns::header_len)
+        return drop(cl);
     std::string r(query);
     r[2] = static_cast<char>(0x80 | (r[2] & 0x79));
     r[3] = static_cast<char>(0x80 | dns::rcode::SERVFAIL);
