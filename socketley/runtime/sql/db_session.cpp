@@ -9847,10 +9847,11 @@ void db_session::pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::fun
     }
     if (st->level == "log" || st->level == "debug")
         return done({}, false);
-    // The format's arguments and USING's options, each a text column of one row.
+    // The format's arguments as their types' output functions write them (a boolean t, a regclass[] its names), and
+    // USING's options as text, each a column of one row.
     std::string sql;
     for (const std::string& a : st->args)
-        sql += (sql.empty() ? "SELECT (" : ", (") + a + ")::text";
+        sql += (sql.empty() ? "SELECT (" : ", (") + a + ")";
     for (const auto& [name, value] : st->options)
         sql += (sql.empty() ? "SELECT (" : ", (") + value + ")::text";
     auto raise = [this, st](std::vector<std::optional<std::string>> v) -> db_error {
