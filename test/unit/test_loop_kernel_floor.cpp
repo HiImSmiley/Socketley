@@ -13,9 +13,13 @@
 #include <string>
 #include <string_view>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
+#include <thread>
+#include <chrono>
 #include <unistd.h>
 #include <vector>
 #include <liburing.h>
@@ -24,6 +28,7 @@
 // lever below is the submission queue itself, and it is private.
 #define private public
 #include "shared/loop/event_loop.h"
+#include "shared/loop/turn_clock.h"
 #undef private
 
 // ─── WHAT THIS EXISTS TO CATCH ──────────────────────────────────────────────
@@ -330,7 +335,8 @@ TEST_CASE("a descriptor already being closed gets the refusal itself rather than
 namespace {
 
 // The setup flags each kernel knows, cumulatively, as io_uring_setup checks them.
-constexpr unsigned K_5_19 = IORING_SETUP_CQSIZE | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN;
+constexpr unsigned K_5_19 = IORING_SETUP_CQSIZE | IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN
+                           | IORING_SETUP_TASKRUN_FLAG;
 constexpr unsigned K_6_0  = K_5_19 | IORING_SETUP_SINGLE_ISSUER;
 constexpr unsigned K_6_1  = K_6_0 | IORING_SETUP_DEFER_TASKRUN;
 constexpr unsigned K_6_6  = K_6_1 | IORING_SETUP_NO_SQARRAY;
@@ -381,6 +387,97 @@ TEST_CASE("every setup tier builds a ring on this kernel, and init() takes the b
         fixture f;
         CHECK(f.loop.ring_setup_flags() == event_loop::RING_SETUP_TIERS[0]);
     }
+}
+
+// A quiet turn waits on IORING_SQ_TASKRUN in shared memory and enters the ring only once the kernel has set it, so the
+// flag must be set by the peer's write alone; without TASKRUN_FLAG at setup the kernel never sets it and the spin
+// would find nothing until it slept.
+TEST_CASE("work a peer queues is flagged in shared memory, and a spin on the flag finds it")
+{
+    fixture f;
+    REQUIRE((f.loop.ring_setup_flags() & IORING_SETUP_TASKRUN_FLAG) != 0);
+    const auto flagged = [&] { return (IO_URING_READ_ONCE(*f.loop.m_ring.sq.kflags) & IORING_SQ_TASKRUN) != 0; };
+
+    reader r(f.loop, f.sv[0]);
+    REQUIRE(r.arm());
+    f.loop.flush();
+    CHECK(!flagged());
+    REQUIRE(send_text(f.sv[1], "ping"));
+    CHECK(flagged());
+    CHECK(pump_until(f.loop, [&] { return !r.got.empty(); }));
+    REQUIRE(!r.got.empty());
+    CHECK(r.got[0].bytes == "ping");
+
+    // A write 2 ms into a 2 s spin is found by it, well before the budget ends.
+    std::thread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!send_text(f.sv[1], "pong")) {}
+    });
+    struct io_uring_cqe* cqe = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t end = 0;
+    const bool found = f.loop.spin_on_flag(socketley::turn_clock::read_ns(), 2'000'000'000ull, cqe, end);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    late.join();
+    CHECK(found);
+    CHECK(cqe != nullptr);
+    CHECK(took < std::chrono::milliseconds(500));
+
+    // With nothing coming the spin gives up at its budget.
+    struct io_uring_cqe* none = nullptr;
+    f.loop.poll_completions(0);
+    CHECK(!f.loop.spin_on_flag(socketley::turn_clock::read_ns(), 1'000'000ull, none, end));
+    CHECK(none == nullptr);
+}
+
+// A spin holds its core, so the loop reads how long its thread waited for the CPU and spins only while nothing else
+// does: a second thread busy on the same CPU must make it contended, and the CPU on its own again must not.
+TEST_CASE("a core another thread wants is contended, and a core of its own is not")
+{
+    fixture f;
+    if (f.loop.m_schedstat_fd < 0)
+    {
+        MESSAGE("no /proc/thread-self/schedstat on this kernel; the loop spins as before");
+        return;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    REQUIRE(sched_getaffinity(0, sizeof allowed, &allowed) == 0);
+    // The CPU the scheduler has this thread on, the one least likely to be another process's.
+    const int cpu = sched_getcpu();
+    REQUIRE(cpu >= 0);
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    REQUIRE(pthread_setaffinity_np(pthread_self(), sizeof one, &one) == 0);
+
+    // Runnable for 40 ms, so the run-queue wait it reads is what a competitor on the CPU makes.
+    const auto busy = [] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+        while (std::chrono::steady_clock::now() < until) {}
+    };
+    const auto now = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+
+    f.loop.settle_window(now());
+    std::atomic<bool> stop{false};
+    std::thread rival([&] {
+        if (pthread_setaffinity_np(pthread_self(), sizeof one, &one) != 0) {}
+        while (!stop.load(std::memory_order_relaxed)) {}
+    });
+    busy();
+    f.loop.settle_window(now());
+    const bool shared = f.loop.m_cpu_contended;
+    stop = true;
+    rival.join();
+    CHECK(shared);
+
+    busy();
+    f.loop.settle_window(now());
+    CHECK(!f.loop.m_cpu_contended);
+    REQUIRE(pthread_setaffinity_np(pthread_self(), sizeof allowed, &allowed) == 0);
 }
 
 // Last, because the answers it hands in are the process's for every loop after it, and it puts the real ones back.

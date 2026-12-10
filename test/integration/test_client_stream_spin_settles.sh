@@ -2,10 +2,10 @@
 # suite: isolated -- its own daemon, socket and port window, so it runs beside the others
 # Integration test: a client that spun through a stream goes quiet once the stream stops.
 #
-# What it would catch: a client spins its loop before sleeping while its reads are stream-sized, so a stream it
-# drains faster than it arrives does not cost the sender a wake-up per write.  That spin is bounded by a credit
-# every quiet turn spends; a credit that something kept refilling would leave a client that once read a stream
-# burning its core for as long as the connection stays open with nothing on it.
+# What it would catch: the loop spins a quiet turn while its spins keep finding work, so a stream it drains faster
+# than it arrives does not cost the sender a wake-up per write.  That spin ends when spins stop paying off; a score
+# something kept up would leave a client that once read a stream burning its core for as long as the connection
+# stays open with nothing on it.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"

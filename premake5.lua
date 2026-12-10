@@ -5568,6 +5568,43 @@ project "test_loop_kernel_floor"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: a quiet loop spins only while that pays, and never holds a core it has no work for ───
+
+project "test_loop_spin"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    links_core()
+
+    includedirs {
+        ".",
+        "thirdparty/doctest",
+        "socketley",
+        "sdk/include/linux"
+    }
+
+    files { "test/unit/test_loop_spin.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Test: Raft, as whole simulated clusters ───
 --
 -- Its own copy of raft.cpp, built with the planted defects the harness has to
