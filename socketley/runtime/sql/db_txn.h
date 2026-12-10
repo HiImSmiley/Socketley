@@ -476,6 +476,10 @@ public:
     // loaded from the bottom instead of kept in the write set (db_bulk.h).
     void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false,
                 bool fresh = false, const load_hint* hint = nullptr);
+    // insert()'s answer where it needs no lock, no read and no load (a new row id, an own key, a tree made here), `row`
+    // taken then; nullopt where insert() must run.
+    std::optional<db_error> insert_now(tree_id t, std::string_view key, std::string& row, bool probe = false,
+                                       bool fresh = false, const load_hint* hint = nullptr);
     static constexpr size_t load_after = 4096;
     // A tree this transaction made, filled whole (CREATE INDEX, a table's rewrite): true once a load takes its rows.
     bool load_tree(tree_id t, bool ascending);
@@ -486,6 +490,8 @@ public:
     void finish_load(tree_id t, std::function<void(db_error, std::optional<bulk_load::duplicate>)> done);
     // True with `then` called later while a load's page writes are behind; a loader waits for them.
     bool load_behind(std::function<void()> then);
+    // Whether load_behind() would wait now.
+    bool load_waits() const;
     // Once it moved rows to runs, a writer waits while the disk has not caught up with the runs' pages: their sum,
     // not one run's, is what piles up in the pool on a slow disk.
     bool held_back() const { return m_spilled && store_held_back(); }

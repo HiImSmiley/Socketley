@@ -1770,12 +1770,19 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 e.fail(err);
                 co_return false;
             }
-        reply<db_error> rp;
         // A table without a primary key is keyed by a new row id here, which no other transaction holds.
-        e.t->insert(t.tree, nw->key, row_bytes(), rp.sink(), false, !old && t.rowid_state != 0,
-                    !old && cs.load && cs.load_table == t.tree ? &*cs.load : nullptr);
-        SQL_AWAIT_REPLY(rp);
-        db_error err = **rp.v;
+        const bool fresh = !old && t.rowid_state != 0;
+        const txn::load_hint* hint = !old && cs.load && cs.load_table == t.tree ? &*cs.load : nullptr;
+        std::string row = row_bytes();
+        std::optional<db_error> now = e.t->insert_now(t.tree, nw->key, row, false, fresh, hint);
+        if (!now)
+        {
+            reply<db_error> rp;
+            e.t->insert(t.tree, nw->key, std::move(row), rp.sink(), false, fresh, hint);
+            SQL_AWAIT_REPLY(rp);
+            now = std::move(*rp.v);
+        }
+        db_error& err = *now;
         if (err)
         {
             if (err.sqlstate == "23505")

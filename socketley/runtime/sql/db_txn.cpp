@@ -1564,9 +1564,46 @@ void txn::lock_advisory(uint32_t form, std::string_view key, advisory_mode mode,
         (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false), st == lock_status::granted);
 }
 
+std::optional<db_error> txn::insert_now(tree_id t, std::string_view key, std::string& row, bool probe, bool fresh,
+                                        const load_hint* hint)
+{
+    // A key past the load's last goes into it, while the load is not behind; a load that would wait is insert()'s.
+    const auto l = m_loads.find(t);
+    if (l != m_loads.end())
+    {
+        if (probe || !takes_load(l->second) || l->second.load->kind() != bulk_load::order::ascending ||
+            key <= l->second.load->last() || key.size() > max_key || load_waits())
+            return std::nullopt;
+        if (db_error e = writable())
+            return e;
+        if (db_error e = serial_write(t, key))
+            return e;
+        l->second.load->add(key, &row);
+        return db_error{};
+    }
+    if (hint && !probe && wants_load(t, *hint))
+        return std::nullopt;
+    // A key no one else can have (a new row id) needs no lock and no look for a committed row, as Postgres takes no
+    // lock on an inserted tuple; a tree made by this transaction holds its own rows alone.
+    const std::optional<std::string>* o = fresh ? nullptr : own(t, key);
+    if (!fresh && !o && !created_here(t))
+        return std::nullopt;
+    const bool duplicate = o && *o;
+    if (db_error e = writable())
+        return e;
+    if (db_error e = serial_write(t, key))
+        return e;
+    if (duplicate)
+        return probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                     : fail("23505", "duplicate key value violates unique constraint");
+    return write(t, key, std::move(row));
+}
+
 void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe,
                  bool fresh, const load_hint* hint)
 {
+    if (std::optional<db_error> now = insert_now(t, key, row, probe, fresh, hint))
+        return done(std::move(*now));
     if (db_error e = writable())
         return done(std::move(e));
     if (db_error e = serial_write(t, key))
@@ -1591,24 +1628,6 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
                 p->insert(t, std::move(key), std::move(row), std::move(done), false, fresh);
         });
     }
-    // A key no one else can have (a new row id) needs no lock and no look for a committed row, as Postgres takes no
-    // lock on an inserted tuple.
-    if (fresh)
-        return done(write(t, key, std::move(row)));
-    const auto duplicate = [](txn& x, bool soft) {
-        return soft ? db_error{"23505", "duplicate key value violates unique constraint", {}}
-                    : x.fail("23505", "duplicate key value violates unique constraint");
-    };
-    if (const auto* o = own(t, key))
-    {
-        if (*o)
-            return done(duplicate(*this, probe));
-        return done(write(t, key, std::move(row)));
-    }
-    // A tree made by this transaction holds its own rows alone: no lock, nothing committed to look for (COPY into a
-    // table created or truncated in the same transaction loads at the write set's pace).
-    if (created_here(t))
-        return done(write(t, key, std::move(row)));
     std::weak_ptr<txn> self = weak_from_this();
     auto finish = [self, t, key, row = std::move(row), done, probe](lock_status st) mutable {
         auto p = self.lock();
@@ -2999,6 +3018,11 @@ bool txn::store_held_back() const
 void txn::when_caught_up(std::function<void()> then)
 {
     m_mgr.m_store.when_caught_up(std::move(then));
+}
+
+bool txn::load_waits() const
+{
+    return held_back() || std::ranges::any_of(m_loads, [](const auto& x) { return x.second.load->busy(); });
 }
 
 bool txn::load_behind(std::function<void()> then)
