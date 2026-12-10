@@ -12,12 +12,12 @@
 namespace socketley::json
 {
 
-// Where in [p, p + n) the first byte JSON needs escaped is -- a quote, a backslash or one below 0x20 -- or n,
-// sixteen bytes a test where SSE2 is there.
-inline size_t first_to_escape(const char* p, size_t n)
+#if defined(__SSE2__)
+// The scan sixteen bytes a test, out of line and entered only with sixteen or more: inlined where a short literal is
+// escaped, GCC 16 read its loads as past that literal (-Warray-bounds), though the loop's bound keeps them inside.
+[[gnu::noipa]] inline size_t first_to_escape_wide(const char* p, size_t n)
 {
     size_t i = 0;
-#if defined(__SSE2__)
     const __m128i quote = _mm_set1_epi8('"');
     const __m128i bslash = _mm_set1_epi8('\\');
     const __m128i ctl = _mm_set1_epi8(0x1f);
@@ -30,8 +30,24 @@ inline size_t first_to_escape(const char* p, size_t n)
         if (const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(hit)))
             return i + static_cast<size_t>(__builtin_ctz(m));
     }
-#endif
     for (; i < n; ++i)
+    {
+        const auto u = static_cast<unsigned char>(p[i]);
+        if (u < 0x20 || u == '"' || u == '\\')
+            return i;
+    }
+    return n;
+}
+#endif
+
+// Where in [p, p + n) the first byte JSON needs escaped is -- a quote, a backslash or one below 0x20 -- or n.
+inline size_t first_to_escape(const char* p, size_t n)
+{
+#if defined(__SSE2__)
+    if (n >= 16)
+        return first_to_escape_wide(p, n);
+#endif
+    for (size_t i = 0; i < n; ++i)
     {
         const auto u = static_cast<unsigned char>(p[i]);
         if (u < 0x20 || u == '"' || u == '\\')
