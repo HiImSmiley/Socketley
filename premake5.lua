@@ -2,6 +2,16 @@
 newoption { trigger = "arch", value = "x64|arm64", description = "The architecture to build for, this machine's by default",
             allowed = { { "x64", "x86-64" }, { "arm64", "64-bit ARM" } } }
 newoption { trigger = "sdk-runtimes", value = "mcp,web,...", description = "The runtime types libsocketley.so keeps; all by default (make clean after changing it)" }
+newoption { trigger = "pgo", value = "generate|use", description = "Release with profile feedback, in make-pgo/ and bin/<cfg>-pgo/",
+            allowed = { { "generate", "instrumented, writes its profile to --pgo-dir" }, { "use", "built from the profile in --pgo-dir" } } }
+newoption { trigger = "pgo-dir", value = "path", description = "The profile directory of --pgo (absolute; the same path for generate and use)" }
+
+-- A profile build puts every binary beside Release's, not over it, since make would take either for the other.
+if _OPTIONS["pgo"] then
+    if not _OPTIONS["pgo-dir"] then error("--pgo needs --pgo-dir") end
+    local plain_targetdir = targetdir
+    function targetdir(dir) return plain_targetdir(dir .. "-pgo") end
+end
 
 -- What the SDK leaves out: a type the factory cannot make is dead code the linker drops.
 local function sdk_without()
@@ -61,7 +71,8 @@ workspace "Socketley"
     filter "platforms:arm64"
         architecture "ARM64"
     filter {}
-    location "make"
+    -- The objects of a profile build differ by flags alone, which make does not track: they get a tree of their own.
+    location(_OPTIONS["pgo"] and "make-pgo" or "make")
 
     -- sol2 takes thirdparty's LuaJIT through <lua.h>; let it look for a <lua.hpp> and on a system with another
     -- Lua's headers (Arch's 5.5 in /usr/include) it finds that one's, which includes that Lua's lua.h.
@@ -268,6 +279,21 @@ workspace "Socketley"
         }
     filter {}
     -- The floor per architecture: x86-64-v2 as above, and armv8-a, which is every 64-bit ARM CPU.
+    -- Profile feedback: atomic counters, as sql and the shards run threads; use keeps code the training never ran
+    -- optimized for speed (partial training), not for size.
+    if _OPTIONS["pgo"] == "generate" then
+        filter "configurations:Release"
+            buildoptions { "-fprofile-generate=" .. _OPTIONS["pgo-dir"], "-fprofile-update=atomic" }
+            linkoptions { "-fprofile-generate=" .. _OPTIONS["pgo-dir"], "-fprofile-update=atomic" }
+        filter {}
+    elseif _OPTIONS["pgo"] == "use" then
+        filter "configurations:Release"
+            -- sol2 stack_field.hpp:116 reads a string literal through a longer array type, which the profile-driven
+            -- inlining makes -Warray-bounds see at link time, past the system-header exemption.
+            buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
+            linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
+        filter {}
+    end
     filter { "configurations:Release", "platforms:x64" }
         buildoptions { "-march=x86-64-v2" }
     filter { "configurations:Release", "platforms:arm64" }
