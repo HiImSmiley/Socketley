@@ -4,13 +4,17 @@ newoption { trigger = "arch", value = "x64|arm64", description = "The architectu
 newoption { trigger = "sdk-runtimes", value = "mcp,web,...", description = "The runtime types libsocketley.so keeps; all by default (make clean after changing it)" }
 newoption { trigger = "pgo", value = "generate|use", description = "Release with profile feedback, in make-pgo/ and bin/<cfg>-pgo/",
             allowed = { { "generate", "instrumented, writes its profile to --pgo-dir" }, { "use", "built from the profile in --pgo-dir" } } }
+newoption { trigger = "tune", value = "cpu", description = "Release's -mtune (generic by default), in make-tune-<cpu>/ and bin/<cfg>-tune-<cpu>/" }
 newoption { trigger = "pgo-dir", value = "path", description = "The profile directory of --pgo (absolute; the same path for generate and use)" }
 
--- A profile build puts every binary beside Release's, not over it, since make would take either for the other.
-if _OPTIONS["pgo"] then
-    if not _OPTIONS["pgo-dir"] then error("--pgo needs --pgo-dir") end
+if _OPTIONS["pgo"] and not _OPTIONS["pgo-dir"] then error("--pgo needs --pgo-dir") end
+-- A profile build or one by clang puts every binary beside Release's, not over it, since make would take either for
+-- the other: its objects in make<suffix>/, its binaries in bin/<cfg><suffix>/.
+local variant = (_OPTIONS["cc"] == "clang" and "-clang" or "") .. (_OPTIONS["tune"] and "-tune-" .. _OPTIONS["tune"] or "")
+                .. (_OPTIONS["pgo"] and "-pgo" or "")
+if variant ~= "" then
     local plain_targetdir = targetdir
-    function targetdir(dir) return plain_targetdir(dir .. "-pgo") end
+    function targetdir(dir) return plain_targetdir(dir .. variant) end
 end
 
 -- What the SDK leaves out: a type the factory cannot make is dead code the linker drops.
@@ -72,7 +76,7 @@ workspace "Socketley"
         architecture "ARM64"
     filter {}
     -- The objects of a profile build differ by flags alone, which make does not track: they get a tree of their own.
-    location(_OPTIONS["pgo"] and "make-pgo" or "make")
+    location("make" .. variant)
 
     -- sol2 takes thirdparty's LuaJIT through <lua.h>; let it look for a <lua.hpp> and on a system with another
     -- Lua's headers (Arch's 5.5 in /usr/include) it finds that one's, which includes that Lua's lua.h.
@@ -241,7 +245,7 @@ workspace "Socketley"
             "-fstack-protector-strong",
             "-D_FORTIFY_SOURCE=2",
             "-fvisibility=hidden",
-            "-mtune=generic"
+            "-mtune=" .. (_OPTIONS["tune"] or "generic")
         }
         -- ─── HOW TO CHECK THIS, IF IT IS EVER CHANGED AGAIN ─────────────────
         --
