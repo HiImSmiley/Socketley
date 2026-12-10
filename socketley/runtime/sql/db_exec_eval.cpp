@@ -1605,31 +1605,45 @@ bool simple_program(const program& p)
     return true;
 }
 
-bool eval_simple(const program& p, std::span<const std::pair<datum, bool>> params, const eval_context& cx, datum& out,
-                 bool& null, db_error& err)
+struct simple_evaluator::state
 {
     exec::env e;
+    exec::evaluator ev;
+};
+
+simple_evaluator::simple_evaluator() : m(std::make_unique<state>()) {}
+simple_evaluator::~simple_evaluator() = default;
+
+bool simple_evaluator::eval(const program& p, std::span<const std::pair<datum, bool>> params, const eval_context& cx,
+                            datum& out, bool& null, db_error& err)
+{
+    exec::env& e = m->e;
     e.cx = cx;
+    e.err = {};
     e.opt.deadline_us = cx.deadline_us;
     if (cx.now_us)
     {
         e.opt.now_us = *cx.now_us;
         e.cx.now_us = &e.opt.now_us;
     }
-    e.params.values.reserve(params.size());
-    e.params.nulls.reserve(params.size());
+    else
+        e.opt.now_us = nullptr;
+    e.params.values.clear();
+    e.params.nulls.clear();
     for (const auto& [v, n] : params)
     {
         e.params.values.push_back(v);
         e.params.nulls.push_back(n);
     }
-    exec::evaluator ev;
-    if (exec::run_scalar(p, nullptr, e, ev, out, null) != exec::eval_status::ok || e.failed())
+    if (exec::run_scalar(p, nullptr, e, m->ev, out, null) != exec::eval_status::ok || e.failed())
     {
         err = e.failed() ? std::move(e.err) : db_error{"XX000", "an expression waited outside a statement"};
+        // A run that waited keeps its place: the next one starts over.
+        m->ev.resume_prog = nullptr;
+        m->ev.resume_pc = SIZE_MAX;
         return false;
     }
-    // The evaluator's registers go with it: the value's bytes into the caller's arena.
+    // The registers' bytes are the evaluator's: the value's into the caller's arena.
     if (!null)
     {
         const datum v = out;

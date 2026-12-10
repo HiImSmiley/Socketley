@@ -364,6 +364,9 @@ private:
     // A body's steps from `i` on; `returned` once a RETURN ended it.
     void pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>* steps, size_t i,
                   std::function<void(db_error, bool returned)> done);
+    // A body's steps with its caller's `done` held once for all of them.
+    struct pl_seq;
+    void pl_seq_run(std::shared_ptr<pl_run> r, std::shared_ptr<pl_seq> q, size_t i);
     void pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::function<void(db_error, bool returned)> done);
     void pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t branch, std::function<void(db_error, bool)> done);
     void pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done);
@@ -380,17 +383,27 @@ private:
     // `all` keeps every row in the run's `rows`, with its columns in `cols` (a FOR over a query's rows, EXECUTE).
     void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
                   std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
-                  const pl_shown* shown = nullptr, bool all = false);
+                  const pl_shown* shown = nullptr, bool all = false, const void* site = nullptr);
     // pl_query of a plan that is one expression over the frame: computed here, on this turn, without a statement run.
     void pl_simple(pl_run& r, const prepared& p,
                    const std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)>& done);
+    // The one expression's value of a plan pl_simple runs: false with `err`.
+    bool pl_eval(pl_run& r, const prepared& p, db_error& err, std::optional<std::string>& value);
+    // The plan an expression at `site` (its text in the body) had at this frame shape and catalog, when pl_eval runs it.
+    const prepared* pl_simple_at(pl_run& r, const void* site);
+    // A condition at `site` computed by pl_eval: false when it has no such plan yet; else `truth`, or `err`.
+    bool pl_test(pl_run& r, const void* site, bool& truth, db_error& err);
     // The loops: LOOP, WHILE, FOR over integers, a query's rows or EXECUTE's, FOREACH; each turn of the body on a later
     // turn of the engine, until it ends, an EXIT or CONTINUE of an outer one passes, or a RETURN.
     struct pl_loop_state;
     void pl_loop(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done);
     // Whether the run is cancelled, or its statement_timeout passed (which cancels it).
     bool pl_late(pl_run& r);
+    // `done` given on the first turn only: the loop holds it for all of them.
     void pl_turn(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l, std::function<void(db_error, bool)> done);
+    void pl_body(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_state> l);
+    // The loop's end: its variable hidden again, FOUND set by a FOR, its caller told.
+    static void pl_end(pl_run& r, pl_loop_state& l, db_error e, bool returned);
     // EXECUTE's command string and USING values, then the statement run with them as $1 ...: its rows in a run of its
     // own, `then` called with that run.
     void pl_dynamic(std::shared_ptr<pl_run> r, const pl_stmt* st, bool rows,
