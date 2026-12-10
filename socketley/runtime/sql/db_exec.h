@@ -326,6 +326,7 @@ struct gin_scan_node final : node
         std::string op;
         type_oid type{0};
         program value;
+        bool spans{false};   // the index's entries carry their range's span (gist::entry_span)
     };
     std::vector<condition> conds;
     std::vector<uint16_t> arm_end;   // where each arm's conditions end in `conds`; empty for one arm

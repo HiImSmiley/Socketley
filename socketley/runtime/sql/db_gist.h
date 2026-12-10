@@ -4,6 +4,7 @@
 // so a search reads a few key ranges per level and the rows they find are rechecked.  btree_gist's classes key a
 // scalar by its column encoding, for EXCLUDE's `=`.
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,16 @@ std::string class_name(gin::opclass c, type_oid t);
 inline bool is_gist(gin::opclass c) { return c >= gin::opclass::range_ops; }
 
 void value_items(gin::opclass c, uint8_t part, type_oid t, const datum& v, std::vector<std::string>& out);
+// A non-empty range's or multirange's span of positions, appended to its index entry so a scan drops the far rows of a
+// cell without reading them; nothing for an empty one.
+void entry_span(type_oid t, const datum& v, std::string& out);
+// Whether an index of these parts' classes gets entry_span's span in its entries (an EXCLUDE's carries its values).
+inline bool spans_in_entry(std::span<const gin::opclass> c)
+{
+    return c.size() == 1 && (c[0] == gin::opclass::range_ops || c[0] == gin::opclass::multirange_ops);
+}
+// Whether an entry's span (its values, as entry_span wrote them; none in an entry written before) can meet the search's.
+bool span_meets(const gin::search& q, std::string_view values);
 bool operator_serves(gin::opclass c, std::string_view op);
 // Whether `column op value` with a value of type `value` is one the class reads (an element beside a range, a box
 // beside a point).

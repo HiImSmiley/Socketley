@@ -184,9 +184,13 @@ void range_query(uint8_t part, std::string_view op, type_oid t, const datum& val
         return;
     }
     if (op == "&&" || op == "@>" || op == "=" || op == "-|-")
+    {
         range_overlap_cells(part, q.lo, q.hi, out);
+        out.span = true, out.lo = q.lo, out.hi = q.hi;
+    }
     else if (op == "<@")
     {
+        out.span = true, out.lo = q.lo, out.hi = q.hi;
         for (int l = 0; l < range_levels; ++l)
             add_cells(part, l, cell_of(q.lo, l), cell_of(q.hi, l), out);
         out.keys.push_back(prefix(part, empty_key));
@@ -676,6 +680,29 @@ std::string class_name(gin::opclass c, type_oid t)
         return s ? s->name : "gist_enum_ops";
     }
     }
+}
+
+void entry_span(type_oid t, const datum& v, std::string& out)
+{
+    span s;
+    if (!value_span(t, v, t, s) || s.empty)
+        return;
+    put_be64(out, s.lo);
+    put_be64(out, s.hi);
+}
+
+bool span_meets(const gin::search& q, std::string_view values)
+{
+    if (!q.span || values.size() != 16)
+        return true;
+    uint64_t lo = 0, hi = 0;
+    for (size_t i = 0; i < 8; ++i)
+    {
+        lo = lo << 8 | static_cast<uint8_t>(values[i]);
+        hi = hi << 8 | static_cast<uint8_t>(values[8 + i]);
+    }
+    // Positions keep the order of values, so spans apart in positions are apart in values; equal ones may still touch.
+    return hi >= q.lo && lo <= q.hi;
 }
 
 void value_items(gin::opclass c, uint8_t part, type_oid t, const datum& v, std::vector<std::string>& out)

@@ -2044,6 +2044,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                             e.fail("XX001", "an index entry that does not decode");
                             SQL_FAIL();
                         }
+                        if (c.spans && !gist::span_meets(q, values))
+                            continue;
                         list.emplace_back(table_key);
                     }
                     if (q.k == gin::search::kind::tree)
@@ -2052,18 +2054,16 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         list.clear();
                         continue;
                     }
-                    // A key range's rows come by cell before table key.
-                    if (stop)
-                    {
-                        std::sort(list.begin(), list.end());
-                        list.erase(std::unique(list.begin(), list.end()), list.end());
-                    }
-                    merged.clear();
-                    std::set_union(found.begin(), found.end(), list.begin(), list.end(), std::back_inserter(merged));
-                    found.swap(merged);
+                    // The items' table keys gathered, then put in order once: a key range's come by cell first.
+                    found.insert(found.end(), std::make_move_iterator(list.begin()), std::make_move_iterator(list.end()));
                 }
                 if (q.k == gin::search::kind::tree)
                     found = tree_keys(q, q.root, per_item);
+                else if (q.keys.size() > 1 || !q.ends.empty())
+                {
+                    std::sort(found.begin(), found.end());
+                    found.erase(std::unique(found.begin(), found.end()), found.end());
+                }
                 if (found.empty())
                 {
                     arm_none = true;

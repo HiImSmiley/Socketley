@@ -10,6 +10,7 @@
 
 #include "../../shared/util/small_vector.h"
 #include "db_exec_internal.h"
+#include "db_gist.h"
 #include "db_gist_tree.h"
 #include "db_plpgsql.h"
 #include "db_trigger.h"
@@ -187,6 +188,8 @@ void gin_entries(const target_table::index& ix, std::span<const type_ref> table_
     entry.append(table_key);
     if (ix.exclude)
         exclusion_values(*ix.exclude, std::span<const datum>(parts, np), std::span<const bool>(part_nulls, np), entry);
+    else if (gist::spans_in_entry(ix.gin) && !nulls[ix.columns[0]])
+        gist::entry_span(table_types[ix.columns[0]].oid, row[ix.columns[0]], entry);
 }
 
 }   // namespace socketley::sql::db

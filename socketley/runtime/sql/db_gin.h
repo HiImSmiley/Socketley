@@ -44,6 +44,9 @@ struct search
     };
     std::vector<node> nodes;
     int root{-1};
+    // GiST's ranges (&&, @>, <@, =, -|-): the value's span of positions, which every matching row's span meets.
+    bool span{false};
+    uint64_t lo{0}, hi{0};
 };
 // The search of operator `op` with `value` (of type `t`) on a part of class `c`; false for an operator the class does
 // not serve.

@@ -2717,6 +2717,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 c.cls = g.cls;
                 c.op = g.op;
                 c.type = g.type;
+                c.spans = a.idx->columns.size() == 1 && gist::spans_in_entry(std::span<const gin::opclass>(&g.cls, 1)) &&
+                          std::none_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& x) {
+                              return x.k == constraint_desc::kind::exclusion && x.index == a.idx->id;
+                          });
                 s->conds.push_back(std::move(c));
             }
             if (gin_or)
