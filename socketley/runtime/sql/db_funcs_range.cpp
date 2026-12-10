@@ -625,12 +625,87 @@ ROW_FN(range_agg_step)
     return true;
 }
 
+// range_agg's final over a fixed-width subtype: each range as its two keys, sorted and merged as multirange_write
+// merges (the next one starting at most one rank past where the last ends touches it), written back.
+template <size_t W>
+bytes_view range_agg_fixed(std::string_view st, arena& out)
+{
+    using kr = key_range<W>;
+    using key = typename kr::key;
+    std::vector<std::pair<key, key>> v;
+    for (size_t at = 0; at < st.size();)
+    {
+        uint64_t len = 0;
+        for (int shift = 0; at < st.size(); shift += 7)
+        {
+            const uint8_t b = static_cast<uint8_t>(st[at++]);
+            len |= uint64_t{b & 0x7fu} << shift;
+            if (!(b & 0x80))
+                break;
+        }
+        kr x;
+        x.read(bytes_view{st.data() + at, static_cast<uint32_t>(len)});
+        if (!x.empty)
+            v.emplace_back(x.lo, x.hi);
+        at += len;
+    }
+    std::sort(v.begin(), v.end());
+    size_t n = 0;
+    for (const auto& r : v)
+    {
+        if (n && r.first <= v[n - 1].second + 1)
+            v[n - 1].second = std::max(v[n - 1].second, r.second);
+        else
+            v[n++] = r;
+    }
+    const auto varint = [](std::string& s, uint64_t x) {
+        while (x >= 0x80)
+            s += static_cast<char>(x | 0x80), x >>= 7;
+        s += static_cast<char>(x);
+    };
+    const auto value = [](std::string& s, key k) {
+        const uint64_t u = static_cast<uint64_t>(k >> 2) ^ (W == 4 ? 0x80000000u : 0x8000000000000000u);
+        char b[8];
+        std::memcpy(b, &u, 8);
+        s.append(b, W);
+    };
+    std::string s;
+    varint(s, n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const key lo = v[i].first, hi = v[i].second;
+        const bool li = lo == 0, ui = hi == key{2} << kr::cls;
+        uint8_t f = 0;
+        if (li)
+            f |= range_flags::lb_inf;
+        else if ((lo & 3) == 1)
+            f |= range_flags::lb_inc;
+        if (ui)
+            f |= range_flags::ub_inf;
+        else if ((hi & 3) == 1)
+            f |= range_flags::ub_inc;
+        varint(s, 1 + (li ? 0 : W) + (ui ? 0 : W));
+        s += static_cast<char>(f);
+        if (!li)
+            value(s, lo);
+        if (!ui)
+            value(s, hi);
+    }
+    return out.copy(s);
+}
+
 ROW_FN(range_agg_final)
 {
     UNUSED_ROW;
     const range_shape* s = range_of(arg_of(cx, 0));
     if (!s)
         return e = err("42804", "could not determine polymorphic range type"), false;
+    switch (fixed_width(s->subtype))
+    {
+    case 4: return o.s = range_agg_fixed<4>(sv(a[0]), *cx.out), true;
+    case 8: return o.s = range_agg_fixed<8>(sv(a[0]), *cx.out), true;
+    default: break;
+    }
     arena ar;
     std::vector<range_value> rs;
     const std::string_view st = sv(a[0]);

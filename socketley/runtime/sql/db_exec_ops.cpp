@@ -4899,6 +4899,60 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                 case agg_fast::none:
                                 {
                                     const size_t na = c.args.size();
+                                    const agg_info* ai = c.func->agg;
+                                    // Neither DISTINCT nor ORDER BY: the step called directly, its state and arguments on
+                                    // the stack, as feed and step_agg would call it.
+                                    constexpr size_t few = 8;
+                                    if (!c.distinct && c.order.empty() && ai && ai->step && na < few)
+                                    {
+                                        const column* cols[few];
+                                        for (size_t j = 0; j < na; ++j)
+                                            cols[j] = &aev[a][j].regs[c.args[j].result];
+                                        datum sv[few];
+                                        bool sn[few];
+                                        cx.types = arg_types[a];
+                                        cx.coll = c.args.empty() ? 0 : c.args[0].type.coll;
+                                        bool failed = false;
+                                        for (uint16_t i = r; i < stop && !failed; ++i)
+                                        {
+                                            if (skip(i))
+                                                continue;
+                                            bool any = false;
+                                            for (size_t j = 0; j < na; ++j)
+                                            {
+                                                sn[j + 1] = cols[j]->null(i);
+                                                sv[j + 1] = sn[j + 1] ? datum{} : cols[j]->values[i];
+                                                any |= sn[j + 1];
+                                            }
+                                            if (any && c.func->strict)
+                                                continue;
+                                            agg_state& st = states[i][a];
+                                            sv[0] = st.v;
+                                            sn[0] = st.null;
+                                            const bool had = st.held != nullptr;
+                                            const size_t before = had ? st.held->bytes.size() : 0;
+                                            cx.agg_state = had ? &st.held->bytes : nullptr;
+                                            datum o{};
+                                            bool on = false;
+                                            if (!ai->step(cx, std::span<const datum>(sv, na + 1), std::span<const bool>(sn, na + 1),
+                                                          o, on, err))
+                                            {
+                                                failed = true;
+                                                break;
+                                            }
+                                            keep_state(ai->state, st, o, on);
+                                            if (st.held)
+                                                p.state_bytes += (had ? 0 : sizeof(agg_state::held_value)) +
+                                                                 (st.held->bytes.size() > before ? st.held->bytes.size() - before : 0);
+                                        }
+                                        cx.agg_state = nullptr;
+                                        if (failed)
+                                        {
+                                            e.fail(err);
+                                            SQL_FAIL();
+                                        }
+                                        break;
+                                    }
                                     std::vector<datum>& av = call_args;
                                     std::vector<bool>& an = call_nulls;
                                     for (uint16_t i = r; i < stop; ++i)

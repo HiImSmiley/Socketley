@@ -23,7 +23,7 @@ PSQL=$(pg_tool psql)
 
 daemon_isolate sqldb_row_decode
 T="$SOCKETLEY_TMPD"
-P=$((SL_PORT_BASE + 2320))
+P=$((SL_PORT_BASE + 2315))
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
         if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
