@@ -1,5 +1,6 @@
 #pragma once
 // fs::backing answered by the storage runtime, in storage_fs.cpp.
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -208,6 +209,18 @@ private:
     std::string m_krb_stamp;
     std::string m_krb_idp_realm;
     std::string m_krb_ad_realm;
+    // The stand-ins the last few (who, share) pairs were judged as, while the credentials stay those they were judged
+    // by: judging only reads them, and puts back what a policy's check changes on them.
+    struct judged
+    {
+        std::string user, address, protocol, account, parent_lease, bucket, prefix;
+        uint64_t generation{0};
+        uint8_t  grants{0};
+        bool     guest{false}, read_only{false}, guest_ok{false}, guest_writes{false};
+        std::shared_ptr<conn> c;
+    };
+    std::array<judged, 4> m_judged{};
+    uint8_t m_judged_next{0};
 };
 
 }   // namespace socketley::storage

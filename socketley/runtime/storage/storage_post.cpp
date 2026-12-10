@@ -182,7 +182,7 @@ void storage_run::send_post_result(const std::shared_ptr<conn>& c, const object_
 {
     const s3_request& r = c->req;
     const post_form& f = *r.form;
-    const std::string etag = "\"" + m.etag() + "\"";
+    const std::string etag = m.etag_header();
     const std::string location = object_url(secure(*c), r.host, r.vhost, r.bucket, r.key);
     response resp;
     resp.headers.emplace_back("ETag", etag);

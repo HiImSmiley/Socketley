@@ -1919,6 +1919,8 @@ private:
     // The staging the opens of each key on this shard write, while any open has it; before the drive servers, whose
     // opens' stagings erase themselves from it as the servers go.
     std::unordered_map<std::string, std::weak_ptr<fs::staging>> m_live_stagings;
+    // The key live_staging looks up, kept for its room.
+    mutable std::string m_live_probe;
     notifier          m_notify;
     // The links' webhooks, each made by the first message for its URL.
     notifier          m_share_hooks;
@@ -2221,6 +2223,8 @@ private:
     // The share modes of every shard's opens, shard 0's alone in use, and whether this shard has had its old ones
     // dropped there.
     fs::handle_table m_handles;
+    // The table key a WebDAV change is looked up by in dav_drive_gate, kept for its room.
+    std::string m_gate_key;
     // Every key's byte-range locks and leases as shard 0 last told them, what wakes a lock or an open that waits, and
     // whether this shard has taken in all of them since it started (the keys told meanwhile are newer than that dump).
     struct key_state

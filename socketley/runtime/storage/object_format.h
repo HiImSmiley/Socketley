@@ -195,9 +195,12 @@ public:
     }
     ~meta_extras() { drop(); }
 
+    // Iterating only reads, so it copies nothing that is shared; a change in place goes through edit().
+    const_iterator begin() { return std::as_const(*this).begin(); }
+    const_iterator end() { return std::as_const(*this).end(); }
+    // The entries to change in place, taken for this value alone first.
+    std::vector<value_type>& edit() { return vec(); }
     // The mutable accessors take the entries for this value alone first.
-    iterator       begin() { return m_r ? own().data() : nullptr; }
-    iterator       end() { return m_r ? own().data() + m_r->v.size() : nullptr; }
     const_iterator begin() const { return m_r ? m_r->v.data() : nullptr; }
     const_iterator end() const { return m_r ? m_r->v.data() + m_r->v.size() : nullptr; }
     size_t size() const { return m_r ? m_r->v.size() : 0; }
@@ -213,6 +216,7 @@ public:
         return vec().emplace_back(std::forward<A>(a)...);
     }
     void push_back(value_type v) { vec().push_back(std::move(v)); }
+    void reserve(size_t n) { vec().reserve(n); }
     void pop_back()
     {
         own().pop_back();
@@ -327,6 +331,18 @@ struct object_meta
             e += std::to_string(parts);
         }
         return e;
+    }
+    // The ETag in its quotes, as a header carries it, made in one allocation.
+    std::string etag_header() const
+    {
+        std::array<char, 48> b;
+        const std::string_view e = etag_to(b);
+        std::string q;
+        q.reserve(e.size() + 2);
+        q += '"';
+        q += e;
+        q += '"';
+        return q;
     }
     // The same ETag written into `out`, for a caller that writes it out before `out` goes.
     std::string_view etag_to(std::array<char, 48>& out) const

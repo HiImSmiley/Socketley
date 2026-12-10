@@ -2724,7 +2724,8 @@ void storage_run::put_body_complete(const std::shared_ptr<conn>& c)
         const bool is_part = cc->req.has_query("uploadId");
         response resp;
         resp.status = 200;
-        resp.headers.emplace_back("ETag", "\"" + r.meta.etag() + "\"");
+        resp.headers.reserve(4);
+        resp.headers.emplace_back("ETag", r.meta.etag_header());
         if (r.meta.checksum)
         {
             resp.headers.emplace_back(checksum_header(r.meta.checksum.algo), r.meta.checksum.b64());

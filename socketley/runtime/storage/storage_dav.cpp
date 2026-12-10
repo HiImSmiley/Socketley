@@ -828,7 +828,14 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
     s3_request& r = c->req;
     // The request is judged as the S3 operation it stands for, and put back as it was.
     const std::string_view old_method = r.method;
-    std::string old_bucket = std::move(r.bucket), old_key = std::move(r.key);
+    // A drive's stand-in names no object of its own, and keeps the room of the names it is judged for.
+    const bool bare = r.bucket.empty() && r.key.empty();
+    std::string old_bucket, old_key;
+    if (!bare)
+    {
+        old_bucket = std::move(r.bucket);
+        old_key    = std::move(r.key);
+    }
     auto old_query = std::move(r.query);
     // What judging leaves on the request is the request's own again afterwards, as its method and names are.
     const uint8_t old_need = std::exchange(c->acl_need, uint8_t{0});
@@ -861,8 +868,16 @@ bool storage_run::app_judged(const std::shared_ptr<conn>& c, std::string_view me
     c->replica         = old_replica;
     c->by_acl          = old_by_acl;
     r.method = old_method;
-    r.bucket = std::move(old_bucket);
-    r.key    = std::move(old_key);
+    if (bare)
+    {
+        r.bucket.clear();
+        r.key.clear();
+    }
+    else
+    {
+        r.bucket = std::move(old_bucket);
+        r.key    = std::move(old_key);
+    }
     r.query  = std::move(old_query);
     return v.allowed;
 }
@@ -1113,6 +1128,19 @@ void storage_run::dav_drive_gate(const std::shared_ptr<conn>& c, const std::stri
     {
         then(c);
         return;
+    }
+    // Shard 0's table with no open in it, no folder rename under way and the locks kept here: the open would be let in
+    // with nothing to break, and is let go at once, so it is not made.
+    if (!guarded && m_store.shard() == 0 && m_handles.size() == 0 && !lock_home_elsewhere(bucket))
+    {
+        m_gate_key.assign(bucket);
+        m_gate_key.push_back('\0');
+        m_gate_key.append(key);
+        if (!m_handles.moving(m_gate_key))
+        {
+            then(c);
+            return;
+        }
     }
     const phase was = c->ph;
     c->ph = phase::hook_wait;

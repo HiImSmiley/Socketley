@@ -377,7 +377,7 @@ s3_error storage_run::sse_bind_parts(object_meta& m, const std::optional<sse_key
                    : sse_error("InternalError", "The upload's data key does not unwrap");
     if (!sse_wrap(*kek, data, rec.wrapped, rec.version, &parts))
         return sse_error("InternalError", "The object's data key could not be wrapped");
-    for (auto& [n, val] : m.extra)
+    for (auto& [n, val] : m.extra.edit())
         if (n == sse_extra)
             val = encode_sse(rec);
     return {};

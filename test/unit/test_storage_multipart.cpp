@@ -1380,7 +1380,7 @@ TEST_CASE("a part list keeps each part's checksum in the header when it fits and
         // A list whose checksums do not number its parts is still a list of sizes, with no checksum.
         object_meta odd = m;
         record_part_list(odd, l, m.size, false);
-        for (auto& [n, v] : odd.extra)
+        for (auto& [n, v] : odd.extra.edit())
             if (n == part_checksums_extra)
                 v = socketley::base64::encode(joined.substr(0, 64));
         REQUIRE(part_list_of(odd, back));

@@ -105,7 +105,8 @@ inline std::string hex(const uint8_t* p, size_t n)
 
 inline std::string hex(const md5_t& d) { return hex(d.data(), d.size()); }
 
-inline std::string sha256_hex(std::string_view s)
+// The SHA-256 of `s` in hex, appended to `to`.
+inline void sha256_hex_to(std::string& to, std::string_view s)
 {
     // One context per thread, set up again for each digest: EVP_Digest made and freed one, two allocations a call.
     struct ctx_free { void operator()(EVP_MD_CTX* c) const { EVP_MD_CTX_free(c); } };
@@ -116,7 +117,14 @@ inline std::string sha256_hex(std::string_view s)
     if (!ctx || !EVP_DigestInit_ex2(ctx, fetched_sha256(), nullptr) || !EVP_DigestUpdate(ctx, s.data(), s.size()) ||
         !EVP_DigestFinal_ex(ctx, out, &len))
         EVP_Digest(s.data(), s.size(), out, &len, fetched_sha256(), nullptr);
-    return hex(out, len);
+    socketley::hex_encode_to(to, out, len);
+}
+
+inline std::string sha256_hex(std::string_view s)
+{
+    std::string h;
+    sha256_hex_to(h, s);
+    return h;
 }
 
 // HMAC-SHA256 of `msg` under `key`, in hex, as the signatures of media URLs and of the web interface's sessions are.

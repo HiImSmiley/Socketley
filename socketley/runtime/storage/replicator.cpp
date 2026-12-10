@@ -1131,7 +1131,7 @@ void replicator::run_node(lane& l, const std::shared_ptr<job>& j)
                 if (a.status == 200)
                 {
                     const object_meta* m = jj->t.version_id.empty() ? m_store.find(jj->t.bucket, jj->t.key) : nullptr;
-                    if (!jj->t.version_id.empty() || (m && http_trim_ows(a.header("etag")) == "\"" + m->etag() + "\""))
+                    if (!jj->t.version_id.empty() || (m && http_trim_ows(a.header("etag")) == m->etag_header()))
                     {
                         ended(lp, jj, outcome::done, 0);
                         return;

@@ -3355,6 +3355,15 @@ public:
 
     void renamed(std::string key) override
     {
+        // The old name's sinks share the handle's block and do not lapse with the copies below, so they are taken out.
+        const std::string was = m_bucket + '\0' + m_key;
+        const auto take_out = [&was](auto& map, const auto& mine)
+        {
+            for (auto [it, end] = map.equal_range(was); it != end;)
+                it = it->second.lock() == mine ? map.erase(it) : std::next(it);
+        };
+        take_out(m_run.m_pin_sinks, m_repin);
+        take_out(m_run.m_unpin_sinks, m_unpin);
         m_key = std::move(key);
         m_repin = std::make_shared<std::function<void(std::function<void()>)>>(*m_repin);
         m_run.m_pin_sinks.emplace(m_bucket + '\0' + m_key, m_repin);
@@ -3743,14 +3752,19 @@ private:
     std::string           m_lease;
     std::string           m_home;
     uint64_t              m_home_token{0};
-    std::shared_ptr<std::function<void(const fs::lease_break&)>> m_sink{
-        std::make_shared<std::function<void(const fs::lease_break&)>>()};
+    // What shard 0's table and a commit call through a weak pointer each, in one block that ends with the handle.
+    struct sinks
+    {
+        std::function<void(const fs::lease_break&)> brk;
+        std::function<void()>                       unpin;
+        std::function<void(std::function<void()>)>  repin, flush;
+    };
+    std::shared_ptr<sinks> m_sinks{std::make_shared<sinks>()};
+    std::shared_ptr<std::function<void(const fs::lease_break&)>> m_sink{m_sinks, &m_sinks->brk};
     std::function<void(const fs::lease_break&)> m_on_break;
-    std::shared_ptr<std::function<void()>> m_unpin{std::make_shared<std::function<void()>>()};
-    std::shared_ptr<std::function<void(std::function<void()>)>> m_repin{
-        std::make_shared<std::function<void(std::function<void()>)>>()};
-    std::shared_ptr<std::function<void(std::function<void()>)>> m_flush{
-        std::make_shared<std::function<void(std::function<void()>)>>()};
+    std::shared_ptr<std::function<void()>> m_unpin{m_sinks, &m_sinks->unpin};
+    std::shared_ptr<std::function<void(std::function<void()>)>> m_repin{m_sinks, &m_sinks->repin};
+    std::shared_ptr<std::function<void(std::function<void()>)>> m_flush{m_sinks, &m_sinks->flush};
     std::vector<fs::lease_break> m_early;
     int                   m_fd{-1};
     // Reads of the pinned file in flight, and descriptors let go of that wait for them to end.
@@ -3875,6 +3889,13 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w)
 
 std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& s)
 {
+    const uint64_t generation = m_run.m_auth ? m_run.m_auth->generation() : 0;
+    for (const judged& j : m_judged)
+        if (j.c && j.generation == generation && j.guest == w.guest && j.grants == s.grants &&
+            j.read_only == s.read_only && j.guest_ok == s.guest_ok && j.guest_writes == s.guest_writes &&
+            j.user == w.user && j.address == w.address && j.protocol == w.protocol && j.account == w.account &&
+            j.parent_lease == w.parent_lease && j.bucket == s.bucket && j.prefix == s.prefix)
+            return j.c;
     auto c = judge(w);
     // A guest is what its guest share lets it be: a reader, a writer with `write = *`.
     c->share_grants = c->refused    ? 0
@@ -3885,6 +3906,21 @@ std::shared_ptr<conn> storage_backing::judge(const fs::who& w, const fs::share& 
     c->share_bucket = s.bucket;
     c->share_prefix = s.prefix;
     c->parent_lease = w.parent_lease;
+    judged& j = m_judged[m_judged_next++ % m_judged.size()];
+    j.user = w.user;
+    j.address = w.address;
+    j.protocol = w.protocol;
+    j.account = w.account;
+    j.parent_lease = w.parent_lease;
+    j.bucket = s.bucket;
+    j.prefix = s.prefix;
+    j.generation = generation;
+    j.grants = s.grants;
+    j.guest = w.guest;
+    j.read_only = s.read_only;
+    j.guest_ok = s.guest_ok;
+    j.guest_writes = s.guest_writes;
+    j.c = c;
     return c;
 }
 
@@ -6170,7 +6206,8 @@ void storage_backing::stat(const fs::who& w_in, const fs::share& s_in, std::stri
         cb(fs::node{});
         return;
     }
-    if (key.empty() || key + "/" == s.prefix)
+    // The share's root: no key, or its prefix without the slash.
+    if (key.empty() || (s.prefix.size() == key.size() + 1 && s.prefix.back() == '/' && s.prefix.starts_with(key)))
     {
         fs::node n;
         n.err = fs::fs_err::ok;
@@ -6779,7 +6816,12 @@ void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn
 
 std::shared_ptr<fs::staging> storage_run::live_staging(const std::string& bucket, const std::string& key) const
 {
-    const auto it = m_live_stagings.find(bucket + '\0' + key);
+    if (m_live_stagings.empty())
+        return nullptr;
+    m_live_probe.assign(bucket);
+    m_live_probe.push_back('\0');
+    m_live_probe.append(key);
+    const auto it = m_live_stagings.find(m_live_probe);
     return it == m_live_stagings.end() ? nullptr : it->second.lock();
 }
 

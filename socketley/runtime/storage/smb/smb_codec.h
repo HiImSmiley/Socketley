@@ -132,6 +132,8 @@ struct header
 
 bool parse_header(std::string_view msg, header& h);
 void write_header(std::string& out, const header& h);
+// The same, written over the header_size bytes at `p`.
+void write_header_at(char* p, const header& h);
 
 enum class frame_status : uint8_t { need_more, ok, bad };
 // The Direct TCP frame at the front of `in` (a zero byte and 24 bits of length, MS-SMB2 2.1): `len` the message's

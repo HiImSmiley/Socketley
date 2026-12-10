@@ -548,7 +548,7 @@ bool put_op::seal_pooled_header(stage& s, size_t lead, bool last, const md5_t& d
     // The digest is of the whole sealed body, which only a buffer holding the header and the end has seen.
     if (lead != m_header_len || !last)
         return false;
-    for (auto& [n, v] : m_meta.extra)
+    for (auto& [n, v] : m_meta.extra.edit())
         if (n == stored_md5_extra)
             v = hex(digest);
     m_header = encode_object_header(m_key, m_meta, m_header_len);
@@ -721,7 +721,7 @@ void put_op::finish_now()
         set_checksum(m_meta, m_hs->ck->algo(), got);
     }
     if (m_hs->part_crc)
-        for (auto& [n, v] : m_meta.extra)
+        for (auto& [n, v] : m_meta.extra.edit())
             if (n == part_crc_extra)
                 v = m_hs->part_crc->peek_b64();
 

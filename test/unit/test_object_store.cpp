@@ -332,7 +332,7 @@ TEST_CASE("a meta's extra entries are shared by a copy and copied when one chang
     object_meta e;
     e = a;
     e.extra.push_back({"x-amz-meta-three", "3"});
-    for (auto& [k, v] : e.extra)
+    for (auto& [k, v] : e.extra.edit())
         v += "!";
     CHECK(a.extra.size() == 2);
     CHECK(a.extra[1].second == "2");
@@ -340,6 +340,41 @@ TEST_CASE("a meta's extra entries are shared by a copy and copied when one chang
     a = object_meta{};
     CHECK(b.extra.size() == 2);
     CHECK(b.extra[1].second == "2");
+}
+
+TEST_CASE("a header written with its fields carried is the header written, read and given the slot")
+{
+    decoded_header::fs_fields fs;
+    fs.file_id = 0x1122334455667788ull;
+    fs.has_attrs = true;
+    fs.attrs = 0x20;
+    for (const uint64_t size : {uint64_t{4096}, uint64_t{1} << 30})
+        for (const bool locked : {false, true})
+        {
+            INFO(size << " " << locked);
+            object_meta m;
+            m.size = size;
+            m.md5 = md5_of("x");
+            m.extra.emplace_back("x-amz-meta-mtime", "1700000000.5");
+            set_tags_extra(m, std::string("k\0v\0", 4));
+            if (locked)
+                set_legal_hold_extra(m, "ON");
+            const size_t min_len = size > 4096 ? wide_header_len("d/f.bin", m) : 0;
+            std::string want = encode_object_header("d/f.bin", m, min_len);
+            const decoded_header d = decode_object_header(want);
+            REQUIRE(d.status == header_status::ok);
+            uint64_t at = 0;
+            const std::string slot = encode_fs_slot(d, fs, at);
+            REQUIRE_FALSE(slot.empty());
+            want.replace(at, slot.size(), slot);
+            bool carried = false;
+            const std::string got = encode_object_header_carrying("d/f.bin", m, encode_fs_part(fs), carried, min_len);
+            CHECK(carried);
+            CHECK(got == want);
+            const decoded_header back = decode_object_header(got);
+            CHECK(back.fs.file_id == fs.file_id);
+            CHECK(back.wide == (size > 4096));
+        }
 }
 
 TEST_CASE("an object header round-trips and refuses a flipped bit")

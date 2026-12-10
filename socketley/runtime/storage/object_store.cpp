@@ -472,8 +472,13 @@ uint64_t object_store::now_ms() const
 
 std::string object_store::tmp_name() const
 {
-    return std::to_string(m_opts.shard) + "." +
-           hex(reinterpret_cast<const uint8_t*>(std::array<uint64_t, 2>{random_u64(), random_u64()}.data()), 16);
+    const std::array<uint64_t, 2> r{random_u64(), random_u64()};
+    std::string n;
+    n.reserve(10 + 1 + 2 * sizeof r);
+    n += std::to_string(m_opts.shard);
+    n += '.';
+    socketley::hex_encode_to(n, r.data(), sizeof r);
+    return n;
 }
 
 // ─── The pool of files for small puts ───────────────────────────────────────

@@ -148,26 +148,39 @@ bool parse_header(std::string_view msg, header& h)
     return true;
 }
 
-void write_header(std::string& out, const header& h)
+void write_header_at(char* p, const header& h)
 {
-    out.append(smb2_magic);
-    put16(out, 64);
-    put16(out, h.credit_charge);
-    put32(out, h.status);
-    put16(out, h.command);
-    put16(out, h.credits);
-    put32(out, h.flags);
-    put32(out, h.next);
-    put64(out, h.message_id);
+    const auto le = [&p](uint64_t v, int n)
+    {
+        for (int i = 0; i < n; ++i)
+            *p++ = static_cast<char>(v >> (8 * i));
+    };
+    std::memcpy(p, smb2_magic.data(), smb2_magic.size());
+    p += smb2_magic.size();
+    le(64, 2);
+    le(h.credit_charge, 2);
+    le(h.status, 4);
+    le(h.command, 2);
+    le(h.credits, 2);
+    le(h.flags, 4);
+    le(h.next, 4);
+    le(h.message_id, 8);
     if (h.flags & flag_async)
-        put64(out, h.async_id);
+        le(h.async_id, 8);
     else
     {
-        put32(out, h.process_id);
-        put32(out, h.tree_id);
+        le(h.process_id, 4);
+        le(h.tree_id, 4);
     }
-    put64(out, h.session_id);
-    out.append(reinterpret_cast<const char*>(h.signature.data()), 16);
+    le(h.session_id, 8);
+    std::memcpy(p, h.signature.data(), 16);
+}
+
+void write_header(std::string& out, const header& h)
+{
+    const size_t at = out.size();
+    out.resize(at + header_size);
+    write_header_at(out.data() + at, h);
 }
 
 frame_status frame_length(std::string_view in, size_t max, size_t& len)
@@ -625,6 +638,7 @@ std::string build_create(const create_resp& r)
         ctx += one;
     }
     std::string out;
+    out.reserve(88 + ctx.size() + 1);
     put16(out, 89);
     out += static_cast<char>(r.oplock);
     out += '\0';
@@ -653,6 +667,7 @@ bool parse_close(std::string_view msg, close_req& out)
 std::string build_close(uint16_t flags, const file_basics& b)
 {
     std::string out;
+    out.reserve(60);
     put16(out, 60);
     put16(out, flags);
     put32(out, 0);

@@ -71,20 +71,6 @@ size_t wide_len_of(size_t meta_end)
 // The marker of a header with wide slots, in its own fields.
 constexpr std::string_view wide_extra = "x-socketley-slots";
 
-std::string meta_body(std::string_view key, const object_meta& m, bool wide)
-{
-    std::string body;
-    if (!wide)
-    {
-        encode_meta(body, key, m);
-        return body;
-    }
-    object_meta w = m;
-    w.extra.emplace_back(std::string(wide_extra), "wide");
-    encode_meta(body, key, w);
-    return body;
-}
-
 slot_layout layout_of(size_t meta_end, size_t header_len, bool wide = false)
 {
     slot_layout l;
@@ -112,6 +98,34 @@ void put_str(std::string& out, std::string_view s)
 {
     bytes::append32(out, static_cast<uint32_t>(s.size()));
     out.append(s);
+}
+
+// encode_meta with one entry more after the object's own extras when `more_n` is given (the wide marker).
+void encode_meta_more(std::string& out, std::string_view key, const object_meta& m, std::string_view more_n,
+                      std::string_view more_v)
+{
+    bytes::append64(out, m.size);
+    bytes::append64(out, static_cast<uint64_t>(m.mtime_ms));
+    out.append(reinterpret_cast<const char*>(m.md5.data()), 16);
+    bytes::append32(out, m.parts);
+    put_str(out, key);
+    put_str(out, m.content_type.str());
+    bytes::append32(out, static_cast<uint32_t>(m.extra.size() + (more_n.empty() ? 0 : 1) + (m.checksum ? 1 : 0)));
+    for (const auto& [n, v] : m.extra)
+    {
+        put_str(out, n);
+        put_str(out, v);
+    }
+    if (!more_n.empty())
+    {
+        put_str(out, more_n);
+        put_str(out, more_v);
+    }
+    if (m.checksum)
+    {
+        put_str(out, checksum_header(m.checksum.algo));
+        put_str(out, m.checksum.b64());
+    }
 }
 
 struct reader
@@ -202,8 +216,12 @@ bool decode_meta(std::string_view body, std::string& key, object_meta& m)
         const std::string_view val  = r.str();
         if (!r.ok)
             return false;
-        if (!lift_checksum(m, name, val))
-            m.extra.emplace_back(std::string(name), std::string(val));
+        if (lift_checksum(m, name, val))
+            continue;
+        // Room for every entry left, taken at the first one, so a meta whose only entry is its checksum holds none.
+        if (m.extra.empty())
+            m.extra.reserve(n - i);
+        m.extra.emplace_back(std::string(name), std::string(val));
     }
     return r.ok && r.in.empty() && key.size() <= max_key_bytes;
 }
@@ -358,23 +376,7 @@ void set_class_extra(object_meta& m, std::string_view cls)
 
 void encode_meta(std::string& out, std::string_view key, const object_meta& m)
 {
-    bytes::append64(out, m.size);
-    bytes::append64(out, static_cast<uint64_t>(m.mtime_ms));
-    out.append(reinterpret_cast<const char*>(m.md5.data()), 16);
-    bytes::append32(out, m.parts);
-    put_str(out, key);
-    put_str(out, m.content_type.str());
-    bytes::append32(out, static_cast<uint32_t>(m.extra.size() + (m.checksum ? 1 : 0)));
-    for (const auto& [n, v] : m.extra)
-    {
-        put_str(out, n);
-        put_str(out, v);
-    }
-    if (m.checksum)
-    {
-        put_str(out, checksum_header(m.checksum.algo));
-        put_str(out, m.checksum.b64());
-    }
+    encode_meta_more(out, key, m, {}, {});
 }
 
 std::string encode_part_sizes(const std::vector<uint64_t>& sizes, size_t max)
@@ -802,7 +804,7 @@ void set_file_id(object_meta& m, uint64_t id, uint32_t gen)
     char ghex[9];
     std::snprintf(ghex, sizeof ghex, "%08x", gen ? gen : 1u);
     bool has_id = false, has_gen = false;
-    for (auto& [n, v] : m.extra)
+    for (auto& [n, v] : m.extra.edit())
         if (n == file_id_extra)
         {
             v.assign(hex, 16);
@@ -813,6 +815,8 @@ void set_file_id(object_meta& m, uint64_t id, uint32_t gen)
             v.assign(ghex, 8);
             has_gen = true;
         }
+    if (!has_id || !has_gen)
+        m.extra.reserve(m.extra.size() + !has_id + !has_gen);
     if (!has_id)
         m.extra.emplace_back(std::string(file_id_extra), std::string(hex, 16));
     if (!has_gen)
@@ -1199,24 +1203,18 @@ size_t user_meta_bytes(const object_meta& m)
     return n;
 }
 
-std::string encode_object_header(std::string_view key, const object_meta& m, size_t min_len)
+namespace
+{
+
+// The header, written in one string: its fields counted first, then encoded in place after the prelude.
+std::string encode_header(std::string_view key, const object_meta& m, size_t min_len, bool& wide, size_t& meta_end)
 {
     // Wide slots where the writer reserved their room, for an object large enough that writing it again costs.
-    std::string body;
-    bool wide = false;
-    if (m.size >= wide_slots_from_bytes && min_len)
-    {
-        std::string wb = meta_body(key, m, true);
-        if (align_up(min_len) >= wide_len_of(prelude_len + wb.size()))
-        {
-            body = std::move(wb);
-            wide = true;
-        }
-    }
-    if (!wide)
-        body = meta_body(key, m, false);
-
-    size_t len = align_up(prelude_len + body.size());
+    const size_t plain = encoded_meta_len(key, m);
+    const size_t marked = plain + 4 + wide_extra.size() + 4 + 4;
+    wide = m.size >= wide_slots_from_bytes && min_len && align_up(min_len) >= wide_len_of(prelude_len + marked);
+    const size_t body_len = wide ? marked : plain;
+    size_t len = align_up(prelude_len + body_len);
     if (len < min_len)
         len = align_up(min_len);
 
@@ -1225,15 +1223,26 @@ std::string encode_object_header(std::string_view key, const object_meta& m, siz
     h.append(object_magic);
     bytes::append32(h, object_version);
     bytes::append32(h, static_cast<uint32_t>(len));
-    bytes::append32(h, static_cast<uint32_t>(body.size()));
+    bytes::append32(h, static_cast<uint32_t>(body_len));
+    bytes::append32(h, 0);
+    encode_meta_more(h, key, m, wide ? wide_extra : std::string_view{}, "wide");
     // Over the prelude before the checksum and then the body, so a flipped bit
     // anywhere in what the header says is caught.
-    uint32_t crc = crc::crc32c(h.data(), h.size());
-    crc          = crc::crc32c(body.data(), body.size(), crc);
-    bytes::append32(h, crc);
-    h.append(body);
+    uint32_t crc = crc::crc32c(h.data(), prelude_len - 4);
+    crc          = crc::crc32c(h.data() + prelude_len, body_len, crc);
+    bytes::store32(h.data() + prelude_len - 4, crc);
+    meta_end = prelude_len + body_len;
     h.resize(len, '\0');
     return h;
+}
+
+}   // namespace
+
+std::string encode_object_header(std::string_view key, const object_meta& m, size_t min_len)
+{
+    bool wide = false;
+    size_t meta_end = 0;
+    return encode_header(key, m, min_len, wide, meta_end);
 }
 
 namespace
@@ -1607,11 +1616,15 @@ std::string slot_fields_to_carry(const decoded_header& d)
 std::string encode_object_header_carrying(std::string_view key, const object_meta& m, std::string_view fields,
                                           bool& carried, size_t min_len)
 {
-    std::string h = encode_object_header(key, m, min_len);
+    decoded_header d;
+    std::string h = encode_header(key, m, min_len, d.wide, d.meta_end);
     carried = true;
     if (fields.empty())
         return h;
-    const decoded_header d = decode_object_header(h);
+    // What decoding the header just written would give slot_with: no slot yet, the meta as written.
+    d.status = header_status::ok;
+    d.header_len = h.size();
+    d.meta = m;
     uint64_t at = 0;
     const std::string slot = slot_with(d, d.meta, fields_slot_kind, fields, at);
     if (slot.empty() || at + slot.size() > h.size())
@@ -1862,14 +1875,24 @@ void frame_record(std::string& out, std::string_view payload)
     out.append(payload);
 }
 
+// A record of a meta framed where it lands in `out`: its payload is never a string of its own.
+void meta_record(std::string& out, record_type type, std::string_view key, const object_meta& m)
+{
+    const size_t at = out.size();
+    out.reserve(at + 8 + 1 + encoded_meta_len(key, m));
+    out.append(8, '\0');
+    out.push_back(static_cast<char>(type));
+    encode_meta(out, key, m);
+    const size_t n = out.size() - at - 8;
+    bytes::store32(out.data() + at, static_cast<uint32_t>(n));
+    bytes::store32(out.data() + at + 4, crc::crc32c(out.data() + at + 8, n));
+}
+
 }   // namespace
 
 void encode_put_record(std::string& out, std::string_view key, const object_meta& m)
 {
-    std::string p;
-    p.push_back(static_cast<char>(record_type::put));
-    encode_meta(p, key, m);
-    frame_record(out, p);
+    meta_record(out, record_type::put, key, m);
 }
 
 void encode_delete_record(std::string& out, std::string_view key, int64_t mtime_ms)
@@ -1883,10 +1906,7 @@ void encode_delete_record(std::string& out, std::string_view key, int64_t mtime_
 
 void encode_version_record(std::string& out, std::string_view key, const object_meta& m)
 {
-    std::string p;
-    p.push_back(static_cast<char>(record_type::vput));
-    encode_meta(p, key, m);
-    frame_record(out, p);
+    meta_record(out, record_type::vput, key, m);
 }
 
 void encode_version_drop_record(std::string& out, std::string_view key, std::string_view version_id)
@@ -1973,12 +1993,13 @@ std::string key_hash(std::string_view key)
 
 std::string object_rel_path(std::string_view key)
 {
-    const std::string h = key_hash(key);
+    // The hash written once, and its first two digits put before it as the folder.
     std::string p;
-    p.reserve(h.size() + 3);
-    p.append(h, 0, 2);
-    p.push_back('/');
-    p.append(h);
+    p.reserve(3 + 64);
+    p.append("ab/");
+    sha256_hex_to(p, key);
+    p[0] = p[3];
+    p[1] = p[4];
     return p;
 }
 

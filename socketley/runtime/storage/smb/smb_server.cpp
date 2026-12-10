@@ -1419,15 +1419,14 @@ void connection::answer(const std::shared_ptr<work>& w, const header& req, uint3
     // A frame's one answer, made with room before it, takes its header there and goes out from where it was made.
     if (body.room >= header_size && w->parts.size() == 1 && w->answers.empty() && body.bytes.size() > body.room)
     {
-        std::string head;
-        write_header(head, h);
         const size_t at = body.room - header_size;
-        std::memcpy(body.bytes.data() + at, head.data(), header_size);
+        write_header_at(body.bytes.data() + at, h);
         w->answer_at = at;
         w->answers.push_back(std::move(body.bytes));
         return;
     }
     std::string msg;
+    msg.reserve(header_size + std::max<size_t>(body.bytes.size() - body.room, 9));
     write_header(msg, h);
     if (body.room)
         msg.append(body.bytes, body.room);

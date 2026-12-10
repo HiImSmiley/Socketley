@@ -1843,7 +1843,7 @@ bool storage_run::dav_if_fetch(const std::shared_ptr<conn>& c, std::function<voi
             if (!cc)
                 return;
             if (s == st::ok)
-                cc->dav_if_etags[at] = "\"" + m.etag() + "\"";
+                cc->dav_if_etags[at] = m.etag_header();
             if (--*left == 0 && !cc->dead)
                 again(cc);
         });
@@ -1877,7 +1877,7 @@ bool storage_run::dav_if_holds(const std::shared_ptr<conn>& c, const std::string
                 if (m_store.owns(b, k))
                 {
                     const object_meta* m = m_store.find(b, k);
-                    yes = m && cond.value == "\"" + m->etag() + "\"";
+                    yes = m && cond.value == m->etag_header();
                 }
                 else
                 {
