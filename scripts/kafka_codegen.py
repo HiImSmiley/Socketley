@@ -241,20 +241,29 @@ def emit_decode_value(f, target, msg_flex, out, ind, r="r"):
         if f.has_null_flag():
             out.append(f"{ind}    {target}_null = n < 0;\n")
         out.append(f"{ind}    if (n < 0 && !({nullable}))\n{ind}        return false;\n")
+        if f.struct:
+            # The elements of the last decode are decoded into again, so the vectors inside them keep their memory.
+            out.append(f"{ind}    size_t k = 0;\n")
+            out.append(f"{ind}    if (n > 0)\n{ind}    {{\n")
+            out.append(f"{ind}        {target}.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));\n")
+            out.append(f"{ind}        for (; k < static_cast<size_t>(n) && {r}.ok(); ++k)\n{ind}        {{\n")
+            out.append(f"{ind}            auto& e = k < {target}.size() ? {target}[k] : {target}.emplace_back();\n")
+            out.append(f"{ind}            if (!e.decode({r}, v))\n{ind}                return false;\n")
+            out.append(f"{ind}        }}\n{ind}    }}\n")
+            out.append(f"{ind}    if ({target}.size() > k)\n{ind}        {target}.resize(k);\n")
+            out.append(f"{ind}}}\n")
+            return
         out.append(f"{ind}    {target}.clear();\n")
         out.append(f"{ind}    if (n > 0)\n{ind}    {{\n")
         out.append(f"{ind}        {target}.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));\n")
         out.append(f"{ind}        for (int32_t i = 0; i < n && {r}.ok(); ++i)\n{ind}        {{\n")
-        if f.struct:
-            out.append(f"{ind}            if (!{target}.emplace_back().decode({r}, v))\n{ind}                return false;\n")
-        else:
-            out.append(f"{ind}            {target}.push_back({read_prim(f, fx, r)});\n")
+        out.append(f"{ind}            {target}.push_back({read_prim(f, fx, r)});\n")
         out.append(f"{ind}        }}\n{ind}    }}\n")
         out.append(f"{ind}}}\n")
         return
     if f.struct:
         if f.nullable is not None:
-            out.append(f"{ind}if (({nullable}) && {r}.i8() < 0)\n{ind}    {target}_null = true;\n")
+            out.append(f"{ind}if (({nullable}) && {r}.i8() < 0)\n{ind}{{\n{ind}    {target}_null = true;\n{ind}    {target} = {{}};\n{ind}}}\n")
             out.append(f"{ind}else\n{ind}{{\n{ind}    {target}_null = false;\n")
             out.append(f"{ind}    if (!{target}.decode({r}, v))\n{ind}        return false;\n{ind}}}\n")
         else:
@@ -270,7 +279,7 @@ def emit_decode_value(f, target, msg_flex, out, ind, r="r"):
         if f.has_null_flag():
             out.append(f"{ind}    {target}_null = is_null;\n")
         if f.base == "records":
-            out.append(f"{ind}    {target}.mem = s;\n")
+            out.append(f"{ind}    {target} = {{}};\n{ind}    {target}.mem = s;\n")
         else:
             out.append(f"{ind}    {target} = s;\n")
         out.append(f"{ind}}}\n")
@@ -392,6 +401,19 @@ def untagged(f):
     raise SystemExit(f"field {f.name}: tagged in the middle of its versions")
 
 
+def emit_reset(f, target, out, ind):
+    """A field back to its default, for a struct decoded into again where this version or its tags leave it out."""
+    if f.array:
+        out.append(f"{ind}{target}.clear();\n")
+    else:
+        init = f.init()
+        out.append(f"{ind}{target} = {init if init.startswith('{') else '{' + init + '}'};\n")
+    if f.has_null_flag():
+        out.append(f"{ind}{target}_null = {f.null_default()};\n")
+    if f.struct and not f.array and f.tagged is not None:
+        out.append(f"{ind}{target}_set = false;\n")
+
+
 def emit_struct_defs(s, qual, msg_flex, out):
     full = f"{qual}{s.name}" if qual != s.name + "::" else s.name
     # decode
@@ -399,6 +421,10 @@ def emit_struct_defs(s, qual, msg_flex, out):
     out.append("    (void)v;\n")
     flexc = cond(msg_flex)
     flex_true = "true" if flexc is None else flexc
+    # A tagged field is reset first: the tags that follow set only the ones the message carries.
+    for f in s.fields:
+        if f.tagged is not None:
+            emit_reset(f, f.member, out, "    ")
     for f in s.fields:
         plain = untagged(f)
         if plain is None:
@@ -412,6 +438,10 @@ def emit_struct_defs(s, qual, msg_flex, out):
         emit_decode_value(f, f.member, msg_flex, out, ind)
         if guard:
             out.append("    }\n")
+            if f.tagged is None:
+                out.append("    else\n    {\n")
+                emit_reset(f, f.member, out, "        ")
+                out.append("    }\n")
     tagged = [f for f in s.fields if f.tagged is not None]
     if msg_flex is not None:
         out.append(f"    if ({flex_true})\n    {{\n")

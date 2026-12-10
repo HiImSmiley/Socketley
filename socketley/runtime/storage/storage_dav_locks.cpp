@@ -600,8 +600,8 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
     uint8_t scope = 0;
     bool infinite = false, tree = false;
     uint32_t timeout = 0;
-    // Each entry made goes to every sibling before the answer, and each token given up likewise.
-    const auto tell = [this, answer](std::vector<std::string> msgs, std::string out)
+    // Each entry made goes to every sibling before the answer, and each token given up likewise; called before this returns.
+    const auto tell = [this, &answer](std::vector<std::string> msgs, std::string out)
     {
         if (msgs.empty() || m_store.shards() <= 1)
         {
@@ -737,7 +737,18 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             breaks_sent(std::move(breaks));
             const bool changed = !forced.empty() || m_handles.leases_of(bucket) != before;
             // What other shards' opens wrote is committed first, so the open reads it.
-            flushes_sent(got.flush, [this, bucket, changed, answer, forced = std::move(forced), out = std::move(out)]() mutable
+            // With nothing of other shards' to commit first, as an open on one shard is, answered here.
+            if (got.flush.empty())
+            {
+                breaks_sent(std::move(forced));
+                if (!changed)
+                    answer(std::move(out));
+                else
+                    state_told({bucket}, [answer = std::move(answer), out = std::move(out)]() { answer(out); });
+                return;
+            }
+            flushes_sent(got.flush, [this, bucket, changed, answer = std::move(answer), forced = std::move(forced),
+                                     out = std::move(out)]() mutable
             {
                 breaks_sent(std::move(forced));
                 if (!changed)
@@ -745,7 +756,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                     answer(out);
                     return;
                 }
-                state_told({bucket}, [answer, out]() { answer(out); });
+                state_told({bucket}, [answer = std::move(answer), out = std::move(out)]() { answer(out); });
             });
             return;
         }
@@ -766,7 +777,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             }
             // A WRITE that came during the break breaks the lease on once it is acknowledged.
             breaks_sent(std::move(breaks));
-            state_told({key}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told({key}, [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         // A rename about to be made: a folder's refused while a file under it is open, a file's once the other
@@ -799,7 +810,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                     answer(err_reply(s));
                     return;
                 }
-                state_told(std::move(keys), [answer, s]() { answer(err_reply(s)); });
+                state_told(std::move(keys), [answer = std::move(answer), s]() { answer(err_reply(s)); });
                 return;
             }
             // The key it replaces, where it replaces one (absent in an older message).
@@ -819,7 +830,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
-            state_told({bucket}, [answer, s]() { answer(err_reply(s)); });
+            state_told({bucket}, [answer = std::move(answer), s]() { answer(err_reply(s)); });
             return;
         }
         // A folder's rename over: its keys are open to every client again.
@@ -849,7 +860,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(fs::fs_err::ok));
                 return;
             }
-            state_told({bucket}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told({bucket}, [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'Y':
@@ -868,7 +879,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(fs::fs_err::ok));
                 return;
             }
-            state_told({bucket}, [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told({bucket}, [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         // What G, N and Z let go or move of an open's byte-range locks is told before the answer, as B's locks are.
@@ -877,7 +888,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint64_t id = 0;
             if (!r.u64(id))
                 break;
-            state_told(m_handles.release(id), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.release(id), [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         // An open closed by its client, answered with whether it was the last of a delete-pending file (bit 1: the
@@ -890,7 +901,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             bool remove_now = false, remove_stream = false;
             m_remote_opens.erase(id);
             std::vector<std::string> changed = m_handles.release(id, remove_now, &remove_stream);
-            state_told(std::move(changed), [answer, remove_now, remove_stream]()
+            state_told(std::move(changed), [answer = std::move(answer), remove_now, remove_stream]()
             {
                 answer(err_reply(fs::fs_err::ok) +
                        std::string(1, static_cast<char>((remove_now ? 1 : 0) | (remove_stream ? 2 : 0))));
@@ -931,7 +942,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
-            state_told({key}, [answer, s]() { answer(err_reply(s)); });
+            state_told({key}, [answer = std::move(answer), s]() { answer(err_reply(s)); });
             return;
         }
         case 'N':
@@ -939,7 +950,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint64_t id = 0;
             if (!r.u64(id) || !r.bytes(bucket, 2048))
                 break;
-            state_told(m_handles.rename(id, bucket), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.rename(id, bucket), [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'Z':
@@ -947,7 +958,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
             uint32_t shard = 0, epoch = 0;
             if (!r.u32(shard) || !r.u32(epoch))
                 break;
-            state_told(m_handles.drop_shard(shard, epoch), [answer]() { answer(err_reply(fs::fs_err::ok)); });
+            state_told(m_handles.drop_shard(shard, epoch), [answer = std::move(answer)]() { answer(err_reply(fs::fs_err::ok)); });
             return;
         }
         case 'B':
@@ -971,7 +982,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
-            state_told({key}, [answer, s]() { answer(err_reply(s)); });
+            state_told({key}, [answer = std::move(answer), s]() { answer(err_reply(s)); });
             return;
         }
         // A POSIX lock owner's ranges changed at once (handle_table::relock): those given up, those taken.
@@ -1003,7 +1014,7 @@ void storage_run::lock_decide(std::string body, std::function<void(std::string)>
                 answer(err_reply(s));
                 return;
             }
-            state_told({key}, [answer, s]() { answer(err_reply(s)); });
+            state_told({key}, [answer = std::move(answer), s]() { answer(err_reply(s)); });
             return;
         }
         // A password about to be checked on some shard, counted as failed before it is, so tries made side by side
@@ -1138,6 +1149,18 @@ std::string storage_run::open_call(std::string_view bucket_key, uint64_t id, con
 
 void storage_run::handle_call(std::string body, std::function<void(fs::fs_err, std::string_view)> cb)
 {
+    // The callback moves into the one closure the answer takes.
+    if (m_store.shard() == 0)
+    {
+        lock_decide(std::move(body), [cb = std::move(cb)](std::string answer)
+        {
+            if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last))
+                cb(fs::fs_err::busy, {});
+            else
+                cb(static_cast<fs::fs_err>(answer[0]), std::string_view(answer).substr(1));
+        });
+        return;
+    }
     auto read = [cb](std::string_view answer)
     {
         if (answer.empty() || static_cast<uint8_t>(answer[0]) > static_cast<uint8_t>(fs::fs_err_last))
@@ -1145,11 +1168,6 @@ void storage_run::handle_call(std::string body, std::function<void(fs::fs_err, s
         else
             cb(static_cast<fs::fs_err>(answer[0]), answer.substr(1));
     };
-    if (m_store.shard() == 0)
-    {
-        lock_decide(std::move(body), [read](std::string answer) { read(answer); });
-        return;
-    }
     m_node.fs_call_patiently(0, std::move(body), [read, cb](bool ok, std::string_view answer)
     {
         if (!ok)
@@ -1383,12 +1401,19 @@ void storage_run::repin(const std::string& key, std::function<void()> then)
         then();
         return;
     }
+    // One pin, as an open handle of the key is, takes `then` itself.
+    if (sinks.size() == 1)
+    {
+        (*sinks.front())(std::move(then));
+        return;
+    }
     auto left = std::make_shared<size_t>(sinks.size());
+    const auto then_at = std::make_shared<const std::function<void()>>(std::move(then));
     for (const auto& s : sinks)
-        (*s)([left, then]()
+        (*s)([left, then_at]()
         {
             if (--*left == 0)
-                then();
+                (*then_at)();
         });
 }
 

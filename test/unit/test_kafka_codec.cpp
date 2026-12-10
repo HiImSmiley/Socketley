@@ -3,7 +3,8 @@
 // own in every field (kafka_codec_cases.inc, written by scripts/kafka_codec_cases.py) and taken round: encoded,
 // decoded, encoded again. The two encodings must be equal and the decode must take every byte; that fails for a field
 // one side reads at a version the other does not write, a flexible version taken for a fixed one, a compact length
-// counted as a fixed one, a tagged field written but not read back, a nullable flag lost.
+// counted as a fixed one, a tagged field written but not read back, a nullable flag lost. Decoded again into a message
+// that holds another version's decode, as the stream reuses its produce request, it must be its fresh decode.
 //
 // Deterministic: the same values every run (fuzz_kafka_request covers the codec with random bytes). Its cases are
 // checked to be what the generator writes (scripts/kafka_codec_cases.py --check), so a new spec adds its case.
@@ -66,6 +67,51 @@ std::string round_trip(const T& x, int16_t v)
     y.encode(w2, v);
     if (w2.out() != a)
         return "encoded again it is " + std::to_string(w2.out().size()) + " bytes, not " + std::to_string(a.size());
+    // Decoded into a message that holds another version's decode, as a reused request is, it is the fresh decode in
+    // every field: what that version left out or the tags did not carry is the default again, an array as long as
+    // this one's. Compared by its encoding at every version, so a field one version lacks is seen in another.
+    const auto same_at_all = [&y](const T& z) -> std::string
+    {
+        for (int16_t w = T::min_version; w <= T::max_version; ++w)
+        {
+            writer wy, wz;
+            y.encode(wy, w);
+            z.encode(wz, w);
+            if (wy.out() != wz.out())
+                return "it encodes at v" + std::to_string(w) + " otherwise than its fresh decode";
+        }
+        return {};
+    };
+    for (int16_t u = T::min_version; u <= T::max_version; ++u)
+    {
+        writer wu;
+        x.encode(wu, u);
+        const std::string b = wu.out();
+        T z;
+        reader ru(b);
+        if (!z.decode(ru, u))
+            continue;
+        reader rv(a);
+        if (!z.decode(rv, v))
+            return "decoded over its v" + std::to_string(u) + " decode it refused its own encoding";
+        if (std::string why = same_at_all(z); !why.empty())
+            return "decoded over its v" + std::to_string(u) + " decode " + why;
+    }
+    // An empty message decoded over a filled one leaves it empty.
+    {
+        writer we;
+        T{}.encode(we, v);
+        const std::string e = we.out();
+        T fresh, z = y;
+        reader rf(e), rz(e);
+        if (!fresh.decode(rf, v) || !z.decode(rz, v))
+            return "the decode refused an empty message";
+        writer wf, wz;
+        fresh.encode(wf, v);
+        z.encode(wz, v);
+        if (wf.out() != wz.out())
+            return "an empty message decoded over a filled one is not empty";
+    }
     return {};
 }
 
@@ -90,7 +136,7 @@ TEST_CASE("every message at every version encodes, decodes and encodes again to 
         {
             ++versions;
             const std::string why = c.run(v);
-            INFO(c.name << " v" << v << ": " << why);
+            INFO(std::string(c.name) << " v" << v << ": " << why);
             CHECK(why.empty());
         }
     }

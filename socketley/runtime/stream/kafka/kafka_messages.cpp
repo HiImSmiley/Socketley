@@ -149,17 +149,33 @@ bool AddPartitionsToTxnRequest::AddPartitionsToTxnTransaction::decode(reader& r,
             transactional_id = s;
         }
     }
+    else
+    {
+        transactional_id = {};
+    }
     if (v >= 4)
     {
         producer_id = r.i64();
+    }
+    else
+    {
+        producer_id = {0};
     }
     if (v >= 4)
     {
         producer_epoch = r.i16();
     }
+    else
+    {
+        producer_epoch = {0};
+    }
     if (v >= 4)
     {
         verify_only = r.i8() != 0;
+    }
+    else
+    {
+        verify_only = {false};
     }
     if (v >= 4)
     {
@@ -167,17 +183,24 @@ bool AddPartitionsToTxnRequest::AddPartitionsToTxnTransaction::decode(reader& r,
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
     }
     if (v >= 3)
     {
@@ -235,17 +258,24 @@ bool AddPartitionsToTxnRequest::decode(reader& r, int16_t v)
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            transactions.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 transactions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!transactions.emplace_back().decode(r, v))
+                    auto& e = k < transactions.size() ? transactions[k] : transactions.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (transactions.size() > k)
+                transactions.resize(k);
         }
+    }
+    else
+    {
+        transactions.clear();
     }
     if (v <= 3)
     {
@@ -257,13 +287,25 @@ bool AddPartitionsToTxnRequest::decode(reader& r, int16_t v)
             v3_and_below_transactional_id = s;
         }
     }
+    else
+    {
+        v3_and_below_transactional_id = {};
+    }
     if (v <= 3)
     {
         v3_and_below_producer_id = r.i64();
     }
+    else
+    {
+        v3_and_below_producer_id = {0};
+    }
     if (v <= 3)
     {
         v3_and_below_producer_epoch = r.i16();
+    }
+    else
+    {
+        v3_and_below_producer_epoch = {0};
     }
     if (v <= 3)
     {
@@ -271,17 +313,24 @@ bool AddPartitionsToTxnRequest::decode(reader& r, int16_t v)
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            v3_and_below_topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 v3_and_below_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!v3_and_below_topics.emplace_back().decode(r, v))
+                    auto& e = k < v3_and_below_topics.size() ? v3_and_below_topics[k] : v3_and_below_topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (v3_and_below_topics.size() > k)
+                v3_and_below_topics.resize(k);
         }
+    }
+    else
+    {
+        v3_and_below_topics.clear();
     }
     if (v >= 3)
     {
@@ -378,16 +427,19 @@ bool AddPartitionsToTxnResponse::AddPartitionsToTxnTopicResult::decode(reader& r
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results_by_partition.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results_by_partition.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results_by_partition.emplace_back().decode(r, v))
+                auto& e = k < results_by_partition.size() ? results_by_partition[k] : results_by_partition.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results_by_partition.size() > k)
+            results_by_partition.resize(k);
     }
     if (v >= 3)
     {
@@ -431,23 +483,34 @@ bool AddPartitionsToTxnResponse::AddPartitionsToTxnResult::decode(reader& r, int
             transactional_id = s;
         }
     }
+    else
+    {
+        transactional_id = {};
+    }
     if (v >= 4)
     {
         {
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            topic_results.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topic_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topic_results.emplace_back().decode(r, v))
+                    auto& e = k < topic_results.size() ? topic_results[k] : topic_results.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topic_results.size() > k)
+                topic_results.resize(k);
         }
+    }
+    else
+    {
+        topic_results.clear();
     }
     if (v >= 3)
     {
@@ -492,23 +555,34 @@ bool AddPartitionsToTxnResponse::decode(reader& r, int16_t v)
     {
         error_code = r.i16();
     }
+    else
+    {
+        error_code = {0};
+    }
     if (v >= 4)
     {
         {
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            results_by_transaction.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 results_by_transaction.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!results_by_transaction.emplace_back().decode(r, v))
+                    auto& e = k < results_by_transaction.size() ? results_by_transaction[k] : results_by_transaction.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (results_by_transaction.size() > k)
+                results_by_transaction.resize(k);
         }
+    }
+    else
+    {
+        results_by_transaction.clear();
     }
     if (v <= 3)
     {
@@ -516,17 +590,24 @@ bool AddPartitionsToTxnResponse::decode(reader& r, int16_t v)
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            results_by_topic_v3_and_below.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 results_by_topic_v3_and_below.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!results_by_topic_v3_and_below.emplace_back().decode(r, v))
+                    auto& e = k < results_by_topic_v3_and_below.size() ? results_by_topic_v3_and_below[k] : results_by_topic_v3_and_below.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (results_by_topic_v3_and_below.size() > k)
+                results_by_topic_v3_and_below.resize(k);
         }
+    }
+    else
+    {
+        results_by_topic_v3_and_below.clear();
     }
     if (v >= 3)
     {
@@ -660,31 +741,37 @@ bool AlterClientQuotasRequest::EntryData::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        entity.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entity.emplace_back().decode(r, v))
+                auto& e = k < entity.size() ? entity[k] : entity.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entity.size() > k)
+            entity.resize(k);
     }
     {
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        ops.clear();
+        size_t k = 0;
         if (n > 0)
         {
             ops.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!ops.emplace_back().decode(r, v))
+                auto& e = k < ops.size() ? ops[k] : ops.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (ops.size() > k)
+            ops.resize(k);
     }
     if (v >= 1)
     {
@@ -726,16 +813,19 @@ bool AlterClientQuotasRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        entries.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entries.emplace_back().decode(r, v))
+                auto& e = k < entries.size() ? entries[k] : entries.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entries.size() > k)
+            entries.resize(k);
     }
     validate_only = r.i8() != 0;
     if (v >= 1)
@@ -826,16 +916,19 @@ bool AlterClientQuotasResponse::EntryData::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        entity.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entity.emplace_back().decode(r, v))
+                auto& e = k < entity.size() ? entity[k] : entity.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entity.size() > k)
+            entity.resize(k);
     }
     if (v >= 1)
     {
@@ -875,16 +968,19 @@ bool AlterClientQuotasResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        entries.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entries.emplace_back().decode(r, v))
+                auto& e = k < entries.size() ? entries[k] : entries.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entries.size() > k)
+            entries.resize(k);
     }
     if (v >= 1)
     {
@@ -973,16 +1069,19 @@ bool AlterConfigsRequest::AlterConfigsResource::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!configs.emplace_back().decode(r, v))
+                auto& e = k < configs.size() ? configs[k] : configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (configs.size() > k)
+            configs.resize(k);
     }
     if (v >= 2)
     {
@@ -1021,16 +1120,19 @@ bool AlterConfigsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        resources.clear();
+        size_t k = 0;
         if (n > 0)
         {
             resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!resources.emplace_back().decode(r, v))
+                auto& e = k < resources.size() ? resources[k] : resources.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (resources.size() > k)
+            resources.resize(k);
     }
     validate_only = r.i8() != 0;
     if (v >= 2)
@@ -1117,16 +1219,19 @@ bool AlterConfigsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (v >= 2)
     {
@@ -1222,16 +1327,19 @@ bool AlterPartitionReassignmentsRequest::ReassignableTopic::decode(reader& r, in
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -1270,20 +1378,27 @@ bool AlterPartitionReassignmentsRequest::decode(reader& r, int16_t v)
     {
         allow_replication_factor_change = r.i8() != 0;
     }
+    else
+    {
+        allow_replication_factor_change = {true};
+    }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -1371,16 +1486,19 @@ bool AlterPartitionReassignmentsResponse::ReassignableTopicResponse::decode(read
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -1419,6 +1537,10 @@ bool AlterPartitionReassignmentsResponse::decode(reader& r, int16_t v)
     {
         allow_replication_factor_change = r.i8() != 0;
     }
+    else
+    {
+        allow_replication_factor_change = {true};
+    }
     error_code = r.i16();
     {
         bool is_null = false;
@@ -1432,16 +1554,19 @@ bool AlterPartitionReassignmentsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (true)
     {
@@ -1545,16 +1670,19 @@ bool AlterReplicaLogDirsRequest::AlterReplicaLogDir::decode(reader& r, int16_t v
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 2)
     {
@@ -1592,16 +1720,19 @@ bool AlterReplicaLogDirsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        dirs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             dirs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!dirs.emplace_back().decode(r, v))
+                auto& e = k < dirs.size() ? dirs[k] : dirs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (dirs.size() > k)
+            dirs.resize(k);
     }
     if (v >= 2)
     {
@@ -1675,16 +1806,19 @@ bool AlterReplicaLogDirsResponse::AlterReplicaLogDirTopicResult::decode(reader& 
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 2)
     {
@@ -1723,16 +1857,19 @@ bool AlterReplicaLogDirsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 2)
     {
@@ -1807,16 +1944,19 @@ bool AlterShareGroupOffsetsRequest::AlterShareGroupOffsetsRequestTopic::decode(r
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -1861,16 +2001,19 @@ bool AlterShareGroupOffsetsRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -1955,16 +2098,19 @@ bool AlterShareGroupOffsetsResponse::AlterShareGroupOffsetsResponseTopic::decode
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -2013,16 +2159,19 @@ bool AlterShareGroupOffsetsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (true)
     {
@@ -2152,31 +2301,37 @@ bool AlterUserScramCredentialsRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        deletions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             deletions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!deletions.emplace_back().decode(r, v))
+                auto& e = k < deletions.size() ? deletions[k] : deletions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (deletions.size() > k)
+            deletions.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        upsertions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             upsertions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!upsertions.emplace_back().decode(r, v))
+                auto& e = k < upsertions.size() ? upsertions[k] : upsertions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (upsertions.size() > k)
+            upsertions.resize(k);
     }
     if (true)
     {
@@ -2264,16 +2419,19 @@ bool AlterUserScramCredentialsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (true)
     {
@@ -2317,6 +2475,10 @@ bool ApiVersionsRequest::decode(reader& r, int16_t v)
             client_software_name = s;
         }
     }
+    else
+    {
+        client_software_name = {};
+    }
     if (v >= 3)
     {
         {
@@ -2326,6 +2488,10 @@ bool ApiVersionsRequest::decode(reader& r, int16_t v)
                 return false;
             client_software_version = s;
         }
+    }
+    else
+    {
+        client_software_version = {};
     }
     if (v >= 5)
     {
@@ -2338,9 +2504,18 @@ bool ApiVersionsRequest::decode(reader& r, int16_t v)
             cluster_id = s;
         }
     }
+    else
+    {
+        cluster_id = {};
+        cluster_id_null = true;
+    }
     if (v >= 5)
     {
         node_id = r.i32();
+    }
+    else
+    {
+        node_id = {-1};
     }
     if (v >= 3)
     {
@@ -2426,13 +2601,25 @@ bool ApiVersionsResponse::SupportedFeatureKey::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 3)
     {
         min_version = r.i16();
     }
+    else
+    {
+        min_version = {0};
+    }
     if (v >= 3)
     {
         max_version = r.i16();
+    }
+    else
+    {
+        max_version = {0};
     }
     if (v >= 3)
     {
@@ -2482,13 +2669,25 @@ bool ApiVersionsResponse::FinalizedFeatureKey::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 3)
     {
         max_version_level = r.i16();
     }
+    else
+    {
+        max_version_level = {0};
+    }
     if (v >= 3)
     {
         min_version_level = r.i16();
+    }
+    else
+    {
+        min_version_level = {0};
     }
     if (v >= 3)
     {
@@ -2528,25 +2727,36 @@ void ApiVersionsResponse::FinalizedFeatureKey::encode(writer& w, int16_t v) cons
 bool ApiVersionsResponse::decode(reader& r, int16_t v)
 {
     (void)v;
+    supported_features.clear();
+    finalized_features_epoch = {INT64_C(-1)};
+    finalized_features.clear();
+    zk_migration_ready = {false};
     error_code = r.i16();
     {
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        api_keys.clear();
+        size_t k = 0;
         if (n > 0)
         {
             api_keys.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!api_keys.emplace_back().decode(r, v))
+                auto& e = k < api_keys.size() ? api_keys[k] : api_keys.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (api_keys.size() > k)
+            api_keys.resize(k);
     }
     if (v >= 1)
     {
         throttle_time_ms = r.i32();
+    }
+    else
+    {
+        throttle_time_ms = {0};
     }
     if (v >= 3)
     {
@@ -2564,16 +2774,19 @@ bool ApiVersionsResponse::decode(reader& r, int16_t v)
                             const int32_t n = (v >= 3) ? tr.compact_count() : tr.count();
                             if (n < 0 && !(false))
                                 return false;
-                            supported_features.clear();
+                            size_t k = 0;
                             if (n > 0)
                             {
                                 supported_features.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                                for (int32_t i = 0; i < n && tr.ok(); ++i)
+                                for (; k < static_cast<size_t>(n) && tr.ok(); ++k)
                                 {
-                                    if (!supported_features.emplace_back().decode(tr, v))
+                                    auto& e = k < supported_features.size() ? supported_features[k] : supported_features.emplace_back();
+                                    if (!e.decode(tr, v))
                                         return false;
                                 }
                             }
+                            if (supported_features.size() > k)
+                                supported_features.resize(k);
                         }
                     }
                     break;
@@ -2590,16 +2803,19 @@ bool ApiVersionsResponse::decode(reader& r, int16_t v)
                             const int32_t n = (v >= 3) ? tr.compact_count() : tr.count();
                             if (n < 0 && !(false))
                                 return false;
-                            finalized_features.clear();
+                            size_t k = 0;
                             if (n > 0)
                             {
                                 finalized_features.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                                for (int32_t i = 0; i < n && tr.ok(); ++i)
+                                for (; k < static_cast<size_t>(n) && tr.ok(); ++k)
                                 {
-                                    if (!finalized_features.emplace_back().decode(tr, v))
+                                    auto& e = k < finalized_features.size() ? finalized_features[k] : finalized_features.emplace_back();
+                                    if (!e.decode(tr, v))
                                         return false;
                                 }
                             }
+                            if (finalized_features.size() > k)
+                                finalized_features.resize(k);
                         }
                     }
                     break;
@@ -2790,16 +3006,19 @@ bool ConsumerGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     if (true)
     {
@@ -2900,6 +3119,10 @@ bool ConsumerGroupDescribeResponse::Member::decode(reader& r, int16_t v)
     {
         member_type = r.i8();
     }
+    else
+    {
+        member_type = {-1};
+    }
     if (true)
     {
         const uint32_t tags = r.tag_count();
@@ -2980,16 +3203,19 @@ bool ConsumerGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        members.clear();
+        size_t k = 0;
         if (n > 0)
         {
             members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!members.emplace_back().decode(r, v))
+                auto& e = k < members.size() ? members[k] : members.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (members.size() > k)
+            members.resize(k);
     }
     authorized_operations = r.i32();
     if (true)
@@ -3036,16 +3262,19 @@ bool ConsumerGroupDescribeResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (true)
     {
@@ -3184,6 +3413,11 @@ bool ConsumerGroupHeartbeatRequest::decode(reader& r, int16_t v)
             subscribed_topic_regex = s;
         }
     }
+    else
+    {
+        subscribed_topic_regex = {};
+        subscribed_topic_regex_null = true;
+    }
     {
         bool is_null = false;
         std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
@@ -3197,16 +3431,19 @@ bool ConsumerGroupHeartbeatRequest::decode(reader& r, int16_t v)
         topic_partitions_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     if (true)
     {
@@ -3312,16 +3549,19 @@ bool ConsumerGroupHeartbeatResponse::Assignment::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     if (true)
     {
@@ -3375,7 +3615,10 @@ bool ConsumerGroupHeartbeatResponse::decode(reader& r, int16_t v)
     member_epoch = r.i32();
     heartbeat_interval_ms = r.i32();
     if ((true) && r.i8() < 0)
+    {
         assignment_null = true;
+        assignment = {};
+    }
     else
     {
         assignment_null = false;
@@ -3434,6 +3677,10 @@ bool CreateAclsRequest::AclCreation::decode(reader& r, int16_t v)
     {
         resource_pattern_type = r.i8();
     }
+    else
+    {
+        resource_pattern_type = {3};
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 2) ? r.compact_string(is_null) : r.string(is_null);
@@ -3490,16 +3737,19 @@ bool CreateAclsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        creations.clear();
+        size_t k = 0;
         if (n > 0)
         {
             creations.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!creations.emplace_back().decode(r, v))
+                auto& e = k < creations.size() ? creations[k] : creations.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (creations.size() > k)
+            creations.resize(k);
     }
     if (v >= 2)
     {
@@ -3574,16 +3824,19 @@ bool CreateAclsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 2)
     {
@@ -3670,6 +3923,11 @@ bool CreateDelegationTokenRequest::decode(reader& r, int16_t v)
             owner_principal_type = s;
         }
     }
+    else
+    {
+        owner_principal_type = {};
+        owner_principal_type_null = false;
+    }
     if (v >= 3)
     {
         {
@@ -3681,20 +3939,28 @@ bool CreateDelegationTokenRequest::decode(reader& r, int16_t v)
             owner_principal_name = s;
         }
     }
+    else
+    {
+        owner_principal_name = {};
+        owner_principal_name_null = false;
+    }
     {
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        renewers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             renewers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!renewers.emplace_back().decode(r, v))
+                auto& e = k < renewers.size() ? renewers[k] : renewers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (renewers.size() > k)
+            renewers.resize(k);
     }
     max_lifetime_ms = r.i64();
     if (v >= 2)
@@ -3762,6 +4028,10 @@ bool CreateDelegationTokenResponse::decode(reader& r, int16_t v)
             token_requester_principal_type = s;
         }
     }
+    else
+    {
+        token_requester_principal_type = {};
+    }
     if (v >= 3)
     {
         {
@@ -3771,6 +4041,10 @@ bool CreateDelegationTokenResponse::decode(reader& r, int16_t v)
                 return false;
             token_requester_principal_name = s;
         }
+    }
+    else
+    {
+        token_requester_principal_name = {};
     }
     issue_timestamp_ms = r.i64();
     expiry_timestamp_ms = r.i64();
@@ -3891,16 +4165,19 @@ bool CreatePartitionsRequest::CreatePartitionsTopic::decode(reader& r, int16_t v
         assignments_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        assignments.clear();
+        size_t k = 0;
         if (n > 0)
         {
             assignments.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!assignments.emplace_back().decode(r, v))
+                auto& e = k < assignments.size() ? assignments[k] : assignments.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (assignments.size() > k)
+            assignments.resize(k);
     }
     if (v >= 2)
     {
@@ -3942,16 +4219,19 @@ bool CreatePartitionsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     timeout_ms = r.i32();
     validate_only = r.i8() != 0;
@@ -4038,16 +4318,19 @@ bool CreatePartitionsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 2)
     {
@@ -4184,31 +4467,37 @@ bool CreateTopicsRequest::CreatableTopic::decode(reader& r, int16_t v)
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        assignments.clear();
+        size_t k = 0;
         if (n > 0)
         {
             assignments.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!assignments.emplace_back().decode(r, v))
+                auto& e = k < assignments.size() ? assignments[k] : assignments.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (assignments.size() > k)
+            assignments.resize(k);
     }
     {
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!configs.emplace_back().decode(r, v))
+                auto& e = k < configs.size() ? configs[k] : configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (configs.size() > k)
+            configs.resize(k);
     }
     if (v >= 5)
     {
@@ -4253,21 +4542,28 @@ bool CreateTopicsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     timeout_ms = r.i32();
     if (v >= 1)
     {
         validate_only = r.i8() != 0;
+    }
+    else
+    {
+        validate_only = {false};
     }
     if (v >= 5)
     {
@@ -4315,6 +4611,10 @@ bool CreateTopicsResponse::CreatableTopicConfigs::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 5)
     {
         {
@@ -4326,17 +4626,34 @@ bool CreateTopicsResponse::CreatableTopicConfigs::decode(reader& r, int16_t v)
             value = s;
         }
     }
+    else
+    {
+        value = {};
+        value_null = false;
+    }
     if (v >= 5)
     {
         read_only = r.i8() != 0;
+    }
+    else
+    {
+        read_only = {false};
     }
     if (v >= 5)
     {
         config_source = r.i8();
     }
+    else
+    {
+        config_source = {-1};
+    }
     if (v >= 5)
     {
         is_sensitive = r.i8() != 0;
+    }
+    else
+    {
+        is_sensitive = {false};
     }
     if (v >= 5)
     {
@@ -4384,6 +4701,7 @@ void CreateTopicsResponse::CreatableTopicConfigs::encode(writer& w, int16_t v) c
 bool CreateTopicsResponse::CreatableTopicResult::decode(reader& r, int16_t v)
 {
     (void)v;
+    topic_config_error_code = {0};
     {
         bool is_null = false;
         std::string_view s = (v >= 5) ? r.compact_string(is_null) : r.string(is_null);
@@ -4394,6 +4712,10 @@ bool CreateTopicsResponse::CreatableTopicResult::decode(reader& r, int16_t v)
     if (v >= 7)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     error_code = r.i16();
     if (v >= 1)
@@ -4407,13 +4729,26 @@ bool CreateTopicsResponse::CreatableTopicResult::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = false;
+    }
     if (v >= 5)
     {
         num_partitions = r.i32();
     }
+    else
+    {
+        num_partitions = {-1};
+    }
     if (v >= 5)
     {
         replication_factor = r.i16();
+    }
+    else
+    {
+        replication_factor = {-1};
     }
     if (v >= 5)
     {
@@ -4422,17 +4757,25 @@ bool CreateTopicsResponse::CreatableTopicResult::decode(reader& r, int16_t v)
             configs_null = n < 0;
             if (n < 0 && !(v >= 5))
                 return false;
-            configs.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!configs.emplace_back().decode(r, v))
+                    auto& e = k < configs.size() ? configs[k] : configs.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (configs.size() > k)
+                configs.resize(k);
         }
+    }
+    else
+    {
+        configs.clear();
+        configs_null = false;
     }
     if (v >= 5)
     {
@@ -4512,20 +4855,27 @@ bool CreateTopicsResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 5)
     {
@@ -4574,6 +4924,10 @@ bool DeleteAclsRequest::DeleteAclsFilter::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         pattern_type_filter = r.i8();
+    }
+    else
+    {
+        pattern_type_filter = {3};
     }
     {
         bool is_null = false;
@@ -4633,16 +4987,19 @@ bool DeleteAclsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        filters.clear();
+        size_t k = 0;
         if (n > 0)
         {
             filters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!filters.emplace_back().decode(r, v))
+                auto& e = k < filters.size() ? filters[k] : filters.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (filters.size() > k)
+            filters.resize(k);
     }
     if (v >= 2)
     {
@@ -4695,6 +5052,10 @@ bool DeleteAclsResponse::DeleteAclsMatchingAcl::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         pattern_type = r.i8();
+    }
+    else
+    {
+        pattern_type = {3};
     }
     {
         bool is_null = false;
@@ -4763,16 +5124,19 @@ bool DeleteAclsResponse::DeleteAclsFilterResult::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        matching_acls.clear();
+        size_t k = 0;
         if (n > 0)
         {
             matching_acls.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!matching_acls.emplace_back().decode(r, v))
+                auto& e = k < matching_acls.size() ? matching_acls[k] : matching_acls.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (matching_acls.size() > k)
+            matching_acls.resize(k);
     }
     if (v >= 2)
     {
@@ -4812,16 +5176,19 @@ bool DeleteAclsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        filter_results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             filter_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!filter_results.emplace_back().decode(r, v))
+                auto& e = k < filter_results.size() ? filter_results[k] : filter_results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (filter_results.size() > k)
+            filter_results.resize(k);
     }
     if (v >= 2)
     {
@@ -4919,6 +5286,11 @@ bool DeleteGroupsResponse::DeletableGroupResult::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = true;
+    }
     if (v >= 2)
     {
         const uint32_t tags = r.tag_count();
@@ -4956,16 +5328,19 @@ bool DeleteGroupsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 2)
     {
@@ -5040,16 +5415,19 @@ bool DeleteRecordsRequest::DeleteRecordsTopic::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 2)
     {
@@ -5087,16 +5465,19 @@ bool DeleteRecordsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     timeout_ms = r.i32();
     if (v >= 2)
@@ -5174,16 +5555,19 @@ bool DeleteRecordsResponse::DeleteRecordsTopicResult::decode(reader& r, int16_t 
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 2)
     {
@@ -5222,16 +5606,19 @@ bool DeleteRecordsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 2)
     {
@@ -5310,16 +5697,19 @@ bool DeleteShareGroupOffsetsRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -5414,16 +5804,19 @@ bool DeleteShareGroupOffsetsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (true)
     {
@@ -5470,9 +5863,18 @@ bool DeleteTopicsRequest::DeleteTopicState::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+        name_null = true;
+    }
     if (v >= 6)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     if (v >= 4)
     {
@@ -5514,17 +5916,24 @@ bool DeleteTopicsRequest::decode(reader& r, int16_t v)
             const int32_t n = (v >= 4) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
     }
     if (v <= 5)
     {
@@ -5542,6 +5951,10 @@ bool DeleteTopicsRequest::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        topic_names.clear();
     }
     timeout_ms = r.i32();
     if (v >= 4)
@@ -5599,6 +6012,10 @@ bool DeleteTopicsResponse::DeletableTopicResult::decode(reader& r, int16_t v)
     {
         topic_id = r.uuid_();
     }
+    else
+    {
+        topic_id = {};
+    }
     error_code = r.i16();
     if (v >= 5)
     {
@@ -5610,6 +6027,11 @@ bool DeleteTopicsResponse::DeletableTopicResult::decode(reader& r, int16_t v)
             error_message_null = is_null;
             error_message = s;
         }
+    }
+    else
+    {
+        error_message = {};
+        error_message_null = true;
     }
     if (v >= 4)
     {
@@ -5651,20 +6073,27 @@ bool DeleteTopicsResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (v >= 4)
     {
@@ -5713,6 +6142,10 @@ bool DescribeAclsRequest::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         pattern_type_filter = r.i8();
+    }
+    else
+    {
+        pattern_type_filter = {3};
     }
     {
         bool is_null = false;
@@ -5826,20 +6259,27 @@ bool DescribeAclsResponse::DescribeAclsResource::decode(reader& r, int16_t v)
     {
         pattern_type = r.i8();
     }
+    else
+    {
+        pattern_type = {3};
+    }
     {
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        acls.clear();
+        size_t k = 0;
         if (n > 0)
         {
             acls.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!acls.emplace_back().decode(r, v))
+                auto& e = k < acls.size() ? acls[k] : acls.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (acls.size() > k)
+            acls.resize(k);
     }
     if (v >= 2)
     {
@@ -5892,16 +6332,19 @@ bool DescribeAclsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        resources.clear();
+        size_t k = 0;
         if (n > 0)
         {
             resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!resources.emplace_back().decode(r, v))
+                auto& e = k < resources.size() ? resources[k] : resources.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (resources.size() > k)
+            resources.resize(k);
     }
     if (v >= 2)
     {
@@ -5986,16 +6429,19 @@ bool DescribeClientQuotasRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        components.clear();
+        size_t k = 0;
         if (n > 0)
         {
             components.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!components.emplace_back().decode(r, v))
+                auto& e = k < components.size() ? components[k] : components.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (components.size() > k)
+            components.resize(k);
     }
     strict = r.i8() != 0;
     if (v >= 1)
@@ -6113,31 +6559,37 @@ bool DescribeClientQuotasResponse::EntryData::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        entity.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entity.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entity.emplace_back().decode(r, v))
+                auto& e = k < entity.size() ? entity[k] : entity.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entity.size() > k)
+            entity.resize(k);
     }
     {
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        values.clear();
+        size_t k = 0;
         if (n > 0)
         {
             values.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!values.emplace_back().decode(r, v))
+                auto& e = k < values.size() ? values[k] : values.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (values.size() > k)
+            values.resize(k);
     }
     if (v >= 1)
     {
@@ -6190,16 +6642,19 @@ bool DescribeClientQuotasResponse::decode(reader& r, int16_t v)
         entries_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        entries.clear();
+        size_t k = 0;
         if (n > 0)
         {
             entries.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!entries.emplace_back().decode(r, v))
+                auto& e = k < entries.size() ? entries[k] : entries.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (entries.size() > k)
+            entries.resize(k);
     }
     if (v >= 1)
     {
@@ -6243,9 +6698,17 @@ bool DescribeClusterRequest::decode(reader& r, int16_t v)
     {
         endpoint_type = r.i8();
     }
+    else
+    {
+        endpoint_type = {1};
+    }
     if (v >= 2)
     {
         include_fenced_brokers = r.i8() != 0;
+    }
+    else
+    {
+        include_fenced_brokers = {false};
     }
     if (true)
     {
@@ -6303,6 +6766,10 @@ bool DescribeClusterResponse::DescribeClusterBroker::decode(reader& r, int16_t v
     {
         is_fenced = r.i8() != 0;
     }
+    else
+    {
+        is_fenced = {false};
+    }
     if (true)
     {
         const uint32_t tags = r.tag_count();
@@ -6351,6 +6818,10 @@ bool DescribeClusterResponse::decode(reader& r, int16_t v)
     {
         endpoint_type = r.i8();
     }
+    else
+    {
+        endpoint_type = {1};
+    }
     {
         bool is_null = false;
         std::string_view s = (true) ? r.compact_string(is_null) : r.string(is_null);
@@ -6363,16 +6834,19 @@ bool DescribeClusterResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        brokers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             brokers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!brokers.emplace_back().decode(r, v))
+                auto& e = k < brokers.size() ? brokers[k] : brokers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (brokers.size() > k)
+            brokers.resize(k);
     }
     cluster_authorized_operations = r.i32();
     if (true)
@@ -6479,24 +6953,35 @@ bool DescribeConfigsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        resources.clear();
+        size_t k = 0;
         if (n > 0)
         {
             resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!resources.emplace_back().decode(r, v))
+                auto& e = k < resources.size() ? resources[k] : resources.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (resources.size() > k)
+            resources.resize(k);
     }
     if (v >= 1)
     {
         include_synonyms = r.i8() != 0;
     }
+    else
+    {
+        include_synonyms = {false};
+    }
     if (v >= 3)
     {
         include_documentation = r.i8() != 0;
+    }
+    else
+    {
+        include_documentation = {false};
     }
     if (v >= 4)
     {
@@ -6547,6 +7032,10 @@ bool DescribeConfigsResponse::DescribeConfigsSynonym::decode(reader& r, int16_t 
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 1)
     {
         {
@@ -6558,9 +7047,18 @@ bool DescribeConfigsResponse::DescribeConfigsSynonym::decode(reader& r, int16_t 
             value = s;
         }
     }
+    else
+    {
+        value = {};
+        value_null = false;
+    }
     if (v >= 1)
     {
         source = r.i8();
+    }
+    else
+    {
+        source = {0};
     }
     if (v >= 4)
     {
@@ -6620,6 +7118,10 @@ bool DescribeConfigsResponse::DescribeConfigsResourceResult::decode(reader& r, i
     {
         config_source = r.i8();
     }
+    else
+    {
+        config_source = {-1};
+    }
     is_sensitive = r.i8() != 0;
     if (v >= 1)
     {
@@ -6627,21 +7129,32 @@ bool DescribeConfigsResponse::DescribeConfigsResourceResult::decode(reader& r, i
             const int32_t n = (v >= 4) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            synonyms.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 synonyms.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!synonyms.emplace_back().decode(r, v))
+                    auto& e = k < synonyms.size() ? synonyms[k] : synonyms.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (synonyms.size() > k)
+                synonyms.resize(k);
         }
+    }
+    else
+    {
+        synonyms.clear();
     }
     if (v >= 3)
     {
         config_type = r.i8();
+    }
+    else
+    {
+        config_type = {0};
     }
     if (v >= 3)
     {
@@ -6653,6 +7166,11 @@ bool DescribeConfigsResponse::DescribeConfigsResourceResult::decode(reader& r, i
             documentation_null = is_null;
             documentation = s;
         }
+    }
+    else
+    {
+        documentation = {};
+        documentation_null = false;
     }
     if (v >= 4)
     {
@@ -6725,16 +7243,19 @@ bool DescribeConfigsResponse::DescribeConfigsResult::decode(reader& r, int16_t v
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!configs.emplace_back().decode(r, v))
+                auto& e = k < configs.size() ? configs[k] : configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (configs.size() > k)
+            configs.resize(k);
     }
     if (v >= 4)
     {
@@ -6776,16 +7297,19 @@ bool DescribeConfigsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 4)
     {
@@ -6866,16 +7390,19 @@ bool DescribeDelegationTokenRequest::decode(reader& r, int16_t v)
         owners_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        owners.clear();
+        size_t k = 0;
         if (n > 0)
         {
             owners.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!owners.emplace_back().decode(r, v))
+                auto& e = k < owners.size() ? owners[k] : owners.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (owners.size() > k)
+            owners.resize(k);
     }
     if (v >= 2)
     {
@@ -6977,6 +7504,10 @@ bool DescribeDelegationTokenResponse::DescribedDelegationToken::decode(reader& r
             token_requester_principal_type = s;
         }
     }
+    else
+    {
+        token_requester_principal_type = {};
+    }
     if (v >= 3)
     {
         {
@@ -6986,6 +7517,10 @@ bool DescribeDelegationTokenResponse::DescribedDelegationToken::decode(reader& r
                 return false;
             token_requester_principal_name = s;
         }
+    }
+    else
+    {
+        token_requester_principal_name = {};
     }
     issue_timestamp = r.i64();
     expiry_timestamp = r.i64();
@@ -7008,16 +7543,19 @@ bool DescribeDelegationTokenResponse::DescribedDelegationToken::decode(reader& r
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        renewers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             renewers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!renewers.emplace_back().decode(r, v))
+                auto& e = k < renewers.size() ? renewers[k] : renewers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (renewers.size() > k)
+            renewers.resize(k);
     }
     if (v >= 2)
     {
@@ -7070,16 +7608,19 @@ bool DescribeDelegationTokenResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        tokens.clear();
+        size_t k = 0;
         if (n > 0)
         {
             tokens.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!tokens.emplace_back().decode(r, v))
+                auto& e = k < tokens.size() ? tokens[k] : tokens.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (tokens.size() > k)
+            tokens.resize(k);
     }
     throttle_time_ms = r.i32();
     if (v >= 2)
@@ -7133,6 +7674,10 @@ bool DescribeGroupsRequest::decode(reader& r, int16_t v)
     {
         include_authorized_operations = r.i8() != 0;
     }
+    else
+    {
+        include_authorized_operations = {false};
+    }
     if (v >= 5)
     {
         const uint32_t tags = r.tag_count();
@@ -7185,6 +7730,11 @@ bool DescribeGroupsResponse::DescribedGroupMember::decode(reader& r, int16_t v)
             group_instance_id_null = is_null;
             group_instance_id = s;
         }
+    }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
     }
     {
         bool is_null = false;
@@ -7261,6 +7811,11 @@ bool DescribeGroupsResponse::DescribedGroup::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = true;
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 5) ? r.compact_string(is_null) : r.string(is_null);
@@ -7293,20 +7848,27 @@ bool DescribeGroupsResponse::DescribedGroup::decode(reader& r, int16_t v)
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        members.clear();
+        size_t k = 0;
         if (n > 0)
         {
             members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!members.emplace_back().decode(r, v))
+                auto& e = k < members.size() ? members[k] : members.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (members.size() > k)
+            members.resize(k);
     }
     if (v >= 3)
     {
         authorized_operations = r.i32();
+    }
+    else
+    {
+        authorized_operations = {INT32_MIN};
     }
     if (v >= 5)
     {
@@ -7356,20 +7918,27 @@ bool DescribeGroupsResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 5) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (v >= 5)
     {
@@ -7464,16 +8033,19 @@ bool DescribeLogDirsRequest::decode(reader& r, int16_t v)
         topics_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 2)
     {
@@ -7554,16 +8126,19 @@ bool DescribeLogDirsResponse::DescribeLogDirsTopic::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 2)
     {
@@ -7609,28 +8184,43 @@ bool DescribeLogDirsResponse::DescribeLogDirsResult::decode(reader& r, int16_t v
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 4)
     {
         total_bytes = r.i64();
     }
+    else
+    {
+        total_bytes = {INT64_C(-1)};
+    }
     if (v >= 4)
     {
         usable_bytes = r.i64();
     }
+    else
+    {
+        usable_bytes = {INT64_C(-1)};
+    }
     if (v >= 5)
     {
         is_cordoned = r.i8() != 0;
+    }
+    else
+    {
+        is_cordoned = {false};
     }
     if (v >= 2)
     {
@@ -7682,20 +8272,27 @@ bool DescribeLogDirsResponse::decode(reader& r, int16_t v)
     {
         error_code = r.i16();
     }
+    else
+    {
+        error_code = {0};
+    }
     {
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (v >= 2)
     {
@@ -7790,16 +8387,19 @@ bool DescribeProducersRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -7884,16 +8484,19 @@ bool DescribeProducersResponse::PartitionResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        active_producers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             active_producers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!active_producers.emplace_back().decode(r, v))
+                auto& e = k < active_producers.size() ? active_producers[k] : active_producers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (active_producers.size() > k)
+            active_producers.resize(k);
     }
     if (true)
     {
@@ -7940,16 +8543,19 @@ bool DescribeProducersResponse::TopicResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -7988,16 +8594,19 @@ bool DescribeProducersResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -8070,16 +8679,19 @@ bool DescribeQuorumRequest::TopicData::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -8117,16 +8729,19 @@ bool DescribeQuorumRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -8164,14 +8779,26 @@ bool DescribeQuorumResponse::ReplicaState::decode(reader& r, int16_t v)
     {
         replica_directory_id = r.uuid_();
     }
+    else
+    {
+        replica_directory_id = {};
+    }
     log_end_offset = r.i64();
     if (v >= 1)
     {
         last_fetch_timestamp = r.i64();
     }
+    else
+    {
+        last_fetch_timestamp = {INT64_C(-1)};
+    }
     if (v >= 1)
     {
         last_caught_up_timestamp = r.i64();
+    }
+    else
+    {
+        last_caught_up_timestamp = {INT64_C(-1)};
     }
     if (true)
     {
@@ -8226,6 +8853,11 @@ bool DescribeQuorumResponse::PartitionData::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = false;
+    }
     leader_id = r.i32();
     leader_epoch = r.i32();
     high_watermark = r.i64();
@@ -8233,31 +8865,37 @@ bool DescribeQuorumResponse::PartitionData::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        current_voters.clear();
+        size_t k = 0;
         if (n > 0)
         {
             current_voters.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!current_voters.emplace_back().decode(r, v))
+                auto& e = k < current_voters.size() ? current_voters[k] : current_voters.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (current_voters.size() > k)
+            current_voters.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        observers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             observers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!observers.emplace_back().decode(r, v))
+                auto& e = k < observers.size() ? observers[k] : observers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (observers.size() > k)
+            observers.resize(k);
     }
     if (true)
     {
@@ -8315,16 +8953,19 @@ bool DescribeQuorumResponse::TopicData::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -8368,6 +9009,10 @@ bool DescribeQuorumResponse::Listener::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 2)
     {
         {
@@ -8378,9 +9023,17 @@ bool DescribeQuorumResponse::Listener::decode(reader& r, int16_t v)
             host = s;
         }
     }
+    else
+    {
+        host = {};
+    }
     if (v >= 2)
     {
         port = static_cast<uint16_t>(r.i16());
+    }
+    else
+    {
+        port = {0};
     }
     if (true)
     {
@@ -8424,23 +9077,34 @@ bool DescribeQuorumResponse::Node::decode(reader& r, int16_t v)
     {
         node_id = r.i32();
     }
+    else
+    {
+        node_id = {0};
+    }
     if (v >= 2)
     {
         {
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            listeners.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 listeners.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!listeners.emplace_back().decode(r, v))
+                    auto& e = k < listeners.size() ? listeners[k] : listeners.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (listeners.size() > k)
+                listeners.resize(k);
         }
+    }
+    else
+    {
+        listeners.clear();
     }
     if (true)
     {
@@ -8492,20 +9156,28 @@ bool DescribeQuorumResponse::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = false;
+    }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 2)
     {
@@ -8513,17 +9185,24 @@ bool DescribeQuorumResponse::decode(reader& r, int16_t v)
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            nodes.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 nodes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!nodes.emplace_back().decode(r, v))
+                    auto& e = k < nodes.size() ? nodes[k] : nodes.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (nodes.size() > k)
+                nodes.resize(k);
         }
+    }
+    else
+    {
+        nodes.clear();
     }
     if (true)
     {
@@ -8634,16 +9313,19 @@ bool DescribeShareGroupOffsetsRequest::DescribeShareGroupOffsetsRequestGroup::de
         topics_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -8684,16 +9366,19 @@ bool DescribeShareGroupOffsetsRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (true)
     {
@@ -8732,6 +9417,10 @@ bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponsePartiti
     if (v >= 1)
     {
         lag = r.i64();
+    }
+    else
+    {
+        lag = {INT64_C(-1)};
     }
     error_code = r.i16();
     {
@@ -8789,16 +9478,19 @@ bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseTopic::
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -8844,16 +9536,19 @@ bool DescribeShareGroupOffsetsResponse::DescribeShareGroupOffsetsResponseGroup::
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     error_code = r.i16();
     {
@@ -8903,16 +9598,19 @@ bool DescribeShareGroupOffsetsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (true)
     {
@@ -9020,20 +9718,26 @@ bool DescribeTopicPartitionsRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     response_partition_limit = r.i32();
     if ((true) && r.i8() < 0)
+    {
         cursor_null = true;
+        cursor = {};
+    }
     else
     {
         cursor_null = false;
@@ -9232,16 +9936,19 @@ bool DescribeTopicPartitionsResponse::DescribeTopicPartitionsResponseTopic::deco
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     topic_authorized_operations = r.i32();
     if (true)
@@ -9321,19 +10028,25 @@ bool DescribeTopicPartitionsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if ((true) && r.i8() < 0)
+    {
         next_cursor_null = true;
+        next_cursor = {};
+    }
     else
     {
         next_cursor_null = false;
@@ -9501,16 +10214,19 @@ bool DescribeTransactionsResponse::TransactionState::decode(reader& r, int16_t v
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -9555,16 +10271,19 @@ bool DescribeTransactionsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        transaction_states.clear();
+        size_t k = 0;
         if (n > 0)
         {
             transaction_states.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!transaction_states.emplace_back().decode(r, v))
+                auto& e = k < transaction_states.size() ? transaction_states[k] : transaction_states.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (transaction_states.size() > k)
+            transaction_states.resize(k);
     }
     if (true)
     {
@@ -9637,16 +10356,19 @@ bool DescribeUserScramCredentialsRequest::decode(reader& r, int16_t v)
         users_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        users.clear();
+        size_t k = 0;
         if (n > 0)
         {
             users.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!users.emplace_back().decode(r, v))
+                auto& e = k < users.size() ? users[k] : users.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (users.size() > k)
+            users.resize(k);
     }
     if (true)
     {
@@ -9732,16 +10454,19 @@ bool DescribeUserScramCredentialsResponse::DescribeUserScramCredentialsResult::d
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        credential_infos.clear();
+        size_t k = 0;
         if (n > 0)
         {
             credential_infos.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!credential_infos.emplace_back().decode(r, v))
+                auto& e = k < credential_infos.size() ? credential_infos[k] : credential_infos.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (credential_infos.size() > k)
+            credential_infos.resize(k);
     }
     if (true)
     {
@@ -9791,16 +10516,19 @@ bool DescribeUserScramCredentialsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!results.emplace_back().decode(r, v))
+                auto& e = k < results.size() ? results[k] : results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (results.size() > k)
+            results.resize(k);
     }
     if (true)
     {
@@ -9893,21 +10621,28 @@ bool ElectLeadersRequest::decode(reader& r, int16_t v)
     {
         election_type = r.i8();
     }
+    else
+    {
+        election_type = {0};
+    }
     {
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         topic_partitions_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     timeout_ms = r.i32();
     if (v >= 2)
@@ -9999,16 +10734,19 @@ bool ElectLeadersResponse::ReplicaElectionResult::decode(reader& r, int16_t v)
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partition_result.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partition_result.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partition_result.emplace_back().decode(r, v))
+                auto& e = k < partition_result.size() ? partition_result[k] : partition_result.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partition_result.size() > k)
+            partition_result.resize(k);
     }
     if (v >= 2)
     {
@@ -10047,20 +10785,27 @@ bool ElectLeadersResponse::decode(reader& r, int16_t v)
     {
         error_code = r.i16();
     }
+    else
+    {
+        error_code = {0};
+    }
     {
         const int32_t n = (v >= 2) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        replica_election_results.clear();
+        size_t k = 0;
         if (n > 0)
         {
             replica_election_results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!replica_election_results.emplace_back().decode(r, v))
+                auto& e = k < replica_election_results.size() ? replica_election_results[k] : replica_election_results.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (replica_election_results.size() > k)
+            replica_election_results.resize(k);
     }
     if (v >= 2)
     {
@@ -10144,9 +10889,17 @@ bool EndTxnResponse::decode(reader& r, int16_t v)
     {
         producer_id = r.i64();
     }
+    else
+    {
+        producer_id = {INT64_C(-1)};
+    }
     if (v >= 5)
     {
         producer_epoch = r.i16();
+    }
+    else
+    {
+        producer_epoch = {-1};
     }
     if (v >= 3)
     {
@@ -10256,9 +11009,17 @@ bool FetchRequest::ReplicaState::decode(reader& r, int16_t v)
     {
         replica_id = r.i32();
     }
+    else
+    {
+        replica_id = {-1};
+    }
     if (v >= 15)
     {
         replica_epoch = r.i64();
+    }
+    else
+    {
+        replica_epoch = {INT64_C(-1)};
     }
     if (v >= 12)
     {
@@ -10294,19 +11055,33 @@ void FetchRequest::ReplicaState::encode(writer& w, int16_t v) const
 bool FetchRequest::FetchPartition::decode(reader& r, int16_t v)
 {
     (void)v;
+    replica_directory_id = {};
+    high_watermark = {INT64_C(9223372036854775807)};
     partition = r.i32();
     if (v >= 9)
     {
         current_leader_epoch = r.i32();
+    }
+    else
+    {
+        current_leader_epoch = {-1};
     }
     fetch_offset = r.i64();
     if (v >= 12)
     {
         last_fetched_epoch = r.i32();
     }
+    else
+    {
+        last_fetched_epoch = {-1};
+    }
     if (v >= 5)
     {
         log_start_offset = r.i64();
+    }
+    else
+    {
+        log_start_offset = {INT64_C(-1)};
     }
     partition_max_bytes = r.i32();
     if (v >= 12)
@@ -10394,24 +11169,35 @@ bool FetchRequest::FetchTopic::decode(reader& r, int16_t v)
             topic = s;
         }
     }
+    else
+    {
+        topic = {};
+    }
     if (v >= 13)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 12) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 12)
     {
@@ -10462,9 +11248,17 @@ bool FetchRequest::ForgottenTopic::decode(reader& r, int16_t v)
             topic = s;
         }
     }
+    else
+    {
+        topic = {};
+    }
     if (v >= 13)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     if (v >= 7)
     {
@@ -10482,6 +11276,10 @@ bool FetchRequest::ForgottenTopic::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        partitions.clear();
     }
     if (v >= 12)
     {
@@ -10525,9 +11323,17 @@ void FetchRequest::ForgottenTopic::encode(writer& w, int16_t v) const
 bool FetchRequest::decode(reader& r, int16_t v)
 {
     (void)v;
+    cluster_id = {};
+    cluster_id_null = true;
+    replica_state = {};
+    replica_state_set = false;
     if (v <= 14)
     {
         replica_id = r.i32();
+    }
+    else
+    {
+        replica_id = {-1};
     }
     max_wait_ms = r.i32();
     min_bytes = r.i32();
@@ -10535,32 +11341,51 @@ bool FetchRequest::decode(reader& r, int16_t v)
     {
         max_bytes = r.i32();
     }
+    else
+    {
+        max_bytes = {2147483647};
+    }
     if (v >= 4)
     {
         isolation_level = r.i8();
+    }
+    else
+    {
+        isolation_level = {0};
     }
     if (v >= 7)
     {
         session_id = r.i32();
     }
+    else
+    {
+        session_id = {0};
+    }
     if (v >= 7)
     {
         session_epoch = r.i32();
+    }
+    else
+    {
+        session_epoch = {-1};
     }
     {
         const int32_t n = (v >= 12) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 7)
     {
@@ -10568,17 +11393,24 @@ bool FetchRequest::decode(reader& r, int16_t v)
             const int32_t n = (v >= 12) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            forgotten_topics_data.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 forgotten_topics_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!forgotten_topics_data.emplace_back().decode(r, v))
+                    auto& e = k < forgotten_topics_data.size() ? forgotten_topics_data[k] : forgotten_topics_data.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (forgotten_topics_data.size() > k)
+                forgotten_topics_data.resize(k);
         }
+    }
+    else
+    {
+        forgotten_topics_data.clear();
     }
     if (v >= 11)
     {
@@ -10589,6 +11421,10 @@ bool FetchRequest::decode(reader& r, int16_t v)
                 return false;
             rack_id = s;
         }
+    }
+    else
+    {
+        rack_id = {};
     }
     if (v >= 12)
     {
@@ -10702,9 +11538,17 @@ bool FetchResponse::EpochEndOffset::decode(reader& r, int16_t v)
     {
         epoch = r.i32();
     }
+    else
+    {
+        epoch = {-1};
+    }
     if (v >= 12)
     {
         end_offset = r.i64();
+    }
+    else
+    {
+        end_offset = {INT64_C(-1)};
     }
     if (v >= 12)
     {
@@ -10744,9 +11588,17 @@ bool FetchResponse::LeaderIdAndEpoch::decode(reader& r, int16_t v)
     {
         leader_id = r.i32();
     }
+    else
+    {
+        leader_id = {-1};
+    }
     if (v >= 12)
     {
         leader_epoch = r.i32();
+    }
+    else
+    {
+        leader_epoch = {-1};
     }
     if (v >= 12)
     {
@@ -10816,9 +11668,17 @@ bool FetchResponse::AbortedTransaction::decode(reader& r, int16_t v)
     {
         producer_id = r.i64();
     }
+    else
+    {
+        producer_id = {0};
+    }
     if (v >= 4)
     {
         first_offset = r.i64();
+    }
+    else
+    {
+        first_offset = {0};
     }
     if (v >= 12)
     {
@@ -10854,6 +11714,12 @@ void FetchResponse::AbortedTransaction::encode(writer& w, int16_t v) const
 bool FetchResponse::PartitionData::decode(reader& r, int16_t v)
 {
     (void)v;
+    diverging_epoch = {};
+    diverging_epoch_set = false;
+    current_leader = {};
+    current_leader_set = false;
+    snapshot_id = {};
+    snapshot_id_set = false;
     partition_index = r.i32();
     error_code = r.i16();
     high_watermark = r.i64();
@@ -10861,9 +11727,17 @@ bool FetchResponse::PartitionData::decode(reader& r, int16_t v)
     {
         last_stable_offset = r.i64();
     }
+    else
+    {
+        last_stable_offset = {INT64_C(-1)};
+    }
     if (v >= 5)
     {
         log_start_offset = r.i64();
+    }
+    else
+    {
+        log_start_offset = {INT64_C(-1)};
     }
     if (v >= 4)
     {
@@ -10872,21 +11746,33 @@ bool FetchResponse::PartitionData::decode(reader& r, int16_t v)
             aborted_transactions_null = n < 0;
             if (n < 0 && !(v >= 4))
                 return false;
-            aborted_transactions.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 aborted_transactions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!aborted_transactions.emplace_back().decode(r, v))
+                    auto& e = k < aborted_transactions.size() ? aborted_transactions[k] : aborted_transactions.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (aborted_transactions.size() > k)
+                aborted_transactions.resize(k);
         }
+    }
+    else
+    {
+        aborted_transactions.clear();
+        aborted_transactions_null = false;
     }
     if (v >= 11)
     {
         preferred_read_replica = r.i32();
+    }
+    else
+    {
+        preferred_read_replica = {-1};
     }
     {
         bool is_null = false;
@@ -10894,6 +11780,7 @@ bool FetchResponse::PartitionData::decode(reader& r, int16_t v)
         if (is_null && !(true))
             return false;
         records_null = is_null;
+        records = {};
         records.mem = s;
     }
     if (v >= 12)
@@ -11014,24 +11901,35 @@ bool FetchResponse::FetchableTopicResponse::decode(reader& r, int16_t v)
             topic = s;
         }
     }
+    else
+    {
+        topic = {};
+    }
     if (v >= 13)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 12) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 12)
     {
@@ -11076,6 +11974,10 @@ bool FetchResponse::NodeEndpoint::decode(reader& r, int16_t v)
     {
         node_id = r.i32();
     }
+    else
+    {
+        node_id = {0};
+    }
     if (v >= 16)
     {
         {
@@ -11086,9 +11988,17 @@ bool FetchResponse::NodeEndpoint::decode(reader& r, int16_t v)
             host = s;
         }
     }
+    else
+    {
+        host = {};
+    }
     if (v >= 16)
     {
         port = r.i32();
+    }
+    else
+    {
+        port = {0};
     }
     if (v >= 16)
     {
@@ -11100,6 +12010,11 @@ bool FetchResponse::NodeEndpoint::decode(reader& r, int16_t v)
             rack_null = is_null;
             rack = s;
         }
+    }
+    else
+    {
+        rack = {};
+        rack_null = true;
     }
     if (v >= 12)
     {
@@ -11143,32 +12058,48 @@ void FetchResponse::NodeEndpoint::encode(writer& w, int16_t v) const
 bool FetchResponse::decode(reader& r, int16_t v)
 {
     (void)v;
+    node_endpoints.clear();
     if (v >= 1)
     {
         throttle_time_ms = r.i32();
+    }
+    else
+    {
+        throttle_time_ms = {0};
     }
     if (v >= 7)
     {
         error_code = r.i16();
     }
+    else
+    {
+        error_code = {0};
+    }
     if (v >= 7)
     {
         session_id = r.i32();
+    }
+    else
+    {
+        session_id = {0};
     }
     {
         const int32_t n = (v >= 12) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (v >= 12)
     {
@@ -11186,16 +12117,19 @@ bool FetchResponse::decode(reader& r, int16_t v)
                             const int32_t n = (v >= 12) ? tr.compact_count() : tr.count();
                             if (n < 0 && !(false))
                                 return false;
-                            node_endpoints.clear();
+                            size_t k = 0;
                             if (n > 0)
                             {
                                 node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                                for (int32_t i = 0; i < n && tr.ok(); ++i)
+                                for (; k < static_cast<size_t>(n) && tr.ok(); ++k)
                                 {
-                                    if (!node_endpoints.emplace_back().decode(tr, v))
+                                    auto& e = k < node_endpoints.size() ? node_endpoints[k] : node_endpoints.emplace_back();
+                                    if (!e.decode(tr, v))
                                         return false;
                                 }
                             }
+                            if (node_endpoints.size() > k)
+                                node_endpoints.resize(k);
                         }
                     }
                     break;
@@ -11260,9 +12194,17 @@ bool FindCoordinatorRequest::decode(reader& r, int16_t v)
             key = s;
         }
     }
+    else
+    {
+        key = {};
+    }
     if (v >= 1)
     {
         key_type = r.i8();
+    }
+    else
+    {
+        key_type = {0};
     }
     if (v >= 4)
     {
@@ -11280,6 +12222,10 @@ bool FindCoordinatorRequest::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        coordinator_keys.clear();
     }
     if (v >= 3)
     {
@@ -11333,9 +12279,17 @@ bool FindCoordinatorResponse::Coordinator::decode(reader& r, int16_t v)
             key = s;
         }
     }
+    else
+    {
+        key = {};
+    }
     if (v >= 4)
     {
         node_id = r.i32();
+    }
+    else
+    {
+        node_id = {0};
     }
     if (v >= 4)
     {
@@ -11347,13 +12301,25 @@ bool FindCoordinatorResponse::Coordinator::decode(reader& r, int16_t v)
             host = s;
         }
     }
+    else
+    {
+        host = {};
+    }
     if (v >= 4)
     {
         port = r.i32();
     }
+    else
+    {
+        port = {0};
+    }
     if (v >= 4)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 4)
     {
@@ -11365,6 +12331,11 @@ bool FindCoordinatorResponse::Coordinator::decode(reader& r, int16_t v)
             error_message_null = is_null;
             error_message = s;
         }
+    }
+    else
+    {
+        error_message = {};
+        error_message_null = false;
     }
     if (v >= 3)
     {
@@ -11420,9 +12391,17 @@ bool FindCoordinatorResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     if (v <= 3)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 1 && v <= 3)
     {
@@ -11435,9 +12414,18 @@ bool FindCoordinatorResponse::decode(reader& r, int16_t v)
             error_message = s;
         }
     }
+    else
+    {
+        error_message = {};
+        error_message_null = false;
+    }
     if (v <= 3)
     {
         node_id = r.i32();
+    }
+    else
+    {
+        node_id = {0};
     }
     if (v <= 3)
     {
@@ -11449,9 +12437,17 @@ bool FindCoordinatorResponse::decode(reader& r, int16_t v)
             host = s;
         }
     }
+    else
+    {
+        host = {};
+    }
     if (v <= 3)
     {
         port = r.i32();
+    }
+    else
+    {
+        port = {0};
     }
     if (v >= 4)
     {
@@ -11459,17 +12455,24 @@ bool FindCoordinatorResponse::decode(reader& r, int16_t v)
             const int32_t n = (v >= 3) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            coordinators.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 coordinators.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!coordinators.emplace_back().decode(r, v))
+                    auto& e = k < coordinators.size() ? coordinators[k] : coordinators.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (coordinators.size() > k)
+                coordinators.resize(k);
         }
+    }
+    else
+    {
+        coordinators.clear();
     }
     if (v >= 3)
     {
@@ -11661,6 +12664,11 @@ bool HeartbeatRequest::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     if (v >= 4)
     {
         const uint32_t tags = r.tag_count();
@@ -11697,6 +12705,10 @@ bool HeartbeatResponse::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         throttle_time_ms = r.i32();
+    }
+    else
+    {
+        throttle_time_ms = {0};
     }
     error_code = r.i16();
     if (v >= 4)
@@ -11787,16 +12799,19 @@ bool IncrementalAlterConfigsRequest::AlterConfigsResource::decode(reader& r, int
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!configs.emplace_back().decode(r, v))
+                auto& e = k < configs.size() ? configs[k] : configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (configs.size() > k)
+            configs.resize(k);
     }
     if (v >= 1)
     {
@@ -11835,16 +12850,19 @@ bool IncrementalAlterConfigsRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        resources.clear();
+        size_t k = 0;
         if (n > 0)
         {
             resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!resources.emplace_back().decode(r, v))
+                auto& e = k < resources.size() ? resources[k] : resources.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (resources.size() > k)
+            resources.resize(k);
     }
     validate_only = r.i8() != 0;
     if (v >= 1)
@@ -11931,16 +12949,19 @@ bool IncrementalAlterConfigsResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (v >= 1)
     {
@@ -11987,17 +13008,33 @@ bool InitProducerIdRequest::decode(reader& r, int16_t v)
     {
         producer_id = r.i64();
     }
+    else
+    {
+        producer_id = {INT64_C(-1)};
+    }
     if (v >= 3)
     {
         producer_epoch = r.i16();
+    }
+    else
+    {
+        producer_epoch = {-1};
     }
     if (v >= 6)
     {
         enable2_pc = r.i8() != 0;
     }
+    else
+    {
+        enable2_pc = {false};
+    }
     if (v >= 6)
     {
         keep_prepared_txn = r.i8() != 0;
+    }
+    else
+    {
+        keep_prepared_txn = {false};
     }
     if (v >= 2)
     {
@@ -12051,9 +13088,17 @@ bool InitProducerIdResponse::decode(reader& r, int16_t v)
     {
         ongoing_txn_producer_id = r.i64();
     }
+    else
+    {
+        ongoing_txn_producer_id = {INT64_C(-1)};
+    }
     if (v >= 6)
     {
         ongoing_txn_producer_epoch = r.i16();
+    }
+    else
+    {
+        ongoing_txn_producer_epoch = {-1};
     }
     if (v >= 2)
     {
@@ -12147,6 +13192,10 @@ bool JoinGroupRequest::decode(reader& r, int16_t v)
     {
         rebalance_timeout_ms = r.i32();
     }
+    else
+    {
+        rebalance_timeout_ms = {-1};
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 6) ? r.compact_string(is_null) : r.string(is_null);
@@ -12165,6 +13214,11 @@ bool JoinGroupRequest::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 6) ? r.compact_string(is_null) : r.string(is_null);
@@ -12176,16 +13230,19 @@ bool JoinGroupRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        protocols.clear();
+        size_t k = 0;
         if (n > 0)
         {
             protocols.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!protocols.emplace_back().decode(r, v))
+                auto& e = k < protocols.size() ? protocols[k] : protocols.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (protocols.size() > k)
+            protocols.resize(k);
     }
     if (v >= 8)
     {
@@ -12197,6 +13254,11 @@ bool JoinGroupRequest::decode(reader& r, int16_t v)
             reason_null = is_null;
             reason = s;
         }
+    }
+    else
+    {
+        reason = {};
+        reason_null = true;
     }
     if (v >= 6)
     {
@@ -12263,6 +13325,11 @@ bool JoinGroupResponse::JoinGroupResponseMember::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 6) ? r.compact_bytes(is_null) : r.bytes(is_null);
@@ -12306,6 +13373,10 @@ bool JoinGroupResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     error_code = r.i16();
     generation_id = r.i32();
     if (v >= 7)
@@ -12318,6 +13389,11 @@ bool JoinGroupResponse::decode(reader& r, int16_t v)
             protocol_type_null = is_null;
             protocol_type = s;
         }
+    }
+    else
+    {
+        protocol_type = {};
+        protocol_type_null = true;
     }
     {
         bool is_null = false;
@@ -12338,6 +13414,10 @@ bool JoinGroupResponse::decode(reader& r, int16_t v)
     {
         skip_assignment = r.i8() != 0;
     }
+    else
+    {
+        skip_assignment = {false};
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 6) ? r.compact_string(is_null) : r.string(is_null);
@@ -12349,16 +13429,19 @@ bool JoinGroupResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        members.clear();
+        size_t k = 0;
         if (n > 0)
         {
             members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!members.emplace_back().decode(r, v))
+                auto& e = k < members.size() ? members[k] : members.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (members.size() > k)
+            members.resize(k);
     }
     if (v >= 6)
     {
@@ -12418,6 +13501,10 @@ bool LeaveGroupRequest::MemberIdentity::decode(reader& r, int16_t v)
             member_id = s;
         }
     }
+    else
+    {
+        member_id = {};
+    }
     if (v >= 3)
     {
         {
@@ -12429,6 +13516,11 @@ bool LeaveGroupRequest::MemberIdentity::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     if (v >= 5)
     {
         {
@@ -12439,6 +13531,11 @@ bool LeaveGroupRequest::MemberIdentity::decode(reader& r, int16_t v)
             reason_null = is_null;
             reason = s;
         }
+    }
+    else
+    {
+        reason = {};
+        reason_null = true;
     }
     if (v >= 4)
     {
@@ -12495,23 +13592,34 @@ bool LeaveGroupRequest::decode(reader& r, int16_t v)
             member_id = s;
         }
     }
+    else
+    {
+        member_id = {};
+    }
     if (v >= 3)
     {
         {
             const int32_t n = (v >= 4) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            members.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!members.emplace_back().decode(r, v))
+                    auto& e = k < members.size() ? members[k] : members.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (members.size() > k)
+                members.resize(k);
         }
+    }
+    else
+    {
+        members.clear();
     }
     if (v >= 4)
     {
@@ -12562,6 +13670,10 @@ bool LeaveGroupResponse::MemberResponse::decode(reader& r, int16_t v)
             member_id = s;
         }
     }
+    else
+    {
+        member_id = {};
+    }
     if (v >= 3)
     {
         {
@@ -12573,9 +13685,18 @@ bool LeaveGroupResponse::MemberResponse::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = false;
+    }
     if (v >= 3)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 4)
     {
@@ -12619,6 +13740,10 @@ bool LeaveGroupResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     error_code = r.i16();
     if (v >= 3)
     {
@@ -12626,17 +13751,24 @@ bool LeaveGroupResponse::decode(reader& r, int16_t v)
             const int32_t n = (v >= 4) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            members.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!members.emplace_back().decode(r, v))
+                    auto& e = k < members.size() ? members[k] : members.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (members.size() > k)
+                members.resize(k);
         }
+    }
+    else
+    {
+        members.clear();
     }
     if (v >= 4)
     {
@@ -12694,6 +13826,10 @@ bool ListConfigResourcesRequest::decode(reader& r, int16_t v)
             }
         }
     }
+    else
+    {
+        resource_types.clear();
+    }
     if (true)
     {
         const uint32_t tags = r.tag_count();
@@ -12739,6 +13875,10 @@ bool ListConfigResourcesResponse::ConfigResource::decode(reader& r, int16_t v)
     {
         resource_type = r.i8();
     }
+    else
+    {
+        resource_type = {16};
+    }
     if (true)
     {
         const uint32_t tags = r.tag_count();
@@ -12776,16 +13916,19 @@ bool ListConfigResourcesResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        config_resources.clear();
+        size_t k = 0;
         if (n > 0)
         {
             config_resources.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!config_resources.emplace_back().decode(r, v))
+                auto& e = k < config_resources.size() ? config_resources[k] : config_resources.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (config_resources.size() > k)
+            config_resources.resize(k);
     }
     if (true)
     {
@@ -12837,6 +13980,10 @@ bool ListGroupsRequest::decode(reader& r, int16_t v)
             }
         }
     }
+    else
+    {
+        states_filter.clear();
+    }
     if (v >= 5)
     {
         {
@@ -12853,6 +14000,10 @@ bool ListGroupsRequest::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        types_filter.clear();
     }
     if (v >= 3)
     {
@@ -12920,6 +14071,10 @@ bool ListGroupsResponse::ListedGroup::decode(reader& r, int16_t v)
             group_state = s;
         }
     }
+    else
+    {
+        group_state = {};
+    }
     if (v >= 5)
     {
         {
@@ -12929,6 +14084,10 @@ bool ListGroupsResponse::ListedGroup::decode(reader& r, int16_t v)
                 return false;
             group_type = s;
         }
+    }
+    else
+    {
+        group_type = {};
     }
     if (v >= 3)
     {
@@ -12970,21 +14129,28 @@ bool ListGroupsResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     error_code = r.i16();
     {
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (v >= 3)
     {
@@ -13026,6 +14192,10 @@ bool ListOffsetsRequest::ListOffsetsPartition::decode(reader& r, int16_t v)
     if (v >= 4)
     {
         current_leader_epoch = r.i32();
+    }
+    else
+    {
+        current_leader_epoch = {-1};
     }
     timestamp = r.i64();
     if (v >= 6)
@@ -13071,16 +14241,19 @@ bool ListOffsetsRequest::ListOffsetsTopic::decode(reader& r, int16_t v)
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 6)
     {
@@ -13119,24 +14292,35 @@ bool ListOffsetsRequest::decode(reader& r, int16_t v)
     {
         isolation_level = r.i8();
     }
+    else
+    {
+        isolation_level = {0};
+    }
     {
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 10)
     {
         timeout_ms = r.i32();
+    }
+    else
+    {
+        timeout_ms = {0};
     }
     if (v >= 6)
     {
@@ -13184,13 +14368,25 @@ bool ListOffsetsResponse::ListOffsetsPartitionResponse::decode(reader& r, int16_
     {
         timestamp = r.i64();
     }
+    else
+    {
+        timestamp = {INT64_C(-1)};
+    }
     if (v >= 1)
     {
         offset = r.i64();
     }
+    else
+    {
+        offset = {INT64_C(-1)};
+    }
     if (v >= 4)
     {
         leader_epoch = r.i32();
+    }
+    else
+    {
+        leader_epoch = {-1};
     }
     if (v >= 6)
     {
@@ -13243,16 +14439,19 @@ bool ListOffsetsResponse::ListOffsetsTopicResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 6)
     {
@@ -13290,20 +14489,27 @@ bool ListOffsetsResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 6) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 6)
     {
@@ -13399,16 +14605,19 @@ bool ListPartitionReassignmentsRequest::decode(reader& r, int16_t v)
         topics_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -13541,16 +14750,19 @@ bool ListPartitionReassignmentsResponse::OngoingTopicReassignment::decode(reader
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -13598,16 +14810,19 @@ bool ListPartitionReassignmentsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -13675,6 +14890,10 @@ bool ListTransactionsRequest::decode(reader& r, int16_t v)
     {
         duration_filter = r.i64();
     }
+    else
+    {
+        duration_filter = {INT64_C(-1)};
+    }
     if (v >= 2)
     {
         {
@@ -13685,6 +14904,11 @@ bool ListTransactionsRequest::decode(reader& r, int16_t v)
             transactional_id_pattern_null = is_null;
             transactional_id_pattern = s;
         }
+    }
+    else
+    {
+        transactional_id_pattern = {};
+        transactional_id_pattern_null = true;
     }
     if (true)
     {
@@ -13794,16 +15018,19 @@ bool ListTransactionsResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        transaction_states.clear();
+        size_t k = 0;
         if (n > 0)
         {
             transaction_states.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!transaction_states.emplace_back().decode(r, v))
+                auto& e = k < transaction_states.size() ? transaction_states[k] : transaction_states.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (transaction_states.size() > k)
+            transaction_states.resize(k);
     }
     if (true)
     {
@@ -13846,6 +15073,10 @@ bool MetadataRequest::MetadataRequestTopic::decode(reader& r, int16_t v)
     if (v >= 10)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         bool is_null = false;
@@ -13891,28 +15122,43 @@ bool MetadataRequest::decode(reader& r, int16_t v)
         topics_null = n < 0;
         if (n < 0 && !(v >= 1))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 4)
     {
         allow_auto_topic_creation = r.i8() != 0;
     }
+    else
+    {
+        allow_auto_topic_creation = {true};
+    }
     if (v >= 8 && v <= 10)
     {
         include_cluster_authorized_operations = r.i8() != 0;
     }
+    else
+    {
+        include_cluster_authorized_operations = {false};
+    }
     if (v >= 8)
     {
         include_topic_authorized_operations = r.i8() != 0;
+    }
+    else
+    {
+        include_topic_authorized_operations = {false};
     }
     if (v >= 9)
     {
@@ -13980,6 +15226,11 @@ bool MetadataResponse::MetadataResponseBroker::decode(reader& r, int16_t v)
             rack = s;
         }
     }
+    else
+    {
+        rack = {};
+        rack_null = true;
+    }
     if (v >= 9)
     {
         const uint32_t tags = r.tag_count();
@@ -14019,6 +15270,10 @@ bool MetadataResponse::MetadataResponsePartition::decode(reader& r, int16_t v)
     if (v >= 7)
     {
         leader_epoch = r.i32();
+    }
+    else
+    {
+        leader_epoch = {-1};
     }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
@@ -14064,6 +15319,10 @@ bool MetadataResponse::MetadataResponsePartition::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        offline_replicas.clear();
     }
     if (v >= 9)
     {
@@ -14129,28 +15388,43 @@ bool MetadataResponse::MetadataResponseTopic::decode(reader& r, int16_t v)
     {
         topic_id = r.uuid_();
     }
+    else
+    {
+        topic_id = {};
+    }
     if (v >= 1)
     {
         is_internal = r.i8() != 0;
+    }
+    else
+    {
+        is_internal = {false};
     }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 8)
     {
         topic_authorized_operations = r.i32();
+    }
+    else
+    {
+        topic_authorized_operations = {INT32_MIN};
     }
     if (v >= 9)
     {
@@ -14201,20 +15475,27 @@ bool MetadataResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        brokers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             brokers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!brokers.emplace_back().decode(r, v))
+                auto& e = k < brokers.size() ? brokers[k] : brokers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (brokers.size() > k)
+            brokers.resize(k);
     }
     if (v >= 2)
     {
@@ -14227,32 +15508,52 @@ bool MetadataResponse::decode(reader& r, int16_t v)
             cluster_id = s;
         }
     }
+    else
+    {
+        cluster_id = {};
+        cluster_id_null = true;
+    }
     if (v >= 1)
     {
         controller_id = r.i32();
+    }
+    else
+    {
+        controller_id = {-1};
     }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 8 && v <= 10)
     {
         cluster_authorized_operations = r.i32();
     }
+    else
+    {
+        cluster_authorized_operations = {INT32_MIN};
+    }
     if (v >= 13)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 9)
     {
@@ -14316,6 +15617,10 @@ bool OffsetCommitRequest::OffsetCommitRequestPartition::decode(reader& r, int16_
     {
         committed_leader_epoch = r.i32();
     }
+    else
+    {
+        committed_leader_epoch = {-1};
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 8) ? r.compact_string(is_null) : r.string(is_null);
@@ -14367,24 +15672,35 @@ bool OffsetCommitRequest::OffsetCommitRequestTopic::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 10)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 8) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 8)
     {
@@ -14436,6 +15752,10 @@ bool OffsetCommitRequest::decode(reader& r, int16_t v)
     {
         generation_id_or_member_epoch = r.i32();
     }
+    else
+    {
+        generation_id_or_member_epoch = {-1};
+    }
     if (v >= 1)
     {
         {
@@ -14445,6 +15765,10 @@ bool OffsetCommitRequest::decode(reader& r, int16_t v)
                 return false;
             member_id = s;
         }
+    }
+    else
+    {
+        member_id = {};
     }
     if (v >= 7)
     {
@@ -14457,24 +15781,36 @@ bool OffsetCommitRequest::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     if (v >= 2 && v <= 4)
     {
         retention_time_ms = r.i64();
+    }
+    else
+    {
+        retention_time_ms = {INT64_C(-1)};
     }
     {
         const int32_t n = (v >= 8) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 8)
     {
@@ -14564,24 +15900,35 @@ bool OffsetCommitResponse::OffsetCommitResponseTopic::decode(reader& r, int16_t 
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 10)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 8) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 8)
     {
@@ -14626,20 +15973,27 @@ bool OffsetCommitResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 8) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 8)
     {
@@ -14700,16 +16054,19 @@ bool OffsetDeleteRequest::OffsetDeleteRequestTopic::decode(reader& r, int16_t v)
         const int32_t n = (false) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     return r.ok();
 }
@@ -14739,16 +16096,19 @@ bool OffsetDeleteRequest::decode(reader& r, int16_t v)
         const int32_t n = (false) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     return r.ok();
 }
@@ -14793,16 +16153,19 @@ bool OffsetDeleteResponse::OffsetDeleteResponseTopic::decode(reader& r, int16_t 
         const int32_t n = (false) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     return r.ok();
 }
@@ -14827,16 +16190,19 @@ bool OffsetDeleteResponse::decode(reader& r, int16_t v)
         const int32_t n = (false) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     return r.ok();
 }
@@ -14866,6 +16232,10 @@ bool OffsetFetchRequest::OffsetFetchRequestTopic::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v <= 7)
     {
         {
@@ -14882,6 +16252,10 @@ bool OffsetFetchRequest::OffsetFetchRequestTopic::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        partition_indexes.clear();
     }
     if (v >= 6)
     {
@@ -14931,9 +16305,17 @@ bool OffsetFetchRequest::OffsetFetchRequestTopics::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 10)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     if (v >= 8)
     {
@@ -14951,6 +16333,10 @@ bool OffsetFetchRequest::OffsetFetchRequestTopics::decode(reader& r, int16_t v)
                 }
             }
         }
+    }
+    else
+    {
+        partition_indexes.clear();
     }
     if (v >= 6)
     {
@@ -15004,6 +16390,10 @@ bool OffsetFetchRequest::OffsetFetchRequestGroup::decode(reader& r, int16_t v)
             group_id = s;
         }
     }
+    else
+    {
+        group_id = {};
+    }
     if (v >= 9)
     {
         {
@@ -15015,9 +16405,18 @@ bool OffsetFetchRequest::OffsetFetchRequestGroup::decode(reader& r, int16_t v)
             member_id = s;
         }
     }
+    else
+    {
+        member_id = {};
+        member_id_null = true;
+    }
     if (v >= 9)
     {
         member_epoch = r.i32();
+    }
+    else
+    {
+        member_epoch = {-1};
     }
     if (v >= 8)
     {
@@ -15026,17 +16425,25 @@ bool OffsetFetchRequest::OffsetFetchRequestGroup::decode(reader& r, int16_t v)
             topics_null = n < 0;
             if (n < 0 && !(v >= 8))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
+        topics_null = false;
     }
     if (v >= 6)
     {
@@ -15097,6 +16504,10 @@ bool OffsetFetchRequest::decode(reader& r, int16_t v)
             group_id = s;
         }
     }
+    else
+    {
+        group_id = {};
+    }
     if (v <= 7)
     {
         {
@@ -15104,17 +16515,25 @@ bool OffsetFetchRequest::decode(reader& r, int16_t v)
             topics_null = n < 0;
             if (n < 0 && !(v >= 2 && v <= 7))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
+        topics_null = false;
     }
     if (v >= 8)
     {
@@ -15122,21 +16541,32 @@ bool OffsetFetchRequest::decode(reader& r, int16_t v)
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            groups.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!groups.emplace_back().decode(r, v))
+                    auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (groups.size() > k)
+                groups.resize(k);
         }
+    }
+    else
+    {
+        groups.clear();
     }
     if (v >= 7)
     {
         require_stable = r.i8() != 0;
+    }
+    else
+    {
+        require_stable = {false};
     }
     if (v >= 6)
     {
@@ -15195,13 +16625,25 @@ bool OffsetFetchResponse::OffsetFetchResponsePartition::decode(reader& r, int16_
     {
         partition_index = r.i32();
     }
+    else
+    {
+        partition_index = {0};
+    }
     if (v <= 7)
     {
         committed_offset = r.i64();
     }
+    else
+    {
+        committed_offset = {0};
+    }
     if (v >= 5 && v <= 7)
     {
         committed_leader_epoch = r.i32();
+    }
+    else
+    {
+        committed_leader_epoch = {-1};
     }
     if (v <= 7)
     {
@@ -15214,9 +16656,18 @@ bool OffsetFetchResponse::OffsetFetchResponsePartition::decode(reader& r, int16_
             metadata = s;
         }
     }
+    else
+    {
+        metadata = {};
+        metadata_null = false;
+    }
     if (v <= 7)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 6)
     {
@@ -15274,23 +16725,34 @@ bool OffsetFetchResponse::OffsetFetchResponseTopic::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v <= 7)
     {
         {
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            partitions.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!partitions.emplace_back().decode(r, v))
+                    auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (partitions.size() > k)
+                partitions.resize(k);
         }
+    }
+    else
+    {
+        partitions.clear();
     }
     if (v >= 6)
     {
@@ -15334,13 +16796,25 @@ bool OffsetFetchResponse::OffsetFetchResponsePartitions::decode(reader& r, int16
     {
         partition_index = r.i32();
     }
+    else
+    {
+        partition_index = {0};
+    }
     if (v >= 8)
     {
         committed_offset = r.i64();
     }
+    else
+    {
+        committed_offset = {0};
+    }
     if (v >= 8)
     {
         committed_leader_epoch = r.i32();
+    }
+    else
+    {
+        committed_leader_epoch = {-1};
     }
     if (v >= 8)
     {
@@ -15353,9 +16827,18 @@ bool OffsetFetchResponse::OffsetFetchResponsePartitions::decode(reader& r, int16
             metadata = s;
         }
     }
+    else
+    {
+        metadata = {};
+        metadata_null = false;
+    }
     if (v >= 8)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 6)
     {
@@ -15413,9 +16896,17 @@ bool OffsetFetchResponse::OffsetFetchResponseTopics::decode(reader& r, int16_t v
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 10)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     if (v >= 8)
     {
@@ -15423,17 +16914,24 @@ bool OffsetFetchResponse::OffsetFetchResponseTopics::decode(reader& r, int16_t v
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            partitions.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!partitions.emplace_back().decode(r, v))
+                    auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (partitions.size() > k)
+                partitions.resize(k);
         }
+    }
+    else
+    {
+        partitions.clear();
     }
     if (v >= 6)
     {
@@ -15487,27 +16985,42 @@ bool OffsetFetchResponse::OffsetFetchResponseGroup::decode(reader& r, int16_t v)
             group_id = s;
         }
     }
+    else
+    {
+        group_id = {};
+    }
     if (v >= 8)
     {
         {
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
     }
     if (v >= 8)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 6)
     {
@@ -15555,27 +17068,42 @@ bool OffsetFetchResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     if (v <= 7)
     {
         {
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            topics.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!topics.emplace_back().decode(r, v))
+                    auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (topics.size() > k)
+                topics.resize(k);
         }
+    }
+    else
+    {
+        topics.clear();
     }
     if (v >= 2 && v <= 7)
     {
         error_code = r.i16();
+    }
+    else
+    {
+        error_code = {0};
     }
     if (v >= 8)
     {
@@ -15583,17 +17111,24 @@ bool OffsetFetchResponse::decode(reader& r, int16_t v)
             const int32_t n = (v >= 6) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            groups.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!groups.emplace_back().decode(r, v))
+                    auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (groups.size() > k)
+                groups.resize(k);
         }
+    }
+    else
+    {
+        groups.clear();
     }
     if (v >= 6)
     {
@@ -15650,6 +17185,10 @@ bool OffsetForLeaderEpochRequest::OffsetForLeaderPartition::decode(reader& r, in
     {
         current_leader_epoch = r.i32();
     }
+    else
+    {
+        current_leader_epoch = {-1};
+    }
     leader_epoch = r.i32();
     if (v >= 4)
     {
@@ -15694,16 +17233,19 @@ bool OffsetForLeaderEpochRequest::OffsetForLeaderTopic::decode(reader& r, int16_
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 4)
     {
@@ -15741,20 +17283,27 @@ bool OffsetForLeaderEpochRequest::decode(reader& r, int16_t v)
     {
         replica_id = r.i32();
     }
+    else
+    {
+        replica_id = {-2};
+    }
     {
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 4)
     {
@@ -15796,6 +17345,10 @@ bool OffsetForLeaderEpochResponse::EpochEndOffset::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         leader_epoch = r.i32();
+    }
+    else
+    {
+        leader_epoch = {-1};
     }
     end_offset = r.i64();
     if (v >= 4)
@@ -15842,16 +17395,19 @@ bool OffsetForLeaderEpochResponse::OffsetForLeaderTopicResult::decode(reader& r,
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 4)
     {
@@ -15889,20 +17445,27 @@ bool OffsetForLeaderEpochResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     {
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 4)
     {
@@ -15946,6 +17509,7 @@ bool ProduceRequest::PartitionProduceData::decode(reader& r, int16_t v)
         if (is_null && !(true))
             return false;
         records_null = is_null;
+        records = {};
         records.mem = s;
     }
     if (v >= 9)
@@ -15986,24 +17550,35 @@ bool ProduceRequest::TopicProduceData::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 13)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partition_data.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partition_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partition_data.emplace_back().decode(r, v))
+                auto& e = k < partition_data.size() ? partition_data[k] : partition_data.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partition_data.size() > k)
+            partition_data.resize(k);
     }
     if (v >= 9)
     {
@@ -16055,22 +17630,30 @@ bool ProduceRequest::decode(reader& r, int16_t v)
             transactional_id = s;
         }
     }
+    else
+    {
+        transactional_id = {};
+        transactional_id_null = true;
+    }
     acks = r.i16();
     timeout_ms = r.i32();
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_data.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_data.emplace_back().decode(r, v))
+                auto& e = k < topic_data.size() ? topic_data[k] : topic_data.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_data.size() > k)
+            topic_data.resize(k);
     }
     if (v >= 9)
     {
@@ -16113,6 +17696,10 @@ bool ProduceResponse::BatchIndexAndErrorMessage::decode(reader& r, int16_t v)
     {
         batch_index = r.i32();
     }
+    else
+    {
+        batch_index = {0};
+    }
     if (v >= 8)
     {
         {
@@ -16123,6 +17710,11 @@ bool ProduceResponse::BatchIndexAndErrorMessage::decode(reader& r, int16_t v)
             batch_index_error_message_null = is_null;
             batch_index_error_message = s;
         }
+    }
+    else
+    {
+        batch_index_error_message = {};
+        batch_index_error_message_null = true;
     }
     if (v >= 9)
     {
@@ -16162,9 +17754,17 @@ bool ProduceResponse::LeaderIdAndEpoch::decode(reader& r, int16_t v)
     {
         leader_id = r.i32();
     }
+    else
+    {
+        leader_id = {-1};
+    }
     if (v >= 10)
     {
         leader_epoch = r.i32();
+    }
+    else
+    {
+        leader_epoch = {-1};
     }
     if (v >= 9)
     {
@@ -16200,6 +17800,8 @@ void ProduceResponse::LeaderIdAndEpoch::encode(writer& w, int16_t v) const
 bool ProduceResponse::PartitionProduceResponse::decode(reader& r, int16_t v)
 {
     (void)v;
+    current_leader = {};
+    current_leader_set = false;
     index = r.i32();
     error_code = r.i16();
     base_offset = r.i64();
@@ -16207,9 +17809,17 @@ bool ProduceResponse::PartitionProduceResponse::decode(reader& r, int16_t v)
     {
         log_append_time_ms = r.i64();
     }
+    else
+    {
+        log_append_time_ms = {INT64_C(-1)};
+    }
     if (v >= 5)
     {
         log_start_offset = r.i64();
+    }
+    else
+    {
+        log_start_offset = {INT64_C(-1)};
     }
     if (v >= 8)
     {
@@ -16217,17 +17827,24 @@ bool ProduceResponse::PartitionProduceResponse::decode(reader& r, int16_t v)
             const int32_t n = (v >= 9) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            record_errors.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 record_errors.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!record_errors.emplace_back().decode(r, v))
+                    auto& e = k < record_errors.size() ? record_errors[k] : record_errors.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (record_errors.size() > k)
+                record_errors.resize(k);
         }
+    }
+    else
+    {
+        record_errors.clear();
     }
     if (v >= 8)
     {
@@ -16239,6 +17856,11 @@ bool ProduceResponse::PartitionProduceResponse::decode(reader& r, int16_t v)
             error_message_null = is_null;
             error_message = s;
         }
+    }
+    else
+    {
+        error_message = {};
+        error_message_null = true;
     }
     if (v >= 9)
     {
@@ -16320,24 +17942,35 @@ bool ProduceResponse::TopicProduceResponse::decode(reader& r, int16_t v)
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 13)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partition_responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partition_responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partition_responses.emplace_back().decode(r, v))
+                auto& e = k < partition_responses.size() ? partition_responses[k] : partition_responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partition_responses.size() > k)
+            partition_responses.resize(k);
     }
     if (v >= 9)
     {
@@ -16382,6 +18015,10 @@ bool ProduceResponse::NodeEndpoint::decode(reader& r, int16_t v)
     {
         node_id = r.i32();
     }
+    else
+    {
+        node_id = {0};
+    }
     if (v >= 10)
     {
         {
@@ -16392,9 +18029,17 @@ bool ProduceResponse::NodeEndpoint::decode(reader& r, int16_t v)
             host = s;
         }
     }
+    else
+    {
+        host = {};
+    }
     if (v >= 10)
     {
         port = r.i32();
+    }
+    else
+    {
+        port = {0};
     }
     if (v >= 10)
     {
@@ -16406,6 +18051,11 @@ bool ProduceResponse::NodeEndpoint::decode(reader& r, int16_t v)
             rack_null = is_null;
             rack = s;
         }
+    }
+    else
+    {
+        rack = {};
+        rack_null = true;
     }
     if (v >= 9)
     {
@@ -16449,24 +18099,32 @@ void ProduceResponse::NodeEndpoint::encode(writer& w, int16_t v) const
 bool ProduceResponse::decode(reader& r, int16_t v)
 {
     (void)v;
+    node_endpoints.clear();
     {
         const int32_t n = (v >= 9) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        responses.clear();
+        size_t k = 0;
         if (n > 0)
         {
             responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!responses.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
     }
     if (v >= 1)
     {
         throttle_time_ms = r.i32();
+    }
+    else
+    {
+        throttle_time_ms = {0};
     }
     if (v >= 9)
     {
@@ -16484,16 +18142,19 @@ bool ProduceResponse::decode(reader& r, int16_t v)
                             const int32_t n = (v >= 9) ? tr.compact_count() : tr.count();
                             if (n < 0 && !(false))
                                 return false;
-                            node_endpoints.clear();
+                            size_t k = 0;
                             if (n > 0)
                             {
                                 node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                                for (int32_t i = 0; i < n && tr.ok(); ++i)
+                                for (; k < static_cast<size_t>(n) && tr.ok(); ++k)
                                 {
-                                    if (!node_endpoints.emplace_back().decode(tr, v))
+                                    auto& e = k < node_endpoints.size() ? node_endpoints[k] : node_endpoints.emplace_back();
+                                    if (!e.decode(tr, v))
                                         return false;
                                 }
                             }
+                            if (node_endpoints.size() > k)
+                                node_endpoints.resize(k);
                         }
                     }
                     break;
@@ -16694,6 +18355,11 @@ bool RequestHeader::decode(reader& r, int16_t v)
             client_id = s;
         }
     }
+    else
+    {
+        client_id = {};
+        client_id_null = false;
+    }
     if (v >= 2)
     {
         const uint32_t tags = r.tag_count();
@@ -16808,6 +18474,10 @@ bool SaslAuthenticateResponse::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         session_lifetime_ms = r.i64();
+    }
+    else
+    {
+        session_lifetime_ms = {INT64_C(0)};
     }
     if (v >= 2)
     {
@@ -16947,16 +18617,19 @@ bool ShareAcknowledgeRequest::AcknowledgePartition::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        acknowledgement_batches.clear();
+        size_t k = 0;
         if (n > 0)
         {
             acknowledgement_batches.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!acknowledgement_batches.emplace_back().decode(r, v))
+                auto& e = k < acknowledgement_batches.size() ? acknowledgement_batches[k] : acknowledgement_batches.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (acknowledgement_batches.size() > k)
+            acknowledgement_batches.resize(k);
     }
     if (true)
     {
@@ -16995,16 +18668,19 @@ bool ShareAcknowledgeRequest::AcknowledgeTopic::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -17059,20 +18735,27 @@ bool ShareAcknowledgeRequest::decode(reader& r, int16_t v)
     {
         is_renew_ack = r.i8() != 0;
     }
+    else
+    {
+        is_renew_ack = {false};
+    }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (true)
     {
@@ -17189,16 +18872,19 @@ bool ShareAcknowledgeResponse::ShareAcknowledgeTopicResponse::decode(reader& r, 
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -17293,35 +18979,45 @@ bool ShareAcknowledgeResponse::decode(reader& r, int16_t v)
     {
         acquisition_lock_timeout_ms = r.i32();
     }
+    else
     {
-        const int32_t n = (true) ? r.compact_count() : r.count();
-        if (n < 0 && !(false))
-            return false;
-        responses.clear();
-        if (n > 0)
-        {
-            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
-            {
-                if (!responses.emplace_back().decode(r, v))
-                    return false;
-            }
-        }
+        acquisition_lock_timeout_ms = {0};
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        node_endpoints.clear();
+        size_t k = 0;
         if (n > 0)
         {
-            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!node_endpoints.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        size_t k = 0;
+        if (n > 0)
+        {
+            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
+            {
+                auto& e = k < node_endpoints.size() ? node_endpoints[k] : node_endpoints.emplace_back();
+                if (!e.decode(r, v))
+                    return false;
+            }
+        }
+        if (node_endpoints.size() > k)
+            node_endpoints.resize(k);
     }
     if (true)
     {
@@ -17420,20 +19116,27 @@ bool ShareFetchRequest::FetchPartition::decode(reader& r, int16_t v)
     {
         partition_max_bytes = r.i32();
     }
+    else
+    {
+        partition_max_bytes = {0};
+    }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        acknowledgement_batches.clear();
+        size_t k = 0;
         if (n > 0)
         {
             acknowledgement_batches.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!acknowledgement_batches.emplace_back().decode(r, v))
+                auto& e = k < acknowledgement_batches.size() ? acknowledgement_batches[k] : acknowledgement_batches.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (acknowledgement_batches.size() > k)
+            acknowledgement_batches.resize(k);
     }
     if (true)
     {
@@ -17476,16 +19179,19 @@ bool ShareFetchRequest::FetchTopic::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -17590,47 +19296,69 @@ bool ShareFetchRequest::decode(reader& r, int16_t v)
     {
         max_records = r.i32();
     }
+    else
+    {
+        max_records = {0};
+    }
     if (v >= 1)
     {
         batch_size = r.i32();
+    }
+    else
+    {
+        batch_size = {0};
     }
     if (v >= 2)
     {
         share_acquire_mode = r.i8();
     }
+    else
+    {
+        share_acquire_mode = {0};
+    }
     if (v >= 2)
     {
         is_renew_ack = r.i8() != 0;
     }
+    else
     {
-        const int32_t n = (true) ? r.compact_count() : r.count();
-        if (n < 0 && !(false))
-            return false;
-        topics.clear();
-        if (n > 0)
-        {
-            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
-            {
-                if (!topics.emplace_back().decode(r, v))
-                    return false;
-            }
-        }
+        is_renew_ack = {false};
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        forgotten_topics_data.clear();
+        size_t k = 0;
         if (n > 0)
         {
-            forgotten_topics_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!forgotten_topics_data.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        size_t k = 0;
+        if (n > 0)
+        {
+            forgotten_topics_data.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
+            {
+                auto& e = k < forgotten_topics_data.size() ? forgotten_topics_data[k] : forgotten_topics_data.emplace_back();
+                if (!e.decode(r, v))
+                    return false;
+            }
+        }
+        if (forgotten_topics_data.size() > k)
+            forgotten_topics_data.resize(k);
     }
     if (true)
     {
@@ -17779,22 +19507,26 @@ bool ShareFetchResponse::PartitionData::decode(reader& r, int16_t v)
         if (is_null && !(v <= 0))
             return false;
         records_null = is_null;
+        records = {};
         records.mem = s;
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        acquired_records.clear();
+        size_t k = 0;
         if (n > 0)
         {
             acquired_records.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!acquired_records.emplace_back().decode(r, v))
+                auto& e = k < acquired_records.size() ? acquired_records[k] : acquired_records.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (acquired_records.size() > k)
+            acquired_records.resize(k);
     }
     if (true)
     {
@@ -17839,16 +19571,19 @@ bool ShareFetchResponse::ShareFetchableTopicResponse::decode(reader& r, int16_t 
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (true)
     {
@@ -17943,35 +19678,45 @@ bool ShareFetchResponse::decode(reader& r, int16_t v)
     {
         acquisition_lock_timeout_ms = r.i32();
     }
+    else
     {
-        const int32_t n = (true) ? r.compact_count() : r.count();
-        if (n < 0 && !(false))
-            return false;
-        responses.clear();
-        if (n > 0)
-        {
-            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
-            {
-                if (!responses.emplace_back().decode(r, v))
-                    return false;
-            }
-        }
+        acquisition_lock_timeout_ms = {0};
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        node_endpoints.clear();
+        size_t k = 0;
         if (n > 0)
         {
-            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            responses.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!node_endpoints.emplace_back().decode(r, v))
+                auto& e = k < responses.size() ? responses[k] : responses.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (responses.size() > k)
+            responses.resize(k);
+    }
+    {
+        const int32_t n = (true) ? r.compact_count() : r.count();
+        if (n < 0 && !(false))
+            return false;
+        size_t k = 0;
+        if (n > 0)
+        {
+            node_endpoints.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
+            {
+                auto& e = k < node_endpoints.size() ? node_endpoints[k] : node_endpoints.emplace_back();
+                if (!e.decode(r, v))
+                    return false;
+            }
+        }
+        if (node_endpoints.size() > k)
+            node_endpoints.resize(k);
     }
     if (true)
     {
@@ -18122,16 +19867,19 @@ bool ShareGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     if (true)
     {
@@ -18283,16 +20031,19 @@ bool ShareGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        members.clear();
+        size_t k = 0;
         if (n > 0)
         {
             members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!members.emplace_back().decode(r, v))
+                auto& e = k < members.size() ? members[k] : members.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (members.size() > k)
+            members.resize(k);
     }
     authorized_operations = r.i32();
     if (true)
@@ -18339,16 +20090,19 @@ bool ShareGroupDescribeResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (true)
     {
@@ -18509,16 +20263,19 @@ bool ShareGroupHeartbeatResponse::Assignment::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_partitions.emplace_back().decode(r, v))
+                auto& e = k < topic_partitions.size() ? topic_partitions[k] : topic_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_partitions.size() > k)
+            topic_partitions.resize(k);
     }
     if (true)
     {
@@ -18572,7 +20329,10 @@ bool ShareGroupHeartbeatResponse::decode(reader& r, int16_t v)
     member_epoch = r.i32();
     heartbeat_interval_ms = r.i32();
     if ((true) && r.i8() < 0)
+    {
         assignment_null = true;
+        assignment = {};
+    }
     else
     {
         assignment_null = false;
@@ -18637,6 +20397,10 @@ bool StreamsGroupDescribeRequest::decode(reader& r, int16_t v)
     if (v >= 1)
     {
         include_topology_description = r.i8() != 0;
+    }
+    else
+    {
+        include_topology_description = {false};
     }
     if (true)
     {
@@ -18729,16 +20493,19 @@ bool StreamsGroupDescribeResponse::TopicInfo::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_configs.emplace_back().decode(r, v))
+                auto& e = k < topic_configs.size() ? topic_configs[k] : topic_configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_configs.size() > k)
+            topic_configs.resize(k);
     }
     if (true)
     {
@@ -18813,31 +20580,37 @@ bool StreamsGroupDescribeResponse::Subtopology::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        state_changelog_topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             state_changelog_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!state_changelog_topics.emplace_back().decode(r, v))
+                auto& e = k < state_changelog_topics.size() ? state_changelog_topics[k] : state_changelog_topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (state_changelog_topics.size() > k)
+            state_changelog_topics.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        repartition_source_topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             repartition_source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!repartition_source_topics.emplace_back().decode(r, v))
+                auto& e = k < repartition_source_topics.size() ? repartition_source_topics[k] : repartition_source_topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (repartition_source_topics.size() > k)
+            repartition_source_topics.resize(k);
     }
     if (true)
     {
@@ -18892,16 +20665,19 @@ bool StreamsGroupDescribeResponse::Topology::decode(reader& r, int16_t v)
         subtopologies_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        subtopologies.clear();
+        size_t k = 0;
         if (n > 0)
         {
             subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!subtopologies.emplace_back().decode(r, v))
+                auto& e = k < subtopologies.size() ? subtopologies[k] : subtopologies.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (subtopologies.size() > k)
+            subtopologies.resize(k);
     }
     if (true)
     {
@@ -19069,46 +20845,55 @@ bool StreamsGroupDescribeResponse::Assignment::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        active_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!active_tasks.emplace_back().decode(r, v))
+                auto& e = k < active_tasks.size() ? active_tasks[k] : active_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (active_tasks.size() > k)
+            active_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        standby_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!standby_tasks.emplace_back().decode(r, v))
+                auto& e = k < standby_tasks.size() ? standby_tasks[k] : standby_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (standby_tasks.size() > k)
+            standby_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        warmup_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!warmup_tasks.emplace_back().decode(r, v))
+                auto& e = k < warmup_tasks.size() ? warmup_tasks[k] : warmup_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (warmup_tasks.size() > k)
+            warmup_tasks.resize(k);
     }
     if (true)
     {
@@ -19198,7 +20983,10 @@ bool StreamsGroupDescribeResponse::Member::decode(reader& r, int16_t v)
         process_id = s;
     }
     if ((true) && r.i8() < 0)
+    {
         user_endpoint_null = true;
+        user_endpoint = {};
+    }
     else
     {
         user_endpoint_null = false;
@@ -19209,46 +20997,55 @@ bool StreamsGroupDescribeResponse::Member::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        client_tags.clear();
+        size_t k = 0;
         if (n > 0)
         {
             client_tags.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!client_tags.emplace_back().decode(r, v))
+                auto& e = k < client_tags.size() ? client_tags[k] : client_tags.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (client_tags.size() > k)
+            client_tags.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        task_offsets.clear();
+        size_t k = 0;
         if (n > 0)
         {
             task_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!task_offsets.emplace_back().decode(r, v))
+                auto& e = k < task_offsets.size() ? task_offsets[k] : task_offsets.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (task_offsets.size() > k)
+            task_offsets.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        task_end_offsets.clear();
+        size_t k = 0;
         if (n > 0)
         {
             task_end_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!task_end_offsets.emplace_back().decode(r, v))
+                auto& e = k < task_end_offsets.size() ? task_end_offsets[k] : task_end_offsets.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (task_end_offsets.size() > k)
+            task_end_offsets.resize(k);
     }
     if (!assignment.decode(r, v))
         return false;
@@ -19325,9 +21122,17 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, in
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 1)
     {
         node_type = r.i8();
+    }
+    else
+    {
+        node_type = {0};
     }
     if (v >= 1)
     {
@@ -19346,6 +21151,10 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, in
             }
         }
     }
+    else
+    {
+        source_topics.clear();
+    }
     if (v >= 1)
     {
         {
@@ -19356,6 +21165,11 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, in
             sink_topic_null = is_null;
             sink_topic = s;
         }
+    }
+    else
+    {
+        sink_topic = {};
+        sink_topic_null = true;
     }
     if (v >= 1)
     {
@@ -19374,6 +21188,10 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, in
             }
         }
     }
+    else
+    {
+        stores.clear();
+    }
     if (v >= 1)
     {
         {
@@ -19390,6 +21208,10 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionNode::decode(reader& r, in
                 }
             }
         }
+    }
+    else
+    {
+        successors.clear();
     }
     if (true)
     {
@@ -19463,23 +21285,34 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionSubtopology::decode(reader
             subtopology_id = s;
         }
     }
+    else
+    {
+        subtopology_id = {};
+    }
     if (v >= 1)
     {
         {
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            nodes.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 nodes.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!nodes.emplace_back().decode(r, v))
+                    auto& e = k < nodes.size() ? nodes[k] : nodes.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (nodes.size() > k)
+                nodes.resize(k);
         }
+    }
+    else
+    {
+        nodes.clear();
     }
     if (true)
     {
@@ -19524,10 +21357,18 @@ bool StreamsGroupDescribeResponse::TopologyDescriptionGlobalStore::decode(reader
         if (!source.decode(r, v))
             return false;
     }
+    else
+    {
+        source = {};
+    }
     if (v >= 1)
     {
         if (!processor.decode(r, v))
             return false;
+    }
+    else
+    {
+        processor = {};
     }
     if (true)
     {
@@ -19569,17 +21410,24 @@ bool StreamsGroupDescribeResponse::TopologyDescription::decode(reader& r, int16_
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            subtopologies.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!subtopologies.emplace_back().decode(r, v))
+                    auto& e = k < subtopologies.size() ? subtopologies[k] : subtopologies.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (subtopologies.size() > k)
+                subtopologies.resize(k);
         }
+    }
+    else
+    {
+        subtopologies.clear();
     }
     if (v >= 1)
     {
@@ -19587,17 +21435,24 @@ bool StreamsGroupDescribeResponse::TopologyDescription::decode(reader& r, int16_
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            global_stores.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 global_stores.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!global_stores.emplace_back().decode(r, v))
+                    auto& e = k < global_stores.size() ? global_stores[k] : global_stores.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (global_stores.size() > k)
+                global_stores.resize(k);
         }
+    }
+    else
+    {
+        global_stores.clear();
     }
     if (true)
     {
@@ -19667,7 +21522,10 @@ bool StreamsGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
     group_epoch = r.i32();
     assignment_epoch = r.i32();
     if ((true) && r.i8() < 0)
+    {
         topology_null = true;
+        topology = {};
+    }
     else
     {
         topology_null = false;
@@ -19678,22 +21536,28 @@ bool StreamsGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        members.clear();
+        size_t k = 0;
         if (n > 0)
         {
             members.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!members.emplace_back().decode(r, v))
+                auto& e = k < members.size() ? members[k] : members.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (members.size() > k)
+            members.resize(k);
     }
     authorized_operations = r.i32();
     if (v >= 1)
     {
         if ((v >= 1) && r.i8() < 0)
+        {
             topology_description_null = true;
+            topology_description = {};
+        }
         else
         {
             topology_description_null = false;
@@ -19701,9 +21565,18 @@ bool StreamsGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
                 return false;
         }
     }
+    else
+    {
+        topology_description = {};
+        topology_description_null = true;
+    }
     if (v >= 1)
     {
         topology_description_status = r.i8();
+    }
+    else
+    {
+        topology_description_status = {0};
     }
     if (v >= 1)
     {
@@ -19715,6 +21588,11 @@ bool StreamsGroupDescribeResponse::DescribedGroup::decode(reader& r, int16_t v)
             assignor_name_null = is_null;
             assignor_name = s;
         }
+    }
+    else
+    {
+        assignor_name = {};
+        assignor_name_null = true;
     }
     if (true)
     {
@@ -19786,16 +21664,19 @@ bool StreamsGroupDescribeResponse::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!groups.emplace_back().decode(r, v))
+                auto& e = k < groups.size() ? groups[k] : groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (groups.size() > k)
+            groups.resize(k);
     }
     if (true)
     {
@@ -19884,16 +21765,19 @@ bool StreamsGroupHeartbeatRequest::TopicInfo::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topic_configs.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topic_configs.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topic_configs.emplace_back().decode(r, v))
+                auto& e = k < topic_configs.size() ? topic_configs[k] : topic_configs.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topic_configs.size() > k)
+            topic_configs.resize(k);
     }
     if (true)
     {
@@ -20051,16 +21935,19 @@ bool StreamsGroupHeartbeatRequest::Subtopology::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        state_changelog_topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             state_changelog_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!state_changelog_topics.emplace_back().decode(r, v))
+                auto& e = k < state_changelog_topics.size() ? state_changelog_topics[k] : state_changelog_topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (state_changelog_topics.size() > k)
+            state_changelog_topics.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
@@ -20080,31 +21967,37 @@ bool StreamsGroupHeartbeatRequest::Subtopology::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        repartition_source_topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             repartition_source_topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!repartition_source_topics.emplace_back().decode(r, v))
+                auto& e = k < repartition_source_topics.size() ? repartition_source_topics[k] : repartition_source_topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (repartition_source_topics.size() > k)
+            repartition_source_topics.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        copartition_groups.clear();
+        size_t k = 0;
         if (n > 0)
         {
             copartition_groups.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!copartition_groups.emplace_back().decode(r, v))
+                auto& e = k < copartition_groups.size() ? copartition_groups[k] : copartition_groups.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (copartition_groups.size() > k)
+            copartition_groups.resize(k);
     }
     if (true)
     {
@@ -20168,16 +22061,19 @@ bool StreamsGroupHeartbeatRequest::Topology::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        subtopologies.clear();
+        size_t k = 0;
         if (n > 0)
         {
             subtopologies.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!subtopologies.emplace_back().decode(r, v))
+                auto& e = k < subtopologies.size() ? subtopologies[k] : subtopologies.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (subtopologies.size() > k)
+            subtopologies.resize(k);
     }
     if (true)
     {
@@ -20372,7 +22268,10 @@ bool StreamsGroupHeartbeatRequest::decode(reader& r, int16_t v)
     }
     rebalance_timeout_ms = r.i32();
     if ((true) && r.i8() < 0)
+    {
         topology_null = true;
+        topology = {};
+    }
     else
     {
         topology_null = false;
@@ -20384,48 +22283,57 @@ bool StreamsGroupHeartbeatRequest::decode(reader& r, int16_t v)
         active_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        active_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!active_tasks.emplace_back().decode(r, v))
+                auto& e = k < active_tasks.size() ? active_tasks[k] : active_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (active_tasks.size() > k)
+            active_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         standby_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        standby_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!standby_tasks.emplace_back().decode(r, v))
+                auto& e = k < standby_tasks.size() ? standby_tasks[k] : standby_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (standby_tasks.size() > k)
+            standby_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         warmup_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        warmup_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!warmup_tasks.emplace_back().decode(r, v))
+                auto& e = k < warmup_tasks.size() ? warmup_tasks[k] : warmup_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (warmup_tasks.size() > k)
+            warmup_tasks.resize(k);
     }
     {
         bool is_null = false;
@@ -20436,7 +22344,10 @@ bool StreamsGroupHeartbeatRequest::decode(reader& r, int16_t v)
         process_id = s;
     }
     if ((true) && r.i8() < 0)
+    {
         user_endpoint_null = true;
+        user_endpoint = {};
+    }
     else
     {
         user_endpoint_null = false;
@@ -20448,48 +22359,57 @@ bool StreamsGroupHeartbeatRequest::decode(reader& r, int16_t v)
         client_tags_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        client_tags.clear();
+        size_t k = 0;
         if (n > 0)
         {
             client_tags.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!client_tags.emplace_back().decode(r, v))
+                auto& e = k < client_tags.size() ? client_tags[k] : client_tags.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (client_tags.size() > k)
+            client_tags.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         task_offsets_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        task_offsets.clear();
+        size_t k = 0;
         if (n > 0)
         {
             task_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!task_offsets.emplace_back().decode(r, v))
+                auto& e = k < task_offsets.size() ? task_offsets[k] : task_offsets.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (task_offsets.size() > k)
+            task_offsets.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         task_end_offsets_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        task_end_offsets.clear();
+        size_t k = 0;
         if (n > 0)
         {
             task_end_offsets.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!task_end_offsets.emplace_back().decode(r, v))
+                auto& e = k < task_end_offsets.size() ? task_end_offsets[k] : task_end_offsets.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (task_end_offsets.size() > k)
+            task_end_offsets.resize(k);
     }
     shutdown_application = r.i8() != 0;
     if (true)
@@ -20775,31 +22695,37 @@ bool StreamsGroupHeartbeatResponse::EndpointToPartitions::decode(reader& r, int1
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        active_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             active_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!active_partitions.emplace_back().decode(r, v))
+                auto& e = k < active_partitions.size() ? active_partitions[k] : active_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (active_partitions.size() > k)
+            active_partitions.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        standby_partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             standby_partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!standby_partitions.emplace_back().decode(r, v))
+                auto& e = k < standby_partitions.size() ? standby_partitions[k] : standby_partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (standby_partitions.size() > k)
+            standby_partitions.resize(k);
     }
     if (true)
     {
@@ -20861,78 +22787,102 @@ bool StreamsGroupHeartbeatResponse::decode(reader& r, int16_t v)
     {
         acceptable_recovery_lag_legacy = r.i32();
     }
+    else
+    {
+        acceptable_recovery_lag_legacy = {0};
+    }
     task_offset_interval_ms = r.i32();
     if (v >= 1)
     {
         acceptable_recovery_lag = r.i64();
+    }
+    else
+    {
+        acceptable_recovery_lag = {INT64_C(-1)};
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         status_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        status.clear();
+        size_t k = 0;
         if (n > 0)
         {
             status.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!status.emplace_back().decode(r, v))
+                auto& e = k < status.size() ? status[k] : status.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (status.size() > k)
+            status.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         active_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        active_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             active_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!active_tasks.emplace_back().decode(r, v))
+                auto& e = k < active_tasks.size() ? active_tasks[k] : active_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (active_tasks.size() > k)
+            active_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         standby_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        standby_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             standby_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!standby_tasks.emplace_back().decode(r, v))
+                auto& e = k < standby_tasks.size() ? standby_tasks[k] : standby_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (standby_tasks.size() > k)
+            standby_tasks.resize(k);
     }
     {
         const int32_t n = (true) ? r.compact_count() : r.count();
         warmup_tasks_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        warmup_tasks.clear();
+        size_t k = 0;
         if (n > 0)
         {
             warmup_tasks.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!warmup_tasks.emplace_back().decode(r, v))
+                auto& e = k < warmup_tasks.size() ? warmup_tasks[k] : warmup_tasks.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (warmup_tasks.size() > k)
+            warmup_tasks.resize(k);
     }
     if (v >= 1)
     {
         topology_description_required = r.i8() != 0;
+    }
+    else
+    {
+        topology_description_required = {false};
     }
     endpoint_information_epoch = r.i32();
     {
@@ -20940,16 +22890,19 @@ bool StreamsGroupHeartbeatResponse::decode(reader& r, int16_t v)
         partitions_by_user_endpoint_null = n < 0;
         if (n < 0 && !(true))
             return false;
-        partitions_by_user_endpoint.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions_by_user_endpoint.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions_by_user_endpoint.emplace_back().decode(r, v))
+                auto& e = k < partitions_by_user_endpoint.size() ? partitions_by_user_endpoint[k] : partitions_by_user_endpoint.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions_by_user_endpoint.size() > k)
+            partitions_by_user_endpoint.resize(k);
     }
     if (true)
     {
@@ -21105,6 +23058,11 @@ bool SyncGroupRequest::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     if (v >= 5)
     {
         {
@@ -21115,6 +23073,11 @@ bool SyncGroupRequest::decode(reader& r, int16_t v)
             protocol_type_null = is_null;
             protocol_type = s;
         }
+    }
+    else
+    {
+        protocol_type = {};
+        protocol_type_null = true;
     }
     if (v >= 5)
     {
@@ -21127,20 +23090,28 @@ bool SyncGroupRequest::decode(reader& r, int16_t v)
             protocol_name = s;
         }
     }
+    else
+    {
+        protocol_name = {};
+        protocol_name_null = true;
+    }
     {
         const int32_t n = (v >= 4) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        assignments.clear();
+        size_t k = 0;
         if (n > 0)
         {
             assignments.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!assignments.emplace_back().decode(r, v))
+                auto& e = k < assignments.size() ? assignments[k] : assignments.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (assignments.size() > k)
+            assignments.resize(k);
     }
     if (v >= 4)
     {
@@ -21192,6 +23163,10 @@ bool SyncGroupResponse::decode(reader& r, int16_t v)
     {
         throttle_time_ms = r.i32();
     }
+    else
+    {
+        throttle_time_ms = {0};
+    }
     error_code = r.i16();
     if (v >= 5)
     {
@@ -21204,6 +23179,11 @@ bool SyncGroupResponse::decode(reader& r, int16_t v)
             protocol_type = s;
         }
     }
+    else
+    {
+        protocol_type = {};
+        protocol_type_null = true;
+    }
     if (v >= 5)
     {
         {
@@ -21214,6 +23194,11 @@ bool SyncGroupResponse::decode(reader& r, int16_t v)
             protocol_name_null = is_null;
             protocol_name = s;
         }
+    }
+    else
+    {
+        protocol_name = {};
+        protocol_name_null = true;
     }
     {
         bool is_null = false;
@@ -21268,6 +23253,10 @@ bool TxnOffsetCommitRequest::TxnOffsetCommitRequestPartition::decode(reader& r, 
     {
         committed_leader_epoch = r.i32();
     }
+    else
+    {
+        committed_leader_epoch = {-1};
+    }
     {
         bool is_null = false;
         std::string_view s = (v >= 3) ? r.compact_string(is_null) : r.string(is_null);
@@ -21319,24 +23308,35 @@ bool TxnOffsetCommitRequest::TxnOffsetCommitRequestTopic::decode(reader& r, int1
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 6)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 3)
     {
@@ -21397,6 +23397,10 @@ bool TxnOffsetCommitRequest::decode(reader& r, int16_t v)
     {
         generation_id_or_member_epoch = r.i32();
     }
+    else
+    {
+        generation_id_or_member_epoch = {-1};
+    }
     if (v >= 3)
     {
         {
@@ -21406,6 +23410,10 @@ bool TxnOffsetCommitRequest::decode(reader& r, int16_t v)
                 return false;
             member_id = s;
         }
+    }
+    else
+    {
+        member_id = {};
     }
     if (v >= 3)
     {
@@ -21418,20 +23426,28 @@ bool TxnOffsetCommitRequest::decode(reader& r, int16_t v)
             group_instance_id = s;
         }
     }
+    else
+    {
+        group_instance_id = {};
+        group_instance_id_null = true;
+    }
     {
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 3)
     {
@@ -21520,24 +23536,35 @@ bool TxnOffsetCommitResponse::TxnOffsetCommitResponseTopic::decode(reader& r, in
             name = s;
         }
     }
+    else
+    {
+        name = {};
+    }
     if (v >= 6)
     {
         topic_id = r.uuid_();
+    }
+    else
+    {
+        topic_id = {};
     }
     {
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 3)
     {
@@ -21583,16 +23610,19 @@ bool TxnOffsetCommitResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 3) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 3)
     {
@@ -21638,9 +23668,17 @@ bool UpdateFeaturesRequest::FeatureUpdateKey::decode(reader& r, int16_t v)
     {
         allow_downgrade = r.i8() != 0;
     }
+    else
+    {
+        allow_downgrade = {false};
+    }
     if (v >= 1)
     {
         upgrade_type = r.i8();
+    }
+    else
+    {
+        upgrade_type = {1};
     }
     if (true)
     {
@@ -21683,20 +23721,27 @@ bool UpdateFeaturesRequest::decode(reader& r, int16_t v)
         const int32_t n = (true) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        feature_updates.clear();
+        size_t k = 0;
         if (n > 0)
         {
             feature_updates.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!feature_updates.emplace_back().decode(r, v))
+                auto& e = k < feature_updates.size() ? feature_updates[k] : feature_updates.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (feature_updates.size() > k)
+            feature_updates.resize(k);
     }
     if (v >= 1)
     {
         validate_only = r.i8() != 0;
+    }
+    else
+    {
+        validate_only = {false};
     }
     if (true)
     {
@@ -21795,17 +23840,24 @@ bool UpdateFeaturesResponse::decode(reader& r, int16_t v)
             const int32_t n = (true) ? r.compact_count() : r.count();
             if (n < 0 && !(false))
                 return false;
-            results.clear();
+            size_t k = 0;
             if (n > 0)
             {
                 results.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-                for (int32_t i = 0; i < n && r.ok(); ++i)
+                for (; k < static_cast<size_t>(n) && r.ok(); ++k)
                 {
-                    if (!results.emplace_back().decode(r, v))
+                    auto& e = k < results.size() ? results[k] : results.emplace_back();
+                    if (!e.decode(r, v))
                         return false;
                 }
             }
+            if (results.size() > k)
+                results.resize(k);
         }
+    }
+    else
+    {
+        results.clear();
     }
     if (true)
     {
@@ -21904,21 +23956,28 @@ bool WriteTxnMarkersRequest::WritableTxnMarker::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     coordinator_epoch = r.i32();
     if (v >= 2)
     {
         transaction_version = r.i8();
+    }
+    else
+    {
+        transaction_version = {0};
     }
     if (v >= 1)
     {
@@ -21963,16 +24022,19 @@ bool WriteTxnMarkersRequest::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        markers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             markers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!markers.emplace_back().decode(r, v))
+                auto& e = k < markers.size() ? markers[k] : markers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (markers.size() > k)
+            markers.resize(k);
     }
     if (v >= 1)
     {
@@ -22046,16 +24108,19 @@ bool WriteTxnMarkersResponse::WritableTxnMarkerTopicResult::decode(reader& r, in
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        partitions.clear();
+        size_t k = 0;
         if (n > 0)
         {
             partitions.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!partitions.emplace_back().decode(r, v))
+                auto& e = k < partitions.size() ? partitions[k] : partitions.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (partitions.size() > k)
+            partitions.resize(k);
     }
     if (v >= 1)
     {
@@ -22094,16 +24159,19 @@ bool WriteTxnMarkersResponse::WritableTxnMarkerResult::decode(reader& r, int16_t
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        topics.clear();
+        size_t k = 0;
         if (n > 0)
         {
             topics.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!topics.emplace_back().decode(r, v))
+                auto& e = k < topics.size() ? topics[k] : topics.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (topics.size() > k)
+            topics.resize(k);
     }
     if (v >= 1)
     {
@@ -22141,16 +24209,19 @@ bool WriteTxnMarkersResponse::decode(reader& r, int16_t v)
         const int32_t n = (v >= 1) ? r.compact_count() : r.count();
         if (n < 0 && !(false))
             return false;
-        markers.clear();
+        size_t k = 0;
         if (n > 0)
         {
             markers.reserve(static_cast<size_t>(std::min<int32_t>(n, 1024)));
-            for (int32_t i = 0; i < n && r.ok(); ++i)
+            for (; k < static_cast<size_t>(n) && r.ok(); ++k)
             {
-                if (!markers.emplace_back().decode(r, v))
+                auto& e = k < markers.size() ? markers[k] : markers.emplace_back();
+                if (!e.decode(r, v))
                     return false;
             }
         }
+        if (markers.size() > k)
+            markers.resize(k);
     }
     if (v >= 1)
     {

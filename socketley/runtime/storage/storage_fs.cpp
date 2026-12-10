@@ -1771,8 +1771,31 @@ private:
                                                 !take_copied(it->second, tail))
         {
             it->second.queued_gen = it->second.gen;
-            submit_md5({last}, tail);
+            if (tail <= md5_inline_max)
+                digest_tail_now(it->second, last, tail);
+            else
+                submit_md5({last}, tail);
         }
+    }
+
+    // A short last part, a small file's whole, is read back and hashed here: less than the hand-off to the pool costs.
+    static constexpr uint64_t md5_inline_max = 8u << 10;
+    void digest_tail_now(part_track& t, uint64_t p, uint64_t len)
+    {
+        alignas(64) char buf[md5_inline_max];
+        if (::pread(m_fd, buf, len, static_cast<off_t>(m_hdr + p * drive_part_bytes)) != static_cast<ssize_t>(len))
+            return;
+        const auto* d = reinterpret_cast<const uint8_t*>(buf);
+        const size_t tail = len % crypto::md5_block;
+        crypto::md5_state ms;
+        crypto::md5_blocks(ms, d, len / crypto::md5_block);
+        auto st = std::make_shared<part_digest_state>();
+        st->md5 = crypto::md5_finish(ms, d + (len - tail), tail);
+        st->crc = crc::crc64nvme(buf, len, 0);
+        st->ok = true;
+        t.st = std::move(st);
+        t.st_gen = t.gen;
+        t.st_len = len;
     }
 
     void submit_md5(std::vector<uint64_t> parts, uint64_t len)
@@ -1793,7 +1816,11 @@ private:
         m_run.m_hash.submit(m_md5_lane, [fd, base, parts, len, sts]()
         {
             const size_t lanes = parts.size();
-            std::vector<std::string> buf(lanes, std::string(md5_read, '\0'));
+            // As large as the reads are, and not cleared: each read fills what it hashes.
+            const size_t room = static_cast<size_t>(std::min<uint64_t>(md5_read, len));
+            std::vector<std::string> buf(lanes);
+            for (std::string& b : buf)
+                b.resize_and_overwrite(room, [](char*, size_t k) { return k; });
             std::vector<crypto::md5_state> state(lanes);
             std::vector<uint64_t> crc(lanes, 0);
             std::vector<const uint8_t*> at(lanes);
@@ -2029,6 +2056,8 @@ private:
         auto self = shared_from_this();
         // The parts' digests kept beside the object, read first when they are not known; then every part neither
         // streamed nor kept is hashed on a lane of its own, all at once, and the answer comes when the last is done.
+        // The answer held once: the steps and each part's hash carry a pointer to it, not copies of what it wraps.
+        const auto then_at = std::make_shared<const digest_done>(std::move(then));
         auto hash_rest = [=, this, touched = std::move(touched)]()
         {
             if (!*m_alive)
@@ -2040,11 +2069,11 @@ private:
                 m_prior_known = true;
             }
             auto left = std::make_shared<uint32_t>(1);
-            const auto one_done = [this, self, then, out, part, good, left]()
+            const auto one_done = [this, self, then_at, out, part, good, left]()
             {
                 if (--*left != 0 || !*m_alive)
                     return;
-                then(*good ? fs::fs_err::ok : fs::fs_err::io, out, part);
+                (*then_at)(*good ? fs::fs_err::ok : fs::fs_err::io, out, part);
             };
             for (uint32_t i = 0; i < n; ++i)
             {
@@ -2132,13 +2161,15 @@ private:
     {
         m_committing = true;
         auto self = shared_from_this();
-        hashed([this, self, cb]()
+        // The callback moves from step to step: a copy of it copies every callback it wraps.
+        hashed([this, self, cb = std::move(cb)]() mutable
         {
-            digest([this, self, cb](fs::fs_err e, std::shared_ptr<std::vector<part_digest>> parts, uint64_t part)
+            digest([this, self, cb = std::move(cb)](fs::fs_err e, std::shared_ptr<std::vector<part_digest>> parts,
+                                                    uint64_t part) mutable
             {
                 if (e != fs::fs_err::ok)
                 {
-                    end_in_place(cb, e);
+                    end_in_place(std::move(cb), e);
                     return;
                 }
                 object_meta meta = drive_meta(*parts, part);
@@ -2150,11 +2181,11 @@ private:
                         changed += std::min(b, m_size) - a;
                 if (m_under >= 0 && !m_versioned && !m_shrunk && m_size >= m_under_size && changed > 0 &&
                     changed <= m_size / 3)
-                    apply_in_place(std::move(meta), parts, part, cb);
+                    apply_in_place(std::move(meta), std::move(parts), part, std::move(cb));
                 else
                 {
                     ++(m_under < 0 ? m_run.m_c.drive_rename_nobase : m_run.m_c.drive_rename_rule);
-                    rename_commit(std::move(meta), parts, part, cb);
+                    rename_commit(std::move(meta), std::move(parts), part, std::move(cb));
                 }
             });
         });
@@ -2172,7 +2203,7 @@ private:
         {
             if (me != fs::fs_err::ok)
             {
-                end_in_place(cb, me);
+                end_in_place(std::move(cb), me);
                 return;
             }
             // The key as it is now: another client's version since this staging began from it (an S3 PUT over an open
@@ -2230,61 +2261,73 @@ private:
     void commit_as(const std::string& target, object_meta meta, std::shared_ptr<std::vector<part_digest>> parts,
                    uint64_t part, std::function<void(fs::fs_err)> cb)
     {
-        auto self = shared_from_this();
+        // What every step of the commit needs, held once: the steps' callbacks carry it, not copies of it.
+        struct as_state
+        {
+            std::shared_ptr<storage_staging> self;
+            object_meta meta;
+            std::shared_ptr<std::vector<part_digest>> parts;
+            uint64_t part;
+            std::function<void(fs::fs_err)> cb;
+            std::string target;
+            std::string header;
+            bool relaxed{false};
+            uint32_t len{0};
+        };
         {
             bool carried = true;
-            auto header = std::make_shared<std::string>(
-                encode_object_header_carrying(m_key, meta, m_under_fs, carried, m_hdr));
-            if (target != m_key && header->size() == m_hdr)
+            std::string header = encode_object_header_carrying(m_key, meta, m_under_fs, carried, m_hdr);
+            if (target != m_key && header.size() == m_hdr)
             {
                 uint64_t at = 0;
-                const std::string slot = encode_rename_slot(decode_object_header(*header), target, {}, at);
-                if (slot.empty() || at + slot.size() > header->size())
+                const std::string slot = encode_rename_slot(decode_object_header(header), target, {}, at);
+                if (slot.empty() || at + slot.size() > header.size())
                 {
-                    end_in_place(cb, fs::fs_err::conflict);
+                    end_in_place(std::move(cb), fs::fs_err::conflict);
                     return;
                 }
-                header->replace(static_cast<size_t>(at), slot.size(), slot);
+                header.replace(static_cast<size_t>(at), slot.size(), slot);
             }
             // A header that outgrew its room is the copying commit's to make.
-            if (header->size() != m_hdr)
+            if (header.size() != m_hdr)
             {
                 m_committing = false;
                 start(std::move(cb));
                 return;
             }
-            const auto give = [this, self, cb](fs::fs_err e) { end_in_place(cb, e); };
             // A commit commit_visible() asked syncs nothing; the next syncs this file's object and its folder.
             const bool relaxed = std::exchange(m_relaxed_now, false);
             // The header's own fields alone, to the 4 KiB they end in: the room behind them (wide slots' 16 KiB) stays
             // the hole the staging file began with, which takes no block until a slot is written into it. A rename
             // slot (a conflict copy) is written with them.
-            const uint32_t len = target != m_key ? static_cast<uint32_t>(header->size())
-                                 : static_cast<uint32_t>(std::min<uint64_t>(header->size(), (decode_object_header(
-                                       *header).meta_end + object_header_align - 1) / object_header_align *
+            const uint32_t len = target != m_key ? static_cast<uint32_t>(header.size())
+                                 : static_cast<uint32_t>(std::min<uint64_t>(header.size(), (object_header_meta_end(
+                                       header) + object_header_align - 1) / object_header_align *
                                        object_header_align));
-            if (!m_run.m_io.pwrite(m_fd, header->data(), len, 0,
-                [this, self, header, meta, parts, part, give, target, relaxed, len](int64_t w)
+            auto x = std::make_shared<as_state>(as_state{shared_from_this(), std::move(meta), std::move(parts), part,
+                                                         std::move(cb), target, std::move(header), relaxed, len});
+            const auto give = [this](as_state& s, fs::fs_err e) { end_in_place(std::move(s.cb), e); };
+            if (!m_run.m_io.pwrite(m_fd, x->header.data(), len, 0, [this, x, give](int64_t w)
                 {
                     if (!*m_alive)
                         return;
-                    const auto synced = [this, self, meta, parts, part, give, target, relaxed](int64_t r)
+                    const auto synced = [this, x, give](int64_t r)
                         {
                             if (!*m_alive)
                                 return;
                             if (r < 0)
                             {
-                                give(fs::fs_err::io);
+                                give(*x, fs::fs_err::io);
                                 return;
                             }
                             commit_request req;
                             req.bucket   = m_bucket;
-                            req.key      = target;
+                            req.key      = x->target;
                             req.tmp_name = m_tmp;
-                            req.meta     = meta;
+                            req.meta     = x->meta;
                             req.who      = drive_origin();
-                            req.relaxed  = relaxed;
-                            if (relaxed)
+                            req.relaxed  = x->relaxed;
+                            if (x->relaxed)
                                 m_unsynced = true;
                             // The name is the store's from here, whether the commit is made or not; this descriptor
                             // reads the bytes on.
@@ -2295,8 +2338,7 @@ private:
                             // Until the owner has the object indexed, its bytes are read from here: a stat would
                             // still name the version before.
                             m_landing = true;
-                            m_run.m_store.commit(std::move(req), [this, self, meta, parts, part, give, target](
-                                put_result pr)
+                            m_run.m_store.commit(std::move(req), [this, x, give](put_result pr)
                             {
                                 if (!*m_alive)
                                     return;
@@ -2305,27 +2347,27 @@ private:
                                 {
                                     ++m_run.m_c.drive_commits_rename;
                                     // As the store keeps it, which a stat of the key gives back to compare.
-                                    committed(target, pr.meta.mtime_ms ? pr.meta : meta, parts, part);
-                                    if (target == m_key)
-                                        write_part_digests(meta, part, parts);
+                                    committed(x->target, pr.meta.mtime_ms ? pr.meta : x->meta, x->parts, x->part);
+                                    if (x->target == m_key)
+                                        write_part_digests(x->meta, x->part, x->parts);
                                 }
-                                give(err_of(pr.status));
+                                give(*x, err_of(pr.status));
                             });
                         };
-                    if (w != static_cast<int64_t>(len))
+                    if (w != static_cast<int64_t>(x->len))
                     {
-                        give(fs::fs_err::io);
+                        give(*x, fs::fs_err::io);
                         return;
                     }
-                    if (relaxed)
+                    if (x->relaxed)
                     {
                         synced(0);
                         return;
                     }
                     if (!m_run.m_io.sync(m_fd, true, synced))
-                        give(fs::fs_err::io);
+                        give(*x, fs::fs_err::io);
                 }))
-                give(fs::fs_err::io);
+                give(*x, fs::fs_err::io);
         }
     }
 
@@ -2656,13 +2698,13 @@ private:
     bool m_folder_told{false};
 
     // A commit in place answered: as the streamed one is, then whatever waited for it.
-    void end_in_place(const std::function<void(fs::fs_err)>& cb, fs::fs_err e)
+    void end_in_place(std::function<void(fs::fs_err)> cb, fs::fs_err e)
     {
         m_committing = false;
         auto queued = std::move(m_queued);
         m_queued.clear();
         auto self = shared_from_this();
-        auto after = [this, self, cb, e, queued = std::move(queued)]() mutable
+        auto after = [this, self, cb = std::move(cb), e, queued = std::move(queued)]() mutable
         {
             // Writes that waited go to a staging made anew, which the commits asked meanwhile then wait for, or to
             // this one again after a commit in place.
@@ -2675,7 +2717,7 @@ private:
                 for (auto& h : held)
                     h();
             }
-            answered(cb, e, std::move(queued));
+            answered(std::move(cb), e, std::move(queued));
         };
         if (e == fs::fs_err::ok)
             m_run.repin(m_bucket + '\0' + m_key, std::move(after));
@@ -6583,18 +6625,40 @@ void storage_backing::open(const fs::who& w, const fs::share& s, std::string key
     enter_open(w, c, s, key, ask, {}, 0, std::move(cb));
 }
 
-void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& c, const fs::share& s, std::string key,
-                                 fs::open_ask ask, std::string home, uint64_t token,
-                                 std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb)
+void storage_backing::enter_open(const fs::who& w_in, const std::shared_ptr<conn>& c_in, const fs::share& s_in,
+                                 std::string key_in, fs::open_ask ask_in, std::string home_in, uint64_t token_in,
+                                 std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb_in)
 {
     const uint64_t id = static_cast<uint64_t>(m_run.m_store.shard()) << 48 |
                         static_cast<uint64_t>(m_run.m_handle_epoch & 0xFFFF) << 32 | (m_run.m_next_handle++ & 0xFFFFFFFF);
-    std::weak_ptr<bool> alive = m_run.m_store.alive_token();
-    ask.proto = fs::break_proto_of(w.protocol);
-    m_run.handle_call(storage_run::open_call(s.bucket + '\0' + key, id, ask),[this, alive, w, c, s, key, id, ask, cb, home, token](fs::fs_err e, std::string_view more)
+    ask_in.proto = fs::break_proto_of(w_in.protocol);
+    // What the open's steps read, held once: each callback carries it, not copies of the share, the who and the key.
+    struct open_ctx
     {
-        if (alive.expired() || !*alive.lock())
+        std::weak_ptr<bool> alive;
+        fs::who w;
+        std::shared_ptr<conn> c;
+        fs::share s;
+        std::string key;
+        fs::open_ask ask;
+        std::string home;
+        uint64_t token;
+        std::function<void(fs::fs_err, std::shared_ptr<fs::handle>, fs::open_got)> cb;
+    };
+    auto x = std::make_shared<const open_ctx>(open_ctx{m_run.m_store.alive_token(), w_in, c_in, s_in, std::move(key_in),
+                                                       std::move(ask_in), std::move(home_in), token_in, std::move(cb_in)});
+    m_run.handle_call(storage_run::open_call(x->s.bucket + '\0' + x->key, id, x->ask), [this, x, id](fs::fs_err e,
+                                                                                                     std::string_view more)
+    {
+        if (x->alive.expired() || !*x->alive.lock())
             return;
+        const auto& c = x->c;
+        const auto& s = x->s;
+        const auto& key = x->key;
+        const auto& ask = x->ask;
+        const auto& home = x->home;
+        const uint64_t token = x->token;
+        const auto& cb = x->cb;
         fs::open_got got;
         bytes::reader r(more);
         uint32_t epoch = 0;
@@ -6642,8 +6706,12 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
                 cb(fs::fs_err::ok, h, got);
                 return;
             }
-            m_run.m_store.stat_object(s.bucket, key, [this, w, s, key, h, cb, got, found](st r, const object_meta& m) mutable
+            m_run.m_store.stat_object(s.bucket, key, [this, x, h, got, found](st r, const object_meta& m) mutable
             {
+                const auto& w = x->w;
+                const auto& s = x->s;
+                const auto& key = x->key;
+                const auto& cb = x->cb;
                 if (r == st::ok && !is_delete_marker(m))
                 {
                     if (m_run.worm_refuses(w, s, key, m, "open"))
@@ -6657,8 +6725,13 @@ void storage_backing::enter_open(const fs::who& w, const std::shared_ptr<conn>& 
             });
             return;
         }
-        m_run.m_store.open_object(s.bucket, key, 0, [this, w, s, key, c, h, cb, got, found, changes](open_result o) mutable
+        m_run.m_store.open_object(s.bucket, key, 0, [this, x, h, got, found, changes](open_result o) mutable
         {
+            const auto& w = x->w;
+            const auto& c = x->c;
+            const auto& s = x->s;
+            const auto& key = x->key;
+            const auto& cb = x->cb;
             if (o.status == st::ok && !is_delete_marker(o.meta))
             {
                 // What clamd found something in is read by an admin alone (share_P76 6.9).

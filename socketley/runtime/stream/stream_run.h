@@ -512,6 +512,19 @@ private:
     std::vector<std::shared_ptr<produce_op>> m_produce_ops{std::vector<std::shared_ptr<produce_op>>(64)};
     size_t m_produce_op_at{0};
     std::shared_ptr<produce_op> take_produce_op();
+    // A partition's wait for its records to be durable, kept here so its callbacks carry only the slot.
+    struct durable_wait
+    {
+        std::shared_ptr<produce_op> op;
+        std::string topic;
+        int32_t index{0};
+        uint32_t ti{0}, pi{0};
+        bool acks_all{false};
+        int64_t wait_end{0}, deadline{0};
+    };
+    std::deque<durable_wait> m_durable_waits;
+    std::vector<uint32_t> m_durable_free;
+    uint32_t park_durable();
     // Quotas: `amount` of `kind` metered against the bound that applies to the connection, and the throttle it asks.
     int64_t quota_record(const kconn& c, quota_kind kind, double amount);
     // No request of the connection is read for `ms` once its answer has gone (KIP-219).

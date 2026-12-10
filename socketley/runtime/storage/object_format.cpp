@@ -1304,6 +1304,15 @@ void read_fs_field(decoded_header::fs_fields& fs, uint8_t tag, std::string_view 
 
 }   // namespace
 
+size_t object_header_meta_end(std::string_view encoded)
+{
+    if (encoded.size() < prelude_len)
+        return 0;
+    uint32_t body_len = 0;
+    std::memcpy(&body_len, encoded.data() + 16, 4);
+    return prelude_len + body_len;
+}
+
 decoded_header decode_object_header(std::string_view bytes, bool wide_slots)
 {
     decoded_header d;

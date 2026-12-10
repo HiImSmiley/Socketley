@@ -4993,7 +4993,8 @@ void connection::staged(uint64_t vid, std::function<void(uint32_t)> then)
         return;
     }
     auto alive = m_alive;
-    m_store.stage(who_of(*o), *sh, o->key, !o->fresh, [this, alive, vid, then](fs::fs_err e, std::shared_ptr<fs::staging> st)
+    m_store.stage(who_of(*o), *sh, o->key, !o->fresh, [this, alive, vid, then = std::move(then)](fs::fs_err e,
+                                                                                               std::shared_ptr<fs::staging> st)
     {
         if (!*alive)
             return;
@@ -5065,8 +5066,8 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then, bool v
         for (auto& w : waiting)
             commit(vid, std::move(w));
     };
-    // A file made and never written is committed empty.
-    staged(vid, [this, vid, then, writes, finished, visible](uint32_t st)
+    // A file made and never written is committed empty; `then` moves along, a copy of it copies what it wraps.
+    staged(vid, [this, vid, then = std::move(then), writes, finished, visible](uint32_t st) mutable
     {
         open* p = open_of(vid);
         if (st != status::success || !p)
@@ -5075,7 +5076,7 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then, bool v
             return;
         }
         auto alive = m_alive;
-        const auto committed = [this, alive, vid, then, writes, finished, visible](fs::fs_err e)
+        auto committed = [this, alive, vid, then = std::move(then), writes, finished, visible](fs::fs_err e)
         {
             if (!*alive)
                 return;
@@ -5092,9 +5093,9 @@ void connection::commit(uint64_t vid, std::function<void(uint32_t)> then, bool v
             finished(status_of(e), then);
         };
         if (visible)
-            p->staging->commit_visible(committed);
+            p->staging->commit_visible(std::move(committed));
         else
-            p->staging->commit(committed);
+            p->staging->commit(std::move(committed));
     });
 }
 
@@ -5843,7 +5844,7 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
                 m_names_unsynced = true;
         }
     }
-    commit(vid, [this, alive, vid, q, r](uint32_t st)
+    commit(vid, [this, alive, vid, q, r = std::move(r)](uint32_t st) mutable
     {
         if (!*alive)
             return;
@@ -5854,7 +5855,9 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             return;
         }
         const file_basics b = entry_of(*o).basics;
-        const auto done = [this, vid, q, b, r](uint32_t st2)
+        // Held once: remove, close_it and the handle's closing each carry it, a copy of a pointer and not of the reply.
+        const auto done_at = std::make_shared<const std::function<void(uint32_t)>>([this, vid, q, b, r = std::move(r)](
+                                                                                       uint32_t st2)
         {
             if (open* p = open_of(vid); p && p->renamed && st2 == status::success && !p->delete_on_close)
                 if (const fs::share* psh = share_of(*p))
@@ -5867,7 +5870,8 @@ void connection::do_close(uint64_t vid, std::string_view msg, reply r)
             end_waiting(hold, [vid](const waiting& p) { return p.vid == vid; }, status::range_not_locked);
             drop_open(vid);
             r(st2, st2 == status::success ? build_close(q.flags, b) : std::string{});
-        };
+        });
+        const auto done = [done_at](uint32_t st2) { (*done_at)(st2); };
         const auto remove = [this, alive, vid, done]()
         {
             open* p = open_of(vid);

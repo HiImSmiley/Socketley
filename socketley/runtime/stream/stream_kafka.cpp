@@ -948,6 +948,18 @@ std::shared_ptr<produce_op> stream_run::take_produce_op()
     return slot;
 }
 
+uint32_t stream_run::park_durable()
+{
+    if (!m_durable_free.empty())
+    {
+        const uint32_t slot = m_durable_free.back();
+        m_durable_free.pop_back();
+        return slot;
+    }
+    m_durable_waits.emplace_back();
+    return static_cast<uint32_t>(m_durable_waits.size() - 1);
+}
+
 int16_t stream_run::check_producer(partition& p, const seglog::batch_view& b, producer_entry::batch& dup, bool& is_dup)
 {
     is_dup = false;
@@ -1475,12 +1487,35 @@ bool stream_run::produce(const std::shared_ptr<kconn>& c, int16_t v, int32_t cor
             if (wait_end < 0)
                 continue;
             ++op->pending;
-            const std::string topic = tm->name;
-            const int32_t index = pq.index;
-            const bool acks_all = q.acks == -1;
-            const int64_t deadline = now + std::max<int32_t>(q.timeout_ms, 1000);
-            part->log->when_durable(wait_end, [this, op, topic, index, ti, pi, acks_all, wait_end, deadline](bool ok) {
-                later([this, op, topic, index, ti, pi, ok, acks_all, wait_end, deadline] {
+            const uint32_t slot = park_durable();
+            {
+                auto& w = m_durable_waits[slot];
+                w.op = op;
+                w.topic.assign(tm->name);
+                w.index = pq.index;
+                w.ti = static_cast<uint32_t>(ti);
+                w.pi = static_cast<uint32_t>(pi);
+                w.acks_all = q.acks == -1;
+                w.wait_end = wait_end;
+                w.deadline = now + std::max<int32_t>(q.timeout_ms, 1000);
+            }
+            // Both callbacks carry this and the slot only, which std::function holds without allocating.
+            part->log->when_durable(wait_end, [this, slot](bool ok) {
+                later([this, slot, ok] {
+                    // The slot is handed back when this ends, so its topic stays readable until then.
+                    struct release
+                    {
+                        stream_run* s;
+                        uint32_t slot;
+                        ~release() { s->m_durable_free.push_back(slot); }
+                    } const rel{this, slot};
+                    auto& w = m_durable_waits[slot];
+                    const auto op = std::move(w.op);
+                    const std::string& topic = w.topic;
+                    const int32_t index = w.index;
+                    const size_t ti = w.ti, pi = w.pi;
+                    const bool acks_all = w.acks_all;
+                    const int64_t wait_end = w.wait_end, deadline = w.deadline;
                     // The rest of the answer once this partition's part is settled: here, or when the in-sync
                     // replicas have the records (acks=all in a cluster).
                     const auto settle = [this, op, ti, pi](int16_t e) {

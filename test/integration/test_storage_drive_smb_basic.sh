@@ -12,6 +12,8 @@
 #   * a folder made, a rename and a removal that S3 does not see
 #   * a dialect, 2.1, 3.0 or 3.1.1, that cannot carry the same conversation
 #   * the SMB port not given up when the runtime stops
+#   * a small file whose ETag is not the drive's of its bytes: its digests are taken on the shard at its close, a
+#     larger one's by the hash pool
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -65,6 +67,13 @@ for proto in SMB2_10 SMB3_00 SMB3_11; do
     check "$proto: and reads back over SMB" "$(cmp -s "$T/back-$proto.bin" "$T/big.bin" && echo same)" same
 done
 check "a listing names the files" "$(smb SMB3_11 ls | grep -c 'from-s3.txt\|big-SMB3_11.bin')" 2
+for n in 5000 8192 8193; do
+    head -c "$n" /dev/urandom > "$T/s$n.bin"
+    smb SMB3_11 "put $T/s$n.bin s$n.bin" >/dev/null
+    want=$(python3 -c 'import hashlib, sys; d = open(sys.argv[1], "rb").read(); print(hashlib.md5(hashlib.md5(d).digest()).hexdigest() + "-1")' "$T/s$n.bin")
+    check "a file of $n bytes put over SMB has the drive's ETag of its bytes" \
+        "$(s3 -I "$U/fotos/s$n.bin" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: "\(.*\)"/\1/p')" "$want"
+done
 smb SMB3_11 "mkdir alben" >/dev/null
 check "a folder made over SMB is S3's marker" "$(s3 -o /dev/null -w '%{http_code}' -I "$U/fotos/alben/")" 200
 smb SMB3_11 "rename from-s3.txt alben/moved.txt" >/dev/null

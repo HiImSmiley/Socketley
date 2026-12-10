@@ -759,6 +759,8 @@ using fs::time_created;
 // `wide_slots` false reads it as a reader older than wide slots does (a test's view of that): the marker left in the
 // meta and the slots looked for in the first 4 KiB alone.
 decoded_header decode_object_header(std::string_view bytes, bool wide_slots = true);
+// Where the fields end in a header this process encoded, read off its prelude without decoding the fields.
+size_t object_header_meta_end(std::string_view encoded);
 
 // One of the fs part's times (`which` a time_* bit) set from ns since 1970 as the older interfaces give it; 0 leaves it.
 inline void set_fs_time_ns(decoded_header::fs_fields& fs, uint8_t which, int64_t ns)
