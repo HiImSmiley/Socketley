@@ -902,7 +902,7 @@ bool log::start_at(int64_t offset)
     m_recent_from_base = true;
     for (auto& cur : m_cursor)
         cur = {};
-    std::erase_if(m_waiters, [&](auto& w) {
+    m_waiters.erase_if([&](auto& w) {
         w.second(false);
         return true;
     });
@@ -993,7 +993,7 @@ bool log::truncate_to(int64_t offset, int64_t& new_end)
         cur = {};
     m_alloc = 0;
     // What waited on offsets now gone is told no.
-    std::erase_if(m_waiters, [&](auto& w) {
+    m_waiters.erase_if([&](auto& w) {
         if (w.first <= m_end)
             return false;
         w.second(false);

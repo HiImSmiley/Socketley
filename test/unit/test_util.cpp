@@ -1,11 +1,15 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
+#include <functional>
+#include <algorithm>
+#include <deque>
 
 #include "shared/http/cookie.h"
 #include "shared/net/failure_bar.h"
 #include "shared/util/ascii.h"
 #include "shared/util/number_parse.h"
 #include "shared/util/settings.h"
+#include "shared/util/ring_queue.h"
 #include "shared/util/proc_stat.h"
 #include "shared/util/byte_codec.h"
 #include "shared/util/civil_time.h"
@@ -696,4 +700,94 @@ TEST_CASE("string_fill hands its operation the size asked for, past a growth tha
     socketley::string_room(s, room);
     CHECK(s.size() == room);
     CHECK(s.compare(0, 50, std::string(50, 'a')) == 0);
+}
+
+TEST_CASE("ring_queue: pushes, pops and wraps as a deque does, its room kept")
+{
+    socketley::ring_queue<std::string> q;
+    std::deque<std::string> model;
+    std::mt19937 rng(7);
+    size_t room_after_warm = 0;
+    for (int step = 0; step < 20000; ++step)
+    {
+        const unsigned r = rng() % 10;
+        if (r < 5 || model.empty())
+        {
+            // Long enough to live outside the string's own bytes, so a slot moved or destroyed twice shows.
+            std::string v = "value-" + std::to_string(step) + std::string(step % 40, 'x');
+            q.push_back(v);
+            model.push_back(v);
+        }
+        else
+        {
+            REQUIRE(q.front() == model.front());
+            q.pop_front();
+            model.pop_front();
+        }
+        REQUIRE(q.size() == model.size());
+        if (!model.empty())
+        {
+            CHECK(q.front() == model.front());
+            CHECK(q.back() == model.back());
+            const size_t i = rng() % model.size();
+            CHECK(q[i] == model[i]);
+        }
+        if (step == 10000)
+            room_after_warm = q.capacity();
+    }
+    CHECK(std::equal(q.begin(), q.end(), model.begin(), model.end()));
+    // The queue held about as many at its peak after the warm half as before it, so it did not grow again.
+    CHECK(q.capacity() <= room_after_warm * 2);
+    const size_t room = q.capacity();
+    q.clear();
+    CHECK(q.empty());
+    CHECK(q.capacity() == room);
+}
+
+TEST_CASE("ring_queue: erase_if keeps the rest in order across the wrap, and the iterators are random access")
+{
+    socketley::ring_queue<std::pair<int64_t, uint64_t>> q;
+    for (int i = 0; i < 6; ++i)
+        q.emplace_back(i, 0);
+    for (int i = 0; i < 5; ++i)
+        q.pop_front();
+    for (int i = 6; i < 14; ++i)
+        q.emplace_back(i, static_cast<uint64_t>(i) * 10);
+    // Head near the end of the slots, so the elements wrap.
+    REQUIRE(q.size() == 9);
+    CHECK(q.erase_if([](const auto& v) { return v.first % 3 == 0; }) == 3);
+    std::vector<int64_t> got;
+    for (const auto& v : q)
+        got.push_back(v.first);
+    CHECK(got == std::vector<int64_t>{5, 7, 8, 10, 11, 13});
+
+    // upper_bound and prev over the queue, as segment_log looks a batch's end up.
+    const auto it = std::upper_bound(q.begin(), q.end(), int64_t{9},
+                                     [](int64_t x, const auto& v) { return x < v.first; });
+    REQUIRE(it != q.begin());
+    CHECK(std::prev(it)->first == 8);
+    CHECK(it->first == 10);
+    CHECK(it - q.begin() == 3);
+    const socketley::ring_queue<std::pair<int64_t, uint64_t>>& cq = q;
+    CHECK((cq.end() - cq.begin()) == 6);
+
+    // Moved whole, the source left empty and usable.
+    auto taken = std::move(q);
+    CHECK(taken.size() == 6);
+    CHECK(q.empty());
+    q.emplace_back(1, 1);
+    CHECK(q.front().first == 1);
+
+    // Callbacks a queue holds run and are destroyed exactly once each.
+    int runs = 0;
+    {
+        socketley::ring_queue<std::function<void()>> fns;
+        auto counter = std::make_shared<int>(0);
+        for (int i = 0; i < 50; ++i)
+            fns.emplace_back([&runs, counter] { ++runs; });
+        CHECK(counter.use_count() == 51);
+        fns.erase_if([](auto& f) { f(); return true; });
+        CHECK(counter.use_count() == 1);
+    }
+    CHECK(runs == 50);
 }

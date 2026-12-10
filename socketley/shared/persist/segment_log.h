@@ -28,6 +28,7 @@
 #include "segment_log_batch.h"
 #include "segment_log_index.h"
 #include "segment_log_retention.h"
+#include "../util/ring_queue.h"
 #include "segment_log_recover.h"
 
 namespace socketley::seglog
@@ -501,9 +502,9 @@ private:
     // The last flight once it landed, its vectors' room kept for the next.
     std::unique_ptr<flight> m_spare_flight;
     std::vector<int> m_sync_fds;
-    std::deque<std::pair<int64_t, std::function<void(bool)>>> m_waiters;
+    ring_queue<std::pair<int64_t, std::function<void(bool)>>> m_waiters;
     // Batch boundaries of the active segment, offset after a batch and its end position, the newest last.
-    std::deque<std::pair<int64_t, uint64_t>> m_recent;
+    ring_queue<std::pair<int64_t, uint64_t>> m_recent;
     // Segments let go and their descriptors, closed and unlinked once delete_delay_ms has passed.
     std::vector<std::pair<int64_t, segment>> m_doomed;
     // The ends of recent reads, so a reader that goes on where it stopped needs no index.
