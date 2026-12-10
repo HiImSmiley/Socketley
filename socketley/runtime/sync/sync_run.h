@@ -197,7 +197,7 @@ private:
                                                     std::string_view query,
                                                     std::vector<std::pair<std::string, std::string>> extra,
                                                     std::string body = {}) const;
-    void carry(target& t, lane& l, const job& j);
+    void carry(target& t, lane& l, job j);
     // A file past multipart_above, carried in parts.
     void begin_upload(target& t, lane& l, const job& j, std::shared_ptr<int> fd);
     // The file whole: one PUT, or in parts past multipart_above.

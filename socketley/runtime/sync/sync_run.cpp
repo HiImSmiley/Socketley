@@ -11,6 +11,7 @@
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -52,6 +53,8 @@ constexpr uint64_t multipart_above = 512ull << 20;
 // A changed file of at least this much is sent as its difference from the storage's copy where the storage can.
 constexpr uint64_t delta_min = 4ull << 20;
 constexpr uint64_t part_size = 64ull << 20;
+// A file up to this size goes in the request's own buffer: below it the copy costs less than sendfile's four syscalls.
+constexpr uint64_t inline_body_max = 8u << 10;
 // Exchanges in flight to one target at once: a small file costs a round trip and the far side's sync, which several
 // at a time overlap; the AWS CLI's default is ten.
 constexpr int lanes_per_target = 8;
@@ -160,14 +163,30 @@ int64_t mtime_of(const struct stat& st)
     return int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
 }
 
-// `rel` below the folder `root` names, resolved by the kernel so no link leads out of it: -1 with EXDEV where one would.
-int open_beneath(int root, const std::string& rel, int flags)
+// `rel` below the folder `root` names, resolved by the kernel so no link leads out of it: -1 with EXDEV where one would,
+// and with ELOOP at any link at all when `links` is false.
+int open_beneath(int root, const std::string& rel, int flags, bool links = true)
 {
     struct open_how how{};
     how.flags = static_cast<uint64_t>(flags | O_CLOEXEC);
-    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    how.resolve = RESOLVE_BENEATH | (links ? RESOLVE_NO_MAGICLINKS : RESOLVE_NO_SYMLINKS);
     const long r = ::syscall(__NR_openat2, root, rel.empty() ? "." : rel.c_str(), &how, sizeof how);
     return r < 0 ? -1 : static_cast<int>(r);
+}
+
+// `n` bytes of `fd` from its start appended to `out` when the page cache holds them all, else `out` left as it was.
+bool append_cached(std::string& out, int fd, uint64_t n)
+{
+    if (n == 0)
+        return true;
+    const size_t at = out.size();
+    bool whole = false;
+    out.resize_and_overwrite(at + n, [&](char* p, size_t len) {
+        iovec v{p + at, n};
+        whole = ::preadv2(fd, &v, 1, 0, RWF_NOWAIT) == static_cast<ssize_t>(n);
+        return whole ? len : at;
+    });
+    return whole;
 }
 
 // The folder `rel` below `root`, each one missing on the way made inside the one before it when `make` says so.
@@ -666,16 +685,22 @@ int sync_run::lstat_beneath(const std::string& rel, struct stat& st) const
 
 void sync_run::check_path(const std::string& rel)
 {
-    const std::string full = std::string(m_rt.get_dir()) + "/" + rel;
+    // Looked at from the folder's descriptor, and as a link first: a plain file, nearly every one, takes one call.
     struct stat st{};
-    if (::stat(full.c_str(), &st) == 0)
+    const int at = m_root_fd >= 0 ? m_root_fd : AT_FDCWD;
+    const std::string full = at == AT_FDCWD ? std::string(m_rt.get_dir()) + "/" + rel : std::string();
+    const char* name = at == AT_FDCWD ? full.c_str() : rel.c_str();
+    bool there = ::fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    const bool link = there && S_ISLNK(st.st_mode);
+    if (link)
+        there = ::fstatat(at, name, &st, 0) == 0;
+    if (there)
     {
         if (!S_ISREG(st.st_mode))
             return;
         // A link is carried as what it names only when that is below --dir: one pointing out would send a file the
         // job was never given, which anyone who may write in --dir could choose.
-        struct stat lst{};
-        if (::lstat(full.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode) && !inside(full, nullptr))
+        if (link && !inside(std::string(m_rt.get_dir()) + "/" + rel, nullptr))
         {
             say(rel + " is a link to a file outside " + std::string(m_rt.get_dir()) + ", which is not carried");
             return;
@@ -862,20 +887,25 @@ http_request sync_run::signed_request(const target& t, std::string_view method, 
     return rq;
 }
 
-void sync_run::carry(target& t, lane& l, const job& j)
+void sync_run::carry(target& t, lane& l, job j)
 {
     // Opened by the path it resolves to, and only below --dir, so a link changed since it was looked at cannot
     // point the upload anywhere else -- and that path is walked again by the kernel beneath the folder's own
     // descriptor, because a second walk by name let a folder on the way be swapped for a link to anywhere between
     // the check and the open: whoever may write in --dir had the daemon upload a file of its choosing from outside.
-    std::string real;
-    if (!inside(std::string(m_rt.get_dir()) + "/" + j.path, &real) || real.size() <= m_root_real.size())
+    // A path with no link on it is that path already, so the walk by name is needed only where the kernel met one.
+    int raw = open_beneath(m_root_fd, j.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, false);
+    if (raw < 0 && errno == ELOOP)
     {
-        l.busy = false;
-        return;
+        std::string real;
+        if (!inside(std::string(m_rt.get_dir()) + "/" + j.path, &real) || real.size() <= m_root_real.size())
+        {
+            l.busy = false;
+            return;
+        }
+        const std::string below = real.substr(m_root_real == "/" ? 1 : m_root_real.size() + 1);
+        raw = open_beneath(m_root_fd, below, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     }
-    const std::string below = real.substr(m_root_real == "/" ? 1 : m_root_real.size() + 1);
-    const int raw = open_beneath(m_root_fd, below, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     struct stat st{};
     if (raw < 0 || ::fstat(raw, &st) != 0 || !S_ISREG(st.st_mode))
     {
@@ -888,16 +918,23 @@ void sync_run::carry(target& t, lane& l, const job& j)
             note(j.path + ": " + std::strerror(err));
         return;
     }
-    // Closed through the loop, which holds it open while a splice the ring has not reported still names it.
-    event_loop* loop = &m_loop;
-    auto fd = std::shared_ptr<int>(new int(raw), [loop](int* p) { loop->close_fd(*p); delete p; });
+    // Closed through the loop, which holds it open while a splice the ring has not reported still names it; one
+    // allocation, the descriptor aliased inside it.
+    struct held
+    {
+        event_loop* loop;
+        int fd;
+        ~held() { loop->close_fd(fd); }
+    };
+    auto h = std::make_shared<held>(&m_loop, raw);
+    std::shared_ptr<int> fd(h, &h->fd);
     // The file as it is now, not as the walk saw it: one written since is sent whole at its new length, and one
     // the index already holds at this size and time is not sent twice.
-    job now = j;
+    job now = std::move(j);
     now.size = uint64_t(st.st_size);
     now.mtime_ns = mtime_of(st);
     std::string base;
-    if (const index_entry* had = m_index.find(t.name, j.path))
+    if (const index_entry* had = m_index.find(t.name, now.path))
     {
         if (had->size == now.size && had->mtime_ns == now.mtime_ns)
         {
@@ -930,7 +967,11 @@ void sync_run::send_whole(target& t, lane& l, const job& j, std::shared_ptr<int>
     if (const auto c = condition(t, now.path); !c.first.empty())
         headers.push_back(c);
     http_request rq = signed_request(t, "PUT", now.path, {}, std::move(headers));
-    socketley::storage::body_from_file(rq, fd, 0, now.size, t.http.tls);
+    // A small file read whole leaves with its head in one write, and its descriptor is closed now.
+    if (now.size <= inline_body_max && append_cached(rq.head, *fd, now.size))
+        fd.reset();
+    else
+        socketley::storage::body_from_file(rq, fd, 0, now.size, t.http.tls);
     l.peer->exchange(std::move(rq), [this, &t, &l, now, fd](http_answer a) {
         if (a.status / 100 == 2)
             carried(t, l, now, std::string(a.header("etag")));
@@ -1270,7 +1311,7 @@ void sync_run::pump(target& t)
             const std::string& next = t.queue.front().path;
             if (std::any_of(t.lanes.begin(), t.lanes.end(), [&](const auto& o) { return o->busy && o->path == next; }))
                 return;
-            const job j = t.queue.front();
+            job j = std::move(t.queue.front());
             t.queue.pop_front();
             // A removal queued twice finds the record already gone, and one for a file made again since finds it
             // here.
@@ -1279,7 +1320,7 @@ void sync_run::pump(target& t)
             l.busy = true;
             l.path = j.path;
             if (j.kind == 'p')
-                carry(t, l, j);
+                carry(t, l, std::move(j));
             else if (j.kind == 'm')
                 move(t, l, j);
             else

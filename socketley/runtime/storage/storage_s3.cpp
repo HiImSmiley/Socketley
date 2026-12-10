@@ -1896,6 +1896,19 @@ bool attachment_disposition(std::string_view v)
            (v.size() == 10 || v[10] == ';' || v[10] == ' ' || v[10] == '\t');
 }
 
+// An ETag header's value, quoted, made in one string rather than three.
+std::string etag_value(const object_meta& m)
+{
+    std::array<char, 48> buf;
+    const std::string_view e = m.etag_to(buf);
+    std::string v;
+    v.reserve(e.size() + 2);
+    v += '"';
+    v += e;
+    v += '"';
+    return v;
+}
+
 // The headers an object's stored metadata puts on a response, with the
 // response-* query overrides a presigned URL may add; in a `versioned` bucket an
 // object written before it was versioned is named as the null version, and `part`
@@ -1908,7 +1921,7 @@ void object_headers(const s3_request& q, const object_meta& m, response& r, bool
     if (versioned && !has_version(m))
         r.headers.emplace_back("x-amz-version-id", "null");
     r.headers.emplace_back("Accept-Ranges", "bytes");
-    r.headers.emplace_back("ETag", "\"" + m.etag() + "\"");
+    r.headers.emplace_back("ETag", etag_value(m));
     r.headers.emplace_back("Last-Modified", http_date(m.mtime_ms));
     // S3 names a class other than STANDARD, which a version moved to a tier or written with one has.
     if (const std::string_view cls = storage_class_of(m); cls != "STANDARD")
@@ -2398,7 +2411,7 @@ void storage_run::op_get_object_now(const std::shared_ptr<conn>& c, bool head, b
             close_file();
             r.status = 304;
             r.head_only = true;
-            r.headers.emplace_back("ETag", "\"" + m.etag() + "\"");
+            r.headers.emplace_back("ETag", etag_value(m));
             r.headers.emplace_back("Last-Modified", http_date(m.mtime_ms));
             send_response(cc, std::move(r));
             return;

@@ -1056,3 +1056,17 @@ TEST_CASE("reports: a DMARC report goes to another domain's address only where t
                                    "b@origin.test"});
 }
 
+
+TEST_CASE("search: a letter past ASCII is seen wherever it stands, so the text is folded and ß finds ss")
+{
+    // A byte at or past 0x80 at any place of a long text, in the blocks of 64 and the tail after them alike.
+    for (size_t len : {1u, 63u, 64u, 65u, 130u, 200u})
+        for (size_t at = 0; at < len; ++at)
+        {
+            std::string hay(len, 'a');
+            hay.replace(at, 1, "\xc3\x9f");
+            INFO("len " << len << " at " << at);
+            CHECK(contains_ci(hay, "ASS") == (at > 0));
+            CHECK(contains_ci(hay, "SS"));
+        }
+}

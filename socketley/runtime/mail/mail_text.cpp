@@ -6,6 +6,7 @@
 #include "../../shared/search/text.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -87,6 +88,14 @@ bool written_has(std::string_view msg, const mime::part* root, size_t from, std:
     return false;
 }
 
+// Each byte as ascii::lower makes it, looked up rather than compared in the filter's loop.
+constexpr auto lower_table = [] {
+    std::array<uint8_t, 256> t{};
+    for (unsigned c = 0; c < 256; ++c)
+        t[c] = static_cast<uint8_t>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return t;
+}();
+
 // A trigram's key, its letters of either case alike.
 uint32_t trigram(unsigned char a, unsigned char b, unsigned char c)
 {
@@ -125,10 +134,23 @@ namespace
 
 bool all_ascii(std::string_view s)
 {
-    for (const char c : s)
-        if (static_cast<unsigned char>(c) >= 0x80)
+    // 64 bytes at a time, OR'd into one word and tested once, where a byte loop with an exit stayed a byte loop.
+    const char* p = s.data();
+    size_t n = s.size();
+    for (; n >= 64; p += 64, n -= 64)
+    {
+        uint64_t w[8];
+        std::memcpy(w, p, sizeof w);
+        uint64_t any = 0;
+        for (const uint64_t x : w)
+            any |= x;
+        if (any & 0x8080808080808080ull)
             return false;
-    return true;
+    }
+    unsigned char any = 0;
+    for (size_t i = 0; i < n; ++i)
+        any |= static_cast<unsigned char>(p[i]);
+    return any < 0x80;
 }
 
 // `needle` in `hay` with ASCII letters of either case alike, the two compared byte for byte otherwise.
@@ -429,12 +451,12 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     {
         if (p.size() < 3)
             continue;
-        // The key rolls: each byte lowered once, where a trigram of its own lowered all three again.
-        uint32_t key = static_cast<uint32_t>(static_cast<unsigned char>(socketley::ascii::lower(p[0]))) << 8 |
-                       static_cast<unsigned char>(socketley::ascii::lower(p[1]));
+        // The key rolls: each byte lowered once, by a table, where a trigram of its own lowered all three again.
+        const auto low = [](char c) { return static_cast<uint32_t>(lower_table[static_cast<unsigned char>(c)]); };
+        uint32_t key = low(p[0]) << 8 | low(p[1]);
         for (size_t i = 2; i < p.size(); ++i)
         {
-            key = (key << 8 | static_cast<unsigned char>(socketley::ascii::lower(p[i]))) & 0xFFFFFFu;
+            key = (key << 8 | low(p[i])) & 0xFFFFFFu;
             const uint64_t h = mixed(key);
             seen[(h >> 6) & 1023] |= uint64_t{1} << (h & 63);
             bits_of(h, most_log, [&](uint32_t bit) { most[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7)); });
