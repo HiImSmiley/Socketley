@@ -1026,6 +1026,7 @@ public:
     void reset_request(const std::shared_ptr<conn>& c);
     // The status line and headers, with room reserved for `room` more bytes behind them.
     std::string response_head(const conn& c, const response& r, size_t room = 0) const;
+    void response_head_into(std::string& out, const conn& c, const response& r, size_t room) const;
 
     // A body of known small size, gathered whole and then routed.
     void collect_body(const std::shared_ptr<conn>& c, uint64_t limit);

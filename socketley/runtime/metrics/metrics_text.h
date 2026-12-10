@@ -38,6 +38,10 @@ class text_sink
 public:
     virtual ~text_sink() = default;
     virtual void on_sample(const text_sample& s) = 0;
+    // The series the sink expects next, the one at this place of its last body: a line that starts with these bytes
+    // names it, and is handed to on_expected() without its labels read again. Empty for none.
+    virtual std::string_view expected() { return {}; }
+    virtual void on_expected(double /*value*/, bool /*has_timestamp*/, int64_t /*timestamp_ms*/) {}
     virtual void on_type(std::string_view /*family*/, metric_type /*type*/) {}
     virtual void on_help(std::string_view /*family*/, std::string_view /*help*/) {}
 };
@@ -70,6 +74,8 @@ public:
 
 private:
     bool sample_line(std::string_view line, text_sink& sink);
+    // The value and timestamp after the series, which ends at `i`.
+    static bool sample_tail(std::string_view line, size_t i, text_sample& s);
     bool comment_line(std::string_view line, text_sink& sink);
     metric_type type_of_sample(std::string_view name) const;
 

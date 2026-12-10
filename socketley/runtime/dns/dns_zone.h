@@ -73,11 +73,23 @@ struct zone
     // extra_within() of what add_extra() gave it.
     std::string feed;
 
+    using entry = std::pair<const std::string, node>;
+    // The entry of `wire`, by the flat index once index_names() built it, else by the table.
+    const entry* entry_of(std::string_view wire) const
+    {
+        if (m_flat.n == names.size() && m_flat.n != 0)
+            return m_flat.find(wire, names.hash_function()(wire));
+        const auto it = names.find(wire);
+        return it == names.end() ? nullptr : &*it;
+    }
     const node* find(std::string_view wire) const
     {
-        const auto it = names.find(wire);
-        return it == names.end() ? nullptr : &it->second;
+        const entry* e = entry_of(wire);
+        return e ? &e->second : nullptr;
     }
+    // The flat index of the names, built once before the zone is served; a zone already indexed is left as it is,
+    // since other threads may be reading it.
+    void index_names() const;
     // Looked up once and kept: a zone is not changed once it is served, and every negative answer carries the SOA.
     const rrset* soa() const
     {
@@ -106,7 +118,11 @@ struct zone
     }
     static constexpr uint16_t type_soa = 6;
     // What soa() and has_wildcards() kept forgotten, after the sets they point into were changed.
-    void forget_lookups() { m_cache = lookup_cache(); }
+    void forget_lookups()
+    {
+        m_cache = lookup_cache();
+        m_flat = flat_index();
+    }
 
 private:
     // Pointers into this zone's own names, so a copy starts without them rather than pointing into another's.
@@ -126,6 +142,40 @@ private:
         }
     };
     mutable lookup_cache m_cache;
+
+    // Open addressing over the names: a 16-bit tag per slot, probed before the entry, so a lookup reads one line of
+    // tags and then the entry, where the table walks a bucket, the node before, the node and its key.
+    struct flat_index
+    {
+        std::unique_ptr<uint16_t[]> tags;
+        std::unique_ptr<const entry*[]> slots;
+        size_t mask{0};
+        size_t n{0};
+        flat_index() = default;
+        flat_index(const flat_index&) {}
+        flat_index& operator=(const flat_index&)
+        {
+            tags.reset();
+            slots.reset();
+            mask = 0;
+            n = 0;
+            return *this;
+        }
+        static uint16_t tag_of(size_t h) { return static_cast<uint16_t>((h >> 48) | 1); }
+        const entry* find(std::string_view k, size_t h) const
+        {
+            const uint16_t t = tag_of(h);
+            for (size_t i = h & mask;; i = (i + 1) & mask)
+            {
+                const uint16_t s = tags[i];
+                if (s == 0)
+                    return nullptr;
+                if (s == t && slots[i]->first == k)
+                    return slots[i];
+            }
+        }
+    };
+    mutable flat_index m_flat;
 };
 
 // Bounds on a file, so a mistake -- or a file somebody else can write -- cannot take the worker's memory.

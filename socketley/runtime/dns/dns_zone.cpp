@@ -1089,12 +1089,44 @@ size_t add_extra(zone& z, const extra_records& x)
     return added;
 }
 
+void zone::index_names() const
+{
+    if (m_flat.n == names.size() || names.size() > (size_t{1} << 30))
+        return;
+    // At most three quarters full, so a probe that misses stops within a few slots.
+    size_t cap = 16;
+    while (cap < names.size() + names.size() / 3 + 1)
+        cap <<= 1;
+    flat_index f;
+    f.tags.reset(new uint16_t[cap]());
+    f.slots.reset(new const entry*[cap]);
+    f.mask = cap - 1;
+    const auto hash = names.hash_function();
+    for (const entry& e : names)
+    {
+        const size_t h = hash(std::string_view(e.first));
+        size_t i = h & f.mask;
+        while (f.tags[i] != 0)
+            i = (i + 1) & f.mask;
+        f.tags[i] = flat_index::tag_of(h);
+        f.slots[i] = &e;
+    }
+    f.n = names.size();
+    m_flat.tags = std::move(f.tags);
+    m_flat.slots = std::move(f.slots);
+    m_flat.mask = f.mask;
+    m_flat.n = f.n;
+}
+
 void zone_set::index()
 {
     m_by_origin.clear();
     m_by_origin.reserve(zones.size());
     for (const auto& z : zones)
+    {
+        z->index_names();
         m_by_origin.emplace(std::string_view(z->origin), z.get());
+    }
     m_indexed = zones.size();
 }
 

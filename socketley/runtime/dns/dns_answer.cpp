@@ -70,10 +70,10 @@ lookup find_name(const zone& z, std::string_view name, uint16_t qtype)
         r.cut_node = best_cut;
         return r;
     }
-    if (const auto it = z.names.find(name); it != z.names.end())
+    if (const zone::entry* e = z.entry_of(name))
     {
-        r.nd = &it->second;
-        r.owner = it->first;
+        r.nd = &e->second;
+        r.owner = e->first;
         r.k = r.nd->sets.empty() ? lookup::nodata : lookup::found;
         return r;
     }
@@ -89,10 +89,10 @@ lookup find_name(const zone& z, std::string_view name, uint16_t qtype)
         buf[0] = '\1';
         buf[1] = '*';
         std::memcpy(buf + 2, p.data(), p.size());
-        if (const auto it = z.names.find(std::string_view(buf, 2 + p.size())); it != z.names.end())
+        if (const zone::entry* e = z.entry_of(std::string_view(buf, 2 + p.size())))
         {
-            r.nd = &it->second;
-            r.owner = it->first;
+            r.nd = &e->second;
+            r.owner = e->first;
             r.wildcard = true;
             r.k = r.nd->sets.empty() ? lookup::nodata : lookup::found;
             return r;

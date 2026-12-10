@@ -211,8 +211,42 @@ bool text_parser::comment_line(std::string_view line, text_sink& sink)
     return true;
 }
 
+bool text_parser::sample_tail(std::string_view line, size_t i, text_sample& s)
+{
+    skip_ws(line, i);
+    const size_t v_end = token_end(line, i);
+    if (!parse_go_float(line.substr(i, v_end - i), s.value))
+        return false;
+    i = v_end;
+    skip_ws(line, i);
+    if (i < line.size())
+    {
+        const size_t t_end = token_end(line, i);
+        const auto [p, ec] = std::from_chars(line.data() + i, line.data() + t_end, s.timestamp_ms);
+        if (ec != std::errc{} || p != line.data() + t_end)
+            return false;
+        s.has_timestamp = true;
+        i = t_end;
+        skip_ws(line, i);
+        if (i != line.size())
+            return false;
+    }
+    return true;
+}
+
 bool text_parser::sample_line(std::string_view line, text_sink& sink)
 {
+    // The series of the last body at this place, read then: the same bytes are the same series, already checked; a
+    // bare name must be followed by a space, as the parse below asks, so a longer name is not taken for it.
+    if (const std::string_view k = sink.expected();
+        !k.empty() && line.size() > k.size() && line.starts_with(k) && (k.back() == '}' || is_ws(line[k.size()])))
+    {
+        text_sample s;
+        if (!sample_tail(line, k.size(), s))
+            return false;
+        sink.on_expected(s.value, s.has_timestamp, s.timestamp_ms);
+        return true;
+    }
     size_t i = 0;
     if (!name_start(line[0]))
         return false;
@@ -320,25 +354,9 @@ bool text_parser::sample_line(std::string_view line, text_sink& sink)
     // A bare name is ended by the space before its value; a closing brace needs none.
     if (!braced && (series_end == line.size() || !is_ws(line[series_end])))
         return false;
-    skip_ws(line, i);
-    const size_t v_end = token_end(line, i);
     text_sample s;
-    if (!parse_go_float(line.substr(i, v_end - i), s.value))
+    if (!sample_tail(line, i, s))
         return false;
-    i = v_end;
-    skip_ws(line, i);
-    if (i < line.size())
-    {
-        const size_t t_end = token_end(line, i);
-        const auto [p, ec] = std::from_chars(line.data() + i, line.data() + t_end, s.timestamp_ms);
-        if (ec != std::errc{} || p != line.data() + t_end)
-            return false;
-        s.has_timestamp = true;
-        i = t_end;
-        skip_ws(line, i);
-        if (i != line.size())
-            return false;
-    }
     m_labels.clear();
     for (const auto& r : m_refs)
         m_labels.push_back({line.substr(r.name_off, r.name_len),

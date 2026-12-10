@@ -1542,3 +1542,34 @@ TEST_CASE("zones: a TLD of 100,000 delegations reads in a moment, and a record b
                            {}, bad, why));
     CHECK(why.find("delegated by the NS records of z1.cold.") != std::string::npos);
 }
+
+TEST_CASE("zones: the flat index finds every name the table holds, and none it does not")
+{
+    std::string text = "$ORIGIN flat.lab.\n$TTL 60\n@ SOA ns h 1 1 1 1 1\n@ NS ns\nns A 192.0.2.1\n*.w A 192.0.2.9\n";
+    for (int i = 0; i < 20000; ++i)
+        text += "h" + std::to_string(i) + " A 192.0.2.2\n";
+    zone z;
+    std::string why;
+    REQUIRE_MESSAGE(parse_zone(text, {}, z, why), why);
+    zone_set zs;
+    zs.zones.push_back(std::make_shared<zone>(std::move(z)));
+    zs.index();
+    const zone& in = *zs.zones.front();
+    size_t found = 0;
+    for (const auto& [name, nd] : in.names)
+        found += in.find(name) == &nd;
+    CHECK(found == in.names.size());
+    std::string w;
+    size_t stray = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        REQUIRE(name_from_text(("x" + std::to_string(i) + ".flat.lab.").c_str(), {}, w));
+        stray += in.find(w) != nullptr;
+    }
+    CHECK(stray == 0);
+    CHECK(ask(zs, query("h19999.flat.lab.", type::A)).r.rcode() == rcode::NOERROR);
+    CHECK(ask(zs, query("x1.flat.lab.", type::A)).r.rcode() == rcode::NXDOMAIN);
+    const ask_result wild = ask(zs, query("any.w.flat.lab.", type::A));
+    CHECK(wild.r.rcode() == rcode::NOERROR);
+    CHECK(wild.r.an == 1);
+}

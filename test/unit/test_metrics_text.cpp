@@ -312,3 +312,36 @@ TEST_CASE("the parser allocates nothing per line once its scratch has grown")
     CHECK(c.n == 1000);
     CHECK(c.sum == 999.0 * 1000 / 2);
 }
+
+TEST_CASE("a line that starts with the series the sink expects is handed over without its labels read again")
+{
+    struct placed : sink
+    {
+        std::vector<std::string> expect;
+        size_t at{0};
+        std::vector<std::pair<std::string, double>> matched;
+        std::string_view expected() override { return at < expect.size() ? std::string_view(expect[at]) : std::string_view{}; }
+        void on_expected(double v, bool, int64_t) override { matched.emplace_back(expect[at++], v); }
+        void on_sample(const text_sample& s) override
+        {
+            sink::on_sample(s);
+            ++at;
+        }
+    };
+    text_parser p;
+    text_stats st;
+    placed k;
+    k.expect = {"up", "req{code=\"200\"}", "req{code=\"500\"}", "lat", "x{a=\"1\"}"};
+    // A longer name, more labels, a label set closed later and a value that is not one are not the series expected.
+    p.parse("up 1\nreq{code=\"200\"} 7 1700000000000\nreq{code=\"500\",path=\"/\"} 3\nlatency 2\nx{a=\"1\"} oops\n",
+            k, st);
+    REQUIRE(k.matched.size() == 2);
+    CHECK(k.matched[0] == std::pair<std::string, double>("up", 1));
+    CHECK(k.matched[1] == std::pair<std::string, double>("req{code=\"200\"}", 7));
+    REQUIRE(k.samples.size() == 2);
+    CHECK(k.samples[0].series == "req{code=\"500\",path=\"/\"}");
+    CHECK(k.samples[0].labels.size() == 2);
+    CHECK(k.samples[1].series == "latency");
+    CHECK(st.samples == 4);
+    CHECK(st.refused == 1);
+}

@@ -253,8 +253,13 @@ struct scraper::target
     {
         uint32_t id;
         uint64_t seen;
+        // Its place in `order`, the series of the last scrape in the order the body gave them.
+        uint32_t at{0};
     };
-    std::unordered_map<std::string, entry, string_hash, string_equal> cache;
+    using cache_map = std::unordered_map<std::string, entry, string_hash, string_equal>;
+    cache_map cache;
+    // The last scrape's series by place, a refused one null, which a body in the same order matches without a hash.
+    std::vector<cache_map::value_type*> order, next_order;
     struct meta
     {
         metric_type type{metric_type::untyped};
@@ -518,9 +523,34 @@ void scraper::finish_body(target& t, std::string_view body)
         uint64_t n;
         uint64_t samples{0};
         label_set ls;
+        // The place in t.order the next line is expected at.
+        size_t cursor{0};
 
         sink(store& st, target& tg, scrape_figures& f, int64_t at, uint64_t no) : s(st), t(tg), fig(f), stamp(at), n(no)
         {
+            t.next_order.clear();
+        }
+
+        void placed(target::cache_map::value_type* e)
+        {
+            if (e)
+                e->second.at = static_cast<uint32_t>(t.next_order.size());
+            t.next_order.push_back(e);
+        }
+
+        std::string_view expected() override
+        {
+            return cursor < t.order.size() && t.order[cursor] ? std::string_view(t.order[cursor]->first)
+                                                               : std::string_view{};
+        }
+
+        void on_expected(double value, bool has_timestamp, int64_t timestamp_ms) override
+        {
+            ++samples;
+            auto* e = t.order[cursor++];
+            e->second.seen = n;
+            placed(e);
+            s.append(e->second.id, has_timestamp ? timestamp_ms : stamp, value);
         }
 
         void on_sample(const text_sample& x) override
@@ -532,8 +562,15 @@ void scraper::finish_body(target& t, std::string_view body)
                 id = it->second.id;
                 // A refused series is not marked seen, so it ages out of the cache and is asked for again.
                 if (id == no_series)
+                {
+                    placed(nullptr);
                     return;
+                }
+                // The body moved against the last one: what follows is expected after this series' last place.
+                if (it->second.at < t.order.size() && t.order[it->second.at] == &*it)
+                    cursor = it->second.at + 1;
                 it->second.seen = n;
+                placed(&*it);
             }
             else
             {
@@ -561,7 +598,8 @@ void scraper::finish_body(target& t, std::string_view body)
                 id = s.get_or_create(ls);
                 if (id == no_series)
                     ++fig.series_refused;
-                t.cache.emplace(std::string(x.series), target::entry{id, id == no_series ? 0 : n});
+                const auto made = t.cache.emplace(std::string(x.series), target::entry{id, id == no_series ? 0 : n}).first;
+                placed(id == no_series ? nullptr : &*made);
                 if (id == no_series)
                     return;
             }
@@ -619,6 +657,9 @@ void scraper::finish_body(target& t, std::string_view body)
         else
             ++it;
     }
+    // What the next scrape is matched against; every series in it was seen now, so none was erased above.
+    t.order.swap(t.next_order);
+    t.next_order.clear();
     t.ok_n = n;
     t.series = live;
     t.up = true;

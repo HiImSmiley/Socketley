@@ -37,6 +37,7 @@
 #include "nfs/nfs_listener.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/ascii.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/persist/state_persistence.h"
@@ -1853,6 +1854,13 @@ void storage_run::write_done(const std::shared_ptr<conn>& c, struct io_uring_cqe
 
 std::string storage_run::response_head(const conn& c, const response& r, size_t room) const
 {
+    std::string h;
+    response_head_into(h, c, r, room);
+    return h;
+}
+
+void storage_run::response_head_into(std::string& h, const conn& c, const response& r, size_t room) const
+{
     static thread_local int64_t cached_sec = -1;
     static thread_local std::string cached_date;
     const int64_t now_s = wall::now_sec();
@@ -1867,8 +1875,7 @@ std::string storage_run::response_head(const conn& c, const response& r, size_t 
     for (const auto& [k, v] : r.headers)
         need += k.size() + v.size() + 4;
     need += r.headers_raw.size() + c.cors_head.size() + m_alt_svc.size();
-    std::string h;
-    h.reserve(need + room);
+    h.reserve(h.size() + need + room);
     auto number = [&h](uint64_t n)
     {
         char buf[24];
@@ -1915,7 +1922,6 @@ std::string storage_run::response_head(const conn& c, const response& r, size_t 
         h += "\r\n";
     }
     h += r.close ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n";
-    return h;
 }
 
 void storage_run::send_response(const std::shared_ptr<conn>& c, response r)
@@ -1955,10 +1961,18 @@ void storage_run::send_response(const std::shared_ptr<conn>& c, response r)
     const std::string_view body = r.head_only ? std::string_view{}
                                 : r.body_view.data() ? r.body_view : std::string_view(r.body);
     access_log(c, r.status, body.size());
-    std::string out = response_head(*c, r, body.size());
-    out += body;
     c->close_after_write = r.close;
     c->after_write = conn::after_kind::finish;
+    // A plain connection with nothing left to write takes the answer into its own buffer, in the room the last left.
+    if (!c->ssl && !c->h2s && !c->h3s && c->wbuf.empty() && c->wq.empty() && c->woff == 0)
+    {
+        response_head_into(c->wbuf, *c, r, body.size());
+        c->wbuf += body;
+        pump_write(c);
+        return;
+    }
+    std::string out = response_head(*c, r, body.size());
+    out += body;
     queue_write(c, std::move(out));
 }
 
@@ -2259,7 +2273,7 @@ bool storage_run::parse_head(const std::shared_ptr<conn>& c, std::string_view he
             return bad("InvalidRequest");
         char* name = r.head.data() + (hl.data() - all.data());
         for (size_t i = 0; i < colon; ++i)
-            name[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+            name[i] = socketley::ascii::lower(name[i]);
         r.headers.push_back({hl.substr(0, colon), http_trim_ows(hl.substr(colon + 1))});
     }
 
