@@ -48,7 +48,7 @@ std::vector<std::string> args_of(reader& r, const char* type)
 cl::command step(reader& r, const cl::state& s)
 {
     cl::command c;
-    const uint8_t k = r.next() % 10;
+    const uint8_t k = r.next() % 12;
     const cl::node_id node = 1 + r.next() % 4;
     c.name = names[r.next() % 5];
     switch (k)
@@ -117,6 +117,29 @@ cl::command step(reader& r, const cl::state& s)
         c.roll.at = r.next() % 5;
         c.roll.now = static_cast<cl::rollout_record::step>(r.next() % 6);
         break;
+    case 9:
+    {
+        // An edit keeps the type and, given no count, the count; a name not there is what conflict() refuses.
+        c.op = cl::op::edit;
+        const auto it = s.specs.find(c.name);
+        const char* type = types[r.next() % 5];
+        const std::string kept = it != s.specs.end() ? it->second.type : type;
+        c.sp = cl::spec{kept, args_of(r, kept.c_str()), it != s.specs.end() ? it->second.replicas : 1u};
+        if (it != s.specs.end())
+        {
+            c.sp.replicas_min = it->second.replicas_min;
+            c.sp.replicas_max = it->second.replicas_max;
+            c.sp.spread = it->second.spread;
+            c.sp.near = it->second.near;
+            c.sp.on = it->second.on;
+            c.sp.every = it->second.every;
+        }
+        break;
+    }
+    case 10:
+        c.op = cl::op::refresh;
+        c.node = node;
+        break;
     default:
         c.op = cl::op::promote;
         c.node = node;
@@ -158,8 +181,35 @@ void check(const cl::state& s)
         }
         after.apply(c);
     }
+    // A replica that leaves once replaced (a drained node's, a moved one's) stays beside its replacement until then.
     for (const auto& [name, sp] : after.specs)
-        FUZZ_CHECK(sp.every || after.placed(name) <= sp.replicas, "a plan left a runtime with more owners than replicas");
+    {
+        size_t staying = 0;
+        if (auto o = after.owners.find(name); o != after.owners.end())
+            for (cl::node_id n : o->second)
+                staying += !after.drained(n) && !after.leaving.count({name, n}) ? 1 : 0;
+        FUZZ_CHECK(sp.every || staying <= sp.replicas, "a plan left a runtime with more replicas staying than it asks for");
+    }
+
+    // A replica on old flags is one the runtime has on a node, and its flags are not the runtime's.
+    for (const auto& [name, olds] : s.stale)
+    {
+        const auto sp = s.specs.find(name);
+        FUZZ_CHECK(sp != s.specs.end(), "old flags are kept for a runtime that does not exist");
+        for (const auto& [n, args] : olds)
+        {
+            FUZZ_CHECK(s.owners.count(name) && s.owners.at(name).count(n), "old flags are kept for a node that holds no replica");
+            FUZZ_CHECK(args != sp->second.args, "old flags are kept that are the runtime's own");
+        }
+    }
+    std::set<std::string> refreshed;
+    for (const cl::command& c : cl::refreshes(s, live))
+    {
+        FUZZ_CHECK(c.op == cl::op::refresh && cl::refusal(c).empty() && cl::conflict(s, c).empty(),
+                   "refreshes() proposed what a leader would refuse");
+        FUZZ_CHECK(s.stale.count(c.name) && s.stale.at(c.name).count(c.node), "refreshes() freed a replica that is not stale");
+        FUZZ_CHECK(refreshed.insert(c.name).second, "refreshes() freed two replicas of one runtime at once");
+    }
 
     for (const cl::command& m : cl::rebalance_moves(s, live))
     {
@@ -190,6 +240,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         FUZZ_CHECK(cl::decode(cl::encode(c), back) && back == c, "a command did not survive its own codec");
         s.apply(c);
         check(s);
+        // Now and then a leader's tick: what plan() and refreshes() propose is applied, so replicas exist to edit.
+        const uint8_t tick = r.next();
+        if (tick & 1)
+            for (const cl::command& p : cl::plan(s, {1, 2, 3, 4}, cl::ready_of(s)))
+                if (cl::conflict(s, p).empty())
+                    s.apply(p);
+        if (tick & 2)
+            for (const cl::command& p : cl::refreshes(s, {1, 2, 3, 4}))
+                s.apply(p);
+        if (tick & 3)
+            check(s);
     }
     return 0;
 }

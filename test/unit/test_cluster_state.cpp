@@ -1402,3 +1402,194 @@ TEST_CASE("a scale outside the range a runtime scales itself in is refused, and 
     REQUIRE(cl::decode(cl::encode(s), back));
     CHECK(back == s);
 }
+
+// ─── cluster edit and cluster plan ──────────────────────────────────────────
+
+namespace {
+
+cl::command edit(const std::string& name, const std::vector<std::string>& args, uint32_t replicas, const std::string& type = "server")
+{
+    cl::command c;
+    c.op   = cl::op::edit;
+    c.name = name;
+    c.sp   = cl::spec{type, args, replicas};
+    return c;
+}
+
+cl::command refresh(const std::string& name, cl::node_id n)
+{
+    cl::command c;
+    c.op   = cl::op::refresh;
+    c.name = name;
+    c.node = n;
+    return c;
+}
+
+cl::command ready(const std::string& name, cl::node_id n, bool up = true)
+{
+    cl::command c;
+    c.op   = cl::op::ready;
+    c.name = name;
+    c.node = n;
+    c.up   = up;
+    return c;
+}
+
+}   // namespace
+
+TEST_CASE("an edit keeps each replica on its old flags until the leader refreshes it, one at a time")
+{
+    const std::vector<std::string> old_args = {"-p", "8080"}, new_args = {"-p", "9090"};
+    cl::state s;
+    s.apply(declare("api", 3, "server", old_args));
+    for (cl::node_id n : {1, 2, 3})
+    {
+        s.apply(place("api", n));
+        s.apply(ready("api", n));
+    }
+    CHECK(cl::conflict(s, edit("nope", new_args, 3)) == "cluster runtime not found: nope");
+    CHECK(cl::conflict(s, edit("api", new_args, 3, "proxy")).find("keeps the type") != std::string::npos);
+    CHECK(cl::conflict(s, edit("api", old_args, 3)) == "api already runs with these flags");
+    CHECK(cl::conflict(s, edit("api", new_args, 3)).empty());
+
+    REQUIRE(s.apply(edit("api", new_args, 3)));
+    CHECK(s.specs.at("api").args == new_args);
+    REQUIRE(s.stale.count("api"));
+    CHECK(s.stale.at("api").size() == 3);
+    for (cl::node_id n : {1, 2, 3})
+        CHECK(s.args_on("api", n) == old_args);
+
+    // The first goes at once, and the next only once it is back and ready on the new flags.
+    REQUIRE(cl::refreshes(s, {1, 2, 3}) == std::vector<cl::command>{refresh("api", 1)});
+    REQUIRE(s.apply(refresh("api", 1)));
+    CHECK(s.args_on("api", 1) == new_args);
+    CHECK(s.args_on("api", 2) == old_args);
+    CHECK(!s.ready.at("api").count(1));
+    CHECK(cl::refreshes(s, {1, 2, 3}).empty());
+    // A node that is down is not waited for, and not refreshed.
+    CHECK(cl::refreshes(s, {2, 3}) == std::vector<cl::command>{refresh("api", 2)});
+    s.apply(ready("api", 1));
+    CHECK(cl::refreshes(s, {1, 2, 3}) == std::vector<cl::command>{refresh("api", 2)});
+    CHECK(!s.apply(refresh("api", 1)));
+
+    // Through the snapshot while it rolls, as version 4, and back to version 3 once it is done.
+    cl::state t;
+    REQUIRE(cl::decode(cl::encode(s), t));
+    CHECK(t == s);
+    CHECK(static_cast<uint8_t>(cl::encode(s)[1]) == 4);
+
+    // A replica moved away is placed again on the new flags, and so is no longer waited on.
+    s.apply(place("api", 2, false));
+    CHECK(s.stale.at("api").size() == 1);
+    s.apply(refresh("api", 3));
+    CHECK(s.stale.empty());
+    CHECK(static_cast<uint8_t>(cl::encode(s)[1]) == 3);
+    REQUIRE(cl::decode(cl::encode(s), t));
+    CHECK(t == s);
+
+    // An edit back to what a replica still runs leaves that replica where it is.
+    s.apply(edit("api", {"-p", "7070"}, 3));
+    s.apply(refresh("api", 1));
+    s.apply(edit("api", new_args, 3));
+    CHECK(s.stale.at("api").size() == 1);
+    CHECK(s.stale.at("api").count(1));
+    CHECK(s.args_on("api", 1) == std::vector<std::string>{"-p", "7070"});
+    s.apply(drop("api"));
+    CHECK(s.stale.empty());
+}
+
+TEST_CASE("an edit through the codec, a placement change that restarts nothing, and a cache's primary refreshed last")
+{
+    cl::command e = edit("api", {"-p", "9090"}, 2);
+    e.sp.on = {"a", "b"};
+    cl::command back;
+    REQUIRE(cl::decode(cl::encode(e), back));
+    CHECK(back == e);
+    REQUIRE(cl::decode(cl::encode(refresh("api", 7)), back));
+    CHECK(back == refresh("api", 7));
+    CHECK(!cl::refusal(refresh("api", 0)).empty());
+    CHECK(!cl::refusal(edit("api", {"--test"}, 1)).empty());
+
+    cl::state s;
+    s.apply(declare("api", 2));
+    s.apply(place("api", 1));
+    // Only --on changes: the flags each replica runs are the same, so none is made again.
+    cl::command on = edit("api", {"-p", "8080"}, 2);
+    on.sp.on = {"a"};
+    REQUIRE(s.apply(on));
+    CHECK(s.stale.empty());
+
+    cl::state c;
+    c.apply(cache("db", 3));
+    for (cl::node_id n : {1, 2, 3})
+    {
+        c.apply(place("db", n));
+        c.apply(ready("db", n));
+    }
+    REQUIRE(c.apply(promote("db", 1, 41, 1)));
+    REQUIRE(c.apply(edit("db", {"-p", "6301"}, 3, "cache")));
+    CHECK(cl::refreshes(c, {1, 2, 3}) == std::vector<cl::command>{refresh("db", 2)});
+    c.apply(refresh("db", 2));
+    c.apply(ready("db", 2));
+    c.apply(refresh("db", 3));
+    c.apply(ready("db", 3));
+    CHECK(cl::refreshes(c, {1, 2, 3}) == std::vector<cl::command>{refresh("db", 1)});
+}
+
+TEST_CASE("a plan is worked out on a copy: where each step would place, what it refuses and what fits nowhere")
+{
+    cl::state s;
+    s.apply(node_info(1, "a", 1024, 1000));
+    s.apply(node_info(2, "b", 2048, 1000));
+    s.apply(declare("api", 1, "server", sized("256M", "0.25")));
+    apply_all(s, cl::plan(s, {1, 2}));
+    const cl::state before = s;
+
+    std::vector<cl::preview_step> steps(5);
+    steps[0].commands = {declare("ws", 2, "server", sized("256M", "0.25"))};
+    steps[1].commands = {declare("api", 1)};
+    steps[2].commands = {declare("big", 1, "server", sized("4G", "0.25"))};
+    steps[3].commands = {resize("api", 2)};
+    steps[4].refused  = "the flags were refused";
+    const cl::preview p = cl::preview_of(s, {1, 2}, steps);
+    CHECK(s == before);
+    REQUIRE(p.steps.size() == 5);
+    CHECK(p.steps[0].empty());
+    CHECK(p.steps[1] == "cluster runtime already exists: api");
+    CHECK(p.steps[2].empty());
+    CHECK(p.steps[3].empty());
+    CHECK(p.steps[4] == "the flags were refused");
+
+    std::map<std::string, cl::preview_runtime> by;
+    for (const cl::preview_runtime& r : p.runtimes)
+        by[r.name] = r;
+    REQUIRE(by.count("ws"));
+    CHECK(by["ws"].created);
+    CHECK(by["ws"].after == std::vector<cl::node_id>{1, 2});
+    REQUIRE(by.count("big"));
+    CHECK(by["big"].after.empty());
+    CHECK(!by["big"].why.empty());
+    REQUIRE(by.count("api"));
+    CHECK(by["api"].after.size() == 2);
+    CHECK(by["api"].before.size() == 1);
+
+    // What the leader would really do with the same commands is what the preview said.
+    cl::state real = s;
+    for (size_t i = 0; i < 4; ++i)
+        for (const cl::command& c : steps[i].commands)
+            if (cl::refusal(c).empty() && cl::conflict(real, c).empty())
+                real.apply(c);
+    for (int round = 0; round < 8; ++round)
+        apply_all(real, cl::plan(real, {1, 2}));
+    CHECK(owners_of(real, "ws") == std::set<cl::node_id>(by["ws"].after.begin(), by["ws"].after.end()));
+    CHECK(owners_of(real, "api") == std::set<cl::node_id>(by["api"].after.begin(), by["api"].after.end()));
+
+    // A drain in a plan says what leaves the node once replaced.
+    std::vector<cl::preview_step> d(1);
+    d[0].commands = {drain(1)};
+    const cl::preview q = cl::preview_of(real, {1, 2}, d);
+    bool leaves = false;
+    for (const cl::preview_runtime& r : q.runtimes)
+        leaves = leaves || std::find(r.leaving.begin(), r.leaving.end(), 1) != r.leaving.end();
+    CHECK(leaves);
+}
