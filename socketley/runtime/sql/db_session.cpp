@@ -2720,8 +2720,10 @@ void db_session::read_snapshot_catalog(std::function<void()> then)
 
 std::vector<std::string> db_session::path_as_set() const
 {
+    if (m_path_at == m_guc_epoch && m_path_role == current_user())
+        return m_path_set;
     std::vector<std::string> out;
-    for (const std::string& s : split_path(setting("search_path")))
+    for (const std::string& s : split_path(guc("search_path")))
         if (s == "pg_temp")
         {
             if (!m_temp_name.empty())
@@ -2729,6 +2731,9 @@ std::vector<std::string> db_session::path_as_set() const
         }
         else
             out.push_back(s == "$user" ? current_user() : s);
+    m_path_set = out;
+    m_path_role = current_user();
+    m_path_at = m_guc_epoch;
     return out;
 }
 
@@ -2913,7 +2918,7 @@ db_error db_session::set_role(bool authorization, std::string value)
         m_gucs["role"] = value.empty() ? "none" : value;
     }
     m_gucs["is_superuser"] = who(*cat).superuser ? "on" : "off";
-    m_report_dirty = true;
+    gucs_changed();
     return {};
 }
 
@@ -4216,7 +4221,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             keep_gucs_at_begin();
             m_gucs = m_reset;
             sync_track_counts();
-            m_report_dirty = true;
+            gucs_changed();
         }
         else
         {
@@ -4294,7 +4299,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
             m_gucs["default_transaction_read_only"] = m_default_txn.read_only ? "on" : "off";
             m_gucs["default_transaction_deferrable"] = m_default_txn.deferrable ? "on" : "off";
-            m_report_dirty = true;
+            gucs_changed();
         }
         if (!m_txn)
             m_gucs["transaction_isolation"] = level_name(m_next_txn);
@@ -4340,7 +4345,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             if (db_error e = set_guc(name, value); !e.sqlstate.empty())
                 return done(e, {});
             if (!was)
-                m_gucs.erase(name);
+                m_gucs.erase(name), gucs_changed();
             else if (!set_guc(name, *was).sqlstate.empty()) {}
             return done({}, "SET");
         }
@@ -4365,7 +4370,7 @@ void db_session::restore_gucs(const std::map<std::string, std::string, std::less
                 continue;
     m_gucs = to;
     sync_track_counts();
-    m_report_dirty = true;
+    gucs_changed();
     m_local_saved.clear();
 }
 
@@ -4656,7 +4661,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             return e;
     }
     m_gucs[name] = value;
-    m_report_dirty = true;
+    gucs_changed();
     return {};
 }
 
@@ -6191,7 +6196,10 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
             return done(e, {});
         }
     if (m_temp_name.empty())
+    {
         m_temp_name = "pg_temp_" + std::to_string(m_engine.next_temp());
+        gucs_changed();
+    }
     std::weak_ptr<bool> alive = m_alive;
     // A DDL another session committed is in the catalog it decides on, as is one it waits for below.
     if (m_engine.catalog_behind())
@@ -7392,18 +7400,24 @@ std::string db_session::plan_key(const bind_context& cx, std::string_view text) 
         k += s;
         k += ',';
     }
-    static constexpr std::string_view styles[] = {"timezone", "datestyle", "intervalstyle"};
-    for (const std::string_view g : styles)
+    if (m_key_gucs_at != m_guc_epoch)
     {
-        k += '\0';
-        k += guc(g);
+        m_key_gucs.clear();
+        static constexpr std::string_view styles[] = {"timezone", "datestyle", "intervalstyle"};
+        for (const std::string_view g : styles)
+        {
+            m_key_gucs += '\0';
+            m_key_gucs += guc(g);
+        }
+        // The planner's switches, all enable_* in one walk of the sorted map: a plan made with one off is not one with it on.
+        m_key_gucs += '\0';
+        constexpr std::string_view enable = "enable_";
+        for (auto it = m_gucs.lower_bound(enable); it != m_gucs.end() && it->first.starts_with(enable); ++it)
+            m_key_gucs += it->second == "off" ? '0' : '1';
+        m_key_gucs += '\0';
+        m_key_gucs_at = m_guc_epoch;
     }
-    // The planner's switches, all enable_* in one walk of the sorted map: a plan made with one off is not one with it on.
-    k += '\0';
-    constexpr std::string_view enable = "enable_";
-    for (auto it = m_gucs.lower_bound(enable); it != m_gucs.end() && it->first.starts_with(enable); ++it)
-        k += it->second == "off" ? '0' : '1';
-    k += '\0';
+    k += m_key_gucs;
     k += text;
     return k;
 }

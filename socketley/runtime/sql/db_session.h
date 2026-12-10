@@ -677,6 +677,14 @@ private:
     std::map<std::string, std::string, std::less<>> m_gucs, m_reset;
     // Set by each change of m_gucs but the per-transaction isolation and read-only ones, which Postgres does not report.
     bool m_report_dirty{true}, m_reported_standby{false};
+    // Counts the same changes, and the temporary schema's start: what plan_key and path_as_set keep is good while it holds.
+    uint64_t m_guc_epoch{0};
+    void gucs_changed() { m_report_dirty = true, ++m_guc_epoch; }
+    mutable std::string m_key_gucs;   // plan_key's part of the settings
+    mutable uint64_t m_key_gucs_at{~0ull};
+    mutable std::vector<std::string> m_path_set;   // path_as_set's answer, for the role it was made as
+    mutable std::string m_path_role;
+    mutable uint64_t m_path_at{~0ull};
     // The settings as the transaction found them, taken at its first change of one (a rollback puts them back).
     std::optional<std::map<std::string, std::string, std::less<>>> m_gucs_at_begin;
     void keep_gucs_at_begin()
