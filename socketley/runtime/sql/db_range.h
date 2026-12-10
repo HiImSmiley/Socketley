@@ -3,6 +3,7 @@
 // timestamptz and date, and those CREATE TYPE AS RANGE makes.  A range datum is a flags byte and its finite bounds in
 // the subtype's stored form; a multirange datum is its ranges, sorted and merged, each behind its length.
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <span>
@@ -57,6 +58,60 @@ struct range_value
     bool empty{true};
     range_bound lo{{}, true, false, true}, hi{{}, true, false, false};
 };
+
+// The bytes of a built-in subtype that is stored as a signed integer and ordered as one, 0 for any other.
+inline size_t fixed_width(type_oid t)
+{
+    switch (t)
+    {
+    case types::int4: case types::date: return 4;
+    case types::int8: case types::timestamp: case types::timestamptz: return 8;
+    default: return 0;
+    }
+}
+
+// Two bounds of such a subtype in range_bound_cmp's order, inline: infinities outside, then the value, then an
+// exclusive upper bound before the inclusive one and an exclusive lower bound after it.
+inline int fixed_bound_cmp(size_t w, const range_bound& a, const range_bound& b)
+{
+    const int ca = a.inf ? (a.lower ? -1 : 1) : 0, cb = b.inf ? (b.lower ? -1 : 1) : 0;
+    if (ca != cb || ca)
+        return (ca > cb) - (ca < cb);
+    const int64_t x = w == 4 ? a.v.i32 : a.v.i64, y = w == 4 ? b.v.i32 : b.v.i64;
+    if (x != y)
+        return x < y ? -1 : 1;
+    const int ra = a.inc ? 0 : a.lower ? 1 : -1, rb = b.inc ? 0 : b.lower ? 1 : -1;
+    return (ra > rb) - (ra < rb);
+}
+
+// range_read of a range whose subtype has fixed_width `w`, inline.
+inline bool range_read_fixed(size_t w, bytes_view d, range_value& out)
+{
+    if (d.n == 0)
+        return false;
+    const uint8_t f = static_cast<uint8_t>(d.p[0]);
+    out = range_value{};
+    out.empty = f & range_flags::empty;
+    if (out.empty)
+        return d.n == 1;
+    out.lo = range_bound{{}, (f & range_flags::lb_inf) != 0, (f & range_flags::lb_inc) != 0, true};
+    out.hi = range_bound{{}, (f & range_flags::ub_inf) != 0, (f & range_flags::ub_inc) != 0, false};
+    if (d.n != 1 + (out.lo.inf ? 0 : w) + (out.hi.inf ? 0 : w))
+        return false;
+    const char* at = d.p + 1;
+    const auto get = [&](datum& v) {
+        if (w == 4)
+            std::memcpy(&v.i32, at, 4);
+        else
+            std::memcpy(&v.i64, at, 8);
+        at += w;
+    };
+    if (!out.lo.inf)
+        get(out.lo.v);
+    if (!out.hi.inf)
+        get(out.hi.v);
+    return true;
+}
 
 // A range datum's parts; bound values that are bytes point into `d`'s bytes or `a`.  False for bytes no range holds.
 bool range_read(type_oid subtype, bytes_view d, arena& a, range_value& out);

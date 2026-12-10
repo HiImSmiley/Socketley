@@ -45,6 +45,9 @@ struct column
     type_ref type;
     datum values[batch_rows];
     uint64_t nulls[batch_rows / 64]{};   // bit i set: row i is NULL
+    // The row a row-free value that only row-free steps read sits in alone; `spread` for a column filled row by row.
+    static constexpr uint16_t spread = UINT16_MAX;
+    uint16_t lone{spread};
     bool null(uint16_t i) const { return (nulls[i >> 6] >> (i & 63)) & 1; }
     void set_null(uint16_t i, bool n)
     {
@@ -124,6 +127,7 @@ struct instruction
 {
     opcode op{opcode::copy};
     bool once{false};                     // reads only what no row changes: one row computes it, the batch copies it
+    bool spread{true};                    // once: its value copied to the batch's rows, false where only once steps read it
     reg a{0};
     // subplans: d's bit 0 ALL, bit 1 run again per row, bits 8 up the stack Postgres spends on the level (pg_depth)
     uint32_t b{0}, c{0}, d{0};

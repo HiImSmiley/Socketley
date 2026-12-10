@@ -175,6 +175,23 @@ SQL
    '{(,"2024-01-01 00:00:00"),("2024-01-01 00:00:00","2024-01-03 00:00:00"],("2024-01-05 00:00:00","2024-01-06 00:00:00"]} (,"2024-01-01 00:00:00") ["2024-01-01 00:00:00","2024-01-02 00:00:00") ["2024-01-01 00:00:00","2024-01-02 00:00:00"] ["2024-01-01 00:00:00",) ("2024-01-01 00:00:00","2024-01-02 00:00:00") f|t|f|t|f' \
    'timestamp ranges: exclusive and inclusive bounds at one value, infinities, in range_agg, ORDER BY and the operators'
 
+# The relations over a column of ranges, a batch's rows at once: a constant side read once, a side that changes per
+# row, NULL rows, rows the mask leaves out, 4- and 8-byte subtypes with open bounds, and a multirange side.
+ok "$(s <<'SQL'
+SELECT count(*) FILTER (WHERE r && int8range(100,150)), count(*) FILTER (WHERE (r && int8range(100,150)) IS NULL), count(*) FILTER (WHERE r && s), count(*) FILTER (WHERE r @> int8range(120,125)), count(*) FILTER (WHERE r << int8range(100,150)), count(*) FILTER (WHERE r >> int8range(100,150)), count(*) FILTER (WHERE r &< int8range(100,150)), count(*) FILTER (WHERE r &> int8range(100,150)), count(*) FILTER (WHERE int8range(110,112) <@ r), count(*) FILTER (WHERE r -|- int8range(100,150)), count(*) FILTER (WHERE i > 120 AND r && int8range(100,150)), count(*) FILTER (WHERE d && daterange('2024-02-01','2024-02-05')), count(*) FILTER (WHERE t && tsrange('2024-01-01 05:00','2024-01-01 06:00','[]')), count(*) FILTER (WHERE int8multirange(coalesce(r, 'empty')) && int8range(100,150)) FROM (SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE int8range(i, i + 10) END AS r, int8range(300 - i, 310 - i) AS s, daterange('2024-01-01'::date + i, '2024-01-01'::date + i + 10) AS d, tsrange('2024-01-01'::timestamp + i * interval '1 hour', '2024-01-01'::timestamp + (i + 1) * interval '1 hour', '()') AS t FROM generate_series(1, 300) i) v;
+SQL
+)" \
+   '50|42|7|5|78|130|120|173|8|2|25|13|1|50' \
+   'range relations over a column: a constant side, a side per row, NULLs, a masked batch, 4 and 8 bytes, a multirange'
+
+# The relations of 8-byte ranges with infinite, open and closed bounds and an empty one against (2,4], over a column.
+ok "$(s <<'SQL'
+SELECT string_agg((r && y)::int::text, '' ORDER BY id), string_agg((r @> y)::int::text, '' ORDER BY id), string_agg((r <@ y)::int::text, '' ORDER BY id), string_agg((r << y)::int::text, '' ORDER BY id), string_agg((r >> y)::int::text, '' ORDER BY id), string_agg((r &< y)::int::text, '' ORDER BY id), string_agg((r &> y)::int::text, '' ORDER BY id) FROM (VALUES (1, tsrange(NULL, '2024-01-01 02:00', '(]')), (2, tsrange('2024-01-01 02:00', '2024-01-01 04:00', '[)')), (3, tsrange('2024-01-01 04:00', NULL, '()')), (4, 'empty'::tsrange), (5, tsrange(NULL, NULL)), (6, tsrange('2024-01-01 04:00', '2024-01-01 04:00', '[]'))) v(id, r), (SELECT tsrange('2024-01-01 02:00', '2024-01-01 04:00', '(]') AS y) c;
+SQL
+)" \
+   '010011|000010|000101|100000|001000|110001|001001' \
+   'range relations at equal values: an exclusive bound against an inclusive one, infinities, an empty range'
+
 ok "$(s <<'SQL'
 SELECT pg_typeof(int4range(1,2)), pg_typeof('{}'::datemultirange), format_type(3910, -1), format_type(4534, -1);
 SELECT typname, typtype, typcategory, typarray::regtype FROM pg_type WHERE oid IN (3904, 4451) ORDER BY oid;

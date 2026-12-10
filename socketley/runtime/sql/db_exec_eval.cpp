@@ -475,10 +475,14 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         ev.regs = take_columns(p.regs.size());
     else if (ev.regs.size() < p.regs.size())
         ev.regs.resize(p.regs.size());
-    for (size_t r = 0; r < p.regs.size(); ++r)
-        ev.regs[r].type = p.regs[r];
     // A run that waited goes on where it stopped; any other starts afresh.
     const bool resuming = ev.resume_prog == &p && ev.resume_pc != SIZE_MAX;
+    for (size_t r = 0; r < p.regs.size(); ++r)
+    {
+        ev.regs[r].type = p.regs[r];
+        if (!resuming)
+            ev.regs[r].lone = column::spread;
+    }
     const size_t start = resuming ? ev.resume_pc : 0;
     std::vector<mask> masks{all_rows(rows)};
     if (resuming)
@@ -533,6 +537,36 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         const mask& m = *mp;
         column& dst = ev.regs[in.a];
         cx.coll = in.coll;
+        // A row-free operand held in one row: copied to the row this step runs on, or to every row it runs on.
+        if (in.once)
+        {
+            const auto gather = [&](uint32_t r) {
+                column& c = ev.regs[r];
+                if (c.lone == column::spread || c.lone == once_row)
+                    return;
+                const datum v = c.values[c.lone];
+                const bool null = c.null(c.lone);
+                if (once_row < rows)
+                {
+                    c.values[once_row] = v;
+                    c.set_null(once_row, null);
+                }
+                else
+                {
+                    fill_rows(c, v, null, m, rows, first_row);
+                    c.lone = column::spread;
+                }
+            };
+            if (in.op == opcode::call)
+                for (const reg r : in.args)
+                    gather(r);
+            else if (in.op != opcode::constant && in.op != opcode::param && in.op != opcode::outer)
+            {
+                gather(in.b);
+                if (in.op != opcode::cast && in.op != opcode::neg)
+                    gather(in.c);
+            }
+        }
         switch (in.op)
         {
         case opcode::column:
@@ -585,7 +619,33 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             uint16_t at_row = 0;
             // A call of a few arguments and no domain to check: its arguments gathered on the stack per row.
             constexpr size_t few = 8;
-            if (!variadic && fixed <= few && in.domains_to <= in.domains_from)
+            const func_info* fi = in.func->func;
+            if (fi->batch && fi->strict && !variadic && fixed <= few && in.domains_to <= in.domains_from)
+            {
+                // A function with a batch form: rows with a NULL argument are NULL, the others go to it in one call.
+                const datum* cols[few];
+                for (size_t k = 0; k < fixed; ++k)
+                    cols[k] = ev.regs[in.args[k]].values;
+                uint16_t at[batch_rows];
+                size_t n = 0;
+                for (unsigned w = first_row >> 6u; w * 64u < rows; ++w)
+                {
+                    const uint64_t live = word_of(m, rows, first_row, w);
+                    uint64_t nul = 0;
+                    for (size_t k = 0; k < fixed; ++k)
+                        nul |= ev.regs[in.args[k]].nulls[w];
+                    dst.nulls[w] = (dst.nulls[w] & ~live) | (live & nul);
+                    for (uint64_t b = live & ~nul; b; b &= b - 1)
+                        at[n++] = static_cast<uint16_t>(w * 64u + static_cast<unsigned>(__builtin_ctzll(b)));
+                }
+                cx.types = atypes;
+                if (n && !fi->batch(cx, std::span<const datum* const>(cols, fixed), at, n, dst.values, err))
+                {
+                    failed = true;
+                    at_row = at[0];
+                }
+            }
+            else if (!variadic && fixed <= few && in.domains_to <= in.domains_from)
             {
                 const column* from[few];
                 for (size_t k = 0; k < fixed; ++k)
@@ -1534,7 +1594,9 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             e.fail("0A000", "this expression is not supported by the executor yet");
             return eval_status::error;
         }
-        if (once_row < rows)
+        if (once_row < rows && !in.spread)
+            dst.lone = once_row;
+        else if (once_row < rows)
         {
             const datum v = dst.values[once_row];
             fill_rows(dst, v, dst.null(once_row), masks.back(), rows, static_cast<uint16_t>(once_row + 1));
@@ -1732,7 +1794,7 @@ void mark_row_free(program& p)
         case opcode::constant:
         case opcode::param:
         case opcode::outer:
-            f = true;
+            i.once = f = true;
             break;
         case opcode::call:
             f = i.func && i.func->func && i.func->func->vol != volatility::volatile_ && !i.func->func->agg &&
@@ -1756,6 +1818,26 @@ void mark_row_free(program& p)
         if (i.a < free.size())
             free[i.a] = f && writes[i.a] == 1;
     }
+    // Where every reader is row-free, the value stays in its one row: each reader copies it to the row it runs on.
+    std::vector<bool> read(p.regs.size(), false);
+    const auto note = [&](uint32_t r) {
+        if (r < read.size())
+            read[r] = true;
+    };
+    for (const instruction& i : p.code)
+        if (!i.once)
+        {
+            note(i.a);   // the mask steps read their `a`
+            note(i.b);
+            note(i.c);
+            note(i.d);
+            for (const reg r : i.args)
+                note(r);
+        }
+    note(p.result);
+    for (instruction& i : p.code)
+        if (i.once)
+            i.spread = i.a >= read.size() || read[i.a] || writes[i.a] != 1;
 }
 
 }   // namespace socketley::sql::db

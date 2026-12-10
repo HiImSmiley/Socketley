@@ -61,6 +61,8 @@ ok "$(q "SELECT count(*) FROM r WHERE r && tstzrange('2020-01-01'::timestamptz +
    "60" "a stable range of constants over a scan"
 ok "$(q "PREPARE p(int) AS SELECT count(*) FROM r WHERE r && tstzrange('2020-01-01'::timestamptz + \$1 * interval '1 minute', '2020-01-01'::timestamptz + (\$1 + 60) * interval '1 minute'); EXECUTE p(5); EXECUTE p(970); EXECUTE p(2000)")" \
    "60 31 0" "a parameter's range is computed again for each EXECUTE"
+ok "$(q "SELECT count(*) FILTER (WHERE now() > '2000-01-01'), sum(CASE WHEN now() > '2000-01-01' THEN a END), sum(CASE WHEN a % 3 = 0 THEN plus(plus(1, 2), plus(3, 4)) - 10 + a END) FROM generate_series(1, 600) a")" \
+   "600|180300|60300" "row-free steps only row-free steps read: the result, a CASE's test and a branch's sum still see every row"
 
 echo ""
 echo "row-free: $PASS/$TOTAL passed"

@@ -443,6 +443,16 @@ private:
         uint32_t offset;
     };
     std::vector<fixed_out> m_fixed;
+    // Fixed and bytes fields up to the last one read, none numeric or a record: a row with no NULL among them is read
+    // by these steps.
+    struct mixed_step
+    {
+        uint8_t kind;    // skip_fixed, take_fixed, skip_bytes, take_bytes
+        uint8_t width;   // fixed: its bytes (a boolean 1)
+        bool boolean;
+        uint16_t out;
+    };
+    std::vector<mixed_step> m_mixed;
     bool m_all_fixed{false};
     uint64_t m_null_mask{0};   // the bitmap's bits of the fields up to the last one read
     uint32_t m_fixed_width{0};
@@ -581,6 +591,11 @@ struct trigger_args;
 using row_fn = bool (*)(eval_context& cx, std::span<const datum> args, std::span<const bool> nulls, datum& out,
                         bool& out_null, db_error& err);
 
+// A strict function over the rows `at[0..n)` of a batch whose arguments are none NULL: `args[k]` is argument k's column,
+// the result of row r goes to out[r] and is never NULL.
+using batch_fn = bool (*)(eval_context& cx, std::span<const datum* const> args, const uint16_t* at, size_t n, datum* out,
+                          db_error& err);
+
 struct cast_info
 {
     type_oid from, to;
@@ -641,6 +656,7 @@ struct func_info
     std::vector<std::pair<std::string_view, type_oid>> out_columns;
     std::string_view out_name;   // a single OUT argument's name, which names its column in FROM (value)
     const function_desc* routine;   // a function CREATE FUNCTION made, which the session's host runs (fn null)
+    batch_fn batch{nullptr};          // fn over a batch's rows at once, where the function has that form
 };
 
 struct operator_info

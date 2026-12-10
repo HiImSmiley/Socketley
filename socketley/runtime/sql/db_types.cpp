@@ -3171,6 +3171,31 @@ row_decoder::row_decoder(std::span<const type_ref> types, std::span<const uint16
     m_fixed_width = offset;
     m_null_mask = last == 64 ? ~uint64_t{0} : (uint64_t{1} << last) - 1;
     m_bits_bytes = static_cast<uint8_t>((last + 7) / 8);
+    bool mixed = !m_all_fixed && last <= 64;
+    for (size_t i = 0; i < last && mixed; ++i)
+    {
+        const field& f = m_fields[i];
+        mixed_step st{0, 0, f.rep == phys::boolean, static_cast<uint16_t>(f.out < 0 ? 0 : f.out)};
+        switch (f.rep)
+        {
+        case phys::boolean: st.width = 1; break;
+        case phys::int16: st.width = 2; break;
+        case phys::int32:
+        case phys::float32: st.width = 4; break;
+        case phys::int64:
+        case phys::float64: st.width = 8; break;
+        case phys::interval:
+        case phys::uuid: st.width = 16; break;
+        case phys::bytes: st.kind = 2; break;
+        case phys::numeric: mixed = false; break;
+        }
+        if (f.records)
+            mixed = false;
+        st.kind = static_cast<uint8_t>(st.kind + (f.out >= 0 ? 1 : 0));
+        m_mixed.push_back(st);
+    }
+    if (!mixed)
+        m_mixed.clear();
 }
 
 bool row_decoder::decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const
@@ -3207,6 +3232,54 @@ bool row_decoder::decode(std::string_view row, arena& a, const decode_target* ta
                 default: std::memcpy(static_cast<void*>(&d), base + f.offset, 16); break;   // interval, uuid
                 }
                 t.nulls[word] &= ~bit;
+            }
+            return true;
+        }
+    }
+    if (!m_mixed.empty() && n >= m_fields.size())
+    {
+        uint64_t bits = 0;
+        for (uint8_t k = 0; k < m_bits_bytes; ++k)
+            bits |= uint64_t{static_cast<uint8_t>(row[bits_at + k])} << (8 * k);
+        if (!(bits & m_null_mask))
+        {
+            const char* const p = row.data();
+            const size_t end = row.size();
+            for (const mixed_step& st : m_mixed)
+            {
+                if (st.kind < 2)
+                {
+                    if (st.width > end - at)
+                        return false;
+                    if (st.kind == 1)
+                    {
+                        datum& d = targets[st.out].values[r];
+                        switch (st.width)
+                        {
+                        case 1: d.b = p[at] != 0; break;
+                        case 2: std::memcpy(&d.i16, p + at, 2); break;
+                        case 4: std::memcpy(&d.i32, p + at, 4); break;
+                        case 8: std::memcpy(&d.i64, p + at, 8); break;
+                        default: std::memcpy(static_cast<void*>(&d), p + at, 16); break;   // interval, uuid
+                        }
+                        targets[st.out].nulls[word] &= ~bit;
+                    }
+                    at += st.width;
+                    continue;
+                }
+                uint64_t len = 0;
+                if (at < end && !(static_cast<uint8_t>(p[at]) & 0x80))
+                    len = static_cast<uint8_t>(p[at++]);
+                else if (!get_varint(row, at, len))
+                    return false;
+                if (len > end - at)
+                    return false;
+                if (st.kind == 3)
+                {
+                    targets[st.out].values[r].s = a.copy(std::string_view(p + at, len));
+                    targets[st.out].nulls[word] &= ~bit;
+                }
+                at += len;
             }
             return true;
         }

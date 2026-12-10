@@ -1,5 +1,7 @@
 // The range and multirange functions, operators, aggregates and casts (plan sqlext_P58 6.1).
 #include <algorithm>
+#include <cstring>
+#include <type_traits>
 
 #include "db_funcs_registry.h"
 #include "db_range.h"
@@ -103,6 +105,78 @@ bool relation(rel k, const range_shape& s, const std::vector<range_value>& l, co
     }
 }
 
+// Relation K of two ranges read already, with `cmp` as range_bound_cmp: db_range's range_overlaps ... spelled once
+// over the comparison, so the built-in fixed subtypes compare inline.
+template <rel K, typename R, typename C>
+bool rel_of(const range_shape& s, C&& cmp, const R& x, const R& y)
+{
+    if (K == rel::contains || K == rel::contained)
+    {
+        const R& a = K == rel::contains ? x : y;
+        const R& b = K == rel::contains ? y : x;
+        return b.empty || (!a.empty && cmp(a.lo, b.lo) <= 0 && cmp(a.hi, b.hi) >= 0);
+    }
+    if (x.empty || y.empty)
+        return false;
+    switch (K)
+    {
+    case rel::overlaps:
+        return (cmp(x.lo, y.lo) >= 0 && cmp(x.lo, y.hi) <= 0) || (cmp(y.lo, x.lo) >= 0 && cmp(y.lo, x.hi) <= 0);
+    case rel::before: return cmp(x.hi, y.lo) < 0;
+    case rel::after: return cmp(x.lo, y.hi) > 0;
+    case rel::overleft: return cmp(x.hi, y.hi) <= 0;
+    case rel::overright: return cmp(x.lo, y.lo) >= 0;
+    case rel::adjacent:
+        if constexpr (std::is_same_v<R, range_value>)
+            return range_adjacent(s, x, y);
+        return false;
+    default: return false;
+    }
+}
+
+// A range of a fixed-width subtype with each bound as one unsigned key in range_bound_cmp's order: its class (lower
+// infinity, a value, upper infinity), the value with its sign bit flipped, then its rank at that value (an exclusive
+// upper bound, an inclusive one, an exclusive lower one).
+template <size_t W>
+struct key_range
+{
+    using key = std::conditional_t<W == 4, uint64_t, unsigned __int128>;
+    static constexpr unsigned cls = 8 * W + 2;
+    key lo{0}, hi{0};
+    bool empty{true};
+
+    static key of(const char* p, unsigned rank)
+    {
+        if constexpr (W == 4)
+        {
+            uint32_t v;
+            std::memcpy(&v, p, 4);
+            return (key{1} << cls) | (key{v ^ 0x80000000u} << 2) | rank;
+        }
+        else
+        {
+            uint64_t v;
+            std::memcpy(&v, p, 8);
+            return (key{1} << cls) | (key{v ^ 0x8000000000000000u} << 2) | rank;
+        }
+    }
+
+    // range_read_fixed's reading: bytes no range of this width holds read as empty.
+    [[gnu::always_inline]] void read(bytes_view d)
+    {
+        empty = true;
+        if (d.n == 0)
+            return;
+        const uint8_t f = static_cast<uint8_t>(d.p[0]);
+        const bool li = f & range_flags::lb_inf, ui = f & range_flags::ub_inf;
+        if ((f & range_flags::empty) || d.n != 1 + (li ? 0 : W) + (ui ? 0 : W))
+            return;
+        empty = false;
+        lo = li ? key{0} : of(d.p + 1, (f & range_flags::lb_inc) ? 1u : 2u);
+        hi = ui ? key{2} << cls : of(d.p + 1 + (li ? 0 : W), (f & range_flags::ub_inc) ? 1u : 0u);
+    }
+};
+
 template <rel K>
 ROW_FN(range_rel)
 {
@@ -119,23 +193,81 @@ ROW_FN(range_rel)
         range_read(s->subtype, a[0].s, ar, x);
         range_read(s->subtype, a[1].s, ar, y);
         const type_ref sub = range_subtype(*s);
-        switch (K)
-        {
-        case rel::overlaps: o.b = range_overlaps(sub, x, y); break;
-        case rel::contains: o.b = range_contains(sub, x, y); break;
-        case rel::contained: o.b = range_contains(sub, y, x); break;
-        case rel::before: o.b = range_before(sub, x, y); break;
-        case rel::after: o.b = range_after(sub, x, y); break;
-        case rel::overleft: o.b = range_overleft(sub, x, y); break;
-        case rel::overright: o.b = range_overright(sub, x, y); break;
-        case rel::adjacent: o.b = range_adjacent(*s, x, y); break;
-        }
+        o.b = rel_of<K>(*s, [&](const range_bound& p, const range_bound& q) { return range_bound_cmp(sub, p, q); }, x, y);
         return true;
     }
     std::vector<range_value> l, r;
     ranges_of(*s, lt, a[0], ar, l);
     ranges_of(*s, rt, a[1], ar, r);
     o.b = relation(K, *s, l, r);
+    return true;
+}
+
+// Relation K over a batch's rows of two fixed-width ranges, each bound one key; a side whose bytes repeat (the
+// row-free one) is read once.
+template <rel K, size_t W>
+void range_rel_fixed(const range_shape& s, std::span<const datum* const> a, const uint16_t* at, size_t n, datum* o)
+{
+    using kr = key_range<W>;
+    // -|- asks whether nothing lies between two bounds, which the subtype's step answers, not the keys' order.
+    using R = std::conditional_t<K == rel::adjacent, range_value, kr>;
+    const auto cmp = [](const auto& p, const auto& q) {
+        if constexpr (K == rel::adjacent)
+            return fixed_bound_cmp(W, p, q);
+        else
+            return (p > q) - (p < q);
+    };
+    R x, y;
+    bytes_view xs{nullptr, 0}, ys{nullptr, 0};
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint16_t r = at[i];
+        const bytes_view l = a[0][r].s, h = a[1][r].s;
+        if (l.p != xs.p || l.n != xs.n)
+        {
+            if constexpr (K == rel::adjacent)
+                range_read_fixed(W, l, x);
+            else
+                x.read(l);
+            xs = l;
+        }
+        if (h.p != ys.p || h.n != ys.n)
+        {
+            if constexpr (K == rel::adjacent)
+                range_read_fixed(W, h, y);
+            else
+                y.read(h);
+            ys = h;
+        }
+        datum d{};
+        d.b = rel_of<K>(s, cmp, x, y);
+        o[r] = d;
+    }
+}
+
+template <rel K>
+bool range_rel_rows(eval_context& cx, std::span<const datum* const> a, const uint16_t* at, size_t n, datum* o, db_error& e)
+{
+    const range_shape* s = shape_at(cx, 0, e);
+    if (!s)
+        return false;
+    if (arg_of(cx, 0) == s->oid && arg_of(cx, 1) == s->oid)
+        switch (fixed_width(s->subtype))
+        {
+        case 4: return range_rel_fixed<K, 4>(*s, a, at, n, o), true;
+        case 8: return range_rel_fixed<K, 8>(*s, a, at, n, o), true;
+        default: break;
+        }
+    // Any other subtype or a multirange side: row by row.
+    for (size_t i = 0; i < n; ++i)
+    {
+        const datum args[2] = {a[0][at[i]], a[1][at[i]]};
+        const bool nulls[2] = {false, false};
+        bool on = false;
+        o[at[i]] = datum{};
+        if (!range_rel<K>(cx, args, nulls, o[at[i]], on, e))
+            return false;
+    }
     return true;
 }
 
@@ -624,6 +756,20 @@ void register_ranges(registry& g)
         add_op(g, "&>", l, r, bool_, range_rel<rel::overright>);
         add_op(g, "-|-", l, r, bool_, range_rel<rel::adjacent>, "-|-");
     }
+    // Their batch forms, on every function registered above with one of them.
+    const auto batch = [&]<rel K>() {
+        for (func_info& f : g.funcs)
+            if (f.fn == range_rel<K>)
+                f.batch = range_rel_rows<K>;
+    };
+    batch.operator()<rel::overlaps>();
+    batch.operator()<rel::contains>();
+    batch.operator()<rel::contained>();
+    batch.operator()<rel::before>();
+    batch.operator()<rel::after>();
+    batch.operator()<rel::overleft>();
+    batch.operator()<rel::overright>();
+    batch.operator()<rel::adjacent>();
     add_op(g, "@>", R, E, bool_, range_elem<false>, "<@");
     add_op(g, "<@", E, R, bool_, range_elem<true>, "@>");
     add_op(g, "@>", M, E, bool_, range_elem<false>, "<@");
