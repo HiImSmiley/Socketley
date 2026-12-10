@@ -139,6 +139,14 @@ struct publish_packet
 };
 
 // PUBACK, PUBREC, PUBREL and PUBCOMP, which differ only in their type.
+// What a receiver acts on of an acknowledgement, whose properties are checked and not kept.
+struct ack_head
+{
+    packet_type type{packet_type::puback};
+    uint16_t    packet_id{0};
+    uint8_t     reason{reason::success};
+};
+
 struct ack_packet
 {
     packet_type type{packet_type::puback};
@@ -219,6 +227,8 @@ frame_status take_frame(std::string_view in, uint32_t max_size, frame& out);
 bool read_connect(const frame& f, connect_packet& out, refusal& err);
 bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& err);
 bool read_ack(const frame& f, uint8_t level, ack_packet& out, refusal& err);
+// The same checks, with no properties made for the usual acknowledgement that carries none.
+bool read_ack(const frame& f, uint8_t level, ack_head& out, refusal& err);
 bool read_subscribe(const frame& f, uint8_t level, subscribe_packet& out, refusal& err);
 bool read_unsubscribe(const frame& f, uint8_t level, unsubscribe_packet& out, refusal& err);
 bool read_disconnect(const frame& f, uint8_t level, disconnect_packet& out, refusal& err);

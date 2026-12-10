@@ -478,6 +478,7 @@ void mqtt_run::accept_done(listener& l, struct io_uring_cqe* cqe)
             }
             conn* raw = c.get();
             m_conns.emplace(raw->id, std::move(c));
+            m_conn_index.set(raw->id, raw);
             runtime_instance::stat_add(m_owner.m_stat_total_connections, 1);
             m_owner.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
             if (m_tls && !raw->ssl)
@@ -528,11 +529,10 @@ const mqtt_run::conn* mqtt_run::find(uint64_t id) const
     // The broker asks after one connection several times a delivery: what it owes, then the bytes for it.
     if (m_last_conn && m_last_conn->id == id)
         return m_last_conn;
-    const auto it = m_conns.find(id);
-    if (it == m_conns.end())
-        return nullptr;
-    m_last_conn = it->second.get();
-    return m_last_conn;
+    const conn* c = m_conn_index.find(id);
+    if (c)
+        m_last_conn = c;
+    return c;
 }
 
 void mqtt_run::arm_read(conn& c)
@@ -1187,6 +1187,7 @@ void mqtt_run::close_conn(conn& c)
             m_last_conn = nullptr;
         m_closing.push_back(std::move(it->second));
         m_conns.erase(it);
+        m_conn_index.erase(id);
     }
     m_owner.m_stat_active_connections.store(m_conns.size(), std::memory_order_relaxed);
     if (c.told_broker && m_broker)

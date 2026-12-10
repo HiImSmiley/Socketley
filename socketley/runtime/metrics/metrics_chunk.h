@@ -50,9 +50,26 @@ inline int64_t wrap_add(int64_t a, int64_t b)
     return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
 }
 
-// The low `n` bits of `v` written at bit `pos` of a buffer the caller zeroed and sized.
-inline void put_bits(uint8_t* buf, uint32_t& pos, uint64_t v, unsigned n)
+// The low `n` bits of `v` written at bit `pos` of a buffer the caller zeroed and sized, `cap` bytes long: a word at a
+// time while eight of them follow, the bits most significant first.
+inline void put_bits(uint8_t* buf, uint32_t& pos, uint64_t v, unsigned n, size_t cap)
 {
+    if (n > 56)
+    {
+        put_bits(buf, pos, v >> 32, n - 32, cap);
+        v &= 0xFFFFFFFFu;
+        n = 32;
+    }
+    if (n > 0 && (pos >> 3) + 8 <= cap)
+    {
+        uint64_t w;
+        std::memcpy(&w, buf + (pos >> 3), 8);
+        w = __builtin_bswap64(w) | (v & ((uint64_t{1} << n) - 1)) << (64 - (pos & 7) - n);
+        w = __builtin_bswap64(w);
+        std::memcpy(buf + (pos >> 3), &w, 8);
+        pos += n;
+        return;
+    }
     while (n > 0)
     {
         const unsigned room = 8 - (pos & 7);
@@ -142,9 +159,9 @@ struct xor_state
     uint8_t trail{0};
 };
 
-void put_dod(uint8_t* buf, uint32_t& pos, int64_t dod);
+void put_dod(uint8_t* buf, uint32_t& pos, int64_t dod, size_t cap);
 bool get_dod(bit_reader& r, int64_t& dod);
-void put_xor(uint8_t* buf, uint32_t& pos, xor_state& x, uint64_t bits);
+void put_xor(uint8_t* buf, uint32_t& pos, xor_state& x, uint64_t bits, size_t cap);
 bool get_xor(bit_reader& r, xor_state& x);
 
 // A chunk being written into a fixed buffer, the state kept beside the bytes rather than in them.

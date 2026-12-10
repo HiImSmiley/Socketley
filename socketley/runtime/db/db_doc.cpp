@@ -43,6 +43,115 @@ const jvalue* at_path(const jvalue& doc, std::string_view path)
     return nullptr;
 }
 
+namespace
+{
+
+constexpr size_t no_end = std::string_view::npos;
+
+size_t skip_space(std::string_view s, size_t p)
+{
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r'))
+        ++p;
+    return p;
+}
+
+// Past the string that opens at s[p].
+size_t past_string(std::string_view s, size_t p)
+{
+    for (++p; p < s.size(); ++p)
+    {
+        if (s[p] == '\\')
+            ++p;
+        else if (s[p] == '"')
+            return p + 1;
+    }
+    return no_end;
+}
+
+// Past the value that begins at s[p].
+size_t past_value(std::string_view s, size_t p)
+{
+    if (p >= s.size())
+        return no_end;
+    if (s[p] == '"')
+        return past_string(s, p);
+    if (s[p] == '{' || s[p] == '[')
+    {
+        int depth = 0;
+        while (p < s.size())
+        {
+            const char ch = s[p];
+            if (ch == '"')
+            {
+                p = past_string(s, p);
+                if (p == no_end)
+                    return no_end;
+                continue;
+            }
+            if (ch == '{' || ch == '[')
+                ++depth;
+            else if ((ch == '}' || ch == ']') && --depth == 0)
+                return p + 1;
+            ++p;
+        }
+        return no_end;
+    }
+    while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' && s[p] != ' ' && s[p] != '\t' &&
+           s[p] != '\n' && s[p] != '\r')
+        ++p;
+    return p;
+}
+
+}   // namespace
+
+int path_text(std::string_view doc, std::string_view path, std::string_view& out)
+{
+    while (true)
+    {
+        size_t p = skip_space(doc, 0);
+        if (p >= doc.size() || doc[p] != '{')
+            return 0;
+        const size_t dot = path.find('.');
+        const std::string_view name = path.substr(0, dot);
+        p = skip_space(doc, p + 1);
+        // The first member of the name, as member() takes it.
+        bool found = false;
+        while (p < doc.size() && doc[p] == '"')
+        {
+            const size_t name_end = past_string(doc, p);
+            if (name_end == no_end)
+                return -1;
+            const std::string_view key = doc.substr(p + 1, name_end - p - 2);
+            if (key.find('\\') != std::string_view::npos)
+                return -1;
+            p = skip_space(doc, name_end);
+            if (p >= doc.size() || doc[p] != ':')
+                return -1;
+            p = skip_space(doc, p + 1);
+            const size_t value_end = past_value(doc, p);
+            if (value_end == no_end || value_end == p)
+                return -1;
+            if (key == name)
+            {
+                if (dot == std::string_view::npos)
+                {
+                    out = doc.substr(p, value_end - p);
+                    return 1;
+                }
+                doc = doc.substr(p, value_end - p);
+                path.remove_prefix(dot + 1);
+                found = true;
+                break;
+            }
+            p = skip_space(doc, value_end);
+            if (p < doc.size() && doc[p] == ',')
+                p = skip_space(doc, p + 1);
+        }
+        if (!found)
+            return 0;
+    }
+}
+
 jvalue* make_path(jvalue& doc, std::string_view path, std::string& why)
 {
     jvalue* at = &doc;

@@ -70,8 +70,7 @@ broker::connection* broker::conn_of(uint64_t id)
 
 broker::session* broker::session_of_key(uint64_t key)
 {
-    const auto it = m_by_key.find(key);
-    return it == m_by_key.end() ? nullptr : it->second;
+    return m_by_key.find(key);
 }
 
 client_info broker::info_of(const connection& c) const
@@ -509,6 +508,7 @@ void broker::take_over(session& s, bool clean)
     const client_info info = info_of(*old);
     old->s  = nullptr;
     s.conn    = 0;
+    s.link    = nullptr;
     s.gone_ms = m_io.now_ms();
     mark(s);
     m_hooks.on_disconnect(info, "taken over");
@@ -655,7 +655,7 @@ void broker::finish_connect(uint64_t conn, uint64_t generation, auth_answer a)
         fresh->began_clean = p.clean_start;
         own(*fresh);
         s = fresh.get();
-        m_by_key[s->key] = s;
+        m_by_key.set(s->key, s);
         m_sessions[p.client_id] = std::move(fresh);
     }
     s->username     = a.username;
@@ -663,6 +663,7 @@ void broker::finish_connect(uint64_t conn, uint64_t generation, auth_answer a)
     s->asked        = a.asked;
     s->level        = c->level;
     s->conn         = c->id;
+    s->link         = c;
     s->peer         = c->info.peer;
     s->receive_max  = p.props.receive_maximum.value_or(65535);
     s->max_packet   = p.props.maximum_packet_size.value_or(0);
@@ -1124,6 +1125,8 @@ void broker::route(const message_ptr& m, bool notify, const std::vector<std::str
             {
                 s->route_stamp = stamp;
                 s->route_slot  = plain.size();
+                // Its connection is read by deliver() after the walk, so its line is asked for now.
+                __builtin_prefetch(s->link);
                 plain.push_back({s, 0, false, {}});
             }
             route_target& a = plain[s->route_slot];
@@ -1169,7 +1172,7 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
         ++m_stats.dropped_expired;
         return;
     }
-    connection* c = s.conn ? conn_of(s.conn) : nullptr;
+    connection* c = s.link;
     if (c && c->ph != connection::phase::open)
         c = nullptr;
     if (qos == 0)
@@ -1231,7 +1234,7 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
         pump(s);
 }
 
-void broker::send_queued(session& s, connection& c, queued q)
+void broker::send_queued(session& s, connection& c, queued&& q)
 {
     const uint16_t id = s.out.next_id();
     if (!write_publish_to(s, c, id, q, false))
@@ -1249,7 +1252,7 @@ void broker::send_queued(session& s, connection& c, queued q)
 
 void broker::pump(session& s)
 {
-    connection* c = s.conn ? conn_of(s.conn) : nullptr;
+    connection* c = s.link;
     if (!c || c->ph != connection::phase::open)
         return;
     const bool checked = m_hooks.reads_checked();
@@ -1399,7 +1402,7 @@ bool broker::send_retained(session& s, const std::string& filter, const sub_opti
     std::vector<message_ptr> found;
     const bool whole =
         m_retained.match_within(filter, left, [&](const std::shared_ptr<const message>& m) { found.push_back(m); });
-    connection* c = s.conn ? conn_of(s.conn) : nullptr;
+    connection* c = s.link;
     for (const auto& m : found)
     {
         // At QoS 0 a subscriber that is not reading past its write limit has the rest dropped by deliver(), so they
@@ -1425,7 +1428,7 @@ bool broker::on_ack(connection& c, const frame& f)
         protocol_failure(c, reason::protocol_error, "an acknowledgement before the connection is accepted");
         return false;
     }
-    ack_packet a;
+    ack_head a;
     refusal err;
     if (!read_ack(f, c.level, a, err))
     {
@@ -1792,6 +1795,7 @@ void broker::detach(connection& c, std::string_view why)
     if (s.conn != c.id)
         return;
     s.conn    = 0;
+    s.link    = nullptr;
     s.gone_ms = m_io.now_ms();
     mark(s);
     client_info info;

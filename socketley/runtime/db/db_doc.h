@@ -24,6 +24,9 @@ bool valid_path(std::string_view path);
 
 // The value at `path` in the object `doc`, null when a step is absent or not an object.
 const jvalue* at_path(const jvalue& doc, std::string_view path);
+// The text of the value at `path` in a JSON object read whole once before: 1 found, 0 absent as at_path() has it, -1
+// where only a whole read can say, such as a name written with an escape.
+int path_text(std::string_view doc, std::string_view path, std::string_view& out);
 // The member at `path`, made with the objects leading to it; null with `why` when a step on the way is not an object.
 jvalue* make_path(jvalue& doc, std::string_view path, std::string& why);
 // The member at `path` taken out; false when it was not there.

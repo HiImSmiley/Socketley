@@ -7,8 +7,11 @@
 #include "shared/ipc/mqtt_command.h"
 #include "runtime/mqtt/mqtt_routes.h"
 #include "runtime/mqtt/mqtt_topics.h"
+#include "runtime/mqtt/mqtt_key_index.h"
 
 #include <map>
+#include <random>
+#include <unordered_map>
 #include <set>
 #include <optional>
 #include <string>
@@ -237,6 +240,43 @@ packet_type type_of(const std::string& bytes) { return frame_of(bytes).type; }
 }   // namespace
 
 // ── Codec ───────────────────────────────────────────────────────────────────
+
+TEST_CASE("the sessions' key index finds, replaces and lets go of what a map would, through growth and erasure")
+{
+    socketley::mqtt::key_index<int> ix;
+    std::unordered_map<uint64_t, int*> want;
+    std::vector<int> values(64);
+    std::mt19937_64 rng(11);
+    uint64_t next = 1;
+    for (int round = 0; round < 200000; ++round)
+    {
+        const uint64_t r = rng();
+        // Keys counted out in order, as the broker does, and some from far above to fill runs out of order.
+        uint64_t key = r % 4 == 0 ? next++ : 1 + rng() % (next + 64);
+        if (r % 3 == 0)
+        {
+            ix.erase(key);
+            want.erase(key);
+        }
+        else
+        {
+            int* v = &values[rng() % values.size()];
+            ix.set(key, v);
+            want[key] = v;
+        }
+        if (round % 1000 == 0)
+        {
+            REQUIRE(ix.size() == want.size());
+            for (uint64_t k = 1; k < next + 70; ++k)
+            {
+                const auto it = want.find(k);
+                REQUIRE(ix.find(k) == (it == want.end() ? nullptr : it->second));
+            }
+        }
+    }
+    CHECK(ix.size() == want.size());
+    CHECK(want.size() > 1000);
+}
 
 TEST_CASE("a CONNECT of 3.1.1 and of 5.0 reads back what was written, will and properties included")
 {

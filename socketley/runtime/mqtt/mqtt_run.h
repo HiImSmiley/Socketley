@@ -345,6 +345,8 @@ private:
 
     listener m_tcp, m_ws;
     std::unordered_map<uint64_t, std::unique_ptr<conn>> m_conns;
+    // m_conns' entries by id again, for the lookups each delivery makes.
+    key_index<conn> m_conn_index;
     // The connection find() last answered with, which only close_conn() takes out of the table.
     mutable const conn* m_last_conn{nullptr};
     std::vector<std::unique_ptr<conn>> m_closing;

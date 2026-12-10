@@ -29,30 +29,30 @@ void store16(uint8_t* p, uint16_t v)
 
 }   // namespace
 
-void put_dod(uint8_t* buf, uint32_t& pos, int64_t dod)
+void put_dod(uint8_t* buf, uint32_t& pos, int64_t dod, size_t cap)
 {
     const auto u = static_cast<uint64_t>(dod);
     if (dod == 0)
-        put_bits(buf, pos, 0, 1);
+        put_bits(buf, pos, 0, 1, cap);
     else if (fits_bits(dod, 14))
     {
-        put_bits(buf, pos, 0b10, 2);
-        put_bits(buf, pos, u, 14);
+        put_bits(buf, pos, 0b10, 2, cap);
+        put_bits(buf, pos, u, 14, cap);
     }
     else if (fits_bits(dod, 17))
     {
-        put_bits(buf, pos, 0b110, 3);
-        put_bits(buf, pos, u, 17);
+        put_bits(buf, pos, 0b110, 3, cap);
+        put_bits(buf, pos, u, 17, cap);
     }
     else if (fits_bits(dod, 20))
     {
-        put_bits(buf, pos, 0b1110, 4);
-        put_bits(buf, pos, u, 20);
+        put_bits(buf, pos, 0b1110, 4, cap);
+        put_bits(buf, pos, u, 20, cap);
     }
     else
     {
-        put_bits(buf, pos, 0b1111, 4);
-        put_bits(buf, pos, u, 64);
+        put_bits(buf, pos, 0b1111, 4, cap);
+        put_bits(buf, pos, u, 64, cap);
     }
 }
 
@@ -81,33 +81,33 @@ bool get_dod(bit_reader& r, int64_t& dod)
     return true;
 }
 
-void put_xor(uint8_t* buf, uint32_t& pos, xor_state& x, uint64_t bits)
+void put_xor(uint8_t* buf, uint32_t& pos, xor_state& x, uint64_t bits, size_t cap)
 {
     const uint64_t d = bits ^ x.prev;
     x.prev = bits;
     if (d == 0)
     {
-        put_bits(buf, pos, 0, 1);
+        put_bits(buf, pos, 0, 1, cap);
         return;
     }
-    put_bits(buf, pos, 1, 1);
+    put_bits(buf, pos, 1, 1, cap);
     unsigned lead = static_cast<unsigned>(std::countl_zero(d));
     const auto trail = static_cast<unsigned>(std::countr_zero(d));
     if (lead >= 32)
         lead = 31;
     if (x.lead != 0xff && lead >= x.lead && trail >= x.trail)
     {
-        put_bits(buf, pos, 0, 1);
-        put_bits(buf, pos, d >> x.trail, 64u - x.lead - x.trail);
+        put_bits(buf, pos, 0, 1, cap);
+        put_bits(buf, pos, d >> x.trail, 64u - x.lead - x.trail, cap);
         return;
     }
     x.lead = static_cast<uint8_t>(lead);
     x.trail = static_cast<uint8_t>(trail);
     const unsigned sig = 64 - lead - trail;
-    put_bits(buf, pos, 1, 1);
-    put_bits(buf, pos, lead, 5);
-    put_bits(buf, pos, sig & 63u, 6);
-    put_bits(buf, pos, d >> trail, sig);
+    put_bits(buf, pos, 1, 1, cap);
+    put_bits(buf, pos, lead, 5, cap);
+    put_bits(buf, pos, sig & 63u, 6, cap);
+    put_bits(buf, pos, d >> trail, sig, cap);
 }
 
 bool get_xor(bit_reader& r, xor_state& x)
@@ -150,12 +150,13 @@ bool chunk_appender::append(uint8_t* buf, size_t cap, int64_t t, double v)
     if (!fits(cap))
         return false;
     uint8_t* body = buf + chunk_head_bytes;
+    const size_t body_cap = cap - chunk_head_bytes;
     uint32_t pos = bits;
     const auto vb = std::bit_cast<uint64_t>(v);
     if (n == 0)
     {
-        put_bits(body, pos, static_cast<uint64_t>(t), 64);
-        put_bits(body, pos, vb, 64);
+        put_bits(body, pos, static_cast<uint64_t>(t), 64, body_cap);
+        put_bits(body, pos, vb, 64, body_cap);
         mint = t;
         x = xor_state{};
         x.prev = vb;
@@ -163,9 +164,9 @@ bool chunk_appender::append(uint8_t* buf, size_t cap, int64_t t, double v)
     else
     {
         const int64_t d = wrap_sub(t, maxt);
-        put_dod(body, pos, wrap_sub(d, delta));
+        put_dod(body, pos, wrap_sub(d, delta), body_cap);
         delta = d;
-        put_xor(body, pos, x, vb);
+        put_xor(body, pos, x, vb, body_cap);
     }
     maxt = t;
     bits = pos;
@@ -328,6 +329,7 @@ void encode_tier_chunk(std::span<const tier_point> in, std::vector<uint8_t>& out
     out.assign(chunk_head_bytes + 8 * (1 + tier_columns) + n * per_point, 0);
     store16(out.data(), static_cast<uint16_t>(n));
     uint8_t* body = out.data() + chunk_head_bytes;
+    const size_t body_cap = out.size() - chunk_head_bytes;
     uint32_t pos = 0;
     xor_state x[tier_columns];
     int64_t t = 0, delta = 0;
@@ -336,20 +338,20 @@ void encode_tier_chunk(std::span<const tier_point> in, std::vector<uint8_t>& out
         const tier_point& p = in[i];
         if (i == 0)
         {
-            put_bits(body, pos, static_cast<uint64_t>(p.t), 64);
+            put_bits(body, pos, static_cast<uint64_t>(p.t), 64, body_cap);
             for (unsigned c = 0; c < tier_columns; ++c)
             {
                 x[c].prev = std::bit_cast<uint64_t>(column(p, c));
-                put_bits(body, pos, x[c].prev, 64);
+                put_bits(body, pos, x[c].prev, 64, body_cap);
             }
         }
         else
         {
             const int64_t d = wrap_sub(p.t, t);
-            put_dod(body, pos, wrap_sub(d, delta));
+            put_dod(body, pos, wrap_sub(d, delta), body_cap);
             delta = d;
             for (unsigned c = 0; c < tier_columns; ++c)
-                put_xor(body, pos, x[c], std::bit_cast<uint64_t>(column(p, c)));
+                put_xor(body, pos, x[c], std::bit_cast<uint64_t>(column(p, c)), body_cap);
         }
         t = p.t;
     }

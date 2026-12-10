@@ -9,6 +9,7 @@
 
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <fstream>
 #include <random>
@@ -267,6 +268,85 @@ TEST_CASE("documents: written as read, paths, and the order an index keeps")
     CHECK(key_of(&(d = parse(R"({"v":1.0})")).members[0].second) == key_of(&(d = parse(R"({"v":1})")).members[0].second));
     CHECK(same(parse(R"({"a":1,"b":[2]})"), parse(R"({"b":[2.0],"a":1})")));
     CHECK_FALSE(same(parse(R"({"a":1})"), parse(R"({"a":1,"b":2})")));
+}
+
+TEST_CASE("a field read alone from a document's text is the field a whole read finds, over random documents")
+{
+    // The key of `path` as a whole read gives it, and as path_text() and a read of that value alone give it.
+    const auto whole = [](const std::string& text, std::string_view path) {
+        jvalue d;
+        REQUIRE(json_reader(text).document(d));
+        return key_of(at_path(d, path));
+    };
+    const auto alone = [](const std::string& text, std::string_view path, bool& sure) {
+        std::string_view t;
+        const int found = path_text(text, path, t);
+        sure = found >= 0;
+        if (found <= 0)
+            return key_of(nullptr);
+        socketley::json::json_policy any;
+        any.object_root = false;
+        jvalue v;
+        REQUIRE(json_reader(t, any).document(v));
+        return key_of(&v);
+    };
+    bool sure = false;
+    const std::string fixed = R"( { "a" : "}\"]{" , "b":{"c":[1,{"a":2}],"d":{"e":-1.5e3}}, "e\u0041":1, "x" :null } )";
+    CHECK(alone(fixed, "b.d.e", sure) == whole(fixed, "b.d.e"));
+    CHECK(sure);
+    CHECK(alone(fixed, "a", sure).str == "}\"]{");
+    CHECK(alone(fixed, "b.c.a", sure) == key_of(nullptr));
+    CHECK(sure);
+    CHECK(alone(fixed, "x", sure) == whole(fixed, "x"));
+    alone(fixed, "eA", sure);
+    CHECK_FALSE(sure);
+
+    std::mt19937_64 rng(7);
+    const char* names[] = {"a", "b", "c", "level", "n"};
+    std::function<std::string(int)> value = [&](int depth) -> std::string {
+        const auto ws = [&] { return std::string(rng() % 3 == 0 ? " \n\t " : ""); };
+        switch (rng() % (depth > 3 ? 5 : 7))
+        {
+            case 0: return "null";
+            case 1: return rng() % 2 ? "true" : "false";
+            case 2: return std::to_string(static_cast<int64_t>(rng() % 2001) - 1000) + (rng() % 3 ? "" : ".5e1");
+            case 3: return "\"s" + std::string(rng() % 2 ? "\\\"}]," : "{[") + std::to_string(rng() % 9) + "\"";
+            case 4: return "\"" + std::to_string(rng() % 9) + "\"";
+            case 5:
+            {
+                std::string a = "[" + ws();
+                for (int i = 0, n = static_cast<int>(rng() % 4); i < n; ++i)
+                    a += (i ? "," : "") + ws() + value(depth + 1) + ws();
+                return a + "]";
+            }
+            default:
+            {
+                std::string o = "{" + ws();
+                const size_t from = rng() % 5;
+                for (int i = 0, n = static_cast<int>(rng() % 5); i < n; ++i)
+                    o += std::string(i ? "," : "") + ws() + "\"" + names[(from + i) % 5] + "\"" + ws() + ":" + ws() +
+                         value(depth + 1) + ws();
+                return o + "}";
+            }
+        }
+    };
+    const char* paths[] = {"a", "level", "a.b", "b.level", "a.b.c", "n.n.n", "c.a"};
+    int found = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        std::string text;
+        do
+            text = value(0);
+        while (text[0] != '{');
+        for (const char* path : paths)
+        {
+            const ikey a = alone(text, path, sure);
+            REQUIRE(sure);
+            REQUIRE_MESSAGE(a == whole(text, path), text, " at ", path);
+            found += a.rank != ikey::null;
+        }
+    }
+    CHECK(found > 10000);
 }
 
 TEST_CASE("schema and keys files")

@@ -3,6 +3,7 @@
 #include "../../shared/util/byte_codec.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace socketley::mqtt
 {
@@ -544,11 +545,14 @@ bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& e
     return true;
 }
 
-bool read_ack(const frame& f, uint8_t level, ack_packet& out, refusal& err)
+namespace
+{
+
+// An acknowledgement read into `out`, its properties into `props`, or into ones made here for a null.
+bool read_ack_parts(const frame& f, uint8_t level, ack_head& out, properties* props, refusal& err)
 {
     out.packet_id = 0;
     out.reason = reason::success;
-    clear_props(out.props);
     out.type = f.type;
     if (!check_flags(f, f.type == packet_type::pubrel ? 0x02 : 0x00, err))
         return false;
@@ -569,11 +573,30 @@ bool read_ack(const frame& f, uint8_t level, ack_packet& out, refusal& err)
         return fail(err, reason::malformed, "the reason code is cut off");
     if (r.done())
         return true;
-    if (!read_properties(r, ctx::ack, out.props, err))
+    properties own;
+    if (!read_properties(r, ctx::ack, props ? *props : own, err))
         return false;
     if (!r.done())
         return fail(err, reason::malformed, "bytes follow the properties");
     return true;
+}
+
+}   // namespace
+
+bool read_ack(const frame& f, uint8_t level, ack_packet& out, refusal& err)
+{
+    clear_props(out.props);
+    ack_head h;
+    const bool ok = read_ack_parts(f, level, h, &out.props, err);
+    out.type = h.type;
+    out.packet_id = h.packet_id;
+    out.reason = h.reason;
+    return ok;
+}
+
+bool read_ack(const frame& f, uint8_t level, ack_head& out, refusal& err)
+{
+    return read_ack_parts(f, level, out, nullptr, err);
 }
 
 bool read_subscribe(const frame& f, uint8_t level, subscribe_packet& out, refusal& err)
@@ -981,17 +1004,31 @@ void write_publish_head(std::string& out, uint8_t level, const publish_parts& p)
     size_t body = 2 + p.topic.size() + (p.qos ? 2 : 0) + p.payload.size();
     if (level == level_5)
         body += varint_size(static_cast<uint32_t>(p.props.size())) + p.props.size();
-    out.reserve(out.size() + 1 + varint_size(static_cast<uint32_t>(body)) + body - p.payload.size());
-    out.push_back(static_cast<char>(first));
-    put_varint(out, static_cast<uint32_t>(body));
-    put_str(out, p.topic);
-    if (p.qos)
-        put_u16(out, p.packet_id);
-    if (level == level_5)
-    {
-        put_varint(out, static_cast<uint32_t>(p.props.size()));
-        out += p.props;
-    }
+    // Written in place at its size, as each subscriber's copy is, rather than a byte at a time.
+    const size_t at = out.size();
+    const size_t head = 1 + varint_size(static_cast<uint32_t>(body)) + body - p.payload.size();
+    out.resize_and_overwrite(at + head, [&](char* d, size_t) {
+        char* w = d + at;
+        *w++ = static_cast<char>(first);
+        w = socketley::bytes::store_uvarint(w, body);
+        *w++ = static_cast<char>(p.topic.size() >> 8);
+        *w++ = static_cast<char>(p.topic.size() & 0xFF);
+        if (!p.topic.empty())
+            std::memcpy(w, p.topic.data(), p.topic.size());
+        w += p.topic.size();
+        if (p.qos)
+        {
+            *w++ = static_cast<char>(p.packet_id >> 8);
+            *w++ = static_cast<char>(p.packet_id & 0xFF);
+        }
+        if (level == level_5)
+        {
+            w = socketley::bytes::store_uvarint(w, p.props.size());
+            if (!p.props.empty())
+                std::memcpy(w, p.props.data(), p.props.size());
+        }
+        return at + head;
+    });
 }
 
 void write_publish_parts(std::string& out, uint8_t level, const publish_parts& p)

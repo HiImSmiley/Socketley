@@ -196,6 +196,7 @@ bool broker::decode_session(std::string_view in, session& s,
         return bad("head");
     s.gone_ms = static_cast<int64_t>(gone);
     s.conn    = 0;
+    s.link    = nullptr;
     subs.clear();
     for (uint32_t i = 0; i < n; ++i)
     {
@@ -293,7 +294,7 @@ void broker::install_session(std::unique_ptr<session> s, const std::vector<std::
     own(*s);
     session* raw = s.get();
     recount(*raw);
-    m_by_key[raw->key] = raw;
+    m_by_key.set(raw->key, raw);
     m_sessions[raw->client_id] = std::move(s);
     if (raw->will)
     {

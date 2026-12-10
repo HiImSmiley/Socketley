@@ -308,6 +308,9 @@ private:
     void set_doc(coll_state& c, const std::string& coll, const std::string& id, doc* d, doc* prev = nullptr);
     // The keys and expiry a body gives a document of `c`.
     void derive(const coll_state& c, const jvalue& body, doc& d) const;
+    // derive() from a document's text the writer read whole before, reading only the fields it names; false where
+    // only a whole read can say.
+    bool derive_text(const coll_state& c, std::string_view json, doc& d) const;
     bool rebuild(coll_state& c, const std::string& name, const collection_def* def, std::string& why);
     void drop_doomed();
     // One record read into the documents, its changes told to `events` when it is given.

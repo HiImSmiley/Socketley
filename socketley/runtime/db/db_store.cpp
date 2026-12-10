@@ -22,6 +22,7 @@
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/small_vector.h"
 #include "../../shared/util/text_list.h"
 
 namespace socketley::db
@@ -733,6 +734,42 @@ void store::derive(const coll_state& c, const jvalue& body, doc& d) const
         d.expires = t > 9.2e18 ? INT64_MAX : static_cast<int64_t>(std::ceil(t));
 }
 
+bool store::derive_text(const coll_state& c, std::string_view json, doc& d) const
+{
+    socketley::json::json_policy any_root;
+    any_root.object_root = false;
+    jvalue v;
+    const auto value_at = [&](std::string_view path, const jvalue*& at) {
+        std::string_view text;
+        const int found = path_text(json, path, text);
+        at = nullptr;
+        if (found < 0)
+            return false;
+        if (found == 0)
+            return true;
+        at = &v;
+        return json_reader(text, any_root).document(v);
+    };
+    d.keys.clear();
+    d.keys.reserve(c.indexes.size());
+    const jvalue* at = nullptr;
+    for (const auto& ix : c.indexes)
+    {
+        if (!value_at(ix.def.field, at))
+            return false;
+        d.keys.push_back(key_of(at));
+    }
+    d.expires = 0;
+    double t = 0;
+    if (c.ttl.empty())
+        return true;
+    if (!value_at(c.ttl, at))
+        return false;
+    if (at && number_of(*at, t) && t > 0)
+        d.expires = t > 9.2e18 ? INT64_MAX : static_cast<int64_t>(std::ceil(t));
+    return true;
+}
+
 void store::index_doc(coll_state& c, const std::string& id, const doc& d, bool add)
 {
     for (size_t i = 0; i < c.indexes.size() && i < d.keys.size(); ++i)
@@ -984,7 +1021,8 @@ bool store::scan(uint32_t seg, uint64_t payload_off, std::string_view payload, s
         d.v = e.v;
         d.seq = e.seq;
         d.at = location{seg, payload_off + offs[i], static_cast<uint32_t>(json.size())};
-        if (!c->indexes.empty() || !c->ttl.empty())
+        // The writer read the document whole before it went into the log, so its indexed fields are read alone.
+        if ((!c->indexes.empty() || !c->ttl.empty()) && !derive_text(*c, json, d))
         {
             jvalue body;
             if (!json_reader(json).document(body))
@@ -1650,7 +1688,7 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
                 return static_cast<int>(i);
         return -1;
     };
-    std::vector<int> cond_ix;
+    small_vector<int, 8> cond_ix;
     bool needs_body = false;
     for (const auto& cond : q.where)
     {
@@ -1670,6 +1708,9 @@ bool store::find(const principal& who, std::string_view coll, const query& q, st
         ikey sort;
     };
     std::vector<hit> hits;
+    // An answer in its order keeps at most a page and one past it, so a usual page grows the list no more than once.
+    if (!q.count)
+        hits.reserve(std::min<size_t>(q.limit + 1, 128));
     // Every match, kept as a hit or not: a count keeps none, and an answer read in its order none before its page.
     size_t matched = 0;
     jvalue scratch, body;

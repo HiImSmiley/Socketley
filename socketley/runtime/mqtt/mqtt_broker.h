@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "mqtt_key_index.h"
 #include "mqtt_codec.h"
 #include "mqtt_topics.h"
 #include "../../shared/util/transparent_string.h"
@@ -574,6 +575,7 @@ private:
         size_t sessions{0};
         size_t held{0};
     };
+    struct connection;
     struct session
     {
         uint64_t    key{0};
@@ -585,6 +587,8 @@ private:
         owner_count* own{nullptr};
         uint8_t     level{level_311};
         uint64_t    conn{0};
+        // The connection conn names, set and cleared with it, so a delivery reaches it without a lookup.
+        connection* link{nullptr};
         std::map<std::string, sub_options> subs;
         // The bytes of its filters, which with their number bounds what one session holds of the broker's memory.
         size_t filter_bytes{0};
@@ -620,9 +624,10 @@ private:
     struct connection
     {
         uint64_t    id{0};
-        conn_info   info;
+        // Beside id, so a delivery's check of the phase reads the line it prefetched.
         enum class phase : uint8_t { awaiting_connect, authenticating, open, closing } ph{phase::awaiting_connect};
         uint8_t     level{level_311};
+        conn_info   info;
         std::string in;
         // Where what is not yet handled of `in` begins, so a publisher held again and again is not moved each time.
         size_t      in_at{0};
@@ -725,7 +730,7 @@ private:
     // QoS 1 and 2 messages written as far as the client's Receive Maximum and the write limit allow.
     void pump(session& s);
     // A QoS 1 or 2 message written now and held until it is answered; one too large for the client is dropped.
-    void send_queued(session& s, connection& c, queued q);
+    void send_queued(session& s, connection& c, queued&& q);
     // False when the message is larger than the client takes, which counts as delivered.
     bool write_publish_to(session& s, connection& c, uint16_t id, const queued& q, bool dup);
     // A QoS 0 PUBLISH without subscription ids, written once a route for each level and retain flag.
@@ -779,7 +784,7 @@ private:
     // How many sessions each owner holds, so one filling the table is the one that gives way, and what they hold.
     std::unordered_map<std::string, owner_count, string_hash, string_equal> m_owned;
     size_t m_held_total{0};
-    std::unordered_map<uint64_t, session*> m_by_key;
+    key_index<session> m_by_key;
     uint64_t m_next_key{1};
     uint64_t m_next_generation{1};
 
