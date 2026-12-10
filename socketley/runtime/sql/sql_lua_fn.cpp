@@ -594,9 +594,10 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
     }
     else
     {
-        // A polymorphic result is of the type this call's arguments bound it to.
+        // A polymorphic result is of the type this call's arguments bound it to; the signature is built for it alone.
         type_ref rt = f.result;
-        rt.oid = polymorphic_type(rt.oid, f.signature(), cx.types);
+        if (polymorphic_any(rt.oid) || polymorphic_compatible(rt.oid))
+            rt.oid = polymorphic_type(rt.oid, f.signature(), cx.types);
         ok = to_datum(L, at, rt, cx, out, out_null, err);
     }
     lua_settop(L, top);
