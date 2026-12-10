@@ -41,7 +41,21 @@ workspace "Socketley"
     -- say something before the threading work lands, it is a genuine finding —
     -- most likely a signal handler or a std::atomic used across the daemon's
     -- fork boundary — and not a false positive to be suppressed.
-    configurations { "Debug", "Dev", "Release", "Sanitize", "TSan", "Coverage" }
+    configurations { "Debug", "Dev", "Release", "Sanitize", "TSan", "Coverage", "Prof" }
+    -- Prof is Release without LTO, with frame pointers and line tables, so a profiling cycle is one compile and a link.
+    local premake_filter = filter
+    function filter(terms)
+        local function prof(t)
+            if t == "configurations:Release" then return { "configurations:Release or Prof" } end
+            if t == "configurations:not Release" then return { "configurations:not Release", "configurations:not Prof" } end
+            return { t }
+        end
+        local out = {}
+        for _, t in ipairs(type(terms) == "table" and terms or { terms }) do
+            for _, u in ipairs(prof(t)) do table.insert(out, u) end
+        end
+        return premake_filter(out)
+    end
     -- One platform, the one being built for, so a config is release_x64 on x86-64 and release_arm64 on ARM.
     platforms { target_arch }
     filter "platforms:arm64"
@@ -259,6 +273,16 @@ workspace "Socketley"
         buildoptions { "-march=x86-64-v2" }
     filter { "configurations:Release", "platforms:arm64" }
         buildoptions { "-march=armv8-a" }
+    filter {}
+    -- What Prof changes against Release: no LTO, frame pointers for perf's call graphs, line tables for perf annotate.
+    filter "configurations:Prof"
+        symbols "On"
+        removebuildoptions { "-flto=auto" }
+        removelinkoptions { "-flto=auto" }
+        buildoptions { "-g1", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer" }
+        -- Without LTO GCC 16 checks sol2's get_or key cast at compile time and calls it out of bounds; Release does not.
+        buildoptions { "-Wno-array-bounds" }
+        linkoptions { dev_linker }
     filter {}
 
     -- Workspace-wide Sanitize settings (applies to ALL projects), matching the
