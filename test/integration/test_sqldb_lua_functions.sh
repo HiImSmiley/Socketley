@@ -194,6 +194,15 @@ ok "$(q "SELECT badret()")" "ERROR: trigger functions can only be called as trig
 
 # ── the catalog ─────────────────────────────────────────────────────────────
 ok "$(q "SELECT lanname, lanispl, lanpltrusted FROM pg_language WHERE lanname = 'lua'")" "lua|t|f" "pg_language has lua, untrusted"
+# Calls over batches: NULL arguments passed to a function that takes them and skipped for a STRICT one, NULL results,
+# and an error at one row of a batch.
+q "CREATE FUNCTION lb(a int, b int) RETURNS int LANGUAGE lua AS \$\$ if a == nil then return -1 end if a % 5 == 0 then return nil end return a + (b or 100) \$\$" >/dev/null
+q "CREATE FUNCTION lbs(a int) RETURNS int LANGUAGE lua STRICT AS 'return a * 2'" >/dev/null
+q "CREATE FUNCTION lbe(a int) RETURNS int LANGUAGE lua AS \$\$ if a == 300 then error('stop at ' .. a, 0) end return a \$\$" >/dev/null
+ok "$(q "SELECT count(lb(an, b)), sum(lb(an, b)), count(*) FILTER (WHERE lb(an, b) IS NULL), sum(lbs(an)), count(lbs(an)) FROM (SELECT CASE WHEN a % 7 = 0 THEN NULL ELSE a END AS an, CASE WHEN a % 3 = 0 THEN NULL ELSE 1 END AS b FROM generate_series(1, 600) a) s")" \
+   "497|137660|103|309430|515" "a batch's calls: NULL arguments in, NULL results out, a STRICT function's NULL rows skipped"
+ok "$(q "SELECT sum(lbe(a)) FROM generate_series(1, 600) a")" "ERROR: stop at 300" "an error at one row of a batch ends the statement"
+
 # plpgsql numbered as Postgres 18.7 numbers it, which tools that compare catalogs read.
 q "CREATE FUNCTION pl_one() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'" >/dev/null
 ok "$(q "SELECT l.oid, l.lanplcallfoid, l.laninline, l.lanvalidator, e.oid, p.prolang FROM pg_language l, pg_extension e, pg_proc p WHERE l.lanname = 'plpgsql' AND e.extname = 'plpgsql' AND p.proname = 'pl_one'")" \

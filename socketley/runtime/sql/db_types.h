@@ -884,6 +884,11 @@ public:
     // A function CREATE FUNCTION made in a language the runtime runs (LANGUAGE lua): 0A000 where there is none.
     virtual bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
                               std::span<const bool> nulls, datum& out, bool& out_null, db_error& err);
+    // Its calls over the rows at[0..n) of a batch, as call_routine one by one: args[k] and nulls[k] argument k's
+    // values and NULL bits; row r's result to out[r], NULL in bit r of out_nulls; `done` the rows called before a refusal.
+    virtual bool call_routine_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                                    std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                                    uint64_t* out_nulls, size_t& done, db_error& err);
     // A trigger's function in such a language, as routine_runner::call_trigger.
     virtual bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
                               std::vector<bool>& nulls, bool& skip, db_error& err);

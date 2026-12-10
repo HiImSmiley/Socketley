@@ -23,6 +23,9 @@ public:
     bool check(const db::function_desc& f, db::db_error& err) override;
     bool call(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
               std::span<const bool> nulls, db::datum& out, bool& out_null, db::db_error& err) override;
+    bool call_batch(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum* const> args,
+                    std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, db::datum* out,
+                    uint64_t* out_nulls, size_t& done, db::db_error& err, bool& had) override;
     bool call_rows(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
                    std::span<const bool> nulls, std::span<const std::string> names,
                    std::span<const db::type_ref> cols, std::vector<db::datum>& values, std::vector<bool>& out_nulls,

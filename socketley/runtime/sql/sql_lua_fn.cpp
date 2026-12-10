@@ -604,6 +604,67 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
     return ok;
 }
 
+bool sql_lua_fn::call_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                            std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                            uint64_t* out_nulls, size_t& done, db_error& err, bool& had)
+{
+    done = 0;
+    had = f.result.oid != types::record;
+    if (!had)
+        return true;
+    auto it = m_fns.find(&f);
+    if (it == m_fns.end())
+    {
+        sol::protected_function fn;
+        if (!compile(f, fn, err))
+            return false;
+        it = m_fns.emplace(&f, std::move(fn)).first;
+    }
+    lua_sandbox& b = box(f.language);
+    lua_State* L = b.state();
+    const int top = lua_gettop(L);
+    type_ref rt = f.result;
+    if (polymorphic_any(rt.oid) || polymorphic_compatible(rt.oid))
+        rt.oid = polymorphic_type(rt.oid, f.signature(), cx.types);
+    // One deadline for the batch: it counts from the loop turn's stamp, as each call's own would; the heap stays per call.
+    lua_deadline::scope deadline(L, "a LANGUAGE lua function", limit_ms(cx), "sql");
+    const int nargs = static_cast<int>(args.size());
+    for (; done < at.size(); ++done)
+    {
+        const uint16_t r = at[done];
+        it->second.push(L);
+        for (size_t k = 0; k < args.size(); ++k)
+        {
+            if ((nulls[k][r >> 6] >> (r & 63)) & 1)
+                lua_pushnil(L);
+            else
+                push_value(L, k < cx.types.size() ? cx.types[k] : types::text, args[k][r], cx.tz, 0);
+        }
+        int rc;
+        {
+            lua_sandbox::heap_scope heap(b);
+            rc = lua_pcall(L, nargs, 1, 0);
+        }
+        if (rc != 0)
+        {
+            std::string msg = lua_sandbox::one_line(lua_tostring(L, -1));
+            lua_settop(L, top);
+            err = lua_failure(cx, std::move(msg));
+            return false;
+        }
+        datum o{};
+        bool on = false;
+        const bool ok = to_datum(L, lua_gettop(L), rt, cx, o, on, err);
+        lua_settop(L, top);
+        if (!ok)
+            return false;
+        out[r] = o;
+        if (on)
+            out_nulls[r >> 6] |= uint64_t{1} << (r & 63);
+    }
+    return true;
+}
+
 bool sql_lua_fn::call_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
                            std::span<const bool> nulls, std::span<const std::string> names, std::span<const type_ref> cols,
                            std::vector<datum>& values, std::vector<bool>& out_nulls, db_error& err)

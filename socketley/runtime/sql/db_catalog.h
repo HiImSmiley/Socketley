@@ -511,6 +511,16 @@ public:
                            std::span<const bool> nulls, std::span<const std::string> names,
                            std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& out_nulls,
                            db_error& err) = 0;
+    // Its calls over the rows at[0..n) of a batch, as session_host::call_routine_batch; false where it has no such
+    // form, and the session calls it row by row.
+    virtual bool call_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                            std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                            uint64_t* out_nulls, size_t& done, db_error& err, bool& had)
+    {
+        (void)f, (void)cx, (void)args, (void)nulls, (void)at, (void)out, (void)out_nulls, (void)done, (void)err;
+        had = false;
+        return true;
+    }
     // A trigger's function: `skip` when it drops the row, else the row it keeps in `row` and `nulls` (BEFORE ROW).
     virtual bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
                               std::vector<bool>& nulls, bool& skip, db_error& err) = 0;

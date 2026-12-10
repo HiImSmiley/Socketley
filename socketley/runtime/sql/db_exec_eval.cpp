@@ -645,6 +645,39 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                     at_row = at[0];
                 }
             }
+            else if (!fi->fn && fi->routine && cx.host && !variadic && fixed <= few && in.domains_to <= in.domains_from)
+            {
+                // A function CREATE FUNCTION made: its calls over the batch handed to the session at once.
+                const datum* cols[few];
+                const uint64_t* cnulls[few];
+                for (size_t k = 0; k < fixed; ++k)
+                {
+                    cols[k] = ev.regs[in.args[k]].values;
+                    cnulls[k] = ev.regs[in.args[k]].nulls;
+                }
+                uint16_t at[batch_rows];
+                size_t n = 0;
+                for (unsigned w = first_row >> 6u; w * 64u < rows; ++w)
+                {
+                    const uint64_t live = word_of(m, rows, first_row, w);
+                    uint64_t nul = 0;
+                    if (fi->strict)
+                        for (size_t k = 0; k < fixed; ++k)
+                            nul |= cnulls[k][w];
+                    dst.nulls[w] = (dst.nulls[w] & ~live) | (live & nul);
+                    for (uint64_t b = live & ~nul; b; b &= b - 1)
+                        at[n++] = static_cast<uint16_t>(w * 64u + static_cast<unsigned>(__builtin_ctzll(b)));
+                }
+                cx.types = atypes;
+                size_t done = 0;
+                if (n && !cx.host->call_routine_batch(*fi->routine, cx, std::span<const datum* const>(cols, fixed),
+                                                      std::span<const uint64_t* const>(cnulls, fixed),
+                                                      std::span<const uint16_t>(at, n), dst.values, dst.nulls, done, err))
+                {
+                    failed = true;
+                    at_row = at[std::min(done, n - 1)];
+                }
+            }
             else if (!variadic && fixed <= few && in.domains_to <= in.domains_from)
             {
                 const column* from[few];

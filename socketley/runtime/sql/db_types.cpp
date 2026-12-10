@@ -721,6 +721,34 @@ bool session_host::call_routine(const function_desc&, eval_context&, std::span<c
     return false;
 }
 
+bool session_host::call_routine_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                                      std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                                      uint64_t* out_nulls, size_t& done, db_error& err)
+{
+    datum av[8];
+    bool an[8];
+    if (args.size() > 8)
+        return err = db_error{"54023", "a batch call takes at most 8 arguments"}, false;
+    for (done = 0; done < at.size(); ++done)
+    {
+        const uint16_t r = at[done];
+        for (size_t k = 0; k < args.size(); ++k)
+        {
+            av[k] = args[k][r];
+            an[k] = (nulls[k][r >> 6] >> (r & 63)) & 1;
+        }
+        datum o{};
+        bool on = false;
+        if (!call_routine(f, cx, std::span<const datum>(av, args.size()), std::span<const bool>(an, args.size()), o, on,
+                          err))
+            return false;
+        out[r] = o;
+        if (on)
+            out_nulls[r >> 6] |= uint64_t{1} << (r & 63);
+    }
+    return true;
+}
+
 bool session_host::call_trigger(const function_desc&, eval_context&, const trigger_args&, std::vector<datum>&,
                                 std::vector<bool>&, bool&, db_error& err)
 {

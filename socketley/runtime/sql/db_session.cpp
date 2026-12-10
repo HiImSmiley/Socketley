@@ -1693,6 +1693,21 @@ bool db_session::call_routine(const function_desc& f, eval_context& cx, std::spa
     return r->call(f, cx, args, nulls, out, out_null, err);
 }
 
+bool db_session::call_routine_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                                    std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                                    uint64_t* out_nulls, size_t& done, db_error& err)
+{
+    routine_runner* r = m_engine.options().routines;
+    if (r && f.lua())
+    {
+        bool had = true;
+        const bool ok = r->call_batch(f, cx, args, nulls, at, out, out_nulls, done, err, had);
+        if (had)
+            return ok;
+    }
+    return session_host::call_routine_batch(f, cx, args, nulls, at, out, out_nulls, done, err);
+}
+
 bool db_session::call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
                               std::vector<bool>& nulls, bool& skip, db_error& err)
 {

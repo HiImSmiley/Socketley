@@ -277,6 +277,9 @@ public:
     bool currval(uint32_t seq, int64_t& out, db_error& err) override;
     bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
                       std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) override;
+    bool call_routine_batch(const function_desc& f, eval_context& cx, std::span<const datum* const> args,
+                            std::span<const uint64_t* const> nulls, std::span<const uint16_t> at, datum* out,
+                            uint64_t* out_nulls, size_t& done, db_error& err) override;
     bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
                       std::vector<bool>& nulls, bool& skip, db_error& err) override;
     bool call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
