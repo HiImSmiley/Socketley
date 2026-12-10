@@ -65,6 +65,18 @@ struct node_view
                                                                  // inserts its leaf's split did not see)
     size_t inline_count{0};                                      // of them, those a leaf's row holds itself
     std::vector<std::string> widenings;                          // the keys of the widening rows
+    // A writer's descent counts a leaf's entries instead of keeping them: their number, their bytes as full() weighs
+    // them, and whether `own` is among them.
+    bool count_only{false};
+    std::string_view own;
+    size_t entry_count{0}, entry_bytes{0};
+    bool has_own{false};
+    void tally(std::string_view table_key, std::string_view value)
+    {
+        ++entry_count;
+        entry_bytes += table_key.size() + value.size() + 4;
+        has_own = has_own || (count_only && table_key == own);
+    }
     // One row of the range, in key order; false for one that does not decode.
     bool add(uint64_t id, std::string_view key, std::string_view row);
 };

@@ -119,8 +119,9 @@ struct reader : std::enable_shared_from_this<reader>
     }
 };
 
+// `own`: a writer's descent, which counts a leaf's entries (node_view::count_only) and looks for its table key.
 void read_node(const std::shared_ptr<txn>& t, tree_id index, uint64_t id,
-               std::function<void(db_error, std::shared_ptr<node_view>)> then)
+               std::function<void(db_error, std::shared_ptr<node_view>)> then, const std::string* own = nullptr)
 {
     auto r = std::make_shared<reader>();
     r->from = node_key(id);
@@ -129,6 +130,11 @@ void read_node(const std::shared_ptr<txn>& t, tree_id index, uint64_t id,
     r->t = t;
     r->id = id;
     r->v = std::make_shared<node_view>();
+    if (own)
+    {
+        r->v->count_only = true;
+        r->v->own = *own;
+    }
     r->then = std::move(then);
     r->go();
 }
@@ -381,14 +387,8 @@ void at_leaf(std::shared_ptr<writer_state> s)
     const node_view& v = *s->views.back();
     if (db_error e = s->t->put(s->index, entry_key(s->ids.back(), s->table_key), s->value); !e.sqlstate.empty())
         return s->done(e);
-    size_t count = v.entries.size(), bytes = 0;
-    bool had = false;
-    for (const auto& [tk, value] : v.entries)
-    {
-        bytes += tk.size() + value.size() + 4;
-        had = had || tk == s->table_key;
-    }
-    if (!had)
+    size_t count = v.entry_count, bytes = v.entry_bytes;
+    if (!v.has_own)
     {
         ++count;
         bytes += s->table_key.size() + s->value.size() + 4;
@@ -500,7 +500,7 @@ void enter(std::shared_ptr<writer_state> s, uint64_t id)
         if (s->views.back()->leaf)
             return at_leaf(s);
         choose(s);
-    });
+    }, &s->table_key);
     *now = false;
 }
 
@@ -606,7 +606,10 @@ bool node_view::add(uint64_t, std::string_view key, std::string_view row)
         if (leaf)
         {
             for (size_t i = 0; i < n.keys.size(); ++i)
-                entries.emplace_back(std::move(n.refs[i]), std::move(n.keys[i]));
+                tally(n.refs[i], n.keys[i]);
+            if (!count_only)
+                for (size_t i = 0; i < n.keys.size(); ++i)
+                    entries.emplace_back(std::move(n.refs[i]), std::move(n.keys[i]));
             inline_count = n.keys.size();
         }
         else
@@ -616,7 +619,9 @@ bool node_view::add(uint64_t, std::string_view key, std::string_view row)
     }
     if (key.size() > head_size && key[head_size] == entry_mark)
     {
-        entries.emplace_back(key.substr(head_size + 1), row);
+        tally(key.substr(head_size + 1), row);
+        if (!count_only)
+            entries.emplace_back(key.substr(head_size + 1), row);
         return true;
     }
     if (key.size() >= head_size + 9 && key[head_size] == wide_mark)
