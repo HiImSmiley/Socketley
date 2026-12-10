@@ -186,8 +186,10 @@ void subscription_tree::collect(node& n, std::span<const std::string_view> level
         take(n, plain, shared, online);
         return;
     }
-    if (const auto c = n.children.find(levels[i]); c != n.children.end())
-        collect(*c->second, levels, i + 1, root_dollar, plain, shared, online);
+    // A node only wildcards hang below, as `bench/#` leaves its level, is not asked for a hash of the topic's level.
+    if (!n.children.empty())
+        if (const auto c = n.children.find(levels[i]); c != n.children.end())
+            collect(*c->second, levels, i + 1, root_dollar, plain, shared, online);
     if (wild_ok && n.plus)
         collect(*n.plus, levels, i + 1, root_dollar, plain, shared, online);
 }
@@ -208,9 +210,10 @@ bool subscription_tree::any_at(const node& n, std::span<const std::string_view> 
         return true;
     if (i == levels.size())
         return !n.plain.empty() || !n.groups.empty();
-    if (const auto c = n.children.find(levels[i]); c != n.children.end() &&
-                                                    any_at(*c->second, levels, i + 1, root_dollar))
-        return true;
+    if (!n.children.empty())
+        if (const auto c = n.children.find(levels[i]); c != n.children.end() &&
+                                                        any_at(*c->second, levels, i + 1, root_dollar))
+            return true;
     return wild_ok && n.plus && any_at(*n.plus, levels, i + 1, root_dollar);
 }
 

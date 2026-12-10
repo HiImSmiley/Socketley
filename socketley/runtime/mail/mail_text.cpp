@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -419,15 +420,26 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
         bytes += p.size();
     if (bytes > filter_most_bytes)
         return std::string{filter_format, 0};
-    const auto each_trigram = [&](auto&& take) {
-        for (const auto p : pieces)
-            for (size_t i = 0; i + 3 <= p.size(); ++i)
-                take(mixed(trigram(static_cast<unsigned char>(p[i]), static_cast<unsigned char>(p[i + 1]),
-                                   static_cast<unsigned char>(p[i + 2]))));
-    };
-    // How many different trigrams the message holds, from the share of a map of 65,536 bits they leave clear.
+    // One pass: the 65,536-bit map that counts the different trigrams, and the largest filter, folded down after to
+    // the size the count asks for; a bit (h1 + i * h2) & mask of a smaller filter is that bit of the largest, masked.
+    constexpr unsigned most_log = 15;
     std::vector<uint64_t> seen(1024, 0);
-    each_trigram([&](uint64_t h) { seen[(h >> 6) & 1023] |= uint64_t{1} << (h & 63); });
+    std::vector<uint8_t> most(size_t{1} << most_log >> 3, 0);
+    for (const auto p : pieces)
+    {
+        if (p.size() < 3)
+            continue;
+        // The key rolls: each byte lowered once, where a trigram of its own lowered all three again.
+        uint32_t key = static_cast<uint32_t>(static_cast<unsigned char>(socketley::ascii::lower(p[0]))) << 8 |
+                       static_cast<unsigned char>(socketley::ascii::lower(p[1]));
+        for (size_t i = 2; i < p.size(); ++i)
+        {
+            key = (key << 8 | static_cast<unsigned char>(socketley::ascii::lower(p[i]))) & 0xFFFFFFu;
+            const uint64_t h = mixed(key);
+            seen[(h >> 6) & 1023] |= uint64_t{1} << (h & 63);
+            bits_of(h, most_log, [&](uint32_t bit) { most[bit >> 3] |= static_cast<uint8_t>(1u << (bit & 7)); });
+        }
+    }
     size_t clear = 0;
     for (const uint64_t w : seen)
         clear += 64 - static_cast<size_t>(__builtin_popcountll(w));
@@ -435,14 +447,16 @@ std::string text_filter(std::string_view msg, std::string_view head, const mime:
     // Five bits or more for each, between 1,024 and 32,768 of them: a word of eight letters the message does not hold
     // gets through about once in a million.
     unsigned log = 10;
-    while (log < 15 && static_cast<double>(size_t{1} << log) < 5 * distinct)
+    while (log < most_log && static_cast<double>(size_t{1} << log) < 5 * distinct)
         ++log;
-    std::string out(2 + ((size_t{1} << log) >> 3), '\0');
+    const size_t n = (size_t{1} << log) >> 3;
+    for (size_t half = most.size() / 2; half >= n; half /= 2)
+        for (size_t j = 0; j < half; ++j)
+            most[j] |= most[half + j];
+    std::string out(2 + n, '\0');
     out[0] = filter_format;
     out[1] = static_cast<char>(log);
-    each_trigram([&](uint64_t h) {
-        bits_of(h, log, [&](uint32_t bit) { out[2 + (bit >> 3)] |= static_cast<char>(1u << (bit & 7)); });
-    });
+    std::memcpy(out.data() + 2, most.data(), n);
     return out;
 }
 

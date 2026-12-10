@@ -113,6 +113,8 @@ void tunnel_instance::on_cqe(struct io_uring_cqe*)
 
 bool tunnel_instance::setup(event_loop& loop)
 {
+    // A tunnel carries a stream or one request at a time: the loop spins between them only while that pays, as dns does.
+    loop.set_spin_adaptive(true);
     return m_run.setup("tunnel", *this, loop);
 }
 

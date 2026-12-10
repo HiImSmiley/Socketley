@@ -1768,31 +1768,13 @@ void dns_run::tcp_flush(const std::shared_ptr<tcp_conn>& c)
         tls_context::take_out(c->ssl, c->out);
     }
     if (c->out_off >= c->out.size())
-        return;
-    // Straight to the socket first: an answer is small and the buffer is almost always empty.
-    while (c->out_off < c->out.size())
-    {
-        const ssize_t n = ::send(c->fd, c->out.data() + c->out_off, c->out.size() - c->out_off, MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n > 0)
-        {
-            c->out_off += static_cast<size_t>(n);
-            runtime_instance::stat_add(m_owner.m_stat_bytes_out, static_cast<uint64_t>(n));
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            break;
-        close_conn(c);
-        return;
-    }
-    if (c->out_off >= c->out.size())
     {
         c->out.clear();
         c->out_off = 0;
         return;
     }
-    // The rest when the socket takes it, through the ring.
+    // Through the ring, as every reference runtime sends: it goes in with the loop's next submit, beside the other
+    // connections' answers, where a send() of its own was a syscall for every read.
     const size_t chunk = std::min<size_t>(c->out.size() - c->out_off, 1u << 20);
     c->wr = io_request{};
     c->wr.owner = this;
@@ -1819,6 +1801,11 @@ void dns_run::write_done(const std::shared_ptr<tcp_conn>& c, int res)
         return;
     }
     c->out_off += static_cast<size_t>(res);
+    if (c->out_off >= c->out.size())
+    {
+        c->out.clear();
+        c->out_off = 0;
+    }
     c->last = steady_sec();
     runtime_instance::stat_add(m_owner.m_stat_bytes_out, static_cast<uint64_t>(res));
     // Nothing reads `out` now, so what waited beside it joins it; under TLS it is encrypted behind it by the flush.

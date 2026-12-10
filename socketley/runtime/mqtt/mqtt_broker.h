@@ -568,6 +568,12 @@ private:
         state    st{state::await_puback};
         queued   item;
     };
+    // An owner's sessions and the bytes of the messages they hold, bounded by queue_max_bytes.
+    struct owner_count
+    {
+        size_t sessions{0};
+        size_t held{0};
+    };
     struct session
     {
         uint64_t    key{0};
@@ -575,6 +581,8 @@ private:
         std::string username;
         // Whom it is counted against in m_owned: its user, or for a client with none its address.
         std::string owner;
+        // Its entry in m_owned, so a delivery charges the owner without hashing its name.
+        owner_count* own{nullptr};
         uint8_t     level{level_311};
         uint64_t    conn{0};
         std::map<std::string, sub_options> subs;
@@ -667,7 +675,16 @@ private:
     void finish_connect(uint64_t conn, uint64_t generation, auth_answer a);
     bool on_publish(connection& c, const frame& f);
     void finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uint16_t id, uint8_t level,
-                        publish_verdict v, message_ptr m);
+                        publish_verdict v, const message_ptr& m);
+    // A message for a PUBLISH, a spare one with its buffers where there is one.
+    std::shared_ptr<message> fresh_message();
+    // `m` kept as a spare when nothing else holds it.
+    void recycle(message_ptr& m);
+    std::vector<std::shared_ptr<message>> m_spare;
+    static constexpr size_t spare_max = 64;
+    static constexpr size_t spare_bytes_max = 64 * 1024;
+    // The buffers the next PUBLISH's topic and payload are read into.
+    std::string m_pub_topic, m_pub_payload;
     bool on_ack(connection& c, const frame& f);
     // A SUBSCRIBE whose filters are granted one after the other, a script's answer awaited between them.
     struct subscribe_state
@@ -759,10 +776,8 @@ private:
     connection* m_last_conn{nullptr};
     std::vector<uint64_t> m_held;
     std::unordered_map<std::string, std::unique_ptr<session>, string_hash, string_equal> m_sessions;
-    // How many sessions each owner holds, so one filling the table is the one that gives way.
-    std::unordered_map<std::string, size_t, string_hash, string_equal> m_owned;
-    // The bytes of the messages each owner's sessions hold, bounded by queue_max_bytes.
-    std::unordered_map<std::string, size_t, string_hash, string_equal> m_held_by;
+    // How many sessions each owner holds, so one filling the table is the one that gives way, and what they hold.
+    std::unordered_map<std::string, owner_count, string_hash, string_equal> m_owned;
     size_t m_held_total{0};
     std::unordered_map<uint64_t, session*> m_by_key;
     uint64_t m_next_key{1};

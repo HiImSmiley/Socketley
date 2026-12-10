@@ -398,6 +398,9 @@ if phase == "main":
         c.subscribe(("q/#", 1))
         c.disconnect()
         pub = connected(port, "q-pub")
+        # A message nobody reads, with an expiry, whose memory the next ones may be given: they carry none of it.
+        pub.publish("nobody/hears", "gone", qos=0, props={MESSAGE_EXPIRY: 1})
+        pub.publish("nobody/hears", "gone", qos=0, props={MESSAGE_EXPIRY: 1})
         for i in range(3):
             pub.publish("q/%d" % i, "queued-%d" % i, qos=1)
         pub.publish("q/exp", "expires", qos=1, props={MESSAGE_EXPIRY: 1})

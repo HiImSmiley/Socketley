@@ -249,6 +249,8 @@ void mail_instance::on_cqe(struct io_uring_cqe*)
 
 bool mail_instance::setup(event_loop& loop)
 {
+    // Mail waits on its peers and the disk between a client's lines: the loop spins only while that pays, as dns does.
+    loop.set_spin_adaptive(true);
     m_graveyard.reap();
     auto run = std::make_unique<socketley::mail::mail_run>(*this, loop);
     std::string why;

@@ -134,15 +134,15 @@ size_t broker::held_bytes_walked() const
 size_t broker::held_bytes_most() const
 {
     size_t most = 0;
-    for (const auto& [owner, n] : m_held_by)
-        most = std::max(most, n);
+    for (const auto& [owner, n] : m_owned)
+        most = std::max(most, n.held);
     return most;
 }
 
 void broker::charge(session& s, size_t n)
 {
     s.held += n;
-    m_held_by[s.owner] += n;
+    s.own->held += n;
     m_held_total += n;
 }
 
@@ -153,8 +153,7 @@ void broker::release(session& s, const message_ptr& m)
     const size_t n = std::min(message_size(*m), s.held);
     s.held -= n;
     m_held_total -= n;
-    if (const auto it = m_held_by.find(s.owner); it != m_held_by.end() && (it->second -= n) == 0)
-        m_held_by.erase(it);
+    s.own->held -= n;
 }
 
 void broker::recount(session& s)
@@ -168,8 +167,7 @@ void broker::recount(session& s)
     });
     const size_t was = s.held;
     m_held_total -= was;
-    if (const auto it = m_held_by.find(s.owner); it != m_held_by.end() && (it->second -= was) == 0)
-        m_held_by.erase(it);
+    s.own->held -= was;
     s.held = 0;
     if (n)
         charge(s, n);
@@ -535,7 +533,8 @@ void broker::own(session& s)
             host = host.substr(0, colon);
         s.owner = std::string(1, '\0') + socketley::address_key(host);
     }
-    ++m_owned[s.owner];
+    s.own = &m_owned[s.owner];
+    ++s.own->sessions;
 }
 
 bool broker::make_room()
@@ -543,9 +542,9 @@ bool broker::make_room()
     const std::string* top = nullptr;
     size_t most = 1;
     for (const auto& [owner, n] : m_owned)
-        if (n > most)
+        if (n.sessions > most)
         {
-            most = n;
+            most = n.sessions;
             top = &owner;
         }
     if (!top)
@@ -733,6 +732,9 @@ bool broker::on_publish(connection& c, const frame& f)
         return false;
     }
     publish_packet p;
+    // The topic and payload are read into the buffers the last message left behind.
+    p.topic.swap(m_pub_topic);
+    p.payload.swap(m_pub_payload);
     refusal err;
     if (!read_publish(f, c.level, p, err))
     {
@@ -815,9 +817,14 @@ bool broker::on_publish(connection& c, const frame& f)
         ack(reason::not_authorized);
         return true;
     }
-    auto m = std::make_shared<message>();
-    m->topic          = std::move(p.topic);
-    m->payload        = std::move(p.payload);
+    std::shared_ptr<message> m = fresh_message();
+    m->topic.swap(p.topic);
+    m->payload.swap(p.payload);
+    m_pub_topic.swap(p.topic);
+    m_pub_payload.swap(p.payload);
+    // A large payload's buffer is not kept for the small ones after it.
+    if (m_pub_payload.capacity() > spare_bytes_max)
+        std::string().swap(m_pub_payload);
     m->qos            = p.qos;
     m->retain         = p.retain;
     m->payload_format = p.props.payload_format;
@@ -834,7 +841,9 @@ bool broker::on_publish(connection& c, const frame& f)
     const uint16_t packet_id = p.packet_id;
     if (!m_hooks.hooks_publish())
     {
-        finish_publish(id, gen, qos, packet_id, level, {}, std::move(m));
+        message_ptr done(std::move(m));
+        finish_publish(id, gen, qos, packet_id, level, {}, done);
+        recycle(done);
         return true;
     }
     c.busy = true;
@@ -847,7 +856,7 @@ bool broker::on_publish(connection& c, const frame& f)
 }
 
 void broker::finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uint16_t id, uint8_t level,
-                            publish_verdict v, message_ptr m)
+                            publish_verdict v, const message_ptr& m)
 {
     connection* c = conn_of(conn);
     const bool live = c && c->generation == generation;
@@ -865,13 +874,9 @@ void broker::finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uin
     }
     else
     {
-        message_ptr out = v.replace ? v.replace : m;
-        if (v.replace)
-        {
-            // A script may rename, never send to a wildcard or to '$'.
-            if (!valid_topic(out->topic) || out->topic.front() == '$')
-                out = m;
-        }
+        // A script may rename, never send to a wildcard or to '$'.
+        const message_ptr& out =
+            v.replace && valid_topic(v.replace->topic) && v.replace->topic.front() != '$' ? v.replace : m;
         bool retained_ok = true;
         if (out->retain)
             retained_ok = store_retained(out, true);
@@ -899,6 +904,31 @@ void broker::finish_publish(uint64_t conn, uint64_t generation, uint8_t qos, uin
     }
     if (!c->processing && !c->busy)
         process(*c);
+}
+
+std::shared_ptr<message> broker::fresh_message()
+{
+    if (m_spare.empty())
+        return std::make_shared<message>();
+    std::shared_ptr<message> m = std::move(m_spare.back());
+    m_spare.pop_back();
+    return m;
+}
+
+void broker::recycle(message_ptr& m)
+{
+    // Held by nobody else -- no queue, retained store, hook or other shard -- so no other thread can take it back.
+    if (!m || m.use_count() != 1 || m_spare.size() >= spare_max || m->payload.capacity() > spare_bytes_max)
+        return;
+    std::shared_ptr<message> w = std::const_pointer_cast<message>(std::move(m));
+    w->payload_format.reset();
+    w->content_type.reset();
+    w->response_topic.reset();
+    w->correlation_data.reset();
+    w->user.clear();
+    w->expires_ms = 0;
+    w->hops = 0;
+    m_spare.push_back(std::move(w));
 }
 
 // ── Routing ─────────────────────────────────────────────────────────────────
@@ -1167,10 +1197,7 @@ void broker::deliver(session& s, const message_ptr& m, uint8_t qos, bool retain_
     // What one owner's sessions hold is bounded in bytes, as the queue of each is in messages: the oldest waiting
     // go first, and a message that does not fit even then is not kept.
     const size_t size = message_size(*m);
-    const auto held = [&] {
-        const auto it = m_held_by.find(s.owner);
-        return it == m_held_by.end() ? size_t{0} : it->second;
-    };
+    const auto held = [&] { return s.own->held; };
     // The owner's total is looked up once; only a queue being cut for room asks again.
     size_t now_held = held();
     while (now_held + size > m_cfg.queue_max_bytes && !s.queue.empty())
@@ -1740,11 +1767,14 @@ void broker::end_session(session& s, bool publish_will)
     if (s.conn)
         if (connection* c = conn_of(s.conn))
             c->s = nullptr;
-    if (const auto o = m_owned.find(s.owner); o != m_owned.end() && --o->second == 0)
-        m_owned.erase(o);
     m_held_total -= s.held;
-    if (const auto h = m_held_by.find(s.owner); h != m_held_by.end() && (h->second -= s.held) == 0)
-        m_held_by.erase(h);
+    if (s.own)
+    {
+        s.own->held -= s.held;
+        if (--s.own->sessions == 0)
+            m_owned.erase(s.owner);
+        s.own = nullptr;
+    }
     s.held = 0;
     m_by_key.erase(s.key);
     const std::string id = s.client_id;

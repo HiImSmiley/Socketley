@@ -2,11 +2,13 @@
 #include "doctest.h"
 #include "thread_cpu.h"
 #include <chrono>
+#include <cmath>
 
 #include <ctime>
 #include <random>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -203,6 +205,51 @@ TEST_CASE("POP3: a sign-in, STAT, LIST, UIDL, RETR dot-stuffed, TOP, DELE taken 
     CHECK(tail.ends_with("+OK closing\r\n"));
     CHECK(h.removed == std::vector<uint32_t>{7});
     CHECK(h.closed);
+}
+
+TEST_CASE("POP3: RETR stuffs every line that starts with a dot, and only those, in any message")
+{
+    // Line by line, as RETR was written first.
+    const auto by_line = [](std::string_view m) {
+        std::string out = "+OK\r\n";
+        for (size_t at = 0; at < m.size();)
+        {
+            const size_t nl = m.find("\r\n", at);
+            const std::string_view l = m.substr(at, nl == std::string_view::npos ? std::string_view::npos : nl - at);
+            at = nl == std::string_view::npos ? m.size() : nl + 2;
+            if (l.starts_with('.'))
+                out += '.';
+            out.append(l).append("\r\n");
+        }
+        return out + ".\r\n";
+    };
+    std::mt19937 rnd(3);
+    const char pick[] = {'.', '.', '\r', '\n', 'a', 'b', ' '};
+    std::vector<std::string> messages = {"", ".", "..", ".\r\n", "a\r\n.", "\r\n.\r\n.", "a\r", "a\n.b", "x\r\n\r\n"};
+    for (int i = 0; i < 400; ++i)
+    {
+        std::string m;
+        const size_t len = rnd() % 64;
+        for (size_t k = 0; k < len; ++k)
+            m += pick[rnd() % sizeof pick];
+        messages.push_back(m);
+    }
+    size_t differ = 0;
+    for (const auto& m : messages)
+    {
+        pop_hooks h;
+        h.m3 = m;
+        pop3_config cfg;
+        cfg.hostname = "mx.test";
+        cfg.login_in_clear = true;
+        pop3_session s(cfg, h);
+        s.greet();
+        s.input("USER alice\r\nPASS pw\r\n");
+        h.take();
+        s.input("RETR 1\r\n");
+        differ += h.take() != by_line(m);
+    }
+    CHECK(differ == 0);
 }
 
 TEST_CASE("POP3: a USER given before STLS, which anyone between could have written, is not taken after it")
@@ -500,6 +547,60 @@ TEST_CASE("search: a message's trigram filter lets through every string the sear
     CHECK(may_hold(filter, "zq"));
     CHECK(may_hold("", "anything at all"));
     CHECK(may_hold(std::string("\x07\x08", 2), "anything at all"));
+}
+
+TEST_CASE("search: the filter made in one pass is the two-pass filter of every size, byte for byte")
+{
+    // The construction as it was: every trigram's three letters lowered, the different ones counted in one pass and
+    // the bits set in a second, at the size the count asks for.
+    const auto two_pass = [](std::string_view p) {
+        const auto low = [](char c) { return static_cast<uint32_t>(static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + 32 : c)); };
+        const auto each = [&](auto&& take) {
+            for (size_t i = 0; i + 3 <= p.size(); ++i)
+            {
+                uint64_t h = (low(p[i]) << 16 | low(p[i + 1]) << 8 | low(p[i + 2])) * 0x9E3779B97F4A7C15ull;
+                take(h ^ h >> 29);
+            }
+        };
+        std::vector<uint64_t> seen(1024, 0);
+        each([&](uint64_t h) { seen[(h >> 6) & 1023] |= uint64_t{1} << (h & 63); });
+        size_t clear = 0;
+        for (const uint64_t w : seen)
+            clear += 64 - static_cast<size_t>(__builtin_popcountll(w));
+        const double distinct = clear ? -65536.0 * std::log(static_cast<double>(clear) / 65536.0) : 65536.0;
+        unsigned log = 10;
+        while (log < 15 && static_cast<double>(size_t{1} << log) < 5 * distinct)
+            ++log;
+        std::string out(2 + ((size_t{1} << log) >> 3), '\0');
+        out[0] = 2;
+        out[1] = static_cast<char>(log);
+        each([&](uint64_t h) {
+            const uint32_t mask = (1u << log) - 1, h1 = static_cast<uint32_t>(h), h2 = static_cast<uint32_t>(h >> 32) | 1;
+            for (uint32_t i = 0; i < 3; ++i)
+            {
+                const uint32_t bit = (h1 + i * h2) & mask;
+                out[2 + (bit >> 3)] |= static_cast<char>(1u << (bit & 7));
+            }
+        });
+        return out;
+    };
+    std::mt19937 rnd(11);
+    std::set<int> logs;
+    // Up to 64 KiB of random letters from alphabets of 216 to 140,608 trigrams: every size from 2^10 to 2^15 bits.
+    for (const size_t len : {2u, 3u, 40u, 400u, 2000u, 6000u, 20000u, 65536u})
+        for (const int alphabet : {6, 8, 10, 13, 16, 26, 52})
+        {
+            std::string msg;
+            for (size_t i = 0; i < len; ++i)
+            {
+                const int k = static_cast<int>(rnd() % alphabet);
+                msg += static_cast<char>(k < 26 ? 'a' + k : 'A' + k - 26);
+            }
+            const std::string got = text_filter(msg, {}, nullptr), want = two_pass(msg);
+            CHECK(got == want);
+            logs.insert(want[1]);
+        }
+    CHECK(logs.size() == 6);
 }
 
 TEST_CASE("search: a trigram filter rules out nearly every string a message does not hold")

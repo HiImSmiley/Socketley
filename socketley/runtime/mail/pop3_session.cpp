@@ -134,6 +134,30 @@ std::string pop3_session::multiline(std::string_view message, int64_t lines)
 {
     std::string out = "+OK\r\n";
     out.reserve(message.size() + message.size() / 64 + 16);
+    if (lines < 0)
+    {
+        // RETR: the message copied in runs between the rare dots that start a line, each of those stuffed.
+        size_t at = 0, from = 0;
+        while (from < message.size())
+        {
+            const void* hit = std::memchr(message.data() + from, '.', message.size() - from);
+            if (!hit)
+                break;
+            const size_t k = static_cast<size_t>(static_cast<const char*>(hit) - message.data());
+            if (k == 0 || (k >= 2 && message[k - 1] == '\n' && message[k - 2] == '\r'))
+            {
+                out.append(message.substr(at, k - at)).push_back('.');
+                at = k;
+            }
+            from = k + 1;
+        }
+        out.append(message.substr(at));
+        // A last line without its end gets one, as every line before it has.
+        if (!message.empty() && !message.ends_with("\r\n"))
+            out.append("\r\n");
+        out.append(".\r\n");
+        return out;
+    }
     bool body = false;
     int64_t left = lines;
     for (size_t at = 0; at < message.size();)
