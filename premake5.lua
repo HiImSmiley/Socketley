@@ -7717,6 +7717,42 @@ project "test_sync_index"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+project "test_file_io_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    links_core()
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    -- The loop's file operations and a kept outbound connection, driven on a ring of the test's own.
+    links { "dl", "uring:static" }
+
+    files { "test/unit/test_file_io_ops.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_mutation_journal"
     kind "ConsoleApp"
     language "C++"
