@@ -77,6 +77,14 @@ int status_of(std::string_view head)
     return res.ec == std::errc{} && res.ptr == head.data() + 12 ? status : 0;
 }
 
+// Whether the request's method has the same effect sent twice as once.
+bool idempotent(std::string_view head)
+{
+    for (const std::string_view m : {"GET ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "TRACE "})
+        if (head.starts_with(m))
+            return true;
+    return false;
+}
 }   // namespace
 
 std::vector<target_line> split_target_lines(std::string_view text)
@@ -340,6 +348,49 @@ void http_peer::exchange(http_request req, std::function<void(http_answer)> done
     m_req          = std::move(req);
     m_done         = std::move(done);
     m_busy         = true;
+    m_replayable   = false;
+    m_replay.reset();
+    attempt();
+    if (m_stopped || (m_target.tls && !m_tls))
+    {
+        finish(false, "there is no TLS context for the host");
+        return;
+    }
+    // The connection the last exchange kept goes on at once, its TLS session with it, unless the host closed it since
+    // or it is as old as the addresses it was made to.
+    if (m_fd >= 0)
+    {
+        // A watch that stayed quiet says the host neither spoke nor closed, without a recv of its own; but only from
+        // the turn after it was armed, since before that it has not reached the kernel.
+        const bool quiet = m_idle_watched && !m_idle_heard && socketley::turn_clock::now_ns() != m_idle_turn;
+        ++m_idle_watch;
+        m_idle_watched = false;
+        if (now - m_connected_at < std::chrono::seconds(resolve_every_secs) && (quiet || still_open()))
+        {
+            ++m_reuses;
+            // Only a request held whole and of an idempotent method is sent twice (RFC 9110 9.2.2).
+            m_replayable = !m_req.source && m_req.file_fd < 0 && idempotent(m_req.head);
+            m_handshaken = m_ssl != nullptr;
+            advance();
+            return;
+        }
+        close_socket();
+    }
+    // A host with no address yet waits for the resolver, which goes on with the exchange when it answers.
+    if (m_addrs.empty())
+    {
+        if (!resolve())
+            finish(false, "the host cannot be resolved");
+        return;
+    }
+    // A host is asked again now and then while it is used, without holding up this exchange.
+    if (!m_literal && now - m_resolved_at > std::chrono::seconds(resolve_every_secs))
+        if (!resolve()) {}
+    connect();
+}
+
+void http_peer::attempt()
+{
     m_handshaken   = false;
     m_head_given   = false;
     m_source_done  = false;
@@ -360,41 +411,32 @@ void http_peer::exchange(http_request req, std::function<void(http_answer)> done
     m_chunks = http_chunked_decoder{};
     m_chunks_at = 0;
     m_chunks_end = false;
-    m_deadline = now + std::chrono::seconds(stall_secs);
-    if (m_stopped || (m_target.tls && !m_tls))
+    m_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(stall_secs);
+}
+
+bool http_peer::replay()
+{
+    if (!m_replayable || !m_in.empty() || m_stopped || m_addrs.empty())
+        return false;
+    m_replayable = false;
+    // What was sent goes back to being the request; a send still holding it leaves it a copy.
+    if (m_head_given)
     {
-        finish(false, "there is no TLS context for the host");
-        return;
+        if (m_ssl)
+            m_req.head = std::move(m_tls_rest);
+        else if (m_replay)
+            m_req.head = m_replay.use_count() == 1 ? std::move(*m_replay) : *m_replay;
+        else
+            return false;
+        m_req.body.clear();
     }
-    // The connection the last exchange kept goes on at once, its TLS session with it, unless the host closed it since
-    // or it is as old as the addresses it was made to.
-    if (m_fd >= 0)
-    {
-        // A watch that stayed quiet says the host neither spoke nor closed, without a recv of its own; but only from
-        // the turn after it was armed, since before that it has not reached the kernel.
-        const bool quiet = m_idle_watched && !m_idle_heard && socketley::turn_clock::now_ns() != m_idle_turn;
-        ++m_idle_watch;
-        m_idle_watched = false;
-        if (now - m_connected_at < std::chrono::seconds(resolve_every_secs) && (quiet || still_open()))
-        {
-            ++m_reuses;
-            m_handshaken = m_ssl != nullptr;
-            advance();
-            return;
-        }
-        close_socket();
-    }
-    // A host with no address yet waits for the resolver, which goes on with the exchange when it answers.
-    if (m_addrs.empty())
-    {
-        if (!resolve())
-            finish(false, "the host cannot be resolved");
-        return;
-    }
-    // A host is asked again now and then while it is used, without holding up this exchange.
-    if (!m_literal && now - m_resolved_at > std::chrono::seconds(resolve_every_secs))
-        if (!resolve()) {}
+    m_replay.reset();
+    --m_reuses;
+    close_socket();
+    ++m_gen;
+    attempt();
     connect();
+    return true;
 }
 
 void http_peer::connect()
@@ -581,7 +623,10 @@ void http_peer::advance()
         const bool nothing_more = plain.empty() && m_tls_rest_off >= m_tls_rest.size();
         if (!plain.empty() && !m_ssl)
         {
-            send(std::make_shared<std::string>(std::move(plain)), 0);
+            auto out = std::make_shared<std::string>(std::move(plain));
+            if (m_replayable)
+                m_replay = out;
+            send(std::move(out), 0);
             return;
         }
         if (!plain.empty())
@@ -603,8 +648,12 @@ void http_peer::advance()
             }
             m_tls_rest_off += static_cast<size_t>(n);
         }
-        m_tls_rest.clear();
-        m_tls_rest_off = 0;
+        // A request that may be replayed keeps its bytes until the answer begins.
+        if (!m_replayable)
+        {
+            m_tls_rest.clear();
+            m_tls_rest_off = 0;
+        }
         if (nothing_more)
             m_sent = true;
     }
@@ -830,6 +879,9 @@ void http_peer::receive()
             // The host closed after answering, which is how an answer to a Connection: close request ends.
             if (res <= 0)
             {
+                // Or it closed the kept connection just as this exchange took it, and nothing of an answer came.
+                if (replay())
+                    return;
                 m_eof = true;
                 finish(true);
                 return;
@@ -865,6 +917,14 @@ void http_peer::got(const char* p, size_t n)
                 break;
             m_in.append(buf, static_cast<size_t>(r));
         }
+    }
+    // The answer has begun, so the request is not sent again and its bytes are let go.
+    if (m_replayable && !m_in.empty() && m_tls_rest_off >= m_tls_rest.size())
+    {
+        m_replayable = false;
+        m_replay.reset();
+        m_tls_rest.clear();
+        m_tls_rest_off = 0;
     }
     // Past the cap is no answer this client reads, and not a truncated one handed on as whole; asked first, since the
     // read that crosses it can be the one that completes it.

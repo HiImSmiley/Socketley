@@ -165,6 +165,10 @@ private:
     // A poll on the kept connection while it waits, so the next exchange asks the socket nothing unless the host
     // spoke or closed meanwhile.
     void watch_idle();
+    // The state of one try at the exchange, set afresh for its first and for a replay.
+    void attempt();
+    // Sends the request again on a fresh connection when the kept one it went on closed before a byte of the answer.
+    bool replay();
     // The exchange ends, answered or failed for `why`, and `done` hears the answer.
     void finish(bool answered, std::string why = {});
     void close_socket();
@@ -191,6 +195,9 @@ private:
     uint64_t    m_resolves{0};
     uint64_t    m_connects{0};
     uint64_t    m_reuses{0};
+    // A request held whole on a kept connection, and its bytes as sent, until its answer begins.
+    bool        m_replayable{false};
+    std::shared_ptr<std::string> m_replay;
 
     // The exchange in progress, and a generation bumped at its end so a late completion is told from a current one.
     bool        m_busy{false};
