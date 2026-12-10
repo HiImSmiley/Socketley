@@ -1205,6 +1205,8 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
         std::vector<char*> av(argv, argv + argc);
         av[0] = const_cast<char*>(reexec.c_str());
         av.push_back(nullptr);
+        // The new binary raises the limit itself and records what it started with.
+        event_loop::restore_inherited_nofile();
         // The descriptor its SHA-256 was checked through, so the file run is the file checked.
         if (reexec_fd >= 0)
             ::fexecve(reexec_fd, av.data(), environ);

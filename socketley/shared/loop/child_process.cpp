@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "event_loop.h"
 #include "../persist/read_file.h"
 #include "../persist/replaced_file.h"
 
@@ -123,6 +124,8 @@ std::unique_ptr<child> child::start(event_loop& loop, const plan& p, std::string
         for (int s = 1; s < NSIG; ++s)
             if (s != SIGKILL && s != SIGSTOP)
                 ::signal(s, SIG_DFL);
+        // The open-file limit the daemon was started with: a program that closes every number up to it is not slowed.
+        event_loop::restore_inherited_nofile();
         if (p.memory_bytes)
         {
             const rlimit r{p.memory_bytes, p.memory_bytes};

@@ -51,6 +51,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "../loop/event_loop.h"
 #include "../util/settings.h"
 
 extern char** environ;
@@ -105,6 +106,10 @@ public:
                          [](const std::string& e)
                          { return e.rfind("RES_OPTIONS=", 0) == 0; }))
             m_strings.emplace_back(std::string("RES_OPTIONS=") + std::string(resolver_bound));
+
+        // The open-file limit before the daemon raised it, which a worker hands back to the programs it starts.
+        if (const unsigned long nofile = event_loop::inherited_nofile())
+            m_strings.emplace_back("SOCKETLEY_NOFILE_SOFT=" + std::to_string(nofile));
 
         if (want && !tunables_seen)
             m_strings.emplace_back(std::string("GLIBC_TUNABLES=") + std::string(hugetlb_tunable));

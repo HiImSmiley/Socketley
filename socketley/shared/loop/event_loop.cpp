@@ -966,9 +966,32 @@ void event_loop::return_cqe_buf(const struct io_uring_cqe* cqe, const io_request
     drop_completion(cqe, req);
 }
 
+// The most descriptors the tables track, about 4.4 bytes each, touched only where a descriptor lives.
+static constexpr uint64_t fd_table_ceiling = 1048576;
+
+// What the soft limit was before the first raise, which a program this process starts gets back.
+static std::atomic<unsigned long> g_inherited_nofile{0};
+
+unsigned long event_loop::inherited_nofile()
+{
+    return g_inherited_nofile.load(std::memory_order_relaxed);
+}
+
+void event_loop::restore_inherited_nofile()
+{
+    const unsigned long nofile = inherited_nofile();
+    rlimit r{};
+    if (nofile != 0 && ::getrlimit(RLIMIT_NOFILE, &r) == 0 && r.rlim_cur > nofile)
+    {
+        r.rlim_cur = nofile;
+        if (::setrlimit(RLIMIT_NOFILE, &r) != 0) {}
+    }
+}
+
 // Descriptor tables sized to RLIMIT_NOFILE, which is exactly the range of
 // numbers this process can be handed, with a floor because the tables are
 // cheap and a ceiling to keep the allocation proportional.
+
 bool event_loop::init_fd_tables()
 {
     // Idempotent: a second init() must not strand the counts the first one is
@@ -981,20 +1004,34 @@ bool event_loop::init_fd_tables()
     uint64_t want = 4096;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
     {
-        // liburing raises a soft limit below the fixed table by the table's size to register it, which left every
-        // number above this table's end untracked, so the raise happens here first and the table spans it.
-        if (rl.rlim_cur < MAX_FIXED_FILES)
+        // A worker starts with the daemon's raised limit and learns the one before it from the daemon.
+        if (const char* s = ::getenv("SOCKETLEY_NOFILE_SOFT"); s && inherited_nofile() == 0)
+        {
+            const unsigned long v = std::strtoul(s, nullptr, 10);
+            unsigned long none = 0;
+            if (v != 0)
+                g_inherited_nofile.compare_exchange_strong(none, v);
+        }
+        // The soft limit raised to the hard one, up to the table's ceiling: systemd's 1,024 is for select(), which
+        // nothing here calls, and a drive session alone may hold 16,384 opens, past which a new connection was never
+        // answered. The raise comes before liburing's own and the table spans it.
+        const rlim_t ceiling = std::min<rlim_t>(rl.rlim_max, fd_table_ceiling);
+        if (rl.rlim_cur < ceiling)
         {
             struct rlimit raised = rl;
-            raised.rlim_cur = std::min<rlim_t>(rl.rlim_cur + MAX_FIXED_FILES, rl.rlim_max);
+            raised.rlim_cur = ceiling;
             if (setrlimit(RLIMIT_NOFILE, &raised) == 0)
+            {
+                unsigned long none = 0;
+                g_inherited_nofile.compare_exchange_strong(none, static_cast<unsigned long>(rl.rlim_cur));
                 rl = raised;
+            }
         }
         want = static_cast<uint64_t>(rl.rlim_cur);
     }
 
     if (want < 4096)    want = 4096;
-    if (want > 1048576) want = 1048576;
+    if (want > fd_table_ceiling) want = fd_table_ceiling;
 
     const uint32_t n = static_cast<uint32_t>(want);
     const uint32_t words = (n + 63) / 64;

@@ -288,6 +288,7 @@ bool runtime_instance::start(event_loop& loop)
                     dup2(devnull, STDERR_FILENO);
                     if (devnull > 2) close(devnull);
                 }
+                event_loop::restore_inherited_nofile();
                 const char* path = m_exec_path.c_str();
                 char* const argv[] = { const_cast<char*>(path), nullptr };
                 execve(path, argv, child_env.envp());

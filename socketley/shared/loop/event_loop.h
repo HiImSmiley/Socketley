@@ -60,6 +60,10 @@ public:
     void keep_helpers_wide() { m_helpers_wide = true; }
     // How many CPUs a helper thread of this process runs on, which the I/O thread's own set no longer says.
     static unsigned helper_cpu_count();
+    // The open-file soft limit the process started with, before the loop raised it; 0 while it has not.
+    static unsigned long inherited_nofile();
+    // Gives a forked child, before its exec, that limit back; async-signal-safe.
+    static void restore_inherited_nofile();
 
     bool init();
 
