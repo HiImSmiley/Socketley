@@ -104,6 +104,8 @@ private:
     __kernel_timespec m_tick_ts{};
     bool m_tick_armed{false};
     bool m_stopped{false};
+    // The connection whose request handle() is answering right now, so its answer knows it came in line.
+    socketley::http::server_conn* m_handling{nullptr};
 };
 
 }   // namespace socketley::mcp

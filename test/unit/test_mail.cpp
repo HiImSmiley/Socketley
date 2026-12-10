@@ -384,6 +384,59 @@ TEST_CASE("a bare LF is a line's end written as CRLF, and a dot after one ends n
     CHECK(f.messages[3] == "x\r\ny\r\n.\r\nz\r\n");
 }
 
+TEST_CASE("DATA: any message cut anywhere is the same message, its every line ended by CRLF and by nothing else")
+{
+    // Lone CRs, bare LFs and dots at random, which append_lines finds with memchr: the same bytes whatever the cuts.
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    const auto next = [&] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    const char alphabet[] = {'a', 'b', '\r', '\n', '.', ' '};
+    size_t checked = 0;
+    for (int round = 0; round < 300; ++round)
+    {
+        std::string body;
+        const size_t len = 1 + next() % (round < 100 ? 40 : 3000);
+        for (size_t i = 0; i < len; ++i)
+            body += alphabet[next() % sizeof alphabet];
+        // Its end is the one the test writes: a dot that would end it early is made the start of a line instead.
+        for (size_t at = body.find(".\r"); at != std::string::npos; at = body.find(".\r", at + 2))
+            if (at == 0 || body[at - 1] == '\n')
+                body.insert(at + 1, 1, 'x');
+        body += 'a';
+        const std::string data = body + "\r\n.\r\n";
+        std::string whole;
+        for (int cut = 0; cut < 2; ++cut)
+        {
+            fake f;
+            smtp_session s(plain_config(), f);
+            s.input("HELO x\r\nMAIL FROM:<a@b.org>\r\nRCPT TO:<c@d.org>\r\nDATA\r\n");
+            if (cut == 0)
+                s.input(data);
+            else
+                for (size_t at = 0; at < data.size();)
+                {
+                    const size_t n = std::min<size_t>(data.size() - at, 1 + next() % 7);
+                    s.input(data.substr(at, n));
+                    at += n;
+                }
+            CAPTURE(body);
+            REQUIRE(f.messages.size() == 1);
+            const std::string& m = f.messages[0];
+            if (cut == 0)
+                whole = m;
+            else
+                CHECK(m == whole);
+            for (size_t i = 0; i < m.size(); ++i)
+                if (m[i] == '\r')
+                    CHECK((i + 1 < m.size() && m[i + 1] == '\n'));
+                else if (m[i] == '\n')
+                    CHECK((i > 0 && m[i - 1] == '\r'));
+            CHECK(m.ends_with("\r\n"));
+        }
+        ++checked;
+    }
+    CHECK(checked == 300);
+}
+
 TEST_CASE("a message past the size is read to its end and refused, and the next one is taken")
 {
     fake f;

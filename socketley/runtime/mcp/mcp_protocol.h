@@ -7,6 +7,7 @@
 // answer, and holds no state between two of them.
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,8 @@ struct tool_def
     bool read_only{false}, destructive{true}, idempotent{false}, open_world{true};
     // Called by a key that may administer alone.
     bool admin_only{false};
+    // input_schema read at the first call and kept, so a call does not read it again; a def is never edited after.
+    mutable std::shared_ptr<const json::jvalue> input_doc;
 };
 
 struct resource_def

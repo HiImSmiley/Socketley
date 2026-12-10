@@ -3,6 +3,7 @@
 // deprecated one-shot call is needed.
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -106,9 +107,15 @@ inline std::string hex(const md5_t& d) { return hex(d.data(), d.size()); }
 
 inline std::string sha256_hex(std::string_view s)
 {
+    // One context per thread, set up again for each digest: EVP_Digest made and freed one, two allocations a call.
+    struct ctx_free { void operator()(EVP_MD_CTX* c) const { EVP_MD_CTX_free(c); } };
+    static thread_local const std::unique_ptr<EVP_MD_CTX, ctx_free> held(EVP_MD_CTX_new());
+    EVP_MD_CTX* const ctx = held.get();
     uint8_t  out[EVP_MAX_MD_SIZE];
     unsigned len = 0;
-    EVP_Digest(s.data(), s.size(), out, &len, fetched_sha256(), nullptr);
+    if (!ctx || !EVP_DigestInit_ex2(ctx, fetched_sha256(), nullptr) || !EVP_DigestUpdate(ctx, s.data(), s.size()) ||
+        !EVP_DigestFinal_ex(ctx, out, &len))
+        EVP_Digest(s.data(), s.size(), out, &len, fetched_sha256(), nullptr);
     return hex(out, len);
 }
 

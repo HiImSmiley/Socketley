@@ -510,21 +510,23 @@ void mcp_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
             continue;
         }
         collect();
-        // A tool whose handler waits answers on a later turn, and nothing more is read off the connection meanwhile.
-        auto in_line = std::make_shared<bool>(true);
+        // A tool whose handler waits answers on a later turn, and nothing more is read off the connection meanwhile;
+        // an answer given while its own request is still being handled is in line, which m_handling tells.
         std::weak_ptr<socketley::http::server_conn> weak = c;
         c->waiting = true;
-        handle(*this, m_info, h, body, who, [this, weak, cors = std::move(cors), in_line](reply rep) {
+        socketley::http::server_conn* const outer = m_handling;
+        m_handling = c.get();
+        handle(*this, m_info, h, body, who, [this, weak, cors = std::move(cors)](reply rep) {
             auto cc = weak.lock();
             if (!cc || cc->dead || m_stopped)
                 return;
             cc->waiting = false;
             answer(cc, rep.status, rep.body, cors);
-            if (!*in_line)
+            if (m_handling != cc.get())
                 m_http.resume(cc);
         });
+        m_handling = outer;
         c->in.consume(used);
-        *in_line = false;
     }
 }
 

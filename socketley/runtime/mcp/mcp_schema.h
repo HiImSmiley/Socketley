@@ -15,4 +15,8 @@ namespace socketley::mcp
 // not, or saying the schema itself cannot be read, so a tool whose schema is broken is never called unchecked.
 bool schema_admits(std::string_view schema, const json::jvalue& args, std::string& why);
 
+// The same against a schema already read by schema_read, which is false for a text no JSON object.
+bool schema_read(std::string_view schema, json::jvalue& doc);
+bool schema_admits(const json::jvalue& schema, const json::jvalue& args, std::string& why);
+
 }   // namespace socketley::mcp

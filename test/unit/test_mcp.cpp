@@ -386,3 +386,36 @@ TEST_CASE("a number past a double's range is held to the bounds as the number it
     CHECK(admits(R"({"maximum":1e400})", "1e308"));
     CHECK(!admits(R"({"multipleOf":1e400})", "5"));
 }
+
+TEST_CASE("tools/call: each tool's input schema is read once and held to that tool alone, call after call")
+{
+    fake b;
+    tool_def a, n;
+    a.name = "needs_a";
+    a.input_schema = R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})";
+    n.name = "needs_b";
+    n.input_schema = R"({"type":"object","properties":{"b":{"type":"string"}},"required":["b"]})";
+    b.t = {a, n};
+    const auto refused = [&](const char* tool, const std::string& args) {
+        b.last_args = "untouched";
+        const reply r = handle(b, info, modern("tools/call", tool),
+                               std::string(R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":")") + tool +
+                                   R"(","arguments":)" + args + "," + meta + "}}",
+                               {});
+        REQUIRE(r.status == 200);
+        return js::member(result_of(parsed(r)), "isError") != nullptr && b.last_args == "untouched";
+    };
+    for (int round = 0; round < 3; ++round)
+    {
+        CAPTURE(round);
+        CHECK(!refused("needs_a", R"({"a":1})"));
+        CHECK(!refused("needs_b", R"({"b":"x"})"));
+        CHECK(refused("needs_a", R"({"b":"x"})"));
+        CHECK(refused("needs_b", R"({"a":1})"));
+    }
+    // A copy of a def, as a reload makes, carries what was read and still holds its own tool to it.
+    const std::vector<tool_def> again = b.t;
+    b.t = again;
+    CHECK(refused("needs_a", R"({"a":"one"})"));
+    CHECK(!refused("needs_b", R"({"b":"y"})"));
+}

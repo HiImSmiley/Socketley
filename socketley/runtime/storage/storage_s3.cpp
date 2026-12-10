@@ -1903,6 +1903,8 @@ bool attachment_disposition(std::string_view v)
 void object_headers(const s3_request& q, const object_meta& m, response& r, bool ranged, bool versioned,
                     const std::string* part = nullptr)
 {
+    // Room for what an object's answer usually carries, so the list grows once and not four times.
+    r.headers.reserve(r.headers.size() + 8);
     if (versioned && !has_version(m))
         r.headers.emplace_back("x-amz-version-id", "null");
     r.headers.emplace_back("Accept-Ranges", "bytes");
@@ -2048,9 +2050,10 @@ enum class cond { proceed, not_modified, precondition_failed };
 // RFC 9110 13.2.2's preconditions, against the object as it is now.
 cond evaluate(const s3_request& q, const object_meta& m)
 {
+    std::array<char, 48> tag;
     switch (socketley::http::evaluate({q.header("if-match"), q.header("if-unmodified-since"),
                                        q.header("if-none-match"), q.header("if-modified-since")},
-                                      m.etag(), m.mtime_ms / 1000))
+                                      m.etag_to(tag), m.mtime_ms / 1000))
     {
         case socketley::http::precondition::failed: return cond::precondition_failed;
         case socketley::http::precondition::not_modified: return cond::not_modified;
@@ -2261,6 +2264,8 @@ void storage_run::read_part_list(const std::shared_ptr<conn>& c, const object_me
 void storage_run::op_get_object(const std::shared_ptr<conn>& c, bool head, bool attributes)
 {
     // A key a drive made durable without a version is made first, then read (object_store::durable_hold).
+    if (!m_store.durable_any())
+        return op_get_object_now(c, head, attributes);
     std::weak_ptr<conn> weak = c;
     if (m_store.durable_hold(c->req.bucket, c->req.key, [this, weak, head, attributes]()
         {
@@ -2436,6 +2441,7 @@ void storage_run::op_get_object_now(const std::shared_ptr<conn>& c, bool head, b
         uint64_t first = 0, len = m.size;
         bool ranged = false;
         std::string part_checksum;
+        std::array<char, 48> tag;
         if (part)
         {
             part_list own;
@@ -2469,7 +2475,7 @@ void storage_run::op_get_object_now(const std::shared_ptr<conn>& c, bool head, b
         // A range of an object replaced since the client's copy is no part of it, so the whole object instead.
         else if (const std::string_view rh = rq.header("range");
                  !rh.empty() && !cc->website_status &&
-                 socketley::http::if_range_holds(rq.header("if-range"), m.etag(), m.mtime_ms / 1000))
+                 socketley::http::if_range_holds(rq.header("if-range"), m.etag_to(tag), m.mtime_ms / 1000))
         {
             const http_range hr = http_parse_range(rh, static_cast<size_t>(m.size));
             if (hr.unsatisfiable)

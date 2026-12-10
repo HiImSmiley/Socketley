@@ -240,7 +240,11 @@ std::optional<reply> dispatch(backend& b, const server_info& info, message& m, c
         ++stats().tool_calls;
         // Held to the schema the tool declared before its handler sees them, as every revision asks; what does not
         // fit is the model's to read and correct, a tool's error rather than the protocol's (2025-11-25).
-        if (std::string why; !schema_admits(it->input_schema, args ? *args : no_args, why))
+        if (!it->input_doc)
+            if (auto doc = std::make_shared<js::jvalue>(); schema_read(it->input_schema, *doc))
+                it->input_doc = std::move(doc);
+        if (std::string why; !(it->input_doc ? schema_admits(*it->input_doc, args ? *args : no_args, why)
+                                             : schema_admits(it->input_schema, args ? *args : no_args, why)))
         {
             tool_result out;
             out.content = "[{\"type\":\"text\",\"text\":" + js::quote(why) + "}]";

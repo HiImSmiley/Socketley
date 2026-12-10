@@ -1863,7 +1863,8 @@ void storage_run::response_head_into(std::string& h, const conn& c, const respon
 {
     static thread_local int64_t cached_sec = -1;
     static thread_local std::string cached_date;
-    const int64_t now_s = wall::now_sec();
+    // The Date header counts whole seconds, so the tick the kernel last kept is enough.
+    const int64_t now_s = wall::now_sec_coarse();
     if (now_s != cached_sec)
     {
         cached_sec  = now_s;

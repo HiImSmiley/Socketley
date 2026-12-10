@@ -587,22 +587,32 @@ struct checker
 
 }   // namespace
 
-bool schema_admits(std::string_view schema, const json::jvalue& args, std::string& why)
+bool schema_read(std::string_view schema, json::jvalue& doc)
 {
-    json::jvalue doc;
     // A schema may nest deeper than a document a request sends, and is the tool author's own.
     json::json_policy policy;
     policy.max_depth = max_depth;
-    if (!json::json_reader(schema, policy).document(doc))
+    return json::json_reader(schema, policy).document(doc);
+}
+
+bool schema_admits(const json::jvalue& schema, const json::jvalue& args, std::string& why)
+{
+    checker c(schema);
+    if (c.check(schema, args, {}, 0) == verdict::ok)
+        return true;
+    why = std::move(c.why);
+    return false;
+}
+
+bool schema_admits(std::string_view schema, const json::jvalue& args, std::string& why)
+{
+    json::jvalue doc;
+    if (!schema_read(schema, doc))
     {
         why = "the tool's input schema is no JSON object";
         return false;
     }
-    checker c(doc);
-    if (c.check(doc, args, {}, 0) == verdict::ok)
-        return true;
-    why = std::move(c.why);
-    return false;
+    return schema_admits(doc, args, why);
 }
 
 }   // namespace socketley::mcp

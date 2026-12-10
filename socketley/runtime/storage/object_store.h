@@ -1131,6 +1131,8 @@ public:
     void durable_settle();
     // The reads and opens held until a key's version was made.
     uint64_t durable_held() const { return m_durable_held; }
+    // Whether any key waits to be made durable, so a read that finds none builds no callback.
+    bool durable_any() const { return !m_durable.empty(); }
     // The stat a staging takes of its own key while it makes the version: not held.
     void stat_object_own(std::string_view bucket, std::string_view key, std::function<void(st, const object_meta&)> cb);
     // The open a handle takes of its key once a staging's commit made the version, before that commit is over: not held.

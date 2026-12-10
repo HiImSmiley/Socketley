@@ -17,6 +17,7 @@
 #include "dns_update.h"
 #include "../../shared/util/keyed_hash.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/loop/coarse_clock.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +61,7 @@
 #include "../../shared/util/base64.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/loop/coarse_clock.h"
 #include "../../shared/util/said_once.h"
 #include "../../shared/util/wall_clock.h"
 #include "../../shared/util/text_list.h"
@@ -110,9 +112,10 @@ constexpr int      notify_backoff[] = {1, 3, 7, 15, 31};
 // The client blocks the rate limit remembers, so a flood from forged sources cannot grow the table without end.
 constexpr size_t   rrl_max_blocks = 1u << 18;
 
+// Whole seconds for idle times and backoffs, read from the tick the kernel keeps (coarse_clock.h), twice per TCP answer.
 int64_t steady_sec()
 {
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::seconds>(socketley::coarse_now().time_since_epoch()).count();
 }
 
 // host[:port], [v6]:port or a bare v6 address, the port 53 when none is given.

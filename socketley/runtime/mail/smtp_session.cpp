@@ -80,14 +80,18 @@ bool domain_ok(std::string_view d, bool utf8)
 // lone CR reads the lines this one read; `cr_last_lone` says the last byte, if a CR, has no LF after it either.
 void append_lines(std::string& out, const char* p, size_t n, bool cr_last_lone)
 {
+    // Each CR is found with memchr, so a line costs a vector scan and not a branch per byte.
     size_t from = 0;
-    for (size_t i = 0; i < n; ++i)
-        if (p[i] == '\r' && (i + 1 < n ? p[i + 1] != '\n' : cr_last_lone))
+    for (const char* q = p; (q = static_cast<const char*>(std::memchr(q, '\r', static_cast<size_t>(p + n - q)))); ++q)
+    {
+        const size_t i = static_cast<size_t>(q - p);
+        if (i + 1 < n ? p[i + 1] != '\n' : cr_last_lone)
         {
             out.append(p + from, i + 1 - from);
             out += '\n';
             from = i + 1;
         }
+    }
     out.append(p + from, n - from);
 }
 
