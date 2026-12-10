@@ -15,7 +15,8 @@ ready_tcp() {
     local host=$1 port=$2 timeout=${3:-8}
     local deadline=$(( $(date +%s) + timeout ))
     while [ "$(date +%s)" -le "$deadline" ]; do
-        if nc -z "$host" "$port" 2>/dev/null; then return 0; fi
+        # bash's own connect, so the probe needs no nc, which not every machine has.
+        if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then return 0; fi
         sleep 0.05
     done
     return 1
@@ -186,7 +187,7 @@ PY
 # The runtime's connection count is COUNT in a figure the runtime sampled after
 # this call began, which mattered while figures were pushed on a 250 ms timer:
 # a rising count could not be answered stale, but the fall to zero could, and
-# the readiness probe's own `nc -z` put a 1 into the daemon for a quarter
+# the readiness probe's own connection put a 1 into the daemon for a quarter
 # second -- measured at 7 stale reads in 164 -- while polling until it reads 0
 # exits on a stale zero having proved nothing.
 # ─── AND WHY THE TEST IS STILL ON THE AGE ───────────────────────────────────
