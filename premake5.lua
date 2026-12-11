@@ -293,9 +293,10 @@ workspace "Socketley"
     elseif _OPTIONS["pgo"] == "use" then
         filter "configurations:Release"
             -- sol2 stack_field.hpp:116 reads a string literal through a longer array type, which the profile-driven
-            -- inlining makes -Warray-bounds see at link time, past the system-header exemption.
-            buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
-            linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds" }
+            -- inlining makes -Warray-bounds see at link time, past the system-header exemption; and a clone of
+            -- cache_store's incr reads past its 24-byte to_chars buffer by GCC 16's ranges, where 20 digits are its most.
+            buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
+            linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
             -- llvm-bolt reorders the linked binary next, which needs its symbols and relocations; it is stripped after.
             symbols "On"
             buildoptions { "-g0" }

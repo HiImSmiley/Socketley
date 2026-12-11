@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+# The training of a profile-feedback build: train.py <binary> <dir> <seconds per runtime> <port base>, run by train.sh.
+# Every path a user can make their main work, each with a weight like the one it has in use, and only as much load as
+# the paths that exist only under load need (pipelines, several completions a turn, a full send buffer, shard crossings);
+# a refusal now and then, since its share orders the branches of the functions it shares. The holdout rows of the
+# benchmark table (cache ZRANGE, server ws at 4 KiB, sql's TPC-B transaction) stay out, so they say what users get.
+# The clients are the tests' own (lib_sql_pg, lib_mqtt, lib_kafka) and the standard library's.
+import http.client, json, os, random, re, smtplib, socket, ssl, struct, subprocess, sys, threading, time, traceback
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, 'test', 'integration'))
+import lib_kafka as kf      # noqa: E402
+import lib_mqtt as mq       # noqa: E402
+import lib_sql_pg as pg     # noqa: E402
+
+BIN, T, SECS, PB = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
+CERT, KEY = os.path.join(T, 'cert.pem'), os.path.join(T, 'key.pem')
+R = random.Random(20261211)
+TLS = ssl.create_default_context()
+TLS.check_hostname = False
+TLS.verify_mode = ssl.CERT_NONE
+failed = []
+seen = {}     # (part, answer) -> count, printed at the end so a part that only met refusals shows
+
+
+def saw(part, answer):
+    seen[(part, answer)] = seen.get((part, answer), 0) + 1
+
+
+def cli(*args, stdin=None):
+    r = subprocess.run([BIN, *args], input=stdin, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(' '.join(args[:3]) + ': ' + (r.stdout + r.stderr).strip()[-300:])
+    return r.stdout
+
+
+def wait_port(p, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            socket.create_connection(('127.0.0.1', p), 0.5).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f'port {p} never answered')
+
+
+def create(kind, name, port, *flags):
+    try:
+        cli('create', kind, name, '-p', str(port), *flags, '-s')
+    except RuntimeError as e:
+        with open(os.path.join(T, 'daemon.log'), errors='replace') as f:
+            raise RuntimeError(str(e)[:120] + ' | ' + ' / '.join(f.read().strip().splitlines()[-3:])[-400:])
+    wait_port(port)
+
+
+def size():
+    """A payload length as traffic has them: mostly small, some medium, a few large."""
+    x = R.random()
+    return R.randint(1, 64) if x < 0.5 else R.randint(65, 2000) if x < 0.85 else R.randint(2001, 32768) if x < 0.98 \
+        else R.randint(32769, 300000)
+
+
+def blob(n):
+    return (b'abcdefghijklmnopqrstuvwxyz0123456789' * (n // 36 + 1))[:n]
+
+
+def for_a_while(fn, threads=4, secs=None):
+    """fn(index, deadline) on `threads` threads until the deadline; an exception is counted, not fatal."""
+    end = time.time() + (secs or SECS)
+
+    def run(i):
+        try:
+            fn(i, end)
+        except Exception:
+            failed.append(f'{fn.__name__}[{i}]: ' + traceback.format_exc(limit=2).strip().splitlines()[-1])
+    ts = [threading.Thread(target=run, args=(i,)) for i in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+# ── cache: every command family, RESP pipelines of 1 to 200, the text protocol, pub/sub, blocking pops ─────────────
+def resp(*a):
+    out = b'*%d\r\n' % len(a)
+    for x in a:
+        x = x if isinstance(x, bytes) else str(x).encode()
+        out += b'$%d\r\n%s\r\n' % (len(x), x)
+    return out
+
+
+def read_reply(f):
+    """One reply; its kind ('-' for an error)."""
+    line = f.readline()
+    t = line[:1]
+    if not line:
+        raise RuntimeError('cache closed')
+    if t == b'$':
+        ln = int(line[1:])
+        if ln >= 0:
+            f.read(ln + 2)
+    elif t in (b'*', b'%', b'~', b'>'):
+        m = int(line[1:])
+        for _ in range(max(m, 0) * (2 if t == b'%' else 1)):
+            read_reply(f)
+    return t
+
+
+KEYS = 20000
+
+
+def k(prefix, n=KEYS):
+    return b'%s%d' % (prefix, R.randrange(n))
+
+
+def val():
+    return blob(min(size(), 8192))
+
+
+def tagged(prefix, n, count):
+    """Keys of one command under one hash tag, as users of a sharded cache write them."""
+    tag = R.randrange(64)
+    return [b'{g%d}%s%d' % (tag, prefix, R.randrange(n)) for _ in range(count)]
+
+
+# (family, weight, a command): the weights follow what caches mostly serve -- strings and hashes first, the rest each
+# with a share of its own; ZRANGE and ZREVRANGE stay out, a benchmark row checks them untrained.
+CACHE_MIX = [
+    ('strings', 30, lambda: R.choice((
+        lambda: resp('GET', k(b's')), lambda: resp('GET', k(b's')), lambda: resp('SET', k(b's'), val()),
+        lambda: resp('SET', k(b's'), val(), 'EX', R.randint(1, 300)), lambda: resp('SET', k(b's'), val(), 'NX'),
+        lambda: resp('SETEX', k(b's'), R.randint(1, 300), val()), lambda: resp('GETSET', k(b's'), val()),
+        lambda: resp('GETDEL', k(b's')), lambda: resp('APPEND', k(b's'), blob(R.randint(1, 64))),
+        lambda: resp('STRLEN', k(b's')), lambda: resp('GETRANGE', k(b's'), 0, R.randint(0, 100)),
+        lambda: resp('SETRANGE', k(b's'), R.randint(0, 50), b'xy'), lambda: resp('INCR', k(b'n', 500)),
+        lambda: resp('DECR', k(b'n', 500)), lambda: resp('INCRBY', k(b'n', 500), R.randint(-9, 9)),
+        lambda: resp('INCRBYFLOAT', k(b'f', 200), '1.5'), lambda: resp('SETNX', k(b's'), val()),
+        lambda: resp('MGET', *tagged(b's', 300, R.randint(2, 30))),
+        lambda: resp('MSET', *[x for key in tagged(b's', 300, R.randint(1, 10)) for x in (key, val())])))()),
+    ('keys', 8, lambda: R.choice((
+        lambda: resp('DEL', k(b's')), lambda: resp('UNLINK', k(b's')), lambda: resp('EXISTS', *tagged(b's', 300, 2)),
+        lambda: resp('TYPE', k(b'h', 2000)), lambda: resp('EXPIRE', k(b's'), R.randint(1, 300)),
+        lambda: resp('PEXPIRE', k(b's'), R.randint(100, 300000)), lambda: resp('TTL', k(b's')), lambda: resp('PTTL', k(b's')),
+        lambda: resp('PERSIST', k(b's')), lambda: resp('TOUCH', k(b's')), lambda: resp('SET', *tagged(b'r', 50, 1), b'v'), lambda: resp('RENAME', *tagged(b's', 300, 2)),
+        lambda: resp('COPY', *tagged(b's', 300, 2), 'REPLACE'), lambda: resp('SCAN', R.randrange(1000), 'COUNT', 50),
+        lambda: resp('SCAN', 0, 'MATCH', 'h1*', 'COUNT', 100), lambda: resp('EXPIRETIME', k(b's')),
+        lambda: resp('RANDOMKEY'), lambda: resp('DBSIZE')))()),
+    ('hashes', 16, lambda: R.choice((
+        lambda: resp('HSET', k(b'h', 2000), k(b'f', 40), val()),
+        lambda: resp('HSET', k(b'h', 2000), *[x for j in range(R.randint(2, 8)) for x in (b'f%d' % j, blob(R.randint(1, 100)))]),
+        lambda: resp('HGET', k(b'h', 2000), k(b'f', 40)), lambda: resp('HMGET', k(b'h', 2000), b'f1', b'f2', b'f3'),
+        lambda: resp('HGETALL', k(b'h', 2000)), lambda: resp('HDEL', k(b'h', 2000), k(b'f', 40)),
+        lambda: resp('HINCRBY', k(b'h', 2000), b'cnt', 1), lambda: resp('HEXISTS', k(b'h', 2000), k(b'f', 40)),
+        lambda: resp('HLEN', k(b'h', 2000)), lambda: resp('HKEYS', k(b'h', 2000)), lambda: resp('HVALS', k(b'h', 2000)),
+        lambda: resp('HSETNX', k(b'h', 2000), k(b'f', 40), b'v'), lambda: resp('HSTRLEN', k(b'h', 2000), b'f1'),
+        lambda: resp('HSCAN', k(b'h', 2000), 0)))()),
+    ('lists', 12, lambda: R.choice((
+        lambda: resp('LPUSH', k(b'l', 300), *[val() for _ in range(R.randint(1, 5))]),
+        lambda: resp('RPUSH', k(b'l', 300), val()), lambda: resp('LPOP', k(b'l', 300)), lambda: resp('RPOP', k(b'l', 300)),
+        lambda: resp('LLEN', k(b'l', 300)), lambda: resp('LRANGE', k(b'l', 300), 0, R.randint(0, 100)),
+        lambda: resp('LINDEX', k(b'l', 300), R.randint(-5, 5)), lambda: resp('LSET', k(b'l', 300), 0, b'x'),
+        lambda: resp('LREM', k(b'l', 300), 1, b'x'), lambda: resp('LTRIM', k(b'l', 300), 0, 200),
+        lambda: resp('LINSERT', k(b'l', 300), 'BEFORE', b'x', b'y'),
+        lambda: resp('LMOVE', *tagged(b'L', 20, 2), 'LEFT', 'RIGHT'), lambda: resp('RPUSH', *tagged(b'L', 20, 1), val()), lambda: resp('RPOPLPUSH', *tagged(b'L', 20, 2))))()),
+    ('sets', 10, lambda: R.choice((
+        lambda: resp('SADD', k(b'S', 500), *[k(b'm', 2000) for _ in range(R.randint(1, 6))]),
+        lambda: resp('SREM', k(b'S', 500), k(b'm', 2000)), lambda: resp('SISMEMBER', k(b'S', 500), k(b'm', 2000)),
+        lambda: resp('SMISMEMBER', k(b'S', 500), k(b'm', 2000), k(b'm', 2000)), lambda: resp('SCARD', k(b'S', 500)),
+        lambda: resp('SMEMBERS', k(b'S', 500)), lambda: resp('SRANDMEMBER', k(b'S', 500), 3), lambda: resp('SPOP', k(b'S', 500)),
+        lambda: resp('SADD', *tagged(b'S', 20, 1), *[k(b'm', 50) for _ in range(5)]), lambda: resp('SINTER', *tagged(b'S', 20, 2)), lambda: resp('SUNION', *tagged(b'S', 20, 2)),
+        lambda: resp('SDIFF', *tagged(b'S', 20, 2)), lambda: resp('SINTERSTORE', *tagged(b'S', 20, 3)),
+        lambda: resp('SMOVE', *tagged(b'S', 20, 2), k(b'm', 50)), lambda: resp('SSCAN', k(b'S', 500), 0)))()),
+    ('zsets', 10, lambda: R.choice((
+        lambda: resp('ZADD', k(b'z', 200), *[x for _ in range(R.randint(1, 5)) for x in (R.randrange(10 ** 6), k(b'm', 5000))]),
+        lambda: resp('ZADD', k(b'z', 200), 'XX', 'CH', R.randrange(10 ** 6), k(b'm', 5000)),
+        lambda: resp('ZINCRBY', k(b'z', 200), 2, k(b'm', 5000)), lambda: resp('ZSCORE', k(b'z', 200), k(b'm', 5000)),
+        lambda: resp('ZREM', k(b'z', 200), k(b'm', 5000)), lambda: resp('ZCARD', k(b'z', 200)),
+        lambda: resp('ZCOUNT', k(b'z', 200), 0, R.randrange(10 ** 6)), lambda: resp('ZRANK', k(b'z', 200), k(b'm', 5000)),
+        lambda: resp('ZREVRANK', k(b'z', 200), k(b'm', 5000)),
+        lambda: resp('ZRANGEBYSCORE', k(b'z', 200), R.randrange(10 ** 6), '+inf', 'LIMIT', 0, R.randint(1, 20)),
+        lambda: resp('ZREVRANGEBYSCORE', k(b'z', 200), '+inf', '-inf', 'WITHSCORES', 'LIMIT', 0, 10),
+        lambda: resp('ZPOPMIN', k(b'z', 200)), lambda: resp('ZPOPMAX', k(b'z', 200)),
+        lambda: resp('ZREMRANGEBYSCORE', k(b'z', 200), 0, R.randrange(1000)), lambda: resp('ZSCAN', k(b'z', 200), 0)))()),
+    ('streams', 6, lambda: R.choice((
+        lambda: resp('XADD', k(b'x', 20), '*', 'f', val(), 'g', b'1'), lambda: resp('XADD', k(b'x', 20), 'MAXLEN', '~', 1000, '*', 'f', b'v'),
+        lambda: resp('XLEN', k(b'x', 20)), lambda: resp('XRANGE', k(b'x', 20), '-', '+', 'COUNT', R.randint(1, 50)),
+        lambda: resp('XREVRANGE', k(b'x', 20), '+', '-', 'COUNT', 10),
+        lambda: resp('XREAD', 'COUNT', 20, 'STREAMS', k(b'x', 20), '0-0'),
+        lambda: resp('XREADGROUP', 'GROUP', 'g', 'c%d' % R.randrange(3), 'COUNT', 10, 'STREAMS', b'x%d' % R.randrange(20), '>'),
+        lambda: resp('XACK', b'x%d' % R.randrange(20), 'g', '0-1'), lambda: resp('XPENDING', b'x%d' % R.randrange(20), 'g'),
+        lambda: resp('XTRIM', k(b'x', 20), 'MAXLEN', 2000), lambda: resp('XINFO', 'STREAM', k(b'x', 20))))()),
+    ('server', 3, lambda: R.choice((
+        lambda: resp('PING'), lambda: resp('ECHO', b'hi'), lambda: resp('INFO', 'keyspace'), lambda: resp('PUBLISH', k(b'ch', 10), val()),
+        lambda: resp('EVAL', "return redis.call('GET', KEYS[1])", 1, k(b's')),
+        lambda: resp('EVAL', "redis.call('INCR', KEYS[1]) return redis.call('GET', KEYS[1])", 1, k(b'n', 500))))()),
+    ('errors', 0.3, lambda: R.choice((
+        lambda: resp('LPUSH', k(b'h', 2000), b'x'), lambda: resp('NOSUCHCMD', b'x'), lambda: resp('GET'),
+        lambda: resp('INCR', b's1')))()),
+]
+CACHE_W = [w for _, w, _ in CACHE_MIX]
+
+
+def cache_client(i, end):
+    s = socket.create_connection(('127.0.0.1', PB + (0 if i % 2 else 20)))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    f = s.makefile('rb')
+    while time.time() < end:
+        depth = R.choice((1, 1, 1, 2, 4, 16, 50, 100, 200))
+        fams, out = [], []
+        for fam, _, gen in R.choices(CACHE_MIX, CACHE_W, k=depth):
+            fams.append(fam)
+            out.append(gen())
+        if R.random() < 0.02:       # a transaction around the batch
+            out = [resp('MULTI')] + out + [resp('EXEC')]
+            fams = ['multi'] + fams + ['multi']
+        s.sendall(b''.join(out))
+        for fam in fams:
+            saw('cache ' + fam, 'error' if read_reply(f) == b'-' else 'ok')
+    s.close()
+
+
+def cache_side(i, end):
+    """Pub/sub subscribers, a blocking pop answered by a push, WATCH around a write: one each."""
+    s = socket.create_connection(('127.0.0.1', PB))
+    f = s.makefile('rb')
+    if i == 0:
+        s.sendall(resp('SUBSCRIBE', *[b'ch%d' % j for j in range(10)]) + resp('PSUBSCRIBE', b'ch*'))
+        s.settimeout(0.5)
+        while time.time() < end:
+            try:
+                read_reply(f)
+                saw('cache pubsub', 'message')
+            except (socket.timeout, OSError):
+                pass
+    else:
+        p = socket.create_connection(('127.0.0.1', PB))
+        pf = p.makefile('rb')
+        while time.time() < end:
+            if i == 1:
+                s.sendall(resp('BLPOP', b'bl%d' % R.randrange(4), '0.2'))
+                p.sendall(resp('RPUSH', b'bl%d' % R.randrange(4), val()))
+                read_reply(pf)
+                read_reply(f)
+                saw('cache blocking', 'ok')
+            else:
+                key = k(b'w', 50)
+                s.sendall(resp('WATCH', key) + resp('GET', key) + resp('MULTI') + resp('SET', key, val()) + resp('EXEC'))
+                for _ in range(5):
+                    read_reply(f)
+                saw('cache watch', 'ok')
+        p.close()
+    s.close()
+
+
+def cache_text(i, end):
+    s = socket.create_connection(('127.0.0.1', PB))
+    f = s.makefile('rb')
+    while time.time() < end:
+        n = R.randrange(5000)
+        s.sendall(b'set t%d %s\nget t%d\n' % (n, blob(R.randint(1, 200)), R.randrange(5000)))
+        f.readline()
+        f.readline()
+        saw('cache text', 'ok')
+    s.close()
+
+
+def train_cache():
+    create('cache', 'c', PB + 0)
+    create('cache', 'c2', PB + 20, '--shards', '2')
+    for port in (PB, PB + 20):
+        s = socket.create_connection(('127.0.0.1', port))
+        f = s.makefile('rb')
+        for j in range(20):
+            s.sendall(resp('XGROUP', 'CREATE', b'x%d' % j, 'g', '0', 'MKSTREAM'))
+            read_reply(f)
+        s.close()
+    side = threading.Thread(target=lambda: for_a_while(cache_side, 3))
+    side.start()
+    for_a_while(cache_client, 6)
+    side.join()
+    for_a_while(cache_text, 1, SECS / 3)
+
+
+# ── server: static files over HTTP/1.1 and TLS, a Lua handler, WebSocket and TCP echo ────────────────────────────────
+def http_session(port, paths, end, tls=False, keep=True, extra=None):
+    while time.time() < end:
+        c = (http.client.HTTPSConnection('127.0.0.1', port, context=TLS, timeout=10) if tls
+             else http.client.HTTPConnection('127.0.0.1', port, timeout=10))
+        for _ in range(R.randint(1, 60) if keep else 1):
+            if time.time() >= end:
+                break
+            p = R.choice(paths)
+            h = {'Accept-Encoding': R.choice(('gzip', 'br, gzip', 'identity'))}
+            x = R.random()
+            if x < 0.08:
+                h['Range'] = 'bytes=%d-%d' % (R.randint(0, 50), R.randint(51, 500))
+            elif x < 0.14:
+                h['If-None-Match'] = '"nope"'
+            if extra:
+                h.update(extra)
+            meth = 'HEAD' if R.random() < 0.05 else 'GET'
+            c.request(meth, p if R.random() > 0.03 else '/missing-%d' % R.randrange(9), headers=h)
+            r = c.getresponse()
+            r.read()
+            saw('http %d' % port, r.status)
+        c.close()
+
+
+def ws_open(port, tls=False):
+    s = socket.create_connection(('127.0.0.1', port))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if tls:
+        s = TLS.wrap_socket(s, server_hostname='localhost')
+    s.sendall(b'GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+              b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')
+    buf = b''
+    while b'\r\n\r\n' not in buf:
+        d = s.recv(4096)
+        if not d:
+            raise RuntimeError('ws handshake closed')
+        buf += d
+    return s, buf.split(b'\r\n\r\n', 1)[1]
+
+
+def ws_frame(payload, op=1):
+    mask = os.urandom(4)
+    n = len(payload)
+    head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack('>H', n)
+                                    if n < 65536 else bytes([0x80 | 127]) + struct.pack('>Q', n))
+    return head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+
+def ws_read(s, buf, n_frames):
+    def need(k):
+        nonlocal buf
+        while len(buf) < k:
+            d = s.recv(65536)
+            if not d:
+                raise RuntimeError('ws closed')
+            buf += d
+    for _ in range(n_frames):
+        need(2)
+        ln, at = buf[1] & 127, 2
+        if ln == 126:
+            need(4)
+            ln, at = struct.unpack('>H', buf[2:4])[0], 4
+        elif ln == 127:
+            need(10)
+            ln, at = struct.unpack('>Q', buf[2:10])[0], 10
+        need(at + ln)
+        buf = buf[at + ln:]
+    return buf
+
+
+def ws_size():
+    # 4 KiB and its neighbourhood stay out: a benchmark row of their own checks a size the training never sent.
+    n = size()
+    return n if not 3000 <= n <= 6000 else n // 3
+
+
+def ws_client(port, tls):
+    def fn(i, end):
+        s, buf = ws_open(port, tls)
+        while time.time() < end:
+            depth = R.choice((1, 1, 4, 16, 32))
+            s.sendall(b''.join(ws_frame(blob(min(ws_size(), 60000)), R.choice((1, 2))) for _ in range(depth)))
+            buf = ws_read(s, buf, depth)
+        s.sendall(ws_frame(b'\x03\xe8', 8))
+        s.close()
+    fn.__name__ = 'ws%s' % ('s' if tls else '')
+    return fn
+
+
+def tcp_echo(i, end):
+    s = socket.create_connection(('127.0.0.1', PB + 180))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    while time.time() < end:
+        depth = R.choice((1, 1, 8, 32))
+        msgs = [blob(R.randint(1, 1500)).replace(b'\n', b'') + b'\n' for _ in range(depth)]
+        out = b''.join(msgs)
+        s.sendall(out)
+        got = 0
+        while got < len(out):
+            d = s.recv(65536)
+            if not d:
+                return
+            got += len(d)
+    s.close()
+
+
+def room_client(i, end):
+    s, buf = ws_open(PB + 190)
+    s.settimeout(0.2)
+    while time.time() < end:
+        if i == 0:
+            s.sendall(ws_frame(blob(R.randint(5, 400))))
+        try:
+            d = s.recv(65536)
+            if not d:
+                return
+        except socket.timeout:
+            pass
+        time.sleep(0.002 if i == 0 else 0)
+    s.close()
+
+
+def train_server():
+    site = os.path.join(T, 'www')
+    os.makedirs(os.path.join(site, 'img'), exist_ok=True)
+    files = []
+    for n in (120, 900, 3500, 20000, 140000, 900000):
+        p = '/f%d.%s' % (n, R.choice(('html', 'txt', 'js', 'css', 'json')))
+        with open(site + p, 'wb') as f:
+            f.write(blob(n))
+        files.append(p)
+    with open(os.path.join(site, 'img', 'a.png'), 'wb') as f:
+        f.write(os.urandom(30000))
+    files.append('/img/a.png')
+    with open(os.path.join(site, 'index.html'), 'wb') as f:
+        f.write(b'<html><body>socketley</body></html>')
+    files.append('/')
+    with open(os.path.join(T, 'h.lua'), 'w') as f:
+        f.write('local n = 0\nfunction on_http_request(req)\n  n = n + 1\n'
+                '  if req.path == "/json" then return { status = 200, headers = { ["Content-Type"] = "application/json" },'
+                ' body = "{\\"n\\":" .. n .. "}" } end\n'
+                '  return { status = 200, body = "hello " .. (req.path or "") }\nend\n')
+    with open(os.path.join(T, 'echo.lua'), 'w') as f:
+        f.write('function on_client_message(id, msg) self.send(id, msg) return true end\n')
+    create('server', 'web', PB + 100, '--http', site, '--http-cache', '--shards', '2')
+    create('server', 'webs', PB + 140, '--http', site, '--tls', '--cert', CERT, '--key', KEY)
+    create('server', 'lua', PB + 150, '--lua', os.path.join(T, 'h.lua'))
+    create('server', 'echo', PB + 160, '--lua', os.path.join(T, 'echo.lua'))
+    create('server', 'echos', PB + 170, '--lua', os.path.join(T, 'echo.lua'), '--tls', '--cert', CERT, '--key', KEY)
+    create('server', 'tcp', PB + 180, '--send-to', 'sender')
+    create('server', 'room', PB + 190)
+    for_a_while(lambda i, e: http_session(PB + 100, files, e, keep=i != 3), 4)
+    for_a_while(lambda i, e: http_session(PB + 140, files, e, tls=True, keep=i != 1), 2, SECS / 2)
+    for_a_while(lambda i, e: http_session(PB + 150, ['/', '/json', '/a/b?c=d'], e), 3, SECS / 2)
+    for_a_while(ws_client(PB + 160, False), 4)
+    for_a_while(ws_client(PB + 170, True), 2, SECS / 2)
+    for_a_while(tcp_echo, 4, SECS / 2)
+    for_a_while(room_client, 8, SECS / 2)
+    return files
+
+
+# ── proxy: HTTP to a server, plain and TLS in front, and TCP ────────────────────────────────────────────────────────
+def train_proxy(files):
+    create('proxy', 'px', PB + 1000, '--backend', f'127.0.0.1:{PB + 100}')
+    create('proxy', 'pxs', PB + 1020, '--backend', f'127.0.0.1:{PB + 100}', '--tls', '--cert', CERT, '--key', KEY)
+    create('proxy', 'pxt', PB + 1040, '--backend', f'127.0.0.1:{PB + 180}', '--protocol', 'tcp')
+    # A proxy serves its backend under /<its name>/.
+    for_a_while(lambda i, e: http_session(PB + 1000, ['/px' + p for p in files], e, keep=i != 2, extra={'X-Request-Id': str(i)}), 4)
+    for_a_while(lambda i, e: http_session(PB + 1020, ['/pxs' + p for p in files], e, tls=True), 2, SECS / 2)
+
+    def via_tcp(i, end):
+        s = socket.create_connection(('127.0.0.1', PB + 1040))
+        while time.time() < end:
+            m = blob(R.randint(1, 3000)).replace(b'\n', b'') + b'\n'
+            s.sendall(m)
+            got = 0
+            while got < len(m):
+                d = s.recv(65536)
+                if not d:
+                    return
+                got += len(d)
+        s.close()
+    for_a_while(via_tcp, 2, SECS / 2)
+
+
+# ── mqtt: 3.1.1 and 5, QoS 0/1/2, wildcards, retained messages, fan-in and fan-out ──────────────────────────────────
+def train_mqtt():
+    create('mqtt', 'mq', PB + 300, '--anonymous', '--shards', '2')
+    stop = threading.Event()
+    subs = []
+    for j in range(12):
+        c = mq.connected(PB + 300, 'sub%d' % j, version=R.choice((4, 5)))
+        c.subscribe(('dev/%d/+' % (j % 4), R.choice((0, 1))), ('all/#', 0), ('tele/+/state', R.choice((0, 1, 2))))
+        subs.append(c)
+
+    def drain(c):
+        while not stop.is_set():
+            try:
+                c.read(0.2)
+                c.inbox.clear()
+            except Exception:
+                return
+    ds = [threading.Thread(target=drain, args=(c,)) for c in subs]
+    for t in ds:
+        t.start()
+
+    def pub(i, end):
+        c = mq.connected(PB + 300, 'pub%d' % i, version=4 if i % 2 else 5)
+        n = 0
+        while time.time() < end:
+            q = R.choice((0, 0, 0, 1, 1, 2))
+            topic = R.choice(('dev/%d/temp' % R.randrange(4), 'all/x/%d' % R.randrange(30), 'tele/%d/state' % R.randrange(50),
+                              'other/%d' % R.randrange(100)))
+            c.publish(topic, blob(min(size(), 20000)), qos=q, retain=R.random() < 0.03, wait=q > 0)
+            n += 1
+            if n % 500 == 0:
+                c.ping()
+        c.disconnect()
+    for_a_while(pub, 6)
+    stop.set()
+    for t in ds:
+        t.join()
+    for c in subs:
+        try:
+            c.disconnect()
+        except Exception:
+            pass
+
+
+# ── db: documents over HTTP, keyed, with queries ────────────────────────────────────────────────────────────────────
+def train_db():
+    with open(os.path.join(T, 'dbkeys'), 'w') as f:
+        f.write('backend trainingsecret0123456789\n')
+    os.chmod(os.path.join(T, 'dbkeys'), 0o600)
+    with open(os.path.join(T, 'dbschema'), 'w') as f:
+        f.write('items private level unique:sku\nposts shared\nscores public score\n')
+    os.makedirs(os.path.join(T, 'dbdir'), exist_ok=True)
+    create('db', 'd', PB + 200, '--keys', os.path.join(T, 'dbkeys'), '--schema', os.path.join(T, 'dbschema'), '--shards', '2')
+    H = {'Authorization': 'Bearer trainingsecret0123456789', 'Content-Type': 'application/json'}
+    # The documents a reader finds, written first; each write is durable before its answer, so few.
+    c = http.client.HTTPConnection('127.0.0.1', PB + 200, timeout=10)
+    for col in ('items', 'posts', 'scores'):
+        for n in range(200):
+            c.request('PUT', '/c/%s/d%d' % (col, n), json.dumps({'sku': 's%d' % n, 'level': n % 50, 'score': n % 97, 'text': 'seed'}),
+                      headers=H)
+            c.getresponse().read()
+    c.close()
+
+    def fn(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', PB + 200, timeout=10)
+        while time.time() < end:
+            col = R.choice(('items', 'posts', 'scores'))
+            k = R.randrange(200)
+            x = R.random()
+            if x < 0.35:
+                c.request('GET', '/c/%s/d%d' % (col, k), headers=H)
+            elif x < 0.65:
+                doc = {'sku': 's%d' % k, 'level': R.randrange(50), 'score': R.random() * 100, 'text': 'x' * R.randint(1, 900),
+                       'tags': ['a', 'b'][:R.randint(0, 2)]}
+                c.request('PUT', '/c/%s/d%d' % (col, k), json.dumps(doc), headers=H)
+            elif x < 0.75:
+                c.request('PATCH', '/c/%s/d%d' % (col, k), json.dumps({'inc': {'level': 1}}), headers=H)
+            elif x < 0.85:
+                q = {'where': {'level': {'gte': R.randrange(50)}}, 'sort': R.choice(('-level', 'level')), 'limit': R.randint(1, 50)}
+                c.request('POST', '/c/items/_query', json.dumps(q), headers=H)
+            elif x < 0.92:
+                c.request('POST', '/c/%s' % col, json.dumps({'level': 1, 'text': 'new'}), headers=H)
+            else:
+                c.request('DELETE', '/c/%s/d%d' % (col, k), headers=H)
+            r = c.getresponse()
+            r.read()
+            saw('db', r.status)
+        c.close()
+    for_a_while(fn, 6)
+
+
+# ── sql: the Postgres protocol, simple and extended; DML, DDL, joins, aggregates, every index kind, PL/pgSQL ───────────
+SQL_SETUP = [
+    "CREATE TABLE acct (id int PRIMARY KEY, owner text NOT NULL, balance numeric(12,2) DEFAULT 0, "
+    "opened timestamptz DEFAULT now(), tags text[], meta jsonb, region char(2), active boolean DEFAULT true)",
+    "INSERT INTO acct SELECT g, 'user' || (g % 997), (g % 1000) * 1.5, '2024-01-01'::timestamptz + g * interval '7 minutes', "
+    "ARRAY['t' || (g % 7), 't' || (g % 3)], jsonb_build_object('k', g % 13, 's', 'v' || g, 'n', jsonb_build_array(g % 5, g % 11)), "
+    "(ARRAY['de','us','fr','jp'])[1 + g % 4], g % 9 <> 0 FROM generate_series(1, 30000) g",
+    "CREATE INDEX acct_owner ON acct (owner)",
+    "CREATE INDEX acct_opened ON acct (opened)",
+    "CREATE INDEX acct_tags ON acct USING gin (tags)",
+    "CREATE INDEX acct_meta ON acct USING gin (meta jsonb_path_ops)",
+    "CREATE INDEX acct_region ON acct USING hash (region)",
+    "CREATE INDEX acct_rich ON acct (balance) WHERE balance > 1000",
+    "CREATE INDEX acct_lower ON acct (lower(owner))",
+    "CREATE TABLE item (sku text PRIMARY KEY, title text, price int, stock int, words text[])",
+    "INSERT INTO item SELECT 'sku' || g, 'item number ' || g, g % 500, g % 40, "
+    "ARRAY[(ARRAY['red','blue','green','large','small'])[1 + g % 5], (ARRAY['wood','steel','glass'])[1 + g % 3]] "
+    "FROM generate_series(1, 5000) g",
+    "CREATE INDEX item_words ON item USING gin (words)",
+    "CREATE INDEX item_price ON item (price, stock)",
+    "CREATE TABLE orders (id bigserial PRIMARY KEY, acct int REFERENCES acct, sku text, qty int, at timestamptz DEFAULT now())",
+    "CREATE INDEX orders_acct ON orders (acct)",
+    "CREATE TABLE room (id int, during tstzrange, at point)",
+    "INSERT INTO room SELECT g % 50, tstzrange('2025-01-01'::timestamptz + g * interval '1 hour', "
+    "'2025-01-01'::timestamptz + (g + 2) * interval '1 hour'), point(g % 100, g / 100) FROM generate_series(1, 8000) g",
+    "CREATE INDEX room_during ON room USING gist (during)",
+    "CREATE INDEX room_at ON room USING gist (at)",
+    "CREATE TABLE audit (at timestamptz DEFAULT now(), what text, n int)",
+    "CREATE VIEW rich AS SELECT id, owner, balance FROM acct WHERE balance > 1200",
+    "CREATE MATERIALIZED VIEW per_region AS SELECT region, count(*) n, sum(balance) s FROM acct GROUP BY region",
+    "CREATE FUNCTION fee(b numeric) RETURNS numeric LANGUAGE plpgsql IMMUTABLE AS $$ "
+    "BEGIN IF b > 1000 THEN RETURN b * 0.01; ELSIF b > 100 THEN RETURN 1; END IF; RETURN 0; END $$",
+    "CREATE FUNCTION total(a int) RETURNS bigint LANGUAGE sql STABLE AS 'SELECT coalesce(sum(qty), 0) FROM orders WHERE acct = a'",
+    "CREATE FUNCTION top_of(r text, n int) RETURNS TABLE (rid int, bal numeric) LANGUAGE plpgsql AS $$ BEGIN "
+    "RETURN QUERY SELECT a.id, a.balance FROM acct a WHERE a.region = r ORDER BY a.balance DESC LIMIT n; END $$",
+    "CREATE FUNCTION safe_div(a int, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN "
+    "IF b = 0 THEN RETURN NULL; END IF; RETURN a / b; END $$",
+    "CREATE FUNCTION audit_order() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+    "INSERT INTO audit (what, n) VALUES (TG_OP || ' ' || NEW.sku, NEW.qty); RETURN NEW; END $$",
+    "CREATE TRIGGER orders_audit AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION audit_order()",
+    "CREATE PROCEDURE restock(n int) LANGUAGE plpgsql AS $$ BEGIN "
+    "UPDATE item SET stock = stock + n WHERE stock < 5; COMMIT; DELETE FROM audit WHERE at < now() - interval '1 hour'; END $$",
+    "ANALYZE",
+]
+
+
+def sql_mix():
+    a = R.randint(1, 30000)
+    reg = R.choice(('de', 'us', 'fr', 'jp'))
+    return [
+        # (family, weight, [statements as (sql, params or None)])
+        ('point read', 20, [("SELECT owner, balance, opened FROM acct WHERE id = %d" % a, None)]),
+        ('point read', 18, [("SELECT owner, balance, opened FROM acct WHERE id = $1", [str(a).encode()])]),
+        ('index scan', 6, [("SELECT id, balance FROM acct WHERE owner = $1 ORDER BY id LIMIT 20", [b'user%d' % (a % 997)])]),
+        ('index scan', 3, [("SELECT id FROM acct WHERE lower(owner) = 'user%d' AND active" % (a % 997), None)]),
+        ('index scan', 2, [("SELECT count(*) FROM acct WHERE balance > %d" % R.randint(1001, 1490), None)]),
+        ('range scan', 4, [("SELECT sku, title, price FROM item WHERE price BETWEEN %d AND %d ORDER BY price DESC LIMIT %d"
+                            % (a % 400, a % 400 + 20, R.randint(1, 30)), None)]),
+        ('range scan', 2, [("SELECT count(*) FROM acct WHERE opened BETWEEN '2024-02-01' AND '2024-02-0%d'" % R.randint(2, 9), None)]),
+        ('gin', 3, [("SELECT count(*) FROM acct WHERE tags @> ARRAY['t%d']" % R.randrange(7), None)]),
+        ('gin', 2, [("SELECT id FROM acct WHERE meta @> '{\"k\": %d}' LIMIT 10" % R.randrange(13), None)]),
+        ('gin', 2, [("SELECT sku FROM item WHERE words && ARRAY['%s', '%s'] LIMIT 20"
+                     % (R.choice(('red', 'blue', 'green', 'large', 'small')), R.choice(('wood', 'steel'))), None)]),
+        ('hash', 2, [("SELECT count(*) FROM acct WHERE region = '%s'" % reg, None)]),
+        ('gist', 2, [("SELECT count(*) FROM room WHERE during && tstzrange('2025-01-%02d', '2025-01-%02d')"
+                      % (R.randint(1, 20), R.randint(21, 28)), None)]),
+        ('gist', 1, [("SELECT id FROM room ORDER BY at <-> point(%d, %d) LIMIT 5" % (R.randrange(100), R.randrange(80)), None)]),
+        ('aggregate', 4, [("SELECT owner, count(*), sum(balance), avg(balance), max(opened) FROM acct WHERE id < %d "
+                           "GROUP BY owner ORDER BY 2 DESC LIMIT 5" % R.randint(100, 5000), None)]),
+        ('aggregate', 2, [("SELECT region, active, count(*), string_agg(DISTINCT owner, ',' ORDER BY owner) FILTER (WHERE id < 50) "
+                           "FROM acct GROUP BY ROLLUP (region, active)", None)]),
+        ('aggregate', 1, [("SELECT min(balance), bool_and(active), array_agg(id ORDER BY id DESC), count(DISTINCT region) "
+                           "FROM acct WHERE id BETWEEN %d AND %d" % (a, a + 40), None)]),
+        ('join', 4, [("SELECT a.id, o.sku, o.qty, i.title FROM acct a JOIN orders o ON o.acct = a.id "
+                      "JOIN item i ON i.sku = o.sku WHERE a.id = %d" % a, None)]),
+        ('join', 2, [("SELECT a.region, count(o.id) FROM acct a LEFT JOIN orders o ON o.acct = a.id WHERE a.id < %d "
+                      "GROUP BY a.region" % R.randint(200, 3000), None)]),
+        ('join', 1, [("SELECT i.sku FROM item i WHERE EXISTS (SELECT 1 FROM orders o WHERE o.sku = i.sku) AND i.price < %d "
+                      "LIMIT 10" % R.randint(10, 400), None)]),
+        ('subquery', 2, [("SELECT id, balance FROM acct WHERE balance > (SELECT avg(balance) FROM acct WHERE region = '%s') "
+                          "AND id < 2000 LIMIT 10" % reg, None)]),
+        ('window', 2, [("WITH t AS (SELECT owner, balance, row_number() OVER (PARTITION BY owner ORDER BY balance DESC) r, "
+                        "sum(balance) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM acct WHERE id < %d) "
+                        "SELECT owner, balance, s FROM t WHERE r = 1 LIMIT 10" % R.randint(200, 2000), None)]),
+        ('set ops', 1, [("SELECT owner FROM acct WHERE id < 50 UNION SELECT title FROM item WHERE price < 3 "
+                         "EXCEPT SELECT 'user1' ORDER BY 1 LIMIT 20", None)]),
+        ('expressions', 3, [("SELECT meta->>'s', meta->'n'->1, tags[1], upper(owner) || '-' || lpad(id::text, 8, '0'), "
+                             "CASE WHEN balance > 500 THEN 'hi' ELSE 'lo' END, date_trunc('day', opened), "
+                             "extract(dow FROM opened), round(balance * 1.07, 2), coalesce(region, '??'), "
+                             "regexp_replace(owner, '[0-9]+', '#'), to_char(opened, 'YYYY-MM-DD') "
+                             "FROM acct WHERE id BETWEEN %d AND %d" % (a, a + R.randint(0, 50)), None)]),
+        ('view', 2, [("SELECT count(*) FROM rich WHERE owner LIKE 'user1%'", None)]),
+        ('view', 1, [("SELECT * FROM per_region ORDER BY s DESC", None)]),
+        ('function', 3, [("SELECT fee(balance), total(id), safe_div(id, id %% 3) FROM acct WHERE id = %d" % a, None)]),
+        ('function', 1, [("SELECT * FROM top_of('%s', %d)" % (reg, R.randint(1, 20)), None)]),
+        ('update', 6, [("BEGIN", None), ("UPDATE acct SET balance = balance + $1 WHERE id = $2", [b'%d.25' % R.randint(-50, 50), str(a).encode()]),
+                       ("INSERT INTO orders (acct, sku, qty) VALUES ($1, $2, $3) RETURNING id",
+                        [str(a).encode(), b'sku%d' % R.randint(1, 5000), str(R.randint(1, 9)).encode()]),
+                       ("COMMIT" if R.random() < 0.97 else "ROLLBACK", None)]),
+        ('update', 2, [("UPDATE item SET stock = stock - 1 WHERE sku = 'sku%d' AND stock > 0" % R.randint(1, 5000), None)]),
+        ('upsert', 2, [("INSERT INTO item (sku, title, price, stock) VALUES ('sku%d', 'up', %d, 1) ON CONFLICT (sku) "
+                        "DO UPDATE SET stock = item.stock + 1, price = EXCLUDED.price" % (R.randint(1, 6000), R.randint(1, 500)), None)]),
+        ('delete', 1, [("DELETE FROM orders WHERE id IN (SELECT id FROM orders WHERE acct = %d LIMIT 3)" % a, None)]),
+        ('insert', 2, [("INSERT INTO room VALUES (%d, tstzrange(now(), now() + interval '1 hour'), point(%d, %d))"
+                        % (R.randrange(50), R.randrange(100), R.randrange(80)), None)]),
+        ('pl block', 1, [("DO $$ DECLARE s bigint := 0; r record; BEGIN FOR i IN 1..%d LOOP s := s + i %% 7; END LOOP; "
+                          "FOR r IN SELECT id, balance FROM acct WHERE id < 20 LOOP s := s + r.id; END LOOP; "
+                          "IF s < 0 THEN RAISE NOTICE 'neg %%', s; END IF; END $$" % R.randint(10, 3000), None)]),
+        ('pl block', 1, [("DO $$ DECLARE n int := 0; t text := ''; BEGIN WHILE n < %d LOOP n := n + 1; "
+                          "CONTINUE WHEN n %% 3 = 0; t := t || n::text; EXIT WHEN length(t) > 200; END LOOP; "
+                          "PERFORM count(*) FROM acct WHERE id < n; END $$" % R.randint(5, 400), None)]),
+        ('procedure', 0.3, [("CALL restock(%d)" % R.randint(1, 5), None)]),
+        ('ddl', 0.5, [("CREATE TEMP TABLE IF NOT EXISTS scratch (a int, b text)", None),
+                      ("INSERT INTO scratch SELECT g, 'x' || g FROM generate_series(1, %d) g" % R.randint(1, 500), None),
+                      ("CREATE INDEX IF NOT EXISTS scratch_a ON scratch (a)", None),
+                      ("ALTER TABLE scratch ADD COLUMN IF NOT EXISTS c int DEFAULT 7", None),
+                      ("SELECT count(*), sum(c) FROM scratch WHERE a < 100", None), ("DROP TABLE scratch", None)]),
+        ('ddl', 0.1, [("REFRESH MATERIALIZED VIEW per_region", None)]),
+        ('maintenance', 0.1, [("VACUUM ANALYZE orders", None)]),
+        ('session', 0.5, [("SET work_mem = '%dMB'" % R.randint(4, 64), None), ("SHOW work_mem", None), ("RESET work_mem", None)]),
+        ('explain', 0.3, [("EXPLAIN SELECT * FROM acct WHERE id = %d" % a, None)]),
+        ('errors', 0.3, [(R.choice(("INSERT INTO acct (id, owner) VALUES (%d, 'dup')" % a, "SELECT 1 / (id - id) FROM acct WHERE id = %d" % a,
+                                    "SELECT * FROM no_such_table", "SELEC 1")), None)]),
+    ]
+
+
+def train_sql():
+    users = os.path.join(T, 'sqlusers')
+    subprocess.run([BIN, 'stream', 'passwd', users, 'train'], input='trainpw\n', text=True, capture_output=True, check=True)
+    with open(users) as f:
+        lines = [ln.rstrip('\n') + (' admin' if ln.startswith('train:') else '') for ln in f]
+    with open(users, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    os.chmod(users, 0o600)
+    os.makedirs(os.path.join(T, 'sql'), exist_ok=True)
+    create('sql', 'db', PB + 400, '--users', users, '--dir', os.path.join(T, 'sql'), '--shards', '2')
+    for _ in range(100):
+        c = pg.Raw(PB + 400, 'train', 'trainpw', 'postgres')
+        if c.refused is None:
+            break
+        time.sleep(0.2)
+    for q in SQL_SETUP:
+        _, err = c.query(q)
+        saw('sql setup', err or 'ok')
+        if err:
+            failed.append(f'sql setup {err}: {q[:70]}')
+    # COPY, as a load does it.
+    err = c.copy_in("COPY orders (acct, sku, qty) FROM STDIN",
+                    [''.join('%d\tsku%d\t%d\n' % (R.randint(1, 30000), R.randint(1, 5000), R.randint(1, 9)) for _ in range(2000)).encode()
+                     for _ in range(5)])
+    saw('sql copy', err or 'ok')
+    c.close()
+
+    def fn(i, end):
+        c = pg.Raw(PB + 400, 'train', 'trainpw', 'postgres')
+        while time.time() < end:
+            mix = sql_mix()
+            fam, _, stmts = R.choices(mix, [w for _, w, _ in mix])[0]
+            for q, params in stmts:
+                _, err = c.query(q) if params is None else c.extended(q, params, binary_results=R.random() < 0.3)
+                saw('sql ' + fam, err or 'ok')
+        c.close()
+    for_a_while(fn, 8, SECS * 2)
+
+
+# ── stream: the Kafka protocol, batches of mixed sizes in and out ───────────────────────────────────────────────────
+def train_stream():
+    os.makedirs(os.path.join(T, 'stream'), exist_ok=True)
+    create('stream', 'st', PB + 500, '--anonymous', '--dir', os.path.join(T, 'stream'), '--shards', '2')
+    c = kf.Conn(PB + 500)
+    kf.api_versions(c)
+    kf.create_topics(c, 'events', partitions=3)
+    # Small segments, so the training rolls them and retention drops the old ones.
+    kf.create_topics(c, 'logs', partitions=3, configs=(('segment.bytes', '1048576'), ('retention.bytes', '4194304')))
+    c.close()
+
+    def fn(i, end):
+        c = kf.Conn(PB + 500)
+        kf.metadata(c, ['events', 'logs'])
+        offs = {}
+        while time.time() < end:
+            t, p = R.choice(('events', 'logs')), R.randrange(3)
+            x = R.random()
+            if x < 0.55 or i < 3:
+                n = R.choice((1, 1, 5, 20, 100))
+                # A batch under the 1 MB a broker takes by default.
+                recs = [(b'k%d' % R.randrange(1000) if R.random() < 0.7 else None, blob(min(size(), 900000 // n)),
+                         [(b'h', b'v')] if R.random() < 0.2 else []) for _ in range(n)]
+                kf.produce(c, t, p, kf.batch(recs), acks=R.choice((1, -1)))
+                saw('stream produce', 'ok')
+            elif x < 0.85:
+                o = offs.get((t, p), 0)
+                r = kf.fetch(c, t, p, o, max_bytes=R.choice((4096, 65536, 1 << 20)), max_wait=R.choice((0, 0, 50)))
+                offs[(t, p)] = o + R.randint(1, 50)
+                if r is None:
+                    offs[(t, p)] = 0
+                saw('stream fetch', 'ok')
+            elif x < 0.93:
+                kf.offset_commit(c, 'trainers', -1, '', t, p, offs.get((t, p), 0))
+                kf.offset_fetch(c, 'trainers', t, p)
+                saw('stream offsets', 'ok')
+            elif x < 0.98:
+                kf.list_offsets(c, t, p, R.choice((-1, -2)))
+                saw('stream list offsets', 'ok')
+            else:
+                kf.metadata(c, None)
+                saw('stream metadata', 'ok')
+        c.close()
+    for_a_while(fn, 6)
+
+
+# ── storage: S3 without signing -- objects from bytes to megabytes, multipart, listings, versions, copies ────────────
+def s3(c, method, path, body=None, headers=None, fam='object'):
+    c.request(method, path, body, headers or {})
+    r = c.getresponse()
+    data = r.read()
+    saw('storage ' + fam, r.status)
+    return r.status, data
+
+
+def train_storage():
+    os.makedirs(os.path.join(T, 'objects'), exist_ok=True)
+    create('storage', 'obj', PB + 600, '--dir', os.path.join(T, 'objects'), '--anonymous')
+    c = http.client.HTTPConnection('127.0.0.1', PB + 600, timeout=30)
+    for b in ('media', 'backup', 'kept'):
+        s3(c, 'PUT', '/' + b, fam='bucket')
+    s3(c, 'PUT', '/kept?versioning', b'<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>', fam='bucket')
+    # The objects a reader finds, written first.
+    for b in ('media', 'backup', 'kept'):
+        for n in range(0, 300, 2):
+            s3(c, 'PUT', '/%s/dir%d/obj%d' % (b, n % 5, n // 5), blob(R.randint(10, 5000)), fam='seed')
+    c.close()
+
+    def multipart(c, b, key):
+        st, data = s3(c, 'POST', '/%s/%s?uploads' % (b, key), fam='multipart')
+        m = re.search(rb'<UploadId>([^<]+)</UploadId>', data)
+        if not m:
+            return
+        up = m.group(1).decode()
+        etags = []
+        for n in range(1, R.randint(2, 4)):
+            c.request('PUT', '/%s/%s?partNumber=%d&uploadId=%s' % (b, key, n, up), blob(5 * 1024 * 1024 if R.random() < 0.3 else 5 << 20))
+            r = c.getresponse()
+            r.read()
+            saw('storage multipart', r.status)
+            etags.append(r.getheader('ETag'))
+        if R.random() < 0.1:
+            s3(c, 'DELETE', '/%s/%s?uploadId=%s' % (b, key, up), fam='multipart')
+            return
+        xml = '<CompleteMultipartUpload>%s</CompleteMultipartUpload>' % ''.join(
+            '<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>' % (n + 1, e) for n, e in enumerate(etags))
+        s3(c, 'POST', '/%s/%s?uploadId=%s' % (b, key, up), xml.encode(), fam='multipart')
+
+    def fn(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', PB + 600, timeout=60)
+        while time.time() < end:
+            b = R.choice(('media', 'backup', 'kept'))
+            key = 'dir%d/obj%d' % (R.randrange(5), R.randrange(60))
+            x = R.random()
+            if x < 0.30:
+                s3(c, 'PUT', '/%s/%s' % (b, key), blob(size() * R.choice((1, 1, 4))),
+                   {'Content-Type': R.choice(('application/octet-stream', 'image/png', 'text/plain')),
+                    **({'x-amz-meta-owner': 'train'} if R.random() < 0.2 else {})})
+            elif x < 0.60:
+                s3(c, 'GET', '/%s/%s' % (b, key), headers={'Range': 'bytes=0-%d' % R.randint(0, 9999)} if R.random() < 0.15 else {})
+            elif x < 0.66:
+                s3(c, 'HEAD', '/%s/%s' % (b, key))
+            elif x < 0.76:
+                q = R.choice(('list-type=2&prefix=dir%d/&max-keys=%d' % (R.randrange(5), R.randint(5, 200)),
+                              'list-type=2&delimiter=/', 'list-type=2&start-after=dir2/obj1&max-keys=50', 'prefix=dir1/&marker=dir1/obj2'))
+                s3(c, 'GET', '/%s?%s' % (b, q), fam='list')
+            elif x < 0.79:
+                s3(c, 'GET', '/kept?versions&prefix=dir%d/' % R.randrange(5), fam='versions')
+            elif x < 0.82:
+                s3(c, 'PUT', '/%s/copy%d' % (b, R.randrange(100)), headers={'x-amz-copy-source': '/%s/%s' % (b, key)}, fam='copy')
+            elif x < 0.84:
+                s3(c, 'PUT', '/%s/%s?tagging' % (b, key),
+                   b'<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>', fam='tagging')
+            elif x < 0.85 and i < 2:
+                multipart(c, b, 'big/%d' % R.randrange(20))
+            elif x < 0.87:
+                s3(c, 'POST', '/%s?delete' % b, ('<Delete>%s</Delete>' % ''.join(
+                    '<Object><Key>dir%d/obj%d</Key></Object>' % (R.randrange(5), R.randrange(400)) for _ in range(5))).encode(),
+                   fam='delete')
+            elif x < 0.995:
+                s3(c, 'DELETE', '/%s/%s' % (b, key), fam='delete')
+            else:
+                s3(c, 'GET', '/nosuchbucket/x', fam='errors')
+        c.close()
+    for_a_while(fn, 6)
+
+
+# ── web: a site of pages and assets ──────────────────────────────────────────────────────────────────────────────────
+def train_web(files):
+    create('web', 'site', PB + 700, '--root', os.path.join(T, 'www'))
+    for_a_while(lambda i, e: http_session(PB + 700, files, e, keep=i != 2), 4)
+
+
+# ── search: an index written in batches, then queried with filters and sorting ──────────────────────────────────────
+def train_search():
+    with open(os.path.join(T, 'skeys'), 'w') as f:
+        f.write('admin trainingSearchKey0123 admin\n')
+    os.chmod(os.path.join(T, 'skeys'), 0o600)
+    os.makedirs(os.path.join(T, 'search'), exist_ok=True)
+    create('search', 'se', PB + 800, '--keys', os.path.join(T, 'skeys'), '--dir', os.path.join(T, 'search'))
+    H = {'Authorization': 'Bearer trainingSearchKey0123', 'Content-Type': 'application/json'}
+    words = ('socket runtime kernel cache proxy queue stream index search shard replica page block disk network packet '
+             'latency throughput server client token session').split()
+    c = http.client.HTTPConnection('127.0.0.1', PB + 800, timeout=30)
+    c.request('PATCH', '/indexes/docs/settings', json.dumps({'filterableAttributes': ['kind', 'year'], 'sortableAttributes': ['year']}),
+              headers=H)
+    c.getresponse().read()
+    for b in range(10):
+        docs = [{'id': b * 500 + j, 'title': ' '.join(R.choice(words) for _ in range(R.randint(2, 6))),
+                 'body': ' '.join(R.choice(words) for _ in range(R.randint(10, 200))), 'kind': R.choice(('a', 'b', 'c')),
+                 'year': R.randint(1990, 2026)} for j in range(500)]
+        c.request('POST', '/indexes/docs/documents', json.dumps(docs), headers=H)
+        c.getresponse().read()
+    c.close()
+    time.sleep(1)
+
+    def fn(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', PB + 800, timeout=30)
+        while time.time() < end:
+            q = {'q': ' '.join(R.choice(words) for _ in range(R.randint(1, 3))), 'limit': R.randint(1, 40)}
+            if R.random() < 0.3:
+                q['filter'] = 'kind = %s AND year > %d' % (R.choice('abc'), R.randint(1990, 2020))
+            if R.random() < 0.2:
+                q['sort'] = ['year:desc']
+            if R.random() < 0.05:
+                q['q'] = q['q'][:-1] + 'x'    # a typo
+            c.request('POST', '/indexes/docs/search', json.dumps(q), headers=H)
+            r = c.getresponse()
+            r.read()
+            saw('search', r.status)
+        c.close()
+    for_a_while(fn, 4)
+
+
+# ── mail: SMTP in from strangers and by submission, IMAP and POP3 for its users (through an idp runtime) ──────────────
+def train_mail():
+    users = os.path.join(T, 'mailusers')
+    with open(os.path.join(T, 'clients'), 'w') as f:
+        f.write('spa - http://localhost:5173/cb\n')
+    create('idp', 'auth', PB + 920, '--clients', os.path.join(T, 'clients'), '--issuer', 'http://127.0.0.1:%d' % (PB + 920))
+    create('storage', 'mailst', PB + 940, '--dir', os.path.join(T, 'mailstore'), '--anonymous')
+    for u in ('alice', 'bob'):
+        cli('idp-user', 'auth', 'add', u, '--password', u + 'password1', '--email', u + '@example.test')
+    with open(os.path.join(T, 'aliases'), 'w') as f:
+        f.write('info@example.test alice@example.test\n')
+    create('mail', 'm', PB + 900, '--mail-domain', 'example.test', '--idp', 'auth', '--storage', 'mailst/mail',
+           '--aliases', os.path.join(T, 'aliases'), '--tls', '--cert', CERT, '--key', KEY, '--submission', str(PB + 950),
+           '--imap', str(PB + 960), '--pop3', str(PB + 970))
+    for p in (950, 960, 970):
+        wait_port(PB + p)
+
+    def message(frm, to):
+        return ('From: %s\r\nTo: %s\r\nSubject: note %d\r\nDate: Thu, 11 Dec 2026 03:00:00 +0100\r\n'
+                'Message-ID: <%d@client.test>\r\nContent-Type: text/plain\r\n\r\n%s\r\n') % (
+            frm, to, R.randrange(999), R.randrange(10 ** 9), 'line of text\r\n' * R.randint(1, 400))
+
+    def smtp(i, end):
+        while time.time() < end:
+            sub = i % 2 == 0
+            s = smtplib.SMTP('127.0.0.1', PB + (950 if sub else 900), timeout=20)
+            s.ehlo('client.test')
+            s.starttls(context=TLS)
+            s.ehlo('client.test')
+            if sub:
+                s.login('alice', 'alicepassword1')
+            for _ in range(R.randint(1, 20)):
+                to = R.choices(('alice@example.test', 'bob@example.test', 'info@example.test', 'nobody@example.test',
+                                'carol@remote.test'), (30, 30, 10, 1, 5 if sub else 0))[0]
+                frm = 'alice@example.test' if sub else 'dave@sender.test'
+                try:
+                    s.sendmail(frm, [to], message(frm, to))
+                    saw('mail smtp', 'sent')
+                except smtplib.SMTPException as e:
+                    saw('mail smtp', type(e).__name__)
+                    s.rset()
+            s.quit()
+
+    def imap(i, end):
+        import imaplib
+        while time.time() < end:
+            m = imaplib.IMAP4('127.0.0.1', PB + 960)
+            m.starttls(TLS)
+            m.login('bob' if i else 'alice', ('bob' if i else 'alice') + 'password1')
+            for _ in range(R.randint(5, 30)):
+                x = R.random()
+                try:
+                    if x < 0.2:
+                        r = m.select('INBOX')
+                    elif x < 0.4:
+                        r = m.fetch('1:%d' % R.randint(1, 20), '(FLAGS RFC822.SIZE ENVELOPE)')
+                    elif x < 0.55:
+                        r = m.fetch(str(R.randint(1, 10)), '(BODY.PEEK[])')
+                    elif x < 0.65:
+                        r = m.search(None, R.choice(('ALL', 'UNSEEN', 'SUBJECT note', 'FROM alice')))
+                    elif x < 0.75:
+                        r = m.store(str(R.randint(1, 10)), '+FLAGS', '(\\Seen)')
+                    elif x < 0.82:
+                        r = m.status('INBOX', '(MESSAGES UNSEEN UIDNEXT)')
+                    elif x < 0.88:
+                        r = m.list()
+                    elif x < 0.93:
+                        r = m.uid('FETCH', '1:*', '(UID FLAGS)')
+                    elif x < 0.97:
+                        r = m.copy(str(R.randint(1, 5)), 'Archive') if R.random() < 0.5 else m.create('Archive')
+                    else:
+                        m.store(str(R.randint(1, 10)), '+FLAGS', '(\\Deleted)')
+                        r = m.expunge()
+                    saw('mail imap', r[0])
+                except imaplib.IMAP4.error as e:
+                    saw('mail imap', 'NO')
+                    if 'SELECT' in str(e) or 'state' in str(e):
+                        m.select('INBOX')
+            m.logout()
+
+    def pop3(i, end):
+        import poplib
+        while time.time() < end:
+            p = poplib.POP3('127.0.0.1', PB + 970, timeout=20)
+            p.stls(TLS)
+            p.user('bob')
+            p.pass_('bobpassword1')
+            n, _ = p.stat()
+            saw('mail pop3', 'stat')
+            p.list()
+            for j in range(1, min(n, R.randint(1, 10)) + 1):
+                try:
+                    p.retr(j) if R.random() < 0.7 else p.top(j, 5)
+                    saw('mail pop3', 'retr')
+                except poplib.error_proto:
+                    saw('mail pop3', 'ERR')
+                if R.random() < 0.2:
+                    p.dele(j)
+            p.quit()
+
+    for_a_while(smtp, 3, SECS / 2)
+    for_a_while(lambda i, e: (smtp if i < 2 else imap if i < 4 else pop3)(i % 2, e), 5, SECS / 2)
+
+
+STEPS = [('cache', train_cache), ('server', None), ('proxy', None), ('mqtt', train_mqtt), ('db', train_db),
+         ('sql', train_sql), ('stream', train_stream), ('storage', train_storage), ('web', None), ('search', train_search),
+         ('mail', train_mail)]
+only = set(filter(None, os.environ.get('PGO_ONLY', '').split(',')))
+files = ['/']
+for name, fn in STEPS:
+    if only and name not in only:
+        continue
+    t0 = time.time()
+    try:
+        if name == 'server':
+            files = train_server()
+        elif name == 'proxy':
+            train_proxy(files)
+        elif name == 'web':
+            train_web(files)
+        else:
+            fn()
+        print(f'trained {name} {time.time() - t0:.1f}s', flush=True)
+    except Exception:
+        failed.append(name + ': ' + traceback.format_exc(limit=3).strip().splitlines()[-1])
+        print(f'trained {name}: failed', flush=True)
+for (part, answer), n in sorted(seen.items(), key=str):
+    print(f'  {part}: {answer} x{n}')
+for f in failed:
+    print('  ' + f[:300])
+# A part that failed leaves its paths cold, which partial training keeps as they are: the build goes on.
+sys.exit(0)
