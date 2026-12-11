@@ -330,6 +330,8 @@ bool storage_run::listen_on(int fd)
     restore_folder_times();
     m_listen_fd = fd;
     arm_accept();
+    // The renames the last run left unfinished, settled once the siblings answer for their new keys.
+    m_store.seg_settle_moves();
     tell_started();
     arm_sweep();
     return m_accept_pending;

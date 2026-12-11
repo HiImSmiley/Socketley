@@ -6,6 +6,10 @@
 // (open_file takes a header whose rename is in flight from it), and a crash anywhere in between is settled by
 // the next start: a file whose rename slot names a key whose path holds the same file is the old name of a
 // rename that was made, and is unlinked; any other is rolled back to its old key.
+//
+// A record is renamed into a record of the new key's owner, with no file written: a mark in the old key's log names
+// the new key until the old key is removed, and a start that finds the mark asks whether the new key holds the same
+// version (seg_settle_moves), as a file's rename slot asks of the new key's path.
 #include "object_store.h"
 
 #include <csignal>
@@ -13,6 +17,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#include "../../shared/persist/segment_log_batch.h"
 #include "../../shared/util/logging.h"
 
 namespace socketley::storage
@@ -31,6 +36,9 @@ struct object_store::move_state
     int           fd{-1};
     // The lane of `from` is held, which every step until the link lets go of.
     bool          laned{false};
+    // A record's rename: its new record's image, and whether its mark is written (seg_renaming holds `from`).
+    std::string   image;
+    bool          record{false};
 };
 
 void object_store::kill_in_move(std::string_view step, std::string_view from) const
@@ -133,19 +141,159 @@ void object_store::move_local(std::string_view bucket_name, std::string_view fro
     };
     lane_enter(*b, mv->from, [this, mv, body]()
     {
-        as_file(mv->bname, mv->from, [this, mv, body](st s)
+        auto by_file = [this, mv, body]()
+        {
+            as_file(mv->bname, mv->from, [this, mv, body](st s)
+            {
+                if (!*mv->alive)
+                    return;
+                if (s == st::ok)
+                {
+                    body();
+                    return;
+                }
+                mv->laned = true;
+                move_end(mv, s);
+            });
+        };
+        if (bucket* bp = find_bucket(mv->bname); bp && bp->seg_at.contains(mv->from))
+        {
+            move_record(mv, std::move(by_file));
+            return;
+        }
+        by_file();
+    });
+}
+
+void object_store::move_record(std::shared_ptr<move_state> mv, std::function<void()> by_file)
+{
+    mv->laned = true;
+    bucket* b = find_bucket(mv->bname);
+    if (!b)
+    {
+        move_end(mv, st::no_such_bucket);
+        return;
+    }
+    const auto found = b->objects.find(mv->from);
+    const auto off = b->seg_at.find(mv->from);
+    if (found == b->objects.end() || off == b->seg_at.end())
+    {
+        move_end(mv, st::no_such_key);
+        return;
+    }
+    if (b->seg_renaming.contains(mv->from))
+    {
+        move_end(mv, st::busy);
+        return;
+    }
+    mv->meta = found->second;
+    seglog::span sp;
+    if (!b->seg || b->seg->read(off->second, 1, sp) != seglog::read_status::ok || sp.len == 0)
+    {
+        move_end(mv, st::io_error);
+        return;
+    }
+    auto buf = std::make_shared<std::string>(sp.len, '\0');
+    const bool q = m_io->pread(sp.fd, buf->data(), sp.len, sp.pos, [this, mv, buf, by_file](int64_t n)
+    {
+        if (!*mv->alive)
+            return;
+        if (n != static_cast<int64_t>(buf->size()))
+        {
+            move_end(mv, n < 0 ? errno_status(n) : st::io_error);
+            return;
+        }
+        std::string_view image;
+        seglog::batch_view bv;
+        const char* why = nullptr;
+        if (seglog::batch_view::parse(buf->data(), buf->size(), bv, why))
+            seglog::for_each_record(buf->data(), bv, [&](const seglog::record_view& r)
+            {
+                if (!r.value_null && r.key == mv->from)
+                    image = r.value;
+            });
+        const decoded_header d = decode_object_header(image);
+        if (image.empty() || d.status != header_status::ok || d.key != mv->from || !same_version(d.meta, mv->meta))
+        {
+            LOG_WARN(("storage: the record of \"" + mv->from + "\" is not the version its index names; it is not renamed").c_str());
+            move_end(mv, st::io_error);
+            return;
+        }
+        // The record keeps the id it had under its old key (8.2.1), as a renamed file does.
+        const uint64_t fid = file_id_of(mv->meta, mv->bname, mv->from);
+        set_file_id(mv->meta, fid);
+        uint64_t at = 0;
+        const std::string slot = encode_rename_slot(d, mv->to, {}, at, fid);
+        if (slot.empty() || at + slot.size() > image.size())
+        {
+            by_file();
+            return;
+        }
+        mv->image.assign(image);
+        mv->image.replace(at, slot.size(), slot);
+        bucket* bm = find_bucket(mv->bname);
+        if (!bm)
+        {
+            move_end(mv, st::no_such_bucket);
+            return;
+        }
+        bm->seg_renaming.insert(mv->from);
+        mv->record = true;
+        seg_append(*bm, seg_move_key(mv->from), &mv->to, static_cast<int64_t>(now_ms()), [this, mv](int64_t marked)
         {
             if (!*mv->alive)
                 return;
-            if (s == st::ok)
+            if (marked < 0)
             {
-                body();
+                move_end(mv, st::io_error);
                 return;
             }
-            mv->laned = true;
-            move_end(mv, s);
-        });
+            kill_in_move("slot", mv->from);
+            kill_in_move("link", mv->from);
+            // `from` is free for whatever comes next of it while the new key commits, as after a file's link.
+            mv->laned = false;
+            lane_leave(mv->bname, mv->from);
+            commit_request rq;
+            rq.bucket     = mv->bname;
+            rq.key        = mv->to;
+            rq.meta       = mv->meta;
+            rq.image      = std::move(mv->image);
+            rq.cause      = change_cause::copy;
+            rq.who        = mv->who;
+            rq.relaxed    = mv->who.until_flush;
+            rq.moved      = true;
+            rq.moved_from = mv->from;
+            if (!mv->replace)
+                rq.cond.if_none_match = "*";
+            clear_cluster_extra(rq.meta);
+            commit(std::move(rq), [this, mv](put_result p)
+            {
+                if (!*mv->alive)
+                    return;
+                if (p.status == st::ok)
+                {
+                    kill_in_move("committed", mv->from);
+                    move_drop_old(mv);
+                    return;
+                }
+                // Another shard's commit whose answer was lost may still land, so the mark is left for the next start.
+                if (owner_of(mv->bname, mv->to) != m_opts.shard && (p.status == st::io_error || p.status == st::unavailable))
+                {
+                    ++m_unsettled_moves;
+                    LOG_WARN(("storage: the rename of \"" + mv->from + "\" to \"" + mv->to +
+                              "\" was not answered; the next start settles it").c_str());
+                    // Its mark stays the newest of `from`, so a second rename of it is busy until then.
+                    mv->record = false;
+                    move_end(mv, p.status);
+                    return;
+                }
+                seg_unmark(mv->bname, mv->from);
+                move_end(mv, p.status);
+            });
+        }, true);
     });
+    if (!q)
+        move_end(mv, st::io_error);
 }
 
 void object_store::move_slot(std::shared_ptr<move_state> mv)
@@ -339,11 +487,16 @@ void object_store::move_drop_old(std::shared_ptr<move_state> mv)
         if (!*mv->alive)
             return;
         if (s == st::ok)
+        {
             kill_in_move("removed", mv->from);
+            if (mv->record)
+                seg_unmark(mv->bname, mv->from);
+        }
         // The rename is made once `to` is committed; a removal that failed leaves `from` a second name of it,
         // which the next start unlinks.
         if (s != st::ok)
         {
+            mv->record = false;
             ++m_unsettled_moves;
             LOG_WARN(("storage: \"" + mv->from + "\" was renamed to \"" + mv->to +
                       "\" and is left under its old name too until the next start").c_str());
@@ -465,7 +618,11 @@ void object_store::move_end(std::shared_ptr<move_state> mv, st s)
         lane_leave(mv->bname, mv->from);
     }
     if (bucket* b = find_bucket(mv->bname))
+    {
+        if (mv->record)
+            b->seg_renaming.erase(mv->from);
         --b->active_ops;
+    }
     --m_inflight;
     if (s == st::ok)
         ++m_totals.moves;

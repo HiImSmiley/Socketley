@@ -70,6 +70,8 @@ struct seg_entry
     bool        readable{false};
     uint64_t    bytes{0};
     object_meta meta;
+    // A rename's mark: the new key.
+    std::string to;
 };
 
 void replay_log(seglog::log& lg, std::unordered_map<std::string, seg_entry>& out, uint64_t& total)
@@ -89,6 +91,11 @@ void replay_log(seglog::log& lg, std::unordered_map<std::string, seg_entry>& out
             e.readable  = false;
             if (r.value_null)
                 return;
+            if (r.key.starts_with('\xff'))
+            {
+                e.to = std::string(r.value);
+                return;
+            }
             decoded_header d = decode_object_header(r.value);
             if (d.status == header_status::ok && d.key == r.key)
             {
@@ -371,7 +378,7 @@ void object_store::encode_latest(std::string& out, const bucket& b, const std::s
 }
 
 void object_store::seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                              std::function<void(int64_t offset)> then)
+                              std::function<void(int64_t offset)> then, bool dead)
 {
     seglog::log* lg = seg_log(b);
     if (!lg)
@@ -406,7 +413,7 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
     }
     b.seg_active += n;
     // A tombstone is read by nobody: it waits for its compaction, which drops it with the record it ended.
-    if (!image)
+    if (!image || dead)
     {
         b.seg_dead += n;
         m_totals.seg_dead += n;
@@ -830,6 +837,75 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
         });
 }
 
+// ─── Renames ────────────────────────────────────────────────────────────────
+
+void object_store::seg_unmark(std::string_view bucket_name, std::string_view from)
+{
+    if (bucket* b = find_bucket(bucket_name); b && !b->closing)
+        seg_append(*b, seg_move_key(from), nullptr, static_cast<int64_t>(now_ms()), [](int64_t) {});
+}
+
+void object_store::seg_settle_moves()
+{
+    for (auto& [name, bp] : m_buckets)
+    {
+        auto moves = std::move(bp->seg_moves);
+        bp->seg_moves.clear();
+        for (auto& [from, to] : moves)
+        {
+            const auto f = bp->objects.find(from);
+            // A mark outlives its rename only when its old key is still the record it named.
+            if (f == bp->objects.end() || !bp->seg_at.contains(from))
+            {
+                seg_unmark(name, from);
+                continue;
+            }
+            ++m_unsettled_moves;
+            bp->seg_renaming.insert(from);
+            const object_meta was = f->second;
+            open_object(name, to, 0, [this, alive = m_alive, bname = name, from, to, was](open_result o)
+            {
+                if (!*alive)
+                    return;
+                if (o.fd >= 0)
+                    m_loop->close_fd(o.fd);
+                const auto settled = [this, bname, from]()
+                {
+                    --m_unsettled_moves;
+                    if (bucket* b = find_bucket(bname))
+                        b->seg_renaming.erase(from);
+                    seg_unmark(bname, from);
+                };
+                // The new key holds the version: the rename was made and its old key is the one left.
+                if (o.status == st::ok && !o.delete_marker && same_version(o.meta, was))
+                {
+                    remove_local(bname, from, [this, alive, bname, from, to, settled](st s, bool)
+                    {
+                        if (!*alive)
+                            return;
+                        if (s != st::ok)
+                        {
+                            LOG_WARN(("storage: \"" + from + "\" in bucket " + bname + " was renamed to \"" + to +
+                                      "\" and is left under its old name too until the next start").c_str());
+                            return;
+                        }
+                        settled();
+                    }, [was](const object_meta& m) { return same_version(m, was); }, change_cause::renamed);
+                    return;
+                }
+                // The new key never held it: the rename never was, and the old key is as it was.
+                if (o.status == st::ok || o.status == st::no_such_key)
+                {
+                    settled();
+                    return;
+                }
+                LOG_WARN(("storage: the unfinished rename of \"" + from + "\" in bucket " + bname +
+                          " could not be settled; the next start asks again").c_str());
+            });
+        }
+    }
+}
+
 // ─── Out of the log ─────────────────────────────────────────────────────────
 
 void object_store::as_file(std::string_view bucket_name, const std::string& key, std::function<void(st)> then)
@@ -1016,7 +1092,8 @@ bool object_store::seg_convert(const std::string& base, recovery_report& rep, st
         std::string image;
         for (const auto& [key, e] : newest)
         {
-            if (e.tombstone)
+            // A rename's mark is left behind: the record it names is written out under its old key, as it still is.
+            if (e.tombstone || key.starts_with('\xff'))
                 continue;
             if (!read_image(*lg, key, e.offset, image) || !write_out(bfd, tmp_name(), key, image))
             {
@@ -1086,6 +1163,13 @@ bool object_store::recover_seg(bucket& b, bool replay, recovery_report& rep, std
     for (auto& [key, e] : newest)
     {
         // A tombstone ends the record before it, and a file of the key that is there is newer than both.
+        // A rename's mark names the new key of a record whose old key outlived it: settled once the siblings answer.
+        if (key.starts_with('\xff'))
+        {
+            if (!e.tombstone && owner_of(b.name, std::string_view(key).substr(1)) == m_opts.shard)
+                b.seg_moves.emplace_back(key.substr(1), std::move(e.to));
+            continue;
+        }
         if (e.tombstone || owner_of(b.name, key) != m_opts.shard)
             continue;
         if (!e.readable)

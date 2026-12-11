@@ -3,6 +3,8 @@
 # the new one, the second name in tmp/, the new owner's commit, the old name's removal -- and at a commit between its
 # rename and its journal record; after the restart the file is under exactly one of its names, byte for byte, over
 # four shards (SOCKETLEY_STORAGE_KILL_IN_MOVE, SOCKETLEY_STORAGE_KILL_AFTER_RENAME).
+# A small body, a record of the segment log, is killed at the same steps of its rename: after its mark, after the
+# new key's commit, after the old key's removal.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -30,6 +32,9 @@ for step in slot link committed removed commit; do
     for i in 1 2 3; do
         head -c $((70000 + i)) /dev/urandom > "$T/$step-$i.bin"
         s3 "$ANN" -o /dev/null -X PUT -T "$T/$step-$i.bin" "$U/fotos/k$step/f$i.bin"
+        # A small body is a record of the segment log, renamed by a mark in it rather than a slot of a file.
+        head -c $((2000 + i)) /dev/urandom > "$T/$step-s$i.bin"
+        s3 "$ANN" -o /dev/null -X PUT -T "$T/$step-s$i.bin" "$U/fotos/k$step/s$i.bin"
         [ "$step" = commit ] && s3 "$ANN" -o /dev/null -X PUT --data-binary "old $i" "$U/fotos/kcommit/new$i.bin"
     done
 done
@@ -65,12 +70,19 @@ for step in slot link committed removed commit; do
         fi
         sleep 0.3
         "$BIN" stop mvcrash >/dev/null 2>&1; "$BIN" start mvcrash >/dev/null 2>&1; up
+        [ "$step" = commit ] && continue
+        dav "$ANN" -o /dev/null -X MOVE -H "Destination: $U/~dav/fotos/k$step/smoved$i.bin" "$U/~dav/fotos/k$step/s$i.bin"
+        sleep 0.3
+        "$BIN" stop mvcrash >/dev/null 2>&1; "$BIN" start mvcrash >/dev/null 2>&1; up
     done
     restart_with "" || { check "the runtime came back after the $step kill" down up; continue; }
-    for i in 1 2 3; do
+    for i in 1 2 3 s1 s2 s3; do
+        [ "$step" = commit ] && [ "${i#s}" != "$i" ] && continue
         want=$(sha "$T/$step-$i.bin")
         if [ "$step" = commit ]; then
             names="kcommit/new$i.bin"
+        elif [ "${i#s}" != "$i" ]; then
+            names="k$step/$i.bin k$step/smoved${i#s}.bin"
         else
             names="k$step/f$i.bin k$step/moved$i.bin"
         fi

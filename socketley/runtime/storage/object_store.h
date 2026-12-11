@@ -1188,6 +1188,8 @@ public:
     void durable_orphan(std::string_view bucket, std::string_view key);
     // A start's: the versions of the durable journals it found made now, not at their keys' first reads.
     void durable_settle();
+    // A start's: the renames of records the last run did not finish, made or undone once the siblings answer.
+    void seg_settle_moves();
     // The reads and opens held until a key's version was made.
     uint64_t durable_held() const { return m_durable_held; }
     // Whether any key waits to be made durable, so a read that finds none builds no callback.
@@ -1554,6 +1556,10 @@ private:
         std::vector<std::function<void(bool)>> seg_after_dirs;
         // Some shard made the bucket's seg/, so a read of another shard's key that finds no file asks its owner.
         bool        seg_seen{false};
+        // Renames of records a start found unfinished (old key, new key), which seg_settle_moves makes or undoes.
+        std::vector<std::pair<std::string, std::string>> seg_moves;
+        // Records whose rename is under way: a second rename of one is busy, as a file's whose slot is written.
+        std::unordered_set<std::string, string_hash, string_equal> seg_renaming;
     };
 
     bucket* find_bucket(std::string_view name);
@@ -1658,7 +1664,11 @@ private:
     // Appends `key`'s record (`image`, or a tombstone when null) and runs `then(offset)` once it is durable, -1 when
     // the log failed.
     void seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                    std::function<void(int64_t offset)> then);
+                    std::function<void(int64_t offset)> then, bool dead = false);
+    // The log key of the mark a rename of the record `from` leaves until its old key is gone: no valid key starts so.
+    static std::string seg_move_key(std::string_view from) { return "\xff" + std::string(from); }
+    // The rename mark of `from` ended, not waited for: a start that still finds it only asks again.
+    void seg_unmark(std::string_view bucket, std::string_view from);
     // The key's record ended by a durable tombstone before a file takes its place; at once when it has none.
     void seg_end_record(bucket& b, const std::string& key, int64_t mtime_ms, std::function<void(bool)> then);
     // A commit of a body that is a record: appended, durable, then the key's old file removed, then indexed.
@@ -1753,6 +1763,7 @@ private:
     // A header change whose header is read: written into one of its slots, or the object written again with it.
     struct move_state;
     void move_slot(std::shared_ptr<move_state> mv);
+    void move_record(std::shared_ptr<move_state> mv, std::function<void()> by_file);
     void move_commit(std::shared_ptr<move_state> mv);
     void move_back(std::shared_ptr<move_state> mv, st why);
     void move_drop_old(std::shared_ptr<move_state> mv);
