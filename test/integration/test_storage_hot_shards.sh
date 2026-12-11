@@ -35,6 +35,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
 exec 2>&1
+# The crash point of the last case is the rename of a file, so every body is one; test_storage_seg_log.sh crashes records.
+export SOCKETLEY_STORAGE_SEG_MAX=0
 
 echo "=== Integration: every shard answers a hot small object from memory, and never a stale one ==="
 command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 not available"; echo "  Results: 0/0 passed (0 failed)"; exit 0; }

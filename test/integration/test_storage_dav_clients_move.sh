@@ -28,6 +28,8 @@ echo "=== Integration: storage WebDAV MOVE and COPY through rclone and cadaver =
 command -v rclone >/dev/null 2>&1 || { echo "  SKIP: rclone is not installed"; exit 0; }
 [ "$(df -Pk /tmp | awk 'NR==2 {print $4}')" -gt $((12 * 1024 * 1024)) ] || { echo "  SKIP: under 12 GiB free in /tmp"; exit 0; }
 daemon_isolate davclmv
+# A MOVE is checked to leave each object the file it was, so every body is one; test_storage_seg_log.sh moves records.
+export SOCKETLEY_STORAGE_SEG_MAX=0
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 drive_start davclmv --shards 2
