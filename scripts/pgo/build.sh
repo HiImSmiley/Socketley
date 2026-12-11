@@ -44,7 +44,8 @@ make -C make-pgo config="$CONFIG" "$@" ${SOCKETLEY_PGO_TARGETS:-socketley}
 # BOLT lays out a binary of its own build: the same profile without GCC's hot and cold parts, which BOLT splits itself
 # (GCC's LTO names a part's file symbol nothing, and BOLT then finds no parent for a .cold clone of a local function).
 # It keeps its relocations (--emit-relocs in --pgo=use); its instrumented copy runs the same training, every process
-# writing its own counts, and the merged counts lay it out.
+# writing its own counts, and the merged counts lay it out. OpenSSL's RC4_options, assembler with a second entry, stays
+# as it is: llvm-bolt 20 and 21 abort on its "inconsistent branch".
 B=${SOCKETLEY_BOLT_BIN:+$SOCKETLEY_BOLT_BIN/}
 BD=$PROF/bolt
 rm -rf "$BD"; mkdir -p "$BD"
@@ -54,13 +55,13 @@ make -C make-pgo config="$CONFIG" "$@" CXXFLAGS=-fno-reorder-blocks-and-partitio
 cp "$BIN" "$BD/input"
 cp "$BD/pgo" "$BIN"
 "${B}llvm-bolt" "$BD/input" -o "$BD/input.instr" -instrument -instrumentation-file="$BD/prof" -instrumentation-file-append-pid \
-    -instrumentation-sleep-time=0 >"$BD/instrument.log" 2>&1 || { tail -5 "$BD/instrument.log"; exit 2; }
+    -instrumentation-sleep-time=0 -skip-funcs=RC4_options >"$BD/instrument.log" 2>&1 || { tail -5 "$BD/instrument.log"; exit 2; }
 bash scripts/pgo/train.sh "$BD/input.instr" "${SOCKETLEY_PGO_SECONDS:-6}"
 rm -f "$BD/input.instr"
 ls "$BD"/prof.*.fdata >/dev/null 2>&1 || { echo "error: the instrumented binary wrote no profile"; exit 2; }
 "${B}merge-fdata" "$BD"/prof.*.fdata >"$BD/all.fdata" 2>/dev/null
 "${B}llvm-bolt" "$BD/input" -o "$BIN.bolt" -data="$BD/all.fdata" -reorder-blocks=ext-tsp -reorder-functions=cdsort \
-    -split-functions -split-all-cold -split-eh -icf=1 -use-gnu-stack -dyno-stats >"$BD/bolt.log" 2>&1 \
+    -split-functions -split-all-cold -split-eh -icf=1 -use-gnu-stack -dyno-stats -skip-funcs=RC4_options >"$BD/bolt.log" 2>&1 \
     || { tail -5 "$BD/bolt.log"; exit 2; }
 echo "bolt: $(ls "$BD"/prof.*.fdata | wc -l) processes, $(grep -m1 -oE '[0-9]+ out of [0-9]+ functions in the binary \([0-9.]+%\) have non-empty execution profile' "$BD/bolt.log")"
 rm -f "$BD"/prof.*.fdata
