@@ -1002,9 +1002,467 @@ def train_mail():
     for_a_while(lambda i, e: (smtp if i < 2 else imap if i < 4 else pop3)(i % 2, e), 5, SECS / 2)
 
 
-STEPS = [('cache', train_cache), ('server', None), ('proxy', None), ('mqtt', train_mqtt), ('db', train_db),
-         ('sql', train_sql), ('stream', train_stream), ('storage', train_storage), ('web', None), ('search', train_search),
-         ('mail', train_mail)]
+# ── client: the client runtime's own connections, a Lua script driving each, to the echo server and the cache ────────
+def train_client():
+    with open(os.path.join(T, 'cl_echo.lua'), 'w') as f:
+        f.write('local n = 0\nlocal function line() n = n + 1; return string.rep("e", 20 + n % 1400) .. "\\n" end\n'
+                'function on_connect() self.send(line()) end\nfunction on_message(msg) self.send(line()) end\n')
+    with open(os.path.join(T, 'cl_resp.lua'), 'w') as f:
+        f.write('local D = 16\nlocal B = string.rep("*2\\r\\n$4\\r\\nINCR\\r\\n$6\\r\\nctr:cl\\r\\n", D)\nlocal got = {}\n'
+                'function on_connect() self.send(B) end\nfunction on_read(v, id)\n  local n = got[id] or 0\n'
+                '  for i in v:lines() do n = n + 1; if n == D then n = 0; self.send(B) end end\n  got[id] = n\nend\n')
+    with open(os.path.join(T, 'cl_pump.lua'), 'w') as f:
+        f.write('local L = string.rep("s", 4095) .. "\\n"\nlocal function pump()\n  local wm = self.watermark()\n'
+                '  while self.pending() < wm do if not self.send(L) then return end end\nend\n'
+                'function on_connect() pump() end\nfunction on_writable() pump() end\n')
+    sink = socket.socket()
+    sink.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sink.bind(('127.0.0.1', PB + 1110))
+    sink.listen(64)
+
+    def drain(end):
+        sink.settimeout(0.5)
+        conns = []
+        while time.time() < end:
+            try:
+                c, _ = sink.accept()
+                c.setblocking(False)
+                conns.append(c)
+            except socket.timeout:
+                pass
+            for c in conns:
+                try:
+                    while c.recv(1 << 20):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+        for c in conns:
+            c.close()
+    end = time.time() + SECS
+    th = threading.Thread(target=drain, args=(end,))
+    th.start()
+    cli('create', 'client', 'cle', '-t', f'127.0.0.1:{PB + 180}', '--lua', os.path.join(T, 'cl_echo.lua'),
+        '--connections', '8', '-s')
+    cli('create', 'client', 'clr', '-t', f'127.0.0.1:{PB}', '--lua', os.path.join(T, 'cl_resp.lua'),
+        '--connections', '8', '-s')
+    cli('create', 'client', 'clp', '-t', f'127.0.0.1:{PB + 1110}', '--lua', os.path.join(T, 'cl_pump.lua'), '-s')
+    # One that finds no one listening, as a client runtime meets a peer that is down.
+    cli('create', 'client', 'cld', '-t', '127.0.0.1:9', '-s')
+    th.join()
+    for n in ('cle', 'clr', 'clp', 'cld'):
+        cli('stop', n)
+    saw('client', 'ran')
+    sink.close()
+
+
+# ── dns: an authoritative zone over UDP and TCP, names that are and are not there, EDNS, several types ───────────────
+def dns_query(name, qtype, qid, edns):
+    q = struct.pack('>HHHHHH', qid, 0x0100, 1, 0, 0, 1 if edns else 0)
+    q += b''.join(bytes([len(p)]) + p for p in name.encode().split(b'.') if p) + b'\x00' + struct.pack('>HH', qtype, 1)
+    if edns:
+        q += b'\x00' + struct.pack('>HHIH', 41, 4096, 0, 0)
+    return q
+
+
+DNS_NAMES = 3000
+
+
+def train_dns():
+    zone = ['$ORIGIN example.test.', '$TTL 3600',
+            '@ IN SOA ns1.example.test. hostmaster.example.test. 2026121101 7200 3600 1209600 3600',
+            '@ IN NS ns1.example.test.', 'ns1 IN A 192.0.2.1', '@ IN A 192.0.2.10', '@ IN AAAA 2001:db8::10',
+            '@ IN MX 10 mail.example.test.', 'mail IN A 192.0.2.25', '@ IN TXT "v=spf1 mx -all"',
+            'www IN CNAME example.test.', '*.wild IN A 192.0.2.99', '_sip._tcp IN SRV 10 5 5060 mail.example.test.']
+    zone += [f'h{i} IN A 10.0.{i >> 8 & 255}.{i & 255}' for i in range(DNS_NAMES)]
+    zone += [f'h{i} IN AAAA 2001:db8::{i:x}' for i in range(0, DNS_NAMES, 3)]
+    with open(os.path.join(T, 'example.test.zone'), 'w') as f:
+        f.write('\n'.join(zone) + '\n')
+    create_udp = PB + 1120
+    cli('create', 'dns', 'ns', '-p', str(create_udp), '--bind', '127.0.0.1', '--zone', os.path.join(T, 'example.test.zone'),
+        '--proxy', 'none', '--rrl', '0', '-s')
+    time.sleep(0.5)
+    kinds = [(1, 50), (28, 15), (15, 5), (16, 5), (5, 3), (6, 2), (33, 2), (2, 2), (255, 1)]
+
+    def name():
+        x = R.random()
+        if x < 0.8:
+            return f'h{R.randrange(DNS_NAMES)}.example.test'
+        if x < 0.9:
+            return R.choice(('example.test', 'www.example.test', 'mail.example.test', f'a{R.randrange(99)}.wild.example.test',
+                             '_sip._tcp.example.test'))
+        if x < 0.98:
+            return f'x{R.randrange(10 ** 6)}.example.test'
+        return f'h{R.randrange(9)}.other.test'
+
+    def qtype():
+        return R.choices([t for t, _ in kinds], [w for _, w in kinds])[0]
+
+    def udp(i, end):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        qid = i << 12
+        while time.time() < end:
+            burst = R.choice((1, 1, 4, 16))
+            for _ in range(burst):
+                qid = (qid + 1) & 0xffff
+                s.sendto(dns_query(name(), qtype(), qid, R.random() < 0.6), ('127.0.0.1', create_udp))
+            for _ in range(burst):
+                try:
+                    d = s.recv(4096)
+                    saw('dns udp', d[3] & 15 if len(d) > 3 else 'short')
+                except socket.timeout:
+                    saw('dns udp', 'timeout')
+                    break
+        s.close()
+
+    def tcp(i, end):
+        while time.time() < end:
+            s = socket.create_connection(('127.0.0.1', create_udp), 5)
+            f = s.makefile('rb')
+            for _ in range(R.randint(1, 40)):
+                q = dns_query(name(), qtype(), R.randrange(65536), True)
+                s.sendall(struct.pack('>H', len(q)) + q)
+                n = struct.unpack('>H', f.read(2))[0]
+                d = f.read(n)
+                saw('dns tcp', d[3] & 15 if len(d) > 3 else 'short')
+            s.close()
+    for_a_while(lambda i, e: (udp if i < 3 else tcp)(i, e), 4)
+    # A malformed question now and then: the parser's refusals.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for j in range(50):
+        s.sendto(os.urandom(R.randint(1, 40)), ('127.0.0.1', create_udp))
+    s.close()
+
+
+# ── idp: sign-in through the code flow (PKCE and a confidential client), token, refresh, userinfo, discovery, JWKS ──
+def train_idp():
+    import base64, hashlib, urllib.parse
+    ip = PB + 1130
+    with open(os.path.join(T, 'idp_clients'), 'w') as f:
+        f.write('wiki wikisecret0123456789 http://127.0.0.1:9/cb\nspa - http://127.0.0.1:9/cb\n')
+    create('idp', 'sso', ip, '--clients', os.path.join(T, 'idp_clients'), '--issuer', f'http://127.0.0.1:{ip}', '--shards', '2')
+    for u in range(20):
+        cli('idp-user', 'sso', 'add', f'user{u}', '--password', f'password-user{u}', '--email', f'user{u}@example.test')
+    cb = 'http://127.0.0.1:9/cb'
+    basic = {'Authorization': 'Basic ' + base64.b64encode(b'wiki:wikisecret0123456789').decode()}
+
+    def call(c, method, path, form=None, headers=None):
+        h = dict(headers or {})
+        body = None
+        if form is not None:
+            body = urllib.parse.urlencode(form)
+            h['Content-Type'] = 'application/x-www-form-urlencoded'
+        c.request(method, path, body, h)
+        r = c.getresponse()
+        data = r.read()
+        saw('idp ' + path.split('?')[0], r.status)
+        return r.status, data, r
+
+    cookies = {}
+
+    def session(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', ip, timeout=20)
+        while time.time() < end:
+            u = R.randrange(5) + 5 * i
+            pkce = R.random() < 0.5
+            verifier = base64.urlsafe_b64encode(os.urandom(40)).rstrip(b'=').decode()
+            q = dict(client_id='spa' if pkce else 'wiki', redirect_uri=cb, response_type='code', scope='openid profile email',
+                     state=str(R.randrange(10 ** 9)), nonce=str(R.randrange(10 ** 9)))
+            if pkce:
+                q.update(code_challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode(),
+                         code_challenge_method='S256')
+            if u in cookies and R.random() < 0.97:
+                st, _, r = call(c, 'GET', '/authorize?' + urllib.parse.urlencode(q), headers={'Cookie': cookies[u]})
+            else:
+                call(c, 'GET', '/authorize?' + urllib.parse.urlencode(q))
+                pw = f'password-user{u}' if R.random() < 0.9 or u not in cookies else 'wrong-password'
+                st, _, r = call(c, 'POST', '/authorize', dict(q, username=f'user{u}', password=pw))
+                if st == 302:
+                    cookies[u] = (r.getheader('Set-Cookie') or '').split(';')[0]
+            loc = r.getheader('Location') or ''
+            code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(loc).query)).get('code')
+            if not code:
+                continue
+            f = dict(grant_type='authorization_code', code=code, redirect_uri=cb)
+            if pkce:
+                f.update(client_id='spa', code_verifier=verifier)
+            st, body, _ = call(c, 'POST', '/token', f, None if pkce else basic)
+            if st != 200:
+                continue
+            tok = json.loads(body)
+            for _ in range(R.randint(1, 6)):
+                x = R.random()
+                if x < 0.5:
+                    call(c, 'GET', '/userinfo', headers={'Authorization': 'Bearer ' + tok.get('access_token', '')})
+                elif x < 0.75 and tok.get('refresh_token'):
+                    f = dict(grant_type='refresh_token', refresh_token=tok['refresh_token'])
+                    if pkce:
+                        f['client_id'] = 'spa'
+                    st, body, _ = call(c, 'POST', '/token', f, None if pkce else basic)
+                    if st == 200:
+                        tok = json.loads(body)
+                elif x < 0.9:
+                    call(c, 'GET', '/jwks')
+                else:
+                    call(c, 'GET', '/.well-known/openid-configuration')
+        c.close()
+    for_a_while(session, 4)
+
+
+# ── mcp: JSON-RPC over HTTP, the session's opening, tools, resources and prompts, and a refusal now and then ─────────
+def train_mcp():
+    mp = PB + 1140
+    with open(os.path.join(T, 'mcp.lua'), 'w') as f:
+        f.write('local big = string.rep("x", 16384)\n'
+                'mcp.tool{ name = "add", description = "The sum of two integers.", read_only = true,\n'
+                '  input = { type = "object", properties = { a = { type = "integer" }, b = { type = "integer" } }, required = { "a", "b" } },\n'
+                '  output = { type = "object", properties = { result = { type = "integer" } }, required = { "result" } },\n'
+                '  handler = function(args) return { structured = { result = args.a + args.b } } end }\n'
+                'mcp.tool{ name = "text16k", description = "16 KiB of text.", read_only = true, input = \'{"type":"object","properties":{}}\',\n'
+                '  handler = function() return big end }\n'
+                'mcp.tool{ name = "fail", description = "Always fails.", input = \'{"type":"object","properties":{}}\',\n'
+                '  handler = function() error("no") end }\n'
+                'mcp.resource{ uri = "train://info", name = "info", mime = "text/plain", read = function() return "info " .. os.time() end }\n'
+                'mcp.prompt{ name = "summarize", arguments = { { name = "topic", required = true } },\n'
+                '  get = function(args) return "Summarize " .. args.topic .. "." end }\n')
+    create('mcp', 'tools', mp, '--anonymous', '--lua', os.path.join(T, 'mcp.lua'))
+    hdr = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'}
+    calls = [
+        (30, lambda n: {'method': 'tools/call', 'params': {'name': 'add', 'arguments': {'a': n, 'b': n * 3}}}),
+        (10, lambda n: {'method': 'tools/call', 'params': {'name': 'text16k', 'arguments': {}}}),
+        (10, lambda n: {'method': 'tools/list'}),
+        (10, lambda n: {'method': 'resources/list'}),
+        (10, lambda n: {'method': 'resources/read', 'params': {'uri': 'train://info'}}),
+        (5, lambda n: {'method': 'prompts/list'}),
+        (5, lambda n: {'method': 'prompts/get', 'params': {'name': 'summarize', 'arguments': {'topic': 't%d' % n}}}),
+        (5, lambda n: {'method': 'ping'}),
+        (2, lambda n: {'method': 'tools/call', 'params': {'name': 'add', 'arguments': {'a': 'x'}}}),
+        (2, lambda n: {'method': 'tools/call', 'params': {'name': 'fail', 'arguments': {}}}),
+        (1, lambda n: {'method': 'no/such'}),
+    ]
+
+    def rpc(c, body):
+        c.request('POST', '/mcp', body, hdr)
+        r = c.getresponse()
+        r.read()
+        saw('mcp', r.status)
+
+    def client(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', mp, timeout=20)
+        n = 0
+        while time.time() < end:
+            rpc(c, json.dumps({'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {
+                'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'train', 'version': '1'}}}))
+            rpc(c, json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
+            for _ in range(R.randint(1, 30)):
+                n += 1
+                m = R.choices([f for _, f in calls], [w for w, _ in calls])[0](n)
+                rpc(c, json.dumps(dict(m, jsonrpc='2.0', id=n)))
+            if R.random() < 0.05:
+                rpc(c, b'{"jsonrpc":"2.0",')
+                c.close()
+                c = http.client.HTTPConnection('127.0.0.1', mp, timeout=20)
+        c.close()
+    for_a_while(client, 4)
+
+
+# ── metrics: targets scraped each second, the PromQL API over them, and the resolver's query log through LogQL ──────
+def train_metrics():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import urllib.parse
+    ep, mp = PB + 1150, PB + 1160
+
+    class Exporter(BaseHTTPRequestHandler):
+        def do_GET(self):
+            i = int(self.path.rsplit('/', 1)[1])
+            t = int(time.time())
+            lines = ['# HELP train_requests_total Requests.', '# TYPE train_requests_total counter']
+            for j in range(40):
+                lines.append(f'train_requests_total{{path="/p{j}",code="{200 if j % 5 else 500}"}} {t * (j % 7 + 1) + i}')
+            lines += ['# TYPE train_latency_seconds histogram']
+            for le in ('0.01', '0.1', '1', '+Inf'):
+                lines.append(f'train_latency_seconds_bucket{{le="{le}"}} {t % 1000 + len(le)}')
+            lines += [f'train_latency_seconds_sum {t % 97}.5', f'train_latency_seconds_count {t % 1000 + 4}',
+                      f'train_up{{target="{i}"}} 1']
+            b = ('\n'.join(lines) + '\n').encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; version=0.0.4')
+            self.send_header('Content-Length', str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(('127.0.0.1', ep), Exporter)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with open(os.path.join(T, 'targets'), 'w') as f:
+        f.write(''.join(f't{i} http://127.0.0.1:{ep}/m/{i}\n' for i in range(30)))
+    with open(os.path.join(T, 'mkeys'), 'w') as f:
+        f.write('train trainsecret0123456789\n')
+    create('metrics', 'mx', mp, '--scrape', os.path.join(T, 'targets'), '--every', '1s', '--logs', '--keys',
+           os.path.join(T, 'mkeys'))
+    auth = {'Authorization': 'Bearer trainsecret0123456789'}
+    queries = ['train_up', 'sum(rate(train_requests_total[30s]))', 'sum by (code) (rate(train_requests_total[1m]))',
+               'histogram_quantile(0.9, sum by (le) (rate(train_latency_seconds_bucket[1m])))',
+               'topk(3, train_requests_total)', 'count({__name__=~"train_.*"})', 'up', 'nosuch_metric', 'sum(']
+    logq = ['{job="socketley-dns"}', '{job="socketley-dns"} |= "example"', 'sum(count_over_time({job="socketley-dns"}[1m]))']
+
+    def reader(i, end):
+        c = http.client.HTTPConnection('127.0.0.1', mp, timeout=20)
+        while time.time() < end:
+            now = time.time()
+            x = R.random()
+            if x < 0.4:
+                p = '/api/v1/query?' + urllib.parse.urlencode({'query': R.choice(queries)})
+            elif x < 0.7:
+                p = '/api/v1/query_range?' + urllib.parse.urlencode({'query': R.choice(queries), 'start': now - 60,
+                                                                      'end': now, 'step': R.choice((1, 5, 15))})
+            elif x < 0.8:
+                p = R.choice(('/api/v1/labels', '/api/v1/label/__name__/values', '/api/v1/series?match[]=train_up',
+                              '/metrics'))
+            else:
+                p = '/loki/api/v1/' + R.choice(('query', 'query_range')) + '?' + urllib.parse.urlencode(
+                    {'query': R.choice(logq), 'start': int((now - 60) * 1e9), 'end': int(now * 1e9)})
+            c.request('GET', p, headers=auth if R.random() < 0.97 else {})
+            r = c.getresponse()
+            r.read()
+            saw('metrics ' + p.split('?')[0], r.status)
+            time.sleep(0.01)
+        c.close()
+    time.sleep(2)
+    for_a_while(reader, 3)
+    srv.shutdown()
+
+
+# ── tunnel: an edge and an agent signed in through the idp, TCP services offered through it, echo and bulk ───────────
+def train_tunnel():
+    import socketserver
+    te, tt, tb, es = PB + 1170, PB + 1171, PB + 1172, PB + 1173
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            while True:
+                d = self.request.recv(65536)
+                if not d:
+                    return
+                self.request.sendall(d)
+
+    class Srv(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+    srv = Srv(('127.0.0.1', es), Echo)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with open(os.path.join(T, 'tun_clients'), 'w') as f:
+        f.write('socketley - device ssh\n')
+    ip = PB + 1174
+    create('idp', 'tauth', ip, '--clients', os.path.join(T, 'tun_clients'), '--issuer', f'http://127.0.0.1:{ip}')
+    create('tunnel', 'edge', te, '--mode', 'edge', '--idp', 'tauth')
+    inv = cli('tunnel', 'edge', 'invite', 'tagent', '--tcp', f'echo:{tt},bulk:{tb}').strip().splitlines()[-1]
+    cli('create', 'tunnel', 'tagent', '--mode', 'agent', '--to', f'http://127.0.0.1:{te}', '--join', inv,
+        '--offer', f'echo=127.0.0.1:{es},bulk=127.0.0.1:{es}', '-s')
+    wait_port(tt)
+    wait_port(tb)
+
+    def echo(i, end):
+        while time.time() < end:
+            s = socket.create_connection(('127.0.0.1', tt if i % 2 else tb), 10)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for _ in range(R.randint(1, 200)):
+                m = blob(size() if i % 2 else R.randint(65536, 1 << 20))
+                s.sendall(m)
+                got = 0
+                while got < len(m):
+                    d = s.recv(1 << 20)
+                    if not d:
+                        break
+                    got += len(d)
+            saw('tunnel', 'echoed')
+            s.close()
+    for_a_while(echo, 4)
+    srv.shutdown()
+
+
+# ── sync: a directory carried to a storage and one carried back, files written, changed and removed meanwhile ────────
+def train_sync():
+    import hashlib, hmac
+    sp = PB + 1180
+    ak, sk = 'AKIATRAINSYNC0000000', 'trainsyncsecret0123456789trainsy'
+    os.makedirs(os.path.join(T, 'syncstore'), exist_ok=True)
+    create('storage', 'box', sp, '--dir', os.path.join(T, 'syncstore'), '--access-key', ak, '--secret-key', sk)
+
+    def put_bucket(b):
+        amz = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        day = amz[:8]
+        ph = hashlib.sha256(b'').hexdigest()
+        host = f'127.0.0.1:{sp}'
+        can = f'PUT\n/{b}\n\nhost:{host}\nx-amz-content-sha256:{ph}\nx-amz-date:{amz}\n\nhost;x-amz-content-sha256;x-amz-date\n{ph}'
+        scope = f'{day}/us-east-1/s3/aws4_request'
+        sts = f'AWS4-HMAC-SHA256\n{amz}\n{scope}\n' + hashlib.sha256(can.encode()).hexdigest()
+        key = ('AWS4' + sk).encode()
+        for m in (day, 'us-east-1', 's3', 'aws4_request'):
+            key = hmac.new(key, m.encode(), hashlib.sha256).digest()
+        sig = hmac.new(key, sts.encode(), hashlib.sha256).hexdigest()
+        c = http.client.HTTPConnection('127.0.0.1', sp, timeout=20)
+        c.request('PUT', f'/{b}', None, {'Host': host, 'x-amz-content-sha256': ph, 'x-amz-date': amz,
+                  'Authorization': f'AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}'})
+        r = c.getresponse()
+        r.read()
+        saw('sync bucket', r.status)
+        c.close()
+    put_bucket('docs')
+    with open(os.path.join(T, 'synccreds'), 'w') as f:
+        f.write(f'access_key = {ak}\nsecret_key = {sk}\n')
+    os.chmod(os.path.join(T, 'synccreds'), 0o600)
+    src, back = os.path.join(T, 'syncsrc'), os.path.join(T, 'syncback')
+    for d in (src, back):
+        os.makedirs(d, exist_ok=True)
+
+    def write_some(n):
+        for _ in range(n):
+            sub = os.path.join(src, 'd%d' % R.randrange(8))
+            os.makedirs(sub, exist_ok=True)
+            p = os.path.join(sub, 'f%d.%s' % (R.randrange(300), R.choice(('txt', 'jpg', 'bin', 'tmp'))))
+            x = R.random()
+            if x < 0.8:
+                with open(p, 'wb') as f:
+                    f.write(blob(min(size(), 200000)))
+            elif os.path.exists(p):
+                os.remove(p)
+    write_some(300)
+    cli('create', 'sync', 'up', '--dir', src, '--storage', 'box/docs', '--credentials', os.path.join(T, 'synccreds'),
+        '--mode', 'out', '--every', '2s', '-s')
+    cli('create', 'sync', 'down', '--dir', back, '--storage', 'box/docs', '--credentials', os.path.join(T, 'synccreds'),
+        '--mode', 'in', '--every', '2s', '-s')
+    end = time.time() + SECS
+    while time.time() < end:
+        write_some(R.randint(5, 40))
+        time.sleep(0.3)
+    time.sleep(2)
+    saw('sync', 'ran')
+
+
+# ── mesh: a control server and a relay joined to it, the control API's keys and nodes ──────────────────────────────
+def train_mesh():
+    cp, rp = PB + 1190, PB + 1191
+    create('mesh', 'home', cp, '--mode', 'control', '--bind', '127.0.0.1', '--stun', '0')
+    kr = cli('home', 'key', 'create').strip().split()[-1]
+    create('mesh', 'relay', rp, '--mode', 'relay', '--to', f'http://127.0.0.1:{cp}', '--join', kr, '--bind', '127.0.0.1',
+           '--tls', '--cert', CERT, '--key', KEY)
+    for _ in range(20):
+        cli('home', 'key', 'create')
+    c = http.client.HTTPConnection('127.0.0.1', cp, timeout=10)
+    for p in ('/', '/key', '/derpmap', '/machine/register', '/nope'):
+        c.request('GET', p)
+        r = c.getresponse()
+        r.read()
+        saw('mesh ' + p, r.status)
+    c.close()
+
+
+STEPS = [('cache', train_cache), ('server', None), ('proxy', None), ('client', train_client), ('mqtt', train_mqtt),
+         ('db', train_db), ('sql', train_sql), ('stream', train_stream), ('storage', train_storage), ('web', None),
+         ('search', train_search), ('mail', train_mail), ('dns', train_dns), ('idp', train_idp), ('mcp', train_mcp),
+         ('metrics', train_metrics), ('tunnel', train_tunnel), ('sync', train_sync), ('mesh', train_mesh)]
 only = set(filter(None, os.environ.get('PGO_ONLY', '').split(',')))
 files = ['/']
 for name, fn in STEPS:
