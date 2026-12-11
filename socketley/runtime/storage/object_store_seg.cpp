@@ -791,8 +791,54 @@ void object_store::locate(std::string_view bucket_name, std::string_view key,
     cb(st::ok, path.substr(base.size()), at.pos, at.len, b->seg_gen);
 }
 
+void object_store::open_foreign(std::string bucket_name, std::string key, size_t prefetch, uint64_t epoch,
+                                std::function<void(open_result)> cb)
+{
+    bucket* b = find_bucket(bucket_name);
+    if (!b || b->closing)
+    {
+        cb({st::no_such_bucket, -1, {}, 0, {}});
+        return;
+    }
+    const std::string rel = object_rel_path(key);
+    open_file(b->data_fd, rel, key, prefetch,
+        [this, bn = std::move(bucket_name), k = key, prefetch, epoch, cb = std::move(cb)](open_result o) mutable
+        {
+            if (o.status != st::no_such_key || o.delete_marker || !seg_seen(bn))
+            {
+                cb(std::move(o));
+                return;
+            }
+            open_foreign_seg(std::move(bn), std::move(k), prefetch, 2, epoch, std::move(cb));
+        });
+}
+
+void object_store::read_seg_file(std::shared_ptr<seg_file> f, std::string key, uint64_t pos, uint32_t len,
+                                 size_t prefetch, std::function<void(bool, open_result)> done)
+{
+    auto r = std::make_shared<seg_read>();
+    r->key = std::move(key);
+    r->prefetch = prefetch;
+    r->pos = pos;
+    r->fd = *f->fd;
+    r->held = f->fd;
+    r->buf.resize_and_overwrite(len, [](char*, size_t n) { return n; });
+    auto alive = m_alive;
+    const bool q = m_io->pread(r->fd, r->buf.data(), len, pos, [alive, r, done](int64_t n)
+    {
+        if (!*alive)
+            return;
+        open_result out;
+        const bool ok = n == static_cast<int64_t>(r->buf.size()) && seg_result(*r, out);
+        r->held.reset();
+        done(ok, std::move(out));
+    });
+    if (!q)
+        done(false, {});
+}
+
 void object_store::open_foreign_seg(std::string bucket_name, std::string key, size_t prefetch, int tries,
-                                    std::function<void(open_result)> cb)
+                                    uint64_t epoch, std::function<void(open_result)> cb)
 {
     if (!m_peers)
     {
@@ -800,37 +846,10 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
         return;
     }
     auto alive = m_alive;
-    // A read through a file held open; one that finds no record of the key there lets the file go and asks again.
-    auto read = [this, alive, bucket_name, tries](std::shared_ptr<seg_read> r, std::string path)
-    {
-        r->fd = *r->held;
-        const bool q = m_io->pread(r->fd, r->buf.data(), static_cast<uint32_t>(r->buf.size()), r->pos,
-            [this, alive, r, bucket_name, path, tries](int64_t n)
-            {
-                if (!*alive)
-                    return;
-                open_result out;
-                if (n == static_cast<int64_t>(r->buf.size()) && seg_result(*r, out))
-                {
-                    r->held.reset();
-                    r->cb(std::move(out));
-                    return;
-                }
-                if (bucket* bq = find_bucket(bucket_name))
-                    std::erase_if(bq->seg_files, [&](const seg_file& f) { return f.path == path; });
-                r->held.reset();
-                if (tries > 0)
-                    open_foreign_seg(bucket_name, r->key, r->prefetch, tries - 1, std::move(r->cb));
-                else
-                    r->cb({st::io_error, -1, {}, 0, {}});
-            });
-        if (!q)
-            r->cb({st::io_error, -1, {}, 0, {}});
-    };
     const uint32_t owner = owner_of(bucket_name, key);
     m_peers->locate(owner, bucket_name, key,
-        [this, alive, bucket_name, key, prefetch, tries, read, cb](st s, std::string path, uint64_t pos, uint32_t len,
-                                                                     uint32_t gen) mutable
+        [this, alive, bucket_name, key, prefetch, tries, epoch, cb](st s, std::string path, uint64_t pos, uint32_t len,
+                                                                      uint32_t gen) mutable
         {
             if (!*alive)
                 return;
@@ -848,25 +867,41 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
                 open_file(b->data_fd, object_rel_path(key), key, prefetch, std::move(cb));
                 return;
             }
-            auto r = std::make_shared<seg_read>();
-            r->key = key;
-            r->cb = std::move(cb);
-            r->prefetch = prefetch;
-            r->pos = pos;
-            r->buf.resize_and_overwrite(len, [](char*, size_t n) { return n; });
-            for (const auto& f : b->seg_files)
-                if (f.path == path && f.gen == gen)
-                {
-                    r->held = f.fd;
-                    break;
-                }
-            if (r->held)
+            // A read that finds no record of the key there lets the file go and asks again; one that finds it keeps
+            // the place.
+            const auto go = [this, alive, bucket_name, key, prefetch, tries, epoch, pos, len](
+                                std::shared_ptr<seg_file> f, std::function<void(open_result)> then)
             {
-                read(std::move(r), std::move(path));
-                return;
-            }
+                read_seg_file(f, key, pos, len, prefetch,
+                    [this, alive, bucket_name, key, prefetch, tries, epoch, f, pos, len, then = std::move(then)](
+                        bool ok, open_result o) mutable
+                    {
+                        if (!*alive)
+                            return;
+                        if (ok)
+                        {
+                            if (o.status == st::ok)
+                                loc_put_foreign(bucket_name, key, epoch, o.meta, f, pos, len);
+                            then(std::move(o));
+                            return;
+                        }
+                        if (bucket* bq = find_bucket(bucket_name))
+                            std::erase(bq->seg_files, f);
+                        if (tries > 0)
+                            open_foreign_seg(bucket_name, key, prefetch, tries - 1, epoch, std::move(then));
+                        else
+                            then({st::io_error, -1, {}, 0, {}});
+                    });
+            };
+            const uint64_t now = now_ms();
+            for (const auto& f : b->seg_files)
+                if (f->path == path && f->gen == gen && now - f->opened_ms < seg_file_ms)
+                {
+                    go(f, std::move(cb));
+                    return;
+                }
             const bool q = m_io->openat(b->dir_fd, path, O_RDONLY | O_CLOEXEC, 0,
-                [this, alive, r, bucket_name, path, gen, tries, read](int64_t fd)
+                [this, alive, bucket_name, key, prefetch, tries, epoch, path, gen, go, cb](int64_t fd) mutable
                 {
                     if (!*alive)
                     {
@@ -878,32 +913,38 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
                     {
                         // A segment a compaction or a deletion took since the owner answered is asked about again.
                         if (tries > 0)
-                            open_foreign_seg(bucket_name, r->key, r->prefetch, tries - 1, std::move(r->cb));
+                            open_foreign_seg(bucket_name, key, prefetch, tries - 1, epoch, std::move(cb));
                         else
-                            r->cb({st::io_error, -1, {}, 0, {}});
+                            cb({st::io_error, -1, {}, 0, {}});
                         return;
                     }
-                    r->held = std::shared_ptr<const int>(new int(static_cast<int>(fd)), [](const int* p)
+                    auto f = std::make_shared<seg_file>();
+                    f->path = path;
+                    f->gen = gen;
+                    f->opened_ms = now_ms();
+                    f->fd = std::shared_ptr<const int>(new int(static_cast<int>(fd)), [](const int* p)
                     {
                         ::close(*p);
                         delete p;
                     });
                     if (bucket* bq = find_bucket(bucket_name); bq && !bq->closing)
                     {
-                        // The owner's newer count names other files than an older one did, which are let go.
+                        // The owner's newer count names other files than an older one did, which are let go, as are
+                        // files read past their time.
                         const size_t cut = path.rfind('/');
                         const std::string_view dir(path.data(), cut == std::string::npos ? 0 : cut + 1);
-                        std::erase_if(bq->seg_files, [&](const seg_file& f)
+                        std::erase_if(bq->seg_files, [&](const std::shared_ptr<seg_file>& x)
                         {
-                            return f.path == path || (f.gen != gen && f.path.starts_with(dir) &&
-                                                      f.path.find('/', dir.size()) == std::string::npos);
+                            return x->path == path || f->opened_ms - x->opened_ms >= seg_file_ms ||
+                                   (x->gen != gen && x->path.starts_with(dir) &&
+                                    x->path.find('/', dir.size()) == std::string::npos);
                         });
-                        bq->seg_files.push_back({path, gen, r->held});
+                        bq->seg_files.push_back(f);
                     }
-                    read(r, path);
+                    go(std::move(f), std::move(cb));
                 });
             if (!q)
-                r->cb({st::io_error, -1, {}, 0, {}});
+                cb({st::io_error, -1, {}, 0, {}});
         });
 }
 

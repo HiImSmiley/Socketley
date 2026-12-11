@@ -191,6 +191,7 @@ struct seg_file
 {
     std::string path;
     uint32_t gen{0};
+    uint64_t opened_ms{0};
     std::shared_ptr<const int> fd;
 };
 
@@ -1568,7 +1569,7 @@ private:
         uint32_t    seg_gen{0};
         // Other shards' segment files of the bucket that this shard read records from, kept open by path with their
         // owner's count, so a read of one is a pread alone.
-        std::vector<seg_file> seg_files;
+        std::vector<std::shared_ptr<seg_file>> seg_files;
         // The bytes of its records that no key reads, the bytes its active segment holds, which the store rolls
         // itself so the new file's directory is synced, and whether a compaction of it is under way.
         uint64_t    seg_dead{0};
@@ -1709,8 +1710,14 @@ private:
     // The key's record opened as open_object opens a file: the descriptor of its segment, the body at data_off.
     void open_seg(bucket& b, const std::string& key, seg_loc& at, size_t prefetch, std::function<void(open_result)> cb);
     // A sibling's read of another shard's key that found no file: the record asked of its owner, read where it lies.
-    void open_foreign_seg(std::string bucket, std::string key, size_t prefetch, int tries,
+    void open_foreign_seg(std::string bucket, std::string key, size_t prefetch, int tries, uint64_t epoch,
                           std::function<void(open_result)> cb);
+    // Another shard's key read by this one: its file, and when there is none and the bucket has records, its record.
+    void open_foreign(std::string bucket, std::string key, size_t prefetch, uint64_t epoch,
+                      std::function<void(open_result)> cb);
+    // The record of `key` at `pos` of the open file `f`; `done` is told false when what lies there is no record of it.
+    void read_seg_file(std::shared_ptr<seg_file> f, std::string key, uint64_t pos, uint32_t len, size_t prefetch,
+                       std::function<void(bool, open_result)> done);
     // Whether some shard has made the bucket's seg/; looked for until it is there.
     bool seg_seen(std::string_view bucket);
     // `then` once the key's latest version is a file of its own: at once when it is, after seg_out when it is a record.
@@ -1950,6 +1957,22 @@ private:
         object_meta meta;
     };
     std::unordered_map<std::string, kept_file, string_hash, string_equal> m_kept;
+    // Where another shard's record was read, kept as a hot copy of it is (held from its owner, dropped by its
+    // invalidate): the next read is one pread of the file, with no question to the owner and no open.
+    struct foreign_loc
+    {
+        std::weak_ptr<seg_file> file;
+        uint64_t pos{0};
+        uint32_t len{0};
+    };
+    std::unordered_map<std::string, foreign_loc, string_hash, string_equal> m_foreign_at;
+    static constexpr size_t foreign_at_max = 1u << 20;
+    // How long a file of another shard's log is read before its owner is asked again, so a compaction's old file goes.
+    static constexpr uint64_t seg_file_ms = 10000;
+    void loc_put_foreign(std::string_view bucket, std::string_view key, uint64_t epoch, const object_meta& read,
+                         const std::shared_ptr<seg_file>& f, uint64_t pos, uint32_t len);
+    // Whether a read of another shard's key that began at `epoch` saw no drop of it or of its bucket since.
+    bool loc_fresh(std::string_view bucket, std::string_view key, uint64_t epoch);
     // A bound on the descriptors this holds, as the server's and the FastCGI proxy's.
     static constexpr size_t kept_max = 256;
     void kept_drop(std::string_view bucket, std::string_view key);
