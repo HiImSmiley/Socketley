@@ -595,6 +595,10 @@ SQL_SETUP = [
     "'2025-01-01'::timestamptz + (g + 2) * interval '1 hour'), point(g % 100, g / 100) FROM generate_series(1, 8000) g",
     "CREATE INDEX room_during ON room USING gist (during)",
     "CREATE INDEX room_at ON room USING gist (at)",
+    # A booking table's exclusion constraint, as calendars and reservations use it: btree_gist's = beside &&.
+    "CREATE EXTENSION IF NOT EXISTS btree_gist",
+    "CREATE TABLE slot (desk int, during tstzrange, EXCLUDE USING gist (desk WITH =, during WITH &&))",
+    "CREATE FUNCTION near(a int, b int) RETURNS bool LANGUAGE lua IMMUTABLE AS 'return math.abs(a - b) < 3'",
     "CREATE TABLE audit (at timestamptz DEFAULT now(), what text, n int)",
     "CREATE VIEW rich AS SELECT id, owner, balance FROM acct WHERE balance > 1200",
     "CREATE MATERIALIZED VIEW per_region AS SELECT region, count(*) n, sum(balance) s FROM acct GROUP BY region",
@@ -673,6 +677,12 @@ def sql_mix():
         ('delete', 1, [("DELETE FROM orders WHERE id IN (SELECT id FROM orders WHERE acct = %d LIMIT 3)" % a, None)]),
         ('insert', 2, [("INSERT INTO room VALUES (%d, tstzrange(now(), now() + interval '1 hour'), point(%d, %d))"
                         % (R.randrange(50), R.randrange(100), R.randrange(80)), None)]),
+        ('exclude insert', 2, [("INSERT INTO slot VALUES (%d, tstzrange('2025-01-01'::timestamptz + %d * interval '1 minute', "
+                                "'2025-01-01'::timestamptz + %d * interval '1 minute'))%s"
+                                % (R.randrange(200), m, m + R.randint(5, 90), R.choice(('', ' ON CONFLICT DO NOTHING'))), None)
+                               for m in [R.randrange(500000)]]),
+        ('range agg', 0.5, [("SELECT range_agg(during) FROM room WHERE id = %d" % R.randrange(50), None)]),
+        ('lua function', 1, [("SELECT count(*) FROM orders WHERE acct = %d AND near(qty, %d)" % (a, R.randint(1, 9)), None)]),
         ('pl block', 1, [("DO $$ DECLARE s bigint := 0; r record; BEGIN FOR i IN 1..%d LOOP s := s + i %% 7; END LOOP; "
                           "FOR r IN SELECT id, balance FROM acct WHERE id < 20 LOOP s := s + r.id; END LOOP; "
                           "IF s < 0 THEN RAISE NOTICE 'neg %%', s; END IF; END $$" % R.randint(10, 3000), None)]),
@@ -1036,6 +1046,17 @@ def train_client():
         f.write('local L = string.rep("s", 4095) .. "\\n"\nlocal function pump()\n  local wm = self.watermark()\n'
                 '  while self.pending() < wm do if not self.send(L) then return end end\nend\n'
                 'function on_connect() pump() end\nfunction on_writable() pump() end\n')
+    with open(os.path.join(T, 'cl_pump64.lua'), 'w') as f:
+        f.write('local L = string.rep("t", 63) .. "\\n"\nlocal function pump()\n  local wm = self.watermark()\n'
+                '  while self.pending() < wm do if not self.send(L) then return end end\nend\n'
+                'function on_connect() pump() end\nfunction on_writable() pump() end\n')
+    with open(os.path.join(T, 'cl_peer.lua'), 'w') as f:
+        f.write('function on_client_message(id, msg) self.send(id, msg) return true end\n')
+    # The part trains alone, so it starts its clients' peers: an echo server, the same over TLS, a cache, a TLS sink.
+    create('server', 'clpeer', PB + 1111, '--lua', os.path.join(T, 'cl_peer.lua'))
+    create('server', 'clpeers', PB + 1112, '--lua', os.path.join(T, 'cl_peer.lua'), '--tls', '--cert', CERT, '--key', KEY)
+    create('cache', 'clcache', PB + 1113)
+    create('server', 'clsink', PB + 1114, '--tls', '--cert', CERT, '--key', KEY)
     sink = socket.socket()
     sink.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sink.bind(('127.0.0.1', PB + 1110))
@@ -1062,15 +1083,20 @@ def train_client():
     end = time.time() + SECS
     th = threading.Thread(target=drain, args=(end,))
     th.start()
-    cli('create', 'client', 'cle', '-t', f'127.0.0.1:{PB + 180}', '--lua', os.path.join(T, 'cl_echo.lua'),
+    cli('create', 'client', 'cle', '-t', f'127.0.0.1:{PB + 1111}', '--lua', os.path.join(T, 'cl_echo.lua'),
         '--connections', '8', '-s')
-    cli('create', 'client', 'clr', '-t', f'127.0.0.1:{PB}', '--lua', os.path.join(T, 'cl_resp.lua'),
+    cli('create', 'client', 'clr', '-t', f'127.0.0.1:{PB + 1113}', '--lua', os.path.join(T, 'cl_resp.lua'),
         '--connections', '8', '-s')
     cli('create', 'client', 'clp', '-t', f'127.0.0.1:{PB + 1110}', '--lua', os.path.join(T, 'cl_pump.lua'), '-s')
+    # The same over TLS: lines back and forth, and small lines pumped out.
+    cli('create', 'client', 'cls', '-t', f'127.0.0.1:{PB + 1112}', '--tls', '--ca', CERT, '--lua',
+        os.path.join(T, 'cl_echo.lua'), '--connections', '4', '-s')
+    cli('create', 'client', 'clt', '-t', f'127.0.0.1:{PB + 1114}', '--tls', '--ca', CERT, '--lua',
+        os.path.join(T, 'cl_pump64.lua'), '-s')
     # One that finds no one listening, as a client runtime meets a peer that is down.
     cli('create', 'client', 'cld', '-t', '127.0.0.1:9', '-s')
     th.join()
-    for n in ('cle', 'clr', 'clp', 'cld'):
+    for n in ('cle', 'clr', 'clp', 'cls', 'clt', 'cld', 'clpeer', 'clpeers', 'clcache', 'clsink'):
         cli('stop', n)
     saw('client', 'ran')
     sink.close()
