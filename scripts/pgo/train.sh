@@ -18,7 +18,8 @@ cleanup() {
     [ -n "${PGO_KEEP:-}" ] && echo "kept: $T" || rm -rf "$T"
 }
 trap cleanup EXIT
-env -u SOCKETLEY_CONFIG "$BIN" daemon > "$T/daemon.log" 2>&1 &
+# The relay takes any key as a DERP client: the training has no mesh node behind its clients.
+SOCKETLEY_MESH_DERP_OPEN=1 env -u SOCKETLEY_CONFIG "$BIN" daemon > "$T/daemon.log" 2>&1 &
 DPID=$!
 for _ in $(seq 100); do [ -S "$SOCKETLEY_SOCKET" ] && break; sleep 0.1; done
 [ -S "$SOCKETLEY_SOCKET" ] || { echo "error: the daemon did not start"; tail -5 "$T/daemon.log"; exit 2; }

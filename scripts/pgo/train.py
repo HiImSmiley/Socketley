@@ -1441,7 +1441,130 @@ def train_sync():
     saw('sync', 'ran')
 
 
-# ── mesh: a control server and a relay joined to it, the control API's keys and nodes ──────────────────────────────
+# ── NaCl's crypto_box in python alone (X25519, HSalsa20, XSalsa20-Poly1305), for a DERP client's hello ─────────────
+P25519 = 2 ** 255 - 19
+
+
+def x25519(k, u):
+    """RFC 7748's scalar multiplication on Curve25519, 32 bytes in and out."""
+    k = bytearray(k)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    n, x1 = int.from_bytes(k, 'little'), int.from_bytes(u, 'little') & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        b = (n >> t) & 1
+        swap ^= b
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = b
+        a, aa = x2 + z2, (x2 + z2) ** 2
+        bb_, bb = x2 - z2, (x2 - z2) ** 2
+        e, c, d = aa - bb, x3 + z3, x3 - z3
+        da, cb = d * a, c * bb_
+        x3, z3 = (da + cb) ** 2 % P25519, x1 * (da - cb) ** 2 % P25519
+        x2, z2 = aa * bb % P25519, e * (aa + 121665 * e) % P25519
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, P25519 - 2, P25519) % P25519).to_bytes(32, 'little')
+
+
+def poly1305(key, msg):
+    r = int.from_bytes(key[:16], 'little') & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s, acc, p = int.from_bytes(key[16:], 'little'), 0, (1 << 130) - 5
+    for i in range(0, len(msg), 16):
+        acc = (acc + int.from_bytes(msg[i:i + 16] + b'\x01', 'little')) * r % p
+    return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, 'little')
+
+
+def _salsa20(words, add):
+    x = list(words)
+
+    def qr(a, b, c, d):
+        for dst, p, q, r in ((b, a, d, 7), (c, b, a, 9), (d, c, b, 13), (a, d, c, 18)):
+            v = (x[p] + x[q]) & 0xffffffff
+            x[dst] ^= ((v << r) & 0xffffffff) | (v >> (32 - r))
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(5, 9, 13, 1); qr(10, 14, 2, 6); qr(15, 3, 7, 11)  # noqa: E702
+        qr(0, 1, 2, 3); qr(5, 6, 7, 4); qr(10, 11, 8, 9); qr(15, 12, 13, 14)  # noqa: E702
+    return [(a + b) & 0xffffffff for a, b in zip(x, words)] if add else x
+
+
+def _salsa_words(key, mid):
+    k, m, c = struct.unpack('<8I', key), struct.unpack('<4I', mid), struct.unpack('<4I', b'expand 32-byte k')
+    return [c[0], k[0], k[1], k[2], k[3], c[1], m[0], m[1], m[2], m[3], c[2], k[4], k[5], k[6], k[7], c[3]]
+
+
+def _hsalsa20(key, nonce16):
+    x = _salsa20(_salsa_words(key, nonce16), False)
+    return struct.pack('<8I', x[0], x[5], x[10], x[15], x[6], x[7], x[8], x[9])
+
+
+def nacl_box(private, their_public, nonce24, plain):
+    shared = _hsalsa20(x25519(private, their_public), bytes(16))
+    sub = _hsalsa20(shared, nonce24[:16])
+    stream = b''
+    for block in range((32 + len(plain) + 63) // 64):
+        stream += struct.pack('<16I', *_salsa20(_salsa_words(sub, nonce24[16:] + struct.pack('<Q', block)), True))
+    sealed = bytes(a ^ b for a, b in zip(plain, stream[32:]))
+    return poly1305(stream[:32], sealed) + sealed
+
+
+class Derp:
+    """A DERP client of version 2 over TLS: the server's key, this client's hello in a box, then packets."""
+
+    def __init__(self, port):
+        self.priv = os.urandom(32)
+        self.pub = x25519(self.priv, (9).to_bytes(32, 'little'))
+        raw = socket.create_connection(('127.0.0.1', port), 10)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.s = TLS.wrap_socket(raw, server_hostname='localhost')
+        self.s.sendall(b'GET /derp HTTP/1.1\r\nHost: relay\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n')
+        self.f = self.s.makefile('rb')
+        while self.f.readline() not in (b'\r\n', b''):
+            pass
+        t, p = self.frame()
+        if t != 1 or not p.startswith(b'DERP\xf0\x9f\x94\x91'):
+            raise RuntimeError('derp: no server key')
+        nonce = os.urandom(24)
+        box = nacl_box(self.priv, p[8:40], nonce, b'{"version":2,"CanAckPings":true}')
+        self.send(2, self.pub + nonce + box)
+
+    def send(self, t, payload):
+        self.s.sendall(struct.pack('>BI', t, len(payload)) + payload)
+
+    def frame(self):
+        h = self.f.read(5)
+        if len(h) < 5:
+            raise RuntimeError('derp: closed')
+        t, n = struct.unpack('>BI', h)
+        return t, self.f.read(n)
+
+
+def train_mesh_relay(rp):
+    def pair(i, end):
+        a, b = Derp(rp), Derp(rp)
+        for c in (a, b):
+            c.s.settimeout(2)
+        while time.time() < end:
+            depth = R.choice((1, 4, 16))
+            for _ in range(depth):
+                a.send(4, b.pub + blob(R.choice((64, 200, 1280, R.randint(1, 1400)))))
+            if R.random() < 0.05:
+                a.send(0x12, os.urandom(8))
+            if R.random() < 0.02:
+                a.send(4, os.urandom(32) + blob(64))
+            got = 0
+            while got < depth:
+                t, p = b.frame()
+                saw('mesh derp', t)
+                got += t == 5
+            a, b = b, a
+        for c in (a, b):
+            c.s.close()
+    for_a_while(pair, 4)
+
+# ── mesh: a control server, its keys, a relay joined to it, and DERP clients in pairs through the relay ──────────────────────────────
 def train_mesh():
     cp, rp = PB + 1190, PB + 1191
     create('mesh', 'home', cp, '--mode', 'control', '--bind', '127.0.0.1', '--stun', '0')
@@ -1450,6 +1573,7 @@ def train_mesh():
            '--tls', '--cert', CERT, '--key', KEY)
     for _ in range(20):
         cli('home', 'key', 'create')
+    train_mesh_relay(rp)
     c = http.client.HTTPConnection('127.0.0.1', cp, timeout=10)
     for p in ('/', '/key', '/derpmap', '/machine/register', '/nope'):
         c.request('GET', p)
