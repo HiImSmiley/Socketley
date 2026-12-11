@@ -64,6 +64,8 @@ struct tmpdir
 // until something is true.
 struct rig : io_handler
 {
+    // The largest body kept as a segment log record by the rigs made while it is set; files_only sets it to none.
+    static inline uint64_t        seg_max{64u << 10};
     event_loop                    loop{256};
     std::unique_ptr<file_io>      io;
     // Declared between the ring and the store, as a runtime holds it.
@@ -89,6 +91,7 @@ struct rig : io_handler
         o.max_bytes     = max_bytes;
         o.shard         = shard;
         o.nshards       = nshards;
+        o.seg_max       = seg_max;
         if (changes_kept)
             o.changes_kept = changes_kept;
         store = std::make_unique<object_store>(loop, *io, o);
@@ -110,7 +113,11 @@ struct rig : io_handler
     bool until(const std::function<bool()>& done, int budget_ms = 10000)
     {
         for (int i = 0; i < budget_ms && !done(); ++i)
+        {
             loop.poll_completions(1);
+            // The end of a turn, where the runtime syncs what the segment logs took in it.
+            store->on_loop_turn();
+        }
         return done();
     }
 
@@ -241,6 +248,14 @@ struct rig : io_handler
     {
         store->close(false);
     }
+};
+
+// For a test about bodies in files of their own (the pool, its crashes, the page cache): every body gets one.
+struct files_only
+{
+    uint64_t was = rig::seg_max;
+    files_only() { rig::seg_max = 0; }
+    ~files_only() { rig::seg_max = was; }
 };
 
 std::string pattern(size_t n, unsigned seed = 1)
@@ -1571,6 +1586,7 @@ size_t resident_pages(int fd, uint64_t off, uint64_t len)
 
 TEST_CASE("a body of a MiB or more is written past the page cache, a small one stays in it")
 {
+    files_only f;
     // A stored object is seldom read again soon, and 4 GiB of uploads left in the cache push out what is read.
     tmpdir d;
     rig r(d.path);
@@ -3585,6 +3601,7 @@ TEST_CASE("a listing rendered while the index is walked is the listing rendered 
 
 TEST_CASE("a plain put takes a pooled file and is answered before its directories are synced")
 {
+    files_only f;
     tmpdir d;
     rig r(d.path);
     r.plain = true;
@@ -3620,6 +3637,7 @@ TEST_CASE("a plain put takes a pooled file and is answered before its directorie
 
 TEST_CASE("a put with a condition or a committer never takes a pooled file")
 {
+    files_only f;
     tmpdir d;
     rig r(d.path);
     r.plain = true;
@@ -3685,6 +3703,7 @@ lost_rename stage_lost_rename(const std::string& dir, bool clean_stop)
 
 TEST_CASE("an answered pooled put whose rename a crash took is rolled forward by the next start")
 {
+    files_only f;
     for (const bool clean : {false, true})
     {
         INFO("clean stop " << clean);
@@ -3706,6 +3725,7 @@ TEST_CASE("an answered pooled put whose rename a crash took is rolled forward by
 
 TEST_CASE("a pooled file that is not whole is removed and never replaces the object")
 {
+    files_only f;
     for (int variant = 0; variant < 3; ++variant)
     {
         INFO("variant " << variant);
@@ -3792,6 +3812,7 @@ TEST_CASE("a pooled file rolled forward on a start that trusts its journal is st
 
 TEST_CASE("a new pooled put whose rename and journal record a crash both took is in the index after the next start")
 {
+    files_only f;
     tmpdir d;
     const std::string v = pattern(2000, 7);
     std::string journal;
@@ -3839,6 +3860,7 @@ TEST_CASE("a new pooled put whose rename and journal record a crash both took is
 
 TEST_CASE("the next operation on a key waits until the pooled put before it is synced")
 {
+    files_only f;
     tmpdir d;
     rig r(d.path);
     r.plain = true;
@@ -4278,6 +4300,7 @@ TEST_CASE("a sealed body whose header was cut short at a chunk boundary, or whos
 }
 TEST_CASE("a sealed put at every edge of its buffers reads back through its chunks and stores no plaintext")
 {
+    files_only f;
     // A body of unknown length fills whole buffers and can end on one's edge, which leaves its last chunk to write alone.
     struct way { unsigned threads; bool known; uint8_t version; };
     int pooled = 0;
@@ -4386,6 +4409,7 @@ TEST_CASE("an SSE-C put's ETag is not its MD5, and a sealed object comes back fr
 
 TEST_CASE("a sealed pooled put whose rename a crash took is rolled forward by the digest of its sealed bytes")
 {
+    files_only f;
     // SSE-C, so the start that rolls it forward holds no key that could open it.
     const sse_key customer = sse_random_key();
     for (int variant = 0; variant < 4; ++variant)
