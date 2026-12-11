@@ -510,7 +510,28 @@ def train_mqtt():
             if n % 500 == 0:
                 c.ping()
         c.disconnect()
-    for_a_while(pub, 6)
+    # A client that waits on its own QoS 1 delivery before the next publish, on a broker of one shard: the local
+    # route, the delivery's PUBACK coming back in, and a loop that goes quiet between messages.
+    create('mqtt', 'mq1', PB + 301, '--anonymous')
+
+    def echo(i, end):
+        c = mq.connected(PB + 301, 'echo%d' % i, version=4 if i % 2 else 5)
+        c.subscribe(('rt/%d' % i, 1))
+        while time.time() < end:
+            c.publish('rt/%d' % i, blob(64), qos=1, wait=True)
+            while not c.inbox:
+                p = c.read(1.0)
+                if p is None:
+                    raise mq.Closed('no delivery')
+                c._dispatch(p)
+            c.inbox.clear()
+            saw('mqtt echo', 'ok')
+        c.disconnect()
+
+    def both(i, end):
+        (pub if i < 6 else echo)(i - 6 if i >= 6 else i, end)
+    both.__name__ = 'pub/echo'
+    for_a_while(both, 8)
     stop.set()
     for t in ds:
         t.join()
@@ -1173,7 +1194,29 @@ def train_dns():
                 d = f.read(n)
                 saw('dns tcp', d[3] & 15 if len(d) > 3 else 'short')
             s.close()
-    for_a_while(lambda i, e: (udp if i < 3 else tcp)(i, e), 4)
+    # Under load the answers come in batches: queries sent back to back, then the answers drained, as a load generator
+    # with many outstanding does.
+    def flood(i, end):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        qs = [dns_query(f'h{R.randrange(DNS_NAMES)}.example.test', 1 if R.random() < 0.9 else 28, (i << 14 | j) & 0xffff,
+                        R.random() < 0.6) for j in range(256)]
+        while time.time() < end:
+            n = R.choice((32, 64, 128))
+            at = R.randrange(256 - n)
+            for q in qs[at:at + n]:
+                s.sendto(q, ('127.0.0.1', create_udp))
+            got = 0
+            for _ in range(n):
+                try:
+                    s.recv(4096)
+                    got += 1
+                except socket.timeout:
+                    saw('dns flood', 'timeout')
+                    break
+            saw('dns flood', 'whole' if got == n else 'short')
+        s.close()
+    for_a_while(lambda i, e: (udp if i < 3 else tcp if i < 4 else flood)(i, e), 6)
     # A malformed question now and then: the parser's refusals.
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for j in range(50):
