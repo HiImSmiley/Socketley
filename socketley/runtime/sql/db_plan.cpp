@@ -6284,9 +6284,16 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, pl_frame& frame, const bi
             x.sqlstate = st.condition.size() == 5 && pl_condition_state(st.condition).empty()
                              ? st.condition
                              : pl_condition_state(st.condition);
+            // The format's arguments in their own types, which their output functions write (a boolean t), not cast
+            // to text (true); a literal of no type of its own reads as text.
             for (const std::string& a : st.args)
-                if (!bind(a, text, x.args.emplace_back()))
+            {
+                program& p = x.args.emplace_back();
+                if (!bind(a, std::nullopt, p))
                     return false;
+                if ((p.type.oid == types::unknown || p.type.oid == 0) && !bind(a, text, p = program{}))
+                    return false;
+            }
             for (const auto& [name, v] : st.options)
                 if (!bind(v, text, x.options.emplace_back(name, program{}).second))
                     return false;
