@@ -400,6 +400,8 @@ private:
     std::shared_ptr<void> owe(const std::string& name);
     // Whether nothing here holds the user's folders or waits on its files, so its state may be let go.
     bool unused(const user_state& u) const;
+    // No other process writes `u`'s journal now: the runtime has one shard and no fold of its own is running.
+    bool alone(const user_state& u) const;
     // The state of a user some shard keeps an index for, or null, nothing made for a name no mail or sign-in made.
     user_state* indexed(const std::string& name);
     // A filter held in memory and counted against what every user's may take together.

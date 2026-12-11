@@ -211,6 +211,11 @@ uint32_t mail_run::shard() const
     return m_owner.get_shard_index();
 }
 
+uint32_t mail_run::shards() const
+{
+    return m_owner.get_shards();
+}
+
 bool mail_run::script_takes() const
 {
     return m_lua && m_lua->wants_rcpt();

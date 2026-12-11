@@ -47,8 +47,8 @@ done
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$JM/.well-known/jmap")" != 000 ] && break; sleep 0.1; done
 W=$(ss -ltnpH "( sport = :$IM )" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
 
-tally < <(python3 - "$IM" "$JM" "$PS" "$T" "${W:-0}" <<'PY'
-import base64, glob, hashlib, http.client, json, os, re, socket, sys, time, traceback
+tally < <(python3 - "$IM" "$JM" "$PS" "$T" "${W:-0}" "$BIN" <<'PY'
+import base64, glob, hashlib, http.client, json, os, re, socket, subprocess, sys, time, traceback
 def crashed(kind, value, tb):
     print("bad the client ran to its end: " + repr(value) + " at " + "|".join(traceback.format_tb(tb)[-2:]).replace("\n", " "))
 sys.excepthook = crashed
@@ -102,9 +102,20 @@ c.request("PUT", "/mail/alice/INBOX/old-one.eml", body=old); r = c.getresponse()
 say("an object is put into the mailbox's bucket", r.status == 200, r.status)
 logs = [os.path.join(d, "alice.log") for d, _, fs in os.walk(tmp) if d.endswith("/mail/m.imap") and "alice.log" in fs]
 say("the index's journal is where it is looked for", len(logs) == 1, logs)
+# A runtime of one shard is the only writer of its index, which reads a journal written beside it at its start.
+subprocess.run([sys.argv[6], "stop", "m"], capture_output=True)
 if logs:
     with open(logs[0], "ab") as j:
         j.write(b"A 1000 0 %d %d 50 INBOX\talice/INBOX/old-one.eml\n" % (len(old), int(time.time() * 1000)))
+subprocess.run([sys.argv[6], "start", "m"], capture_output=True)
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", im), timeout=1).close()
+        break
+    except OSError:
+        time.sleep(0.1)
+held = re.search(r"pid=(\d+)", subprocess.run(["ss", "-ltnpH", "( sport = :%d )" % im], capture_output=True, text=True).stdout)
+worker = int(held.group(1)) if held else 0
 b = Imap(b"alice", b"alicepassword1")
 sel = b.cmd(b"SELECT INBOX")
 say("the folder holds both messages", any(l.startswith(b"* 2 EXISTS") for l in sel), sel[:6])

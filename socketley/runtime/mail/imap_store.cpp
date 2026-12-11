@@ -1321,9 +1321,17 @@ void imap_store::refresh(const std::string& name)
         catch_up(it->second);
 }
 
+bool imap_store::alone(const user_state& u) const
+{
+    return m_run.shards() <= 1 && !u.compacting;
+}
+
 void imap_store::catch_up(user_state& u)
 {
     u.caught_ms = wall::now_ms_coarse();
+    // A runtime of one shard is the only writer of its journals: nothing is there that it has not read.
+    if (alone(u))
+        return;
     const std::string log = u.base + ".log";
     struct stat st{};
     if (::stat(log.c_str(), &st) != 0)
@@ -1378,12 +1386,14 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
         std::filesystem::create_directories(std::filesystem::path(base).parent_path(), ec);
         u.dir_made = !ec;
     }
-    // Held only for a read of what is new and an append: no shard waits on another's disk.
-    if (!u.locked && u.lock_fd.fd < 0)
+    // Held only for a read of what is new and an append: no shard waits on another's disk, and a runtime of one shard
+    // takes it only while its own fold runs beside it.
+    const bool sole = alone(u);
+    if (!sole && !u.locked && u.lock_fd.fd < 0)
         u.lock_fd.reset(::open((base + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
-    const int lock = u.locked ? -1 : u.lock_fd.fd;
+    const int lock = u.locked || sole ? -1 : u.lock_fd.fd;
     // A change made without the lock could give a UID another shard gives too: none is made.
-    if (!u.locked && (lock < 0 || ::flock(lock, LOCK_EX) != 0))
+    if (!sole && !u.locked && (lock < 0 || ::flock(lock, LOCK_EX) != 0))
     {
         LOG_WARN(("mail: the IMAP index lock of " + name + " could not be taken: " + std::strerror(errno)).c_str());
         u.lock_fd.reset();
@@ -1407,7 +1417,14 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
         }
         const int fd = u.log_fd.fd;
         struct stat st{};
-        if (fd >= 0 && ::fstat(fd, &st) == 0)
+        // The sole writer knows where its open journal ends.
+        const bool known = sole && fd >= 0 && u.log_ino && u.log_fd_ino == u.log_ino;
+        if (known)
+        {
+            st.st_ino  = static_cast<ino_t>(u.log_ino);
+            st.st_size = static_cast<off_t>(u.log_off);
+        }
+        if (fd >= 0 && (known || ::fstat(fd, &st) == 0))
         {
             u.log_fd_ino = st.st_ino;
             if (st.st_size == 0)

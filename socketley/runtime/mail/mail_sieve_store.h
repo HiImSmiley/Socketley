@@ -55,6 +55,9 @@ public:
 
     // The active script compiled, null where there is none or it no longer compiles; safe from any thread.
     std::shared_ptr<const sieve::script> active(const std::string& user);
+    // Whether a look within the last second found no active script for `user`, so a delivery need not look again; a
+    // change made here is seen at once, one another shard made within that second.
+    bool none_lately(const std::string& user, int64_t now_ms);
     // The script `name` compiled, as imapsieve runs one a folder names; null where there is none.
     std::shared_ptr<const sieve::script> named(const std::string& user, const std::string& name);
 
@@ -91,7 +94,12 @@ private:
         // The script and every one it included or asked for, as they were when it was compiled.
         std::vector<std::pair<std::string, stamp>> files;
         std::shared_ptr<const sieve::script> script;
+        // When a look last found no active script, -1 while there may be one.
+        int64_t none_ms{-1};
     };
+    static constexpr int64_t none_trust_ms = 1000;
+    // `user`'s scripts changed here: the next delivery looks again.
+    void changed(const std::string& user);
     // `c` compiled again where its script or one it includes changed since; under m_mu.
     std::shared_ptr<const sieve::script> fresh(compiled& c, const std::string& user, const char* what);
     // What one kind of memory of one user holds: each key's hash and when it runs out, read from its file up to

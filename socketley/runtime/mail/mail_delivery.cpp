@@ -839,7 +839,11 @@ void delivery::start_local(const entry_ptr& e, const target& t)
         };
         // The user's Sieve script decides where it goes, where they have one active; it is looked for off the loop,
         // as a change of it is read and compiled there.
-        if (sieve_store* f = m_run.filters())
+        sieve_store* f = m_run.filters();
+        // A user found without one a moment ago is not looked for again, which saves the hop off the loop.
+        if (f && f->none_lately(user, wall::now_ms_coarse()))
+            f = nullptr;
+        if (f)
         {
             auto script = std::make_shared<std::shared_ptr<const sieve::script>>();
             m_run.pool().submit(0, [f, user, script] { *script = f->active(user); },

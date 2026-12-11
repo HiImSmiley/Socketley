@@ -151,6 +151,7 @@ public:
                        std::string user, std::function<void(bool ok, std::string id)> done, bool requiretls = false,
                        int64_t hold_until_ms = 0);
     uint32_t shard() const;
+    uint32_t shards() const;
     std::string state_dir() const { return m_state_dir; }
     uint64_t next_cookie() { return m_next_cookie++; }
     // Who answers a request this runtime posted, by cookie.

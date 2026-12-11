@@ -1,4 +1,5 @@
 #include "mail_sieve_store.h"
+#include "../../shared/util/wall_clock.h"
 
 #include <algorithm>
 #include <cctype>
@@ -283,6 +284,7 @@ bool sieve_store::remove(const std::string& user, const std::string& name, std::
 bool sieve_store::rename(const std::string& user, const std::string& from, const std::string& to, std::string& code,
                          std::string& why)
 {
+    changed(user);
     const user_lock lock(user_dir(user));
     if (!name_ok(from) || ::access(path_of(user, from).c_str(), F_OK) != 0)
     {
@@ -316,6 +318,7 @@ bool sieve_store::rename(const std::string& user, const std::string& from, const
 
 bool sieve_store::activate(const std::string& user, const std::string& name, std::string& code, std::string& why)
 {
+    changed(user);
     const user_lock lock(user_dir(user));
     if (name.empty())
     {
@@ -350,6 +353,7 @@ std::shared_ptr<const sieve::script> sieve_store::active(const std::string& user
     if (am.mtime_ns < 0)
     {
         c = {};
+        c.none_ms = wall::now_ms_coarse();
         return nullptr;
     }
     if (!(am == c.active_stamp))
@@ -359,6 +363,20 @@ std::shared_ptr<const sieve::script> sieve_store::active(const std::string& user
         c.files.clear();
     }
     return fresh(c, user, "the active Sieve script");
+}
+
+bool sieve_store::none_lately(const std::string& user, int64_t now_ms)
+{
+    std::lock_guard<std::mutex> g(m_mu);
+    const auto it = m_cache.find(user);
+    return it != m_cache.end() && it->second.none_ms >= 0 && now_ms - it->second.none_ms < none_trust_ms;
+}
+
+void sieve_store::changed(const std::string& user)
+{
+    std::lock_guard<std::mutex> g(m_mu);
+    if (const auto it = m_cache.find(user); it != m_cache.end())
+        it->second.none_ms = -1;
 }
 
 std::shared_ptr<const sieve::script> sieve_store::named(const std::string& user, const std::string& name)
