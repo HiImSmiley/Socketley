@@ -952,23 +952,33 @@ def train_mail():
 
     def imap(i, end):
         import imaplib
+        # A mail client keeps its session: one sign-in, then a few hundred commands on the messages that are there.
         while time.time() < end:
             m = imaplib.IMAP4('127.0.0.1', PB + 960)
             m.starttls(TLS)
             m.login('bob' if i else 'alice', ('bob' if i else 'alice') + 'password1')
-            for _ in range(R.randint(5, 30)):
+            try:
+                m.create('Archive')
+            except imaplib.IMAP4.error:
+                pass
+            n = int(m.select('INBOX')[1][0] or 0)
+            for _ in range(R.randint(100, 400)):
+                if time.time() >= end:
+                    break
                 x = R.random()
+                one, few = str(R.randint(1, max(n, 1))), '1:%d' % R.randint(1, max(min(n, 20), 1))
                 try:
-                    if x < 0.2:
+                    if x < 0.15 or not n:
                         r = m.select('INBOX')
+                        n = int(r[1][0] or 0)
                     elif x < 0.4:
-                        r = m.fetch('1:%d' % R.randint(1, 20), '(FLAGS RFC822.SIZE ENVELOPE)')
+                        r = m.fetch(few, '(FLAGS RFC822.SIZE ENVELOPE)')
                     elif x < 0.55:
-                        r = m.fetch(str(R.randint(1, 10)), '(BODY.PEEK[])')
+                        r = m.fetch(one, '(BODY.PEEK[])')
                     elif x < 0.65:
                         r = m.search(None, R.choice(('ALL', 'UNSEEN', 'SUBJECT note', 'FROM alice')))
                     elif x < 0.75:
-                        r = m.store(str(R.randint(1, 10)), '+FLAGS', '(\\Seen)')
+                        r = m.store(one, '+FLAGS', '(\\Seen)')
                     elif x < 0.82:
                         r = m.status('INBOX', '(MESSAGES UNSEEN UIDNEXT)')
                     elif x < 0.88:
@@ -976,15 +986,16 @@ def train_mail():
                     elif x < 0.93:
                         r = m.uid('FETCH', '1:*', '(UID FLAGS)')
                     elif x < 0.97:
-                        r = m.copy(str(R.randint(1, 5)), 'Archive') if R.random() < 0.5 else m.create('Archive')
-                    else:
-                        m.store(str(R.randint(1, 10)), '+FLAGS', '(\\Deleted)')
+                        r = m.copy(one, 'Archive')
+                    elif x < 0.99 and n > 30:
+                        m.store(one, '+FLAGS', '(\\Deleted)')
                         r = m.expunge()
+                        n -= 1
+                    else:
+                        r = m.fetch(one, '(BODY.PEEK[TEXT]<0.512>)')
                     saw('mail imap', r[0])
-                except imaplib.IMAP4.error as e:
+                except imaplib.IMAP4.error:
                     saw('mail imap', 'NO')
-                    if 'SELECT' in str(e) or 'state' in str(e):
-                        m.select('INBOX')
             m.logout()
 
     def pop3(i, end):
@@ -997,7 +1008,7 @@ def train_mail():
             n, _ = p.stat()
             saw('mail pop3', 'stat')
             p.list()
-            for j in range(1, min(n, R.randint(1, 10)) + 1):
+            for j in range(1, min(n, R.randint(5, 40)) + 1):
                 try:
                     p.retr(j) if R.random() < 0.7 else p.top(j, 5)
                     saw('mail pop3', 'retr')
@@ -1008,7 +1019,8 @@ def train_mail():
             p.quit()
 
     for_a_while(smtp, 3, SECS / 2)
-    for_a_while(lambda i, e: (smtp if i < 2 else imap if i < 4 else pop3)(i % 2, e), 5, SECS / 2)
+    # Read more than sent, as mail is: four IMAP clients beside one submitting and one fetching by POP3.
+    for_a_while(lambda i, e: (smtp if i == 0 else pop3 if i == 1 else imap)(i % 2, e), 6, SECS)
 
 
 # ── client: the client runtime's own connections, a Lua script driving each, to the echo server and the cache ────────
