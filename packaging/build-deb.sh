@@ -3,13 +3,10 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-# SOCKETLEY_PGO=1: the tree's make-pgo/ (premake5 gmake2 --pgo=use --pgo-dir=<profile>, run before this) builds the
-# binaries from a training run's profile into bin/Release-pgo/.
+# SOCKETLEY_PGO=1: built with profile feedback into bin/Release-pgo/, from the tree's own training (scripts/pgo/build.sh),
+# which this compiler's profile is made by every time.
 MAKE_DIR="$PROJECT_ROOT/make"; BIN_DIR="$PROJECT_ROOT/bin/Release"
-if [ -n "${SOCKETLEY_PGO:-}" ]; then
-    MAKE_DIR="$PROJECT_ROOT/make-pgo"; BIN_DIR="$PROJECT_ROOT/bin/Release-pgo"
-    [ -f "$MAKE_DIR/Makefile" ] || { echo "error: SOCKETLEY_PGO set and no make-pgo/: run premake5 gmake2 --pgo=use first"; exit 1; }
-fi
+[ -n "${SOCKETLEY_PGO:-}" ] && BIN_DIR="$PROJECT_ROOT/bin/Release-pgo"
 BINARY="$BIN_DIR/socketley"
 VERSION="${1:-$(sed -n 's/^#define SOCKETLEY_VERSION "\(.*\)"/\1/p' "$PROJECT_ROOT/socketley/shared/util/version.h")}"
 # The configuration premake5.lua made, and the Debian name of its architecture.
@@ -23,8 +20,12 @@ PKG_DIR="$PROJECT_ROOT/socketley_${VERSION}_${ARCH}"
 
 # Built here from clean, since make keeps objects across a change of flags and a package must carry the -march it
 # names, not whatever the last build of this tree used.
-make -C "$MAKE_DIR" config="$CONFIG" clean >/dev/null
-make -C "$MAKE_DIR" config="$CONFIG" -j"$(nproc)" socketley socketley_bash socketley_shared
+if [ -n "${SOCKETLEY_PGO:-}" ]; then
+    SOCKETLEY_PGO_TARGETS="socketley socketley_bash socketley_shared" bash "$PROJECT_ROOT/scripts/pgo/build.sh" -j"$(nproc)"
+else
+    make -C "$MAKE_DIR" config="$CONFIG" clean >/dev/null
+    make -C "$MAKE_DIR" config="$CONFIG" -j"$(nproc)" socketley socketley_bash socketley_shared
+fi
 if [ ! -f "$BINARY" ]; then
     echo "error: release binary not found at $BINARY"
     exit 1
