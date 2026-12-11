@@ -178,7 +178,8 @@ enum class cache_merge : uint8_t
     elements,   // mget: one `get` reply per key, in the caller's order
     all_ok,     // mset: every `set` must have said ok
     sum,        // dbsize/size/memory/publish/multi-del: integers added
-    key_list    // keys: the per-shard lists concatenated
+    key_list,   // keys: the per-shard lists concatenated
+    run         // a fast lane's run: its local replies, each sibling's spliced in where its commands stood
 };
 
 // What a command's parts are merged with, `single` for everything that has one

@@ -176,6 +176,9 @@ public:
     // Combined check_expiry and get_ptr in a single probe sequence, which
     // avoids two lookups on the hot GET path.
     const std::string* check_expiry_and_get_ptr(std::string_view key);
+    // The same read and a plain SET's write with key_hash(key) already taken, so a look-ahead's hash is not taken twice.
+    const std::string* get_ptr_hashed(std::string_view key, uint64_t h);
+    bool set_hashed(std::string_view key, uint64_t h, std::string_view value);
 
     // --- Lists ---
     bool lpush(std::string_view key, std::string_view val);
@@ -721,7 +724,13 @@ private:
     // limit is switched on after the fact.
     void rebuild_lru();
 
-    void touch_lru(std::string_view key);
+    // Inline for the usual state, no memory limit, since every read and write asks.
+    void touch_lru(std::string_view key)
+    {
+        if (__builtin_expect(m_max_memory != 0, 0))
+            touch_lru_ordered(key);
+    }
+    void touch_lru_ordered(std::string_view key);
 
     // Takes a key out of the eviction order, with the bytes its copy there cost.
     void drop_lru(std::string_view key);

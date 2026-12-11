@@ -134,8 +134,18 @@ struct request_call
         const auto idx = static_cast<uint32_t>(slots.size());
         slot& s = slots.emplace_back();
         s.tag = std::move(tag);
-        s.parts.assign(parts, std::string{});
-        s.state.assign(parts, part_owed);
+        // A fresh slot already holds one empty part, so one part is only counted.
+        if (parts == 1)
+        {
+            s.parts.n = 1;
+            s.state.n = 1;
+            s.state.first = part_owed;
+        }
+        else
+        {
+            s.parts.assign(parts, std::string{});
+            s.state.assign(parts, part_owed);
+        }
         s.left = parts;
         return idx;
     }

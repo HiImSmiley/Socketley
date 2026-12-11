@@ -186,7 +186,8 @@ static bool shard_frame_take(const char*& p, const char* end, std::string_view& 
         if (*d < '0' || *d > '9')
             return false;
         len = len * 10 + static_cast<size_t>(*d - '0');
-        if (len > (32u << 20))          // nothing this side ever frames is larger
+        // Bounded by the bytes that are there, since a fast lane run answers many replies in one frame.
+        if (len > static_cast<size_t>(end - p))
             return false;
     }
     if (static_cast<size_t>(end - (nl + 1)) < len)
@@ -3788,6 +3789,10 @@ bool cache_instance::slot_render(const slot_tag& tag, const socketley::ipc::firs
             return true;
         }
 
+        case cache_merge::run:
+            // Its marks are the batch's, so batch_render puts it together.
+            return false;
+
         case cache_merge::key_list:
         {
             if (resp)
@@ -5106,9 +5111,58 @@ void cache_instance::batch_fill_error(shard_batch& b, uint32_t slot, uint32_t pa
     b.fail(slot, part, [&](std::string& in) { append_error_reply(in, b.resp, why); });
 }
 
+void cache_instance::run_render(const shard_batch& b, const slot_tag& tag,
+                                const socketley::ipc::first_inline<std::string>& parts, std::string& out) const
+{
+    const std::string& local = parts[0];
+    // A sibling's part is a marker byte and then each reply behind its length; anything else is the error it failed with.
+    size_t cur_in[8];
+    std::vector<size_t> cur_more;
+    size_t* cur = cur_in;
+    if (parts.size() > 8)
+    {
+        cur_more.assign(parts.size(), 1);
+        cur = cur_more.data();
+    }
+    else
+        std::fill(cur_in, cur_in + 8, size_t{1});
+    size_t prev = 0;
+    for (uint32_t i = tag.run_first; i < tag.run_first + tag.run_n; ++i)
+    {
+        const shard_batch::run_mark& m = b.run_marks[i];
+        out.append(local, prev, m.pos - prev);
+        prev = m.pos;
+        const std::string& pr = parts[m.part];
+        if (pr.empty() || pr[0] != '\x02')
+        {
+            if (pr.empty())
+                append_error_reply(out, true, "the shard that owns this key did not answer");
+            else
+                out.append(pr);
+            continue;
+        }
+        size_t& c = cur[m.part];
+        uint32_t len = 0;
+        if (pr.size() - c < 4 || (std::memcpy(&len, pr.data() + c, 4), pr.size() - c - 4 < len))
+        {
+            append_error_reply(out, true, "the shard that owns this key answered short");
+            c = pr.size();
+            continue;
+        }
+        out.append(pr, c + 4, len);
+        c += 4 + len;
+    }
+    out.append(local, prev);
+}
+
 void cache_instance::batch_render(const shard_batch& b, std::string& out) const
 {
     b.render(out, [&](const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts) {
+        if (tag.merge == cache_merge::run)
+        {
+            run_render(b, tag, parts, out);
+            return;
+        }
         if (SOCKETLEY_UNLIKELY(tag.resp3))
         {
             std::string two;
@@ -5291,6 +5345,114 @@ void cache_instance::finish_due()
 
 // ─── the answering side ─────────────────────────────────────────────────────
 
+namespace {
+
+using fast_cmd = cache_fast_cmd;
+
+constexpr uint64_t le_word(const char* s, int n)
+{
+    uint64_t w = 0;
+    for (int i = n - 1; i >= 0; --i)
+        w = (w << 8) | static_cast<unsigned char>(s[i]);
+    return w;
+}
+
+// A bulk length and its CRLF; false for anything the general parser should judge.
+inline bool fast_len(const char*& p, const char* e, size_t lim, size_t& out)
+{
+    size_t n = 0;
+    const char* const s = p;
+    while (p < e && static_cast<unsigned>(*p - '0') <= 9u)
+    {
+        n = n * 10 + static_cast<size_t>(*p - '0');
+        if (++p - s > 9) return false;
+    }
+    if (p == s || e - p < 2 || p[0] != '\r' || p[1] != '\n' || n > lim) return false;
+    p += 2;
+    if (static_cast<size_t>(e - p) < n + 2 || p[n] != '\r' || p[n + 1] != '\n') return false;
+    out = n;
+    return true;
+}
+
+// The bytes in `buf` that `args` were parsed from as one RESP array, or empty when they came from anywhere else.
+std::string_view client_bytes(std::string_view buf, const std::string_view* args, int argc)
+{
+    const auto at = [&](const char* q) { return reinterpret_cast<uintptr_t>(q) - reinterpret_cast<uintptr_t>(buf.data()); };
+    const size_t from = at(args[0].data());
+    const std::string_view last = args[argc - 1];
+    const size_t to = at(last.data()) + last.size() + 2;
+    // Unsigned offsets, so a view outside `buf` lands past its end and fails these.
+    if (from > buf.size() || to > buf.size() || to < from + args[0].size() + 2) return {};
+    const char* const b = buf.data();
+    if (b[to - 2] != '\r' || b[to - 1] != '\n' || b[from + args[0].size()] != '\r') return {};
+    // The canonical header read backwards from the verb, which a non-canonical one or an inline command cannot match.
+    size_t i = from;
+    const auto digits = [&](size_t v) {
+        do
+        {
+            if (i == 0 || b[--i] != static_cast<char>('0' + v % 10)) return false;
+        } while (v /= 10);
+        return true;
+    };
+    const auto mark = [&](char c) { return i != 0 && b[--i] == c; };
+    if (!mark('\n') || !mark('\r') || !digits(args[0].size()) || !mark('$') || !mark('\n') || !mark('\r')
+        || !digits(static_cast<size_t>(argc)) || !mark('*'))
+        return {};
+    return buf.substr(i, to - i);
+}
+
+// One load that rules out every command but one with two or three arguments and a three-letter verb.
+inline bool fast_maybe(const char* b, size_t off, size_t size)
+{
+    if (size - off < 16) return false;
+    uint64_t w0;
+    std::memcpy(&w0, b + off, 8);
+    // `*2` and `*3` differ only in the low bit of their second byte.
+    return (w0 | 0x100u) == le_word("*3\r\n$3\r\n", 8);
+}
+
+// 0 for a command that does not begin `*2 $3 GET $` or `*3 $3 SET $` in either case, 1 for GET, 2 for SET.
+inline int fast_head(const char* b, size_t off, size_t size)
+{
+    if (size - off < 16) return 0;
+    uint64_t w0, w1;
+    std::memcpy(&w0, b + off, 8);
+    std::memcpy(&w1, b + off + 8, 8);
+    // The verb's three letters folded to lower case, its CRLF and the key's '$' as they are.
+    const uint64_t verb = (w1 | 0x202020u) & 0xFFFFFFFFFFFFull;
+    if (w0 == le_word("*2\r\n$3\r\n", 8) && verb == le_word("get\r\n$", 6)) return 1;
+    if (w0 == le_word("*3\r\n$3\r\n", 8) && verb == le_word("set\r\n$", 6)) return 2;
+    return 0;
+}
+
+// `*2 $3 GET $k key` or `*3 $3 SET $k key $v val`, whole, in either case; anything else, a partial one too, is false.
+inline bool fast_match(const char* b, size_t off, size_t size, size_t lim, fast_cmd& c)
+{
+    const int head = fast_head(b, off, size);
+    if (head == 0) return false;
+    c.set = head == 2;
+    c.start = off;
+    const char* p = b + off + 14;
+    const char* const e = b + size;
+    size_t kl = 0;
+    if (!fast_len(p, e, lim, kl)) return false;
+    c.key = std::string_view(p, kl);
+    p += kl + 2;
+    if (c.set)
+    {
+        size_t vl = 0;
+        if (p >= e || *p != '$') return false;
+        ++p;
+        if (!fast_len(p, e, lim, vl)) return false;
+        c.val = std::string_view(p, vl);
+        p += vl + 2;
+    }
+    c.end = static_cast<size_t>(p - b);
+    return true;
+}
+
+} // namespace
+
 bool cache_instance::serve_shard_batch(std::string_view payload, std::string& out)
 {
     bool resp;
@@ -5328,13 +5490,115 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
 
     std::string_view one;
     std::string      produced;
-    while (shard_frame_take(p, end, one))
+    if (resp)
     {
-        // The same call the routing side makes for a part it owns itself, so a
-        // key served here and the same key served there cannot diverge.
-        run_local_raw(conn, one, resp, produced);
-        shard_frame_append(out, produced);
+        // Each reply written straight into the batch behind a length of fixed width filled in after, which
+        // run_local_raw's buffer swaps and copy per command cost as much as the command.
+        std::string held;
+        held.swap(conn->response_buf);
+        conn->response_buf.swap(out);
+        static constexpr int MAX_RESP_ARGS = resp::RESP_MAX_ARRAY_SIZE;
+        resp::arg_slots  slots;
+        std::string_view* args = slots.v;
+        // A plain GET or SET is served as the client's own fast lane serves it, while nothing it answers to is in force.
+        bool lane = resp_fast_store_ok();
+        const size_t lim = static_cast<size_t>(read_bulk_limit());
+        cache_fast_cmd fc;
+        while (shard_frame_take(p, end, one))
+        {
+            std::string& o = conn->response_buf;
+            const size_t at = o.size();
+            o.append("0000000000\n", 11);
+            int    argc     = 0;
+            size_t consumed = 0;
+            // A sibling's fast lane run: its commands back to back, each reply answered behind its length.
+            if (!one.empty() && one[0] == '\x02')
+            {
+                o.push_back('\x02');
+                // Matched eight ahead with each slot prefetched, and each entry two ahead, as the client's own lane does.
+                cache_fast_cmd rq[8];
+                int rh = 0, rn = 0;
+                size_t scan = 1;
+                const bool ahead = m_store.keyspace_outgrows_cache();
+                for (;;)
+                {
+                    while (rn < 8 && scan < one.size() && fast_match(one.data(), scan, one.size(), lim, rq[(rh + rn) & 7]))
+                    {
+                        cache_fast_cmd& n = rq[(rh + rn) & 7];
+                        n.h = cache_store::key_hash(n.key);
+                        if (ahead) m_store.prefetch_slot(n.h);
+                        scan = n.end;
+                        ++rn;
+                    }
+                    if (rn == 0)
+                        break;
+                    if (ahead && rn >= 3)
+                        m_store.prefetch_entry(rq[(rh + 2) & 7].h);
+                    fc = rq[rh];
+                    rh = (rh + 1) & 7;
+                    --rn;
+                    const size_t pos = fc.start;
+                    const size_t la = o.size();
+                    o.append(4, '\0');
+                    if (!lane || !resp_fast_serve(fc, o))
+                    {
+                        const std::string_view cmd(one.data() + pos, fc.end - pos);
+                        if (resp::parse_message_views(cmd, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit())
+                                == resp::parse_result::ok && argc > 0)
+                            process_resp_command_local(conn, args, argc);
+                        else
+                            resp::encode_error_into(o, "protocol error");
+                        lane = resp_fast_store_ok();
+                    }
+                    const uint32_t rl = static_cast<uint32_t>(o.size() - la - 4);
+                    std::memcpy(o.data() + la, &rl, 4);
+                }
+                size_t n = o.size() - at - 11;
+                char* d = o.data() + at + 10;
+                for (int i = 0; i < 10; ++i, n /= 10)
+                    *--d = static_cast<char>('0' + n % 10);
+                continue;
+            }
+            if (lane && fast_match(one.data(), 0, one.size(), lim, fc) && fc.end == one.size())
+            {
+                fc.h = cache_store::key_hash(fc.key);
+                if (resp_fast_serve(fc, o))
+                {
+                    size_t n = o.size() - at - 11;
+                    char* d = o.data() + at + 10;
+                    for (int i = 0; i < 10; ++i, n /= 10)
+                        *--d = static_cast<char>('0' + n % 10);
+                    continue;
+                }
+            }
+            const auto pr = resp::parse_message_views(one, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit());
+            if (pr == resp::parse_result::ok && argc > 0)
+            {
+                process_resp_command_local(conn, args, argc);
+                lane = resp_fast_store_ok();
+            }
+            else if (pr == resp::parse_result::too_many_args)
+                resp::encode_error_into(o, "too many arguments in one command");
+            else if (pr == resp::parse_result::value_too_large)
+                resp::encode_error_into(o, "value is larger than this cache accepts");
+            else
+                resp::encode_error_into(o, "protocol error");
+            size_t n = conn->response_buf.size() - at - 11;
+            char* d = conn->response_buf.data() + at + 10;
+            for (int i = 0; i < 10; ++i, n /= 10)
+                *--d = static_cast<char>('0' + n % 10);
+        }
+        conn->response_buf.swap(out);
+        conn->response_buf.swap(held);
     }
+    else
+        while (shard_frame_take(p, end, one))
+        {
+            // The same call the routing side makes for a part it owns itself, so a
+            // key served here and the same key served there cannot diverge.
+            run_local_raw(conn, one, resp, produced);
+            shard_frame_append(out, produced);
+        }
     publish_keyspace();
 
     conn->response_buf.clear();
@@ -9248,6 +9512,353 @@ bool cache_instance::load_from(std::string_view path)
 
 // ─── RESP protocol support ───
 
+bool cache_instance::resp_fast_store_ok() const
+{
+    if (m_fenced || m_ft != nullptr || !m_watching.empty() || mutation_log_wanted())
+        return false;
+#ifndef SOCKETLEY_NO_LUA
+    if (m_script_depth > 0 || (lua() && (lua()->has_on_write() || lua()->has_on_miss())))
+        return false;
+#endif
+    return true;
+}
+
+bool cache_instance::resp_fast_ok(const client_connection* conn) const
+{
+    return resp_fast_store_ok() && m_trackers.empty() && m_tr_pending.empty() && !m_tr_pending_all
+        && conn->resp_proto != 3 && !conn->in_multi && !conn->blocked && !conn->closing && !conn->quit_after_flush
+        && !conn->mesh_plain && !conn->rl.limited() && !conn->cluster_port && conn->fd >= 0;
+}
+
+std::string& cache_instance::run_open(client_connection* conn)
+{
+    if (!m_collect)
+        open_collect(conn, true);
+    if (m_run_part.size() != m_shard_n)
+    {
+        m_run_part.assign(m_shard_n, 0);
+        m_run_hdr.assign(m_shard_n, 0);
+    }
+    slot_tag tag{cache_merge::run, false, false, nullptr};
+    tag.run_first = static_cast<uint32_t>(m_collect->run_marks.size());
+    m_run_slot = m_collect->open(tag, 1);
+    return m_collect->slots[m_run_slot].parts[0];
+}
+
+void cache_instance::run_route(client_connection* conn, const cache_fast_cmd& c, std::string_view raw, size_t pos)
+{
+    uint32_t& part = m_run_part[c.owner];
+    turn_crossing& tc = m_turn_cross[static_cast<size_t>(c.owner) * 2 + 1];
+    if (part == 0)
+    {
+        cross_mark& mk = m_route_mark[c.owner];
+        if (mk.bytes == SIZE_MAX)
+        {
+            mk.bytes   = tc.payload.size();
+            mk.targets = tc.targets.size();
+        }
+        if (tc.payload.empty())
+            tc.payload.append(shard_batch_resp);
+        // One frame for every command of the run this sibling owns, its length written when the run closes.
+        m_run_hdr[c.owner] = tc.payload.size();
+        tc.payload.append("0000000000\n\x02", 12);
+        auto& sl = m_collect->slots[m_run_slot];
+        part = static_cast<uint32_t>(sl.parts.size());
+        sl.parts.push_back(std::string{});
+        sl.state.push_back(reply_call::part_owed);
+        ++sl.left;
+        tc.targets.push_back(post_target{m_collect->id, m_run_slot, part});
+    }
+    tc.payload.append(raw);
+    m_collect->run_marks.push_back(shard_batch::run_mark{static_cast<uint32_t>(pos), part});
+    note_key_owner(conn, c.owner);
+    ++m_stat_shared_cmds;
+    ++m_stat_relayed_cmds;
+}
+
+void cache_instance::run_close()
+{
+    if (m_run_slot == NO_RUN)
+        return;
+    auto& sl = m_collect->slots[m_run_slot];
+    sl.state[0] = reply_call::part_answered;
+    --sl.left;
+    sl.tag.run_n = static_cast<uint32_t>(m_collect->run_marks.size()) - sl.tag.run_first;
+    for (uint32_t sh = 0; sh < m_shard_n; ++sh)
+    {
+        if (m_run_part[sh] == 0)
+            continue;
+        std::string& pl = m_turn_cross[static_cast<size_t>(sh) * 2 + 1].payload;
+        size_t n = pl.size() - m_run_hdr[sh] - 11;
+        char* d = pl.data() + m_run_hdr[sh] + 10;
+        for (int i = 0; i < 10; ++i, n /= 10)
+            *--d = static_cast<char>('0' + n % 10);
+        m_run_part[sh] = 0;
+    }
+    m_run_slot = NO_RUN;
+}
+
+bool cache_instance::resp_fast_serve(const cache_fast_cmd& c, std::string& o)
+{
+    m_store.settle_tables();
+    if (SOCKETLEY_UNLIKELY(!check_global_rate_limit()))
+    {
+        resp::encode_error_into(o, "rate limited");
+        return true;
+    }
+    if (!c.set)
+    {
+        const std::string* v = m_store.get_ptr_hashed(c.key, c.h);
+        if (SOCKETLEY_LIKELY(v != nullptr))
+        {
+            if (SOCKETLEY_UNLIKELY(v->size() >= SEND_FROM_STORE_MIN))
+                return false;
+            ++m_stat_get_hits;
+            resp::encode_bulk_into(o, *v);
+        }
+        else
+        {
+            ++m_stat_get_misses;
+            if (SOCKETLEY_UNLIKELY(m_store.holds_other_type(c.key, 's')))
+                resp::encode_error_code_into(o, wrongtype_msg);
+            else
+                o.append(resp::RESP_NULL, 5);
+        }
+    }
+    else
+    {
+        if (SOCKETLEY_UNLIKELY(m_mode == cache_mode_readonly) || !m_store.set_hashed(c.key, c.h, c.val))
+            return false;
+        o.append(resp::RESP_OK, 5);
+    }
+    ++m_stat_commands;
+    stat_add(m_stat_total_messages, 1);
+    return true;
+}
+
+size_t cache_instance::resp_fast_lane(client_connection* conn, size_t off)
+{
+    // One shard has no owner to ask and no slot to answer into, and its lane is compiled without either.
+    return m_shard_n > 1 ? resp_fast_lane_t<true>(conn, off) : resp_fast_lane_t<false>(conn, off);
+}
+
+template <bool Sharded>
+size_t cache_instance::resp_fast_lane_t(client_connection* conn, size_t off)
+{
+    const char* const b = conn->partial.data();
+    const size_t size = conn->partial.size();
+    const size_t lim = static_cast<size_t>(read_bulk_limit());
+    const uint32_t shards = m_shard_n, me = m_shard_i;
+    // The general loop's look-ahead, kept: slots two steps and entries one step before their lookup.
+    const bool ahead = m_store.keyspace_outgrows_cache();
+    const int depth = ahead ? 8 : 1;
+    fast_cmd q[8];
+    // Copied into the reply writer and back, so the writes through its char pointer cannot make it reload them.
+    struct lane_state
+    {
+        size_t   off, scan;
+        uint64_t parsed, served;
+        int      qh, qn;
+        bool     more;
+    } st{off, off, 0, 0, 0, 0, true};
+    fast_cmd* const qp = q;
+    const auto fill = [this, b, size, lim, shards, me, ahead, depth, qp](lane_state& l) __attribute__((always_inline)) {
+        while (l.more && l.qn < depth)
+        {
+            fast_cmd& c = qp[(l.qh + l.qn) & 7];
+            if (!fast_match(b, l.scan, size, lim, c))
+            {
+                l.more = false;
+                break;
+            }
+            c.h = cache_store::key_hash(c.key);
+            if constexpr (Sharded)
+                c.owner = cache_shard_of(c.key, shards);
+            else
+                c.owner = me;
+            if (ahead && (!Sharded || c.owner == me)) m_store.prefetch_slot(c.h);
+            l.scan = c.end;
+            ++l.qn;
+        }
+    };
+    const auto advance = [](lane_state& l, const fast_cmd& c) __attribute__((always_inline)) {
+        l.off = c.end;
+        l.qh = (l.qh + 1) & 7;
+        --l.qn;
+        ++l.parsed;
+    };
+    // Replies are written straight into their string, 16 bytes of slack past each so short copies are one fixed move.
+    static constexpr size_t SLACK = 16;
+    enum class stop : uint8_t { none, foreign, full, general };
+    std::exception_ptr thrown;
+    size_t room = 2 * (size - off) + 256;
+    for (;;)
+    {
+        fill(st);
+        if (st.qn == 0)
+            break;
+        if (SOCKETLEY_UNLIKELY(m_collect && m_collect->slots.size() >= MAX_ROUTED_PER_BATCH))
+            break;
+        // At the end of the buffer while nothing crosses; once something does, a run that keeps the local replies and
+        // sends each sibling its commands in one frame, the replies spliced back where they stood.
+        bool direct = true;
+        if constexpr (Sharded)
+        {
+            direct = m_run_slot == NO_RUN && !m_collect && conn->batches.empty() && q[st.qh].owner == me;
+            if (!direct && m_run_slot == NO_RUN && SOCKETLEY_UNLIKELY(!can_cross(conn)))
+                break;
+        }
+        std::string& out = direct ? conn->response_buf
+                         : m_run_slot != NO_RUN ? m_collect->slots[m_run_slot].parts[0] : run_open(conn);
+        stop why = stop::none;
+        const size_t at = out.size();
+        room = std::max(room, out.capacity() - at);
+        out.resize_and_overwrite(at + room, [&](char* const p, size_t n) -> size_t {
+            char* w = p + at;
+            char* const end = p + n - SLACK;
+            lane_state l = st;
+            try
+            {
+                for (;;)
+                {
+                    fill(l);
+                    if (l.qn == 0 || w - (p + at) > (1 << 20))
+                        break;
+                    const fast_cmd& c = qp[l.qh];
+                    if (Sharded && c.owner != me)
+                    {
+                        if (direct)
+                        {
+                            why = stop::foreign;
+                            break;
+                        }
+                        run_route(conn, c, std::string_view(b + c.start, c.end - c.start), static_cast<size_t>(w - p));
+                        advance(l, c);
+                        continue;
+                    }
+                    if (ahead && l.qn >= 3 && (!Sharded || qp[(l.qh + 2) & 7].owner == me))
+                        m_store.prefetch_entry(qp[(l.qh + 2) & 7].h);
+                    // Every reply below is at most this long, a bulk header of 1 + 20 + 2 aside.
+                    if (end - w < 32)
+                    {
+                        why = stop::full;
+                        break;
+                    }
+                    if constexpr (Sharded)
+                    {
+                        note_key_owner(conn, me);
+                        ++m_stat_shared_cmds;
+                    }
+                    m_store.settle_tables();
+                    if (SOCKETLEY_UNLIKELY(!check_global_rate_limit()))
+                    {
+                        std::memcpy(w, "-ERR rate limited\r\n", 19);
+                        w += 19;
+                    }
+                    else if (!c.set)
+                    {
+                        const std::string* v = m_store.get_ptr_hashed(c.key, c.h);
+                        if (SOCKETLEY_LIKELY(v != nullptr))
+                        {
+                            const size_t vs = v->size();
+                            // A value large enough to be sent from the store goes the general way.
+                            if (SOCKETLEY_UNLIKELY(vs >= SEND_FROM_STORE_MIN))
+                            {
+                                why = stop::general;
+                                break;
+                            }
+                            if (SOCKETLEY_UNLIKELY(static_cast<size_t>(end - w) < vs + 25))
+                            {
+                                why = stop::full;
+                                break;
+                            }
+                            ++m_stat_get_hits;
+                            if (SOCKETLEY_LIKELY(vs <= 9))
+                            {
+                                const char hdr[4] = {'$', static_cast<char>('0' + vs), '\r', '\n'};
+                                std::memcpy(w, hdr, 4);
+                                w += 4;
+                            }
+                            else
+                            {
+                                *w++ = '$';
+                                w = std::to_chars(w, w + 20, vs).ptr;
+                                std::memcpy(w, "\r\n", 2);
+                                w += 2;
+                            }
+                            // Every libstdc++ string buffer holds at least 16 bytes, the in-place one and a heap one
+                            // alike, so a short value is read as one 16-byte move.
+                            if (SOCKETLEY_LIKELY(vs < 16))
+                                std::memcpy(w, v->data(), 16);
+                            else
+                                std::memcpy(w, v->data(), vs);
+                            w += vs;
+                            std::memcpy(w, "\r\n", 2);
+                            w += 2;
+                        }
+                        else
+                        {
+                            const std::string_view e = wrongtype_msg;
+                            if (static_cast<size_t>(end - w) < e.size() + 3)
+                            {
+                                why = stop::full;
+                                break;
+                            }
+                            ++m_stat_get_misses;
+                            if (SOCKETLEY_UNLIKELY(m_store.holds_other_type(c.key, 's')))
+                            {
+                                *w++ = '-';
+                                std::memcpy(w, e.data(), e.size());
+                                w += e.size();
+                                std::memcpy(w, "\r\n", 2);
+                                w += 2;
+                            }
+                            else
+                            {
+                                std::memcpy(w, resp::RESP_NULL, 5);
+                                w += 5;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // A refusal, a new key past the memory limit or another type's key is the general SET's.
+                        if (SOCKETLEY_UNLIKELY(m_mode == cache_mode_readonly) || !m_store.set_hashed(c.key, c.h, c.val))
+                        {
+                            why = stop::general;
+                            break;
+                        }
+                        std::memcpy(w, resp::RESP_OK, 5);
+                        w += 5;
+                    }
+                    ++l.served;
+                    advance(l, c);
+                }
+            }
+            catch (...)
+            {
+                // Thrown out of the operation the replies written so far would be cut off with it.
+                thrown = std::current_exception();
+            }
+            st = l;
+            return static_cast<size_t>(w - p);
+        });
+        if (thrown || why == stop::general || why == stop::none)
+            break;
+        if (why == stop::full)
+            room = 2 * room + SEND_FROM_STORE_MIN;
+    }
+    if constexpr (Sharded)
+        run_close();
+    m_stat_commands += st.served;
+    stat_add(m_stat_total_messages, st.served);
+    SKL_TRACE_ADD(conn, commands_parsed, st.parsed);
+    SKL_TRACE_ADD(conn, responses_made, st.served);
+    if (SOCKETLEY_UNLIKELY(thrown))
+        std::rethrow_exception(thrown);
+    return st.off;
+}
+
 bool cache_instance::process_resp(client_connection* conn)
 {
     // Fixed-size string_view array — zero heap allocations per command, and
@@ -9286,6 +9897,12 @@ bool cache_instance::process_resp(client_connection* conn)
     // holding one command -- every read at depth 1 -- never copies it twice.
     bool   scan_stalled = true;
     const bool ahead = m_store.keyspace_outgrows_cache();
+    // Whether the fast lane is open, asked only when a GET or SET is next and again only after another command ran.
+    int fast = -1;
+    const auto fast_open = [&] {
+        if (fast < 0) fast = resp_fast_ok(conn) ? 1 : 0;
+        return fast == 1;
+    };
 
     while (offset < conn->partial.size())
     {
@@ -9321,6 +9938,26 @@ bool cache_instance::process_resp(client_connection* conn)
         if (SOCKETLEY_UNLIKELY(conn->quit_after_flush))
             break;
 
+        if (qn == 0 && fast_maybe(conn->partial.data(), offset, conn->partial.size())
+            && fast_head(conn->partial.data(), offset, conn->partial.size()) && fast_open())
+        {
+            const size_t to = resp_fast_lane(conn, offset);
+            if (to != offset)
+            {
+                offset = to;
+                if (conn->response_buf.size() > (1 << 20))
+                {
+                    if (SOCKETLEY_UNLIKELY(!flush_responses(conn)))
+                    {
+                        conn->closing = true;
+                        break;
+                    }
+                    conn->response_buf.reserve(4096);
+                }
+                continue;
+            }
+        }
+
         // Anything the lookahead cannot hold -- a long command, an incomplete
         // or malformed one -- stops it there, and the parse below meets it.
         while (ahead && !scan_stalled && qn < AHEAD && scan < conn->partial.size())
@@ -9330,6 +9967,13 @@ bool cache_instance::process_resp(client_connection* conn)
             if (resp::parse_message_views(rest, c.args, AHEAD_ARGS, c.argc, c.consumed,
                                           read_bulk_limit()) != resp::parse_result::ok
                 || c.argc < 1)
+            {
+                scan_stalled = true;
+                break;
+            }
+            // A GET or SET the fast lane will take is left to it, judged on the parsed shape so other commands pay one compare.
+            if (static_cast<unsigned>(c.argc - 2) <= 1u && c.args[0].size() == 3
+                && fast_head(conn->partial.data(), scan, conn->partial.size()) && fast_open())
             {
                 scan_stalled = true;
                 break;
@@ -9460,9 +10104,16 @@ bool cache_instance::process_resp(client_connection* conn)
         {
             SKL_TRACE_ADD(conn, commands_parsed, 1);
             const size_t rb_before = conn->response_buf.size();
-            process_resp_command(conn, cargs, argc);
+            // One shard over RESP2 with nobody tracking is what process_resp_command and its routing pass straight
+            // through, so it is called past them; the routed path forwards these bytes as they came.
+            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty()))
+                process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
+            else
+                process_resp_command(conn, cargs, argc);
             if (conn->response_buf.size() != rb_before)
                 SKL_TRACE_ADD(conn, responses_made, 1);
+            // Whatever it ran may have opened or closed the fast lane.
+            fast = -1;
         }
 
         // Cap response_buf at 1 MiB during large pipelines to prevent OOM
@@ -9679,7 +10330,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
             });
             return;
         }
-        run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc); });
+        run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
         return;
     }
 
@@ -9691,7 +10342,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         const cache_cmd_class cc = cache_classify_resp(h, argc);
         if (cc == cache_cmd_class::keyspace || cc == cache_cmd_class::cursor_scan)
         {
-            run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc); });
+            run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
             return;
         }
     }
@@ -9794,10 +10445,13 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
                     // message and a length threaded down from the parse loop
                     // is a second fact to disagree about.  Into a kept string, since a foreign key's route_part()
                     // only appends it and nothing in between can reach here again.
-                    rebuild_resp(m_cross_scratch, args, argc);
+                    // The client's own bytes when they are this command's, which they are unless a script asked.
+                    const std::string_view own = client_bytes(conn->partial, args, argc);
+                    if (own.empty())
+                        rebuild_resp(m_cross_scratch, args, argc);
                     const uint32_t slot =
                         slot_open(conn, true, cache_merge::single, 1);
-                    route_part(conn, owner, slot, 0, m_cross_scratch, true);
+                    route_part(conn, owner, slot, 0, own.empty() ? std::string_view(m_cross_scratch) : own, true);
                     return;
                 }
             }
@@ -9885,7 +10539,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
             break;
     }
 
-    run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc); });
+    run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
 }
 
 // A client name as Redis takes one: printable ASCII without a space (33 to 126), or empty to clear it.
@@ -9944,6 +10598,12 @@ static bool refused_in_script(uint32_t h)
 
 void cache_instance::process_resp_command_local(client_connection* conn, std::string_view* args, int argc)
 {
+    process_resp_command_local(conn, args, argc, argc > 0 ? fnv1a_lower(args[0]) : 0);
+}
+
+void cache_instance::process_resp_command_local(client_connection* conn, std::string_view* args, int argc,
+                                                uint32_t verb)
+{
     m_store.settle_tables();
     if (SOCKETLEY_UNLIKELY(argc == 0))
         return;
@@ -9962,7 +10622,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     }
 
 #ifndef SOCKETLEY_NO_LUA
-    if (SOCKETLEY_UNLIKELY(m_script_depth > 0) && refused_in_script(fnv1a_lower(args[0])))
+    if (SOCKETLEY_UNLIKELY(m_script_depth > 0) && refused_in_script(verb))
     {
         resp::encode_error_code_into(conn->response_buf,
             "ERR This Redis command is not allowed from script");
@@ -10197,7 +10857,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // built into a scratch buffer and counted before the header can be
     // written.
     // The command's hash, taken once for the transaction verbs below and the dispatch after them.
-    const uint32_t mh = fnv1a_lower(args[0]);
+    const uint32_t mh = verb;
     {
         if (mh == fnv1a("multi"))
         {

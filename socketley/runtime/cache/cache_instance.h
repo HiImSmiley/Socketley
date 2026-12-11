@@ -366,6 +366,16 @@ enum cache_mode : uint8_t
     cache_mode_admin     = 2   // all incl. FLUSH, LOAD
 };
 
+// One GET or SET framed as client libraries frame it, as the fast lane holds it between its look-ahead and its run.
+struct cache_fast_cmd
+{
+    std::string_view key, val;
+    size_t           start, end;
+    uint64_t         h;
+    uint32_t         owner;
+    bool             set;
+};
+
 class cache_instance : public runtime_instance, public request_sink,
                       public request_origin
 {
@@ -717,12 +727,33 @@ private:
     // because a payload is a stream and not a command.
     void run_request_lines(client_connection* conn, std::string_view payload);
     bool process_resp(client_connection* conn);
+    // The run of plain GETs and SETs from `off` answered without the general parser and dispatch; where it stopped.
+    size_t resp_fast_lane(client_connection* conn, size_t off);
+    template <bool Sharded>
+    size_t resp_fast_lane_t(client_connection* conn, size_t off);
+    // Whether nothing a plain GET or SET has to answer to is in force for this connection now.
+    bool resp_fast_ok(const client_connection* conn) const;
+    // The part of that about the store alone, which a sibling's crossing is served under.
+    bool resp_fast_store_ok() const;
+    // One GET or SET a sibling sent, its reply appended to `o`; false leaves it to the general path, nothing written.
+    bool resp_fast_serve(const cache_fast_cmd& c, std::string& o);
+    // A fast lane run in the batch being collected: opened at its first crossing, its siblings' frames written as
+    // it goes and closed when the lane returns.
+    static constexpr uint32_t NO_RUN = ~uint32_t{0};
+    uint32_t              m_run_slot{NO_RUN};
+    std::vector<uint32_t> m_run_part;   // by sibling: the run's part for it, 0 while it has none
+    std::vector<size_t>   m_run_hdr;    // by sibling: where the run's frame length stands in its turn frame
+    std::string& run_open(client_connection* conn);
+    void         run_route(client_connection* conn, const cache_fast_cmd& c, std::string_view raw, size_t pos);
+    void         run_close();
     void process_resp_command(client_connection* conn, std::string_view* args, int argc);
     // The command routed and run as RESP2; process_resp_command makes its reply RESP3 for a HELLO 3 connection.
     void process_resp_command_routed(client_connection* conn, std::string_view* args, int argc);
     int  first_foreign_key(std::string_view* args, int from, int n, int step) const;
     int  resp_first_foreign_key(uint32_t h, std::string_view* args, int argc) const;
     void process_resp_command_local(client_connection* conn, std::string_view* args, int argc);
+    // The same with the verb's fnv1a_lower already taken, which the routed path has in hand.
+    void process_resp_command_local(client_connection* conn, std::string_view* args, int argc, uint32_t verb);
     void resp_unsubscribe(client_connection* conn, std::string_view* args, int argc,
                           bool patterns, std::string& rb);
     void resp_pop_count(client_connection* conn, std::string_view* args, int argc,
@@ -760,6 +791,8 @@ private:
         // Rendered as RESP3 by this shape (null: as it is, its nulls `_`), for a HELLO 3 connection.
         bool                 resp3{false};
         const resp3::shape*  r3{nullptr};
+        // A run's marks in its batch's run_marks.
+        uint32_t             run_first{0}, run_n{0};
     };
 
     // A part whose shard failed answers with its error in its place, which the merge then reads like any other part.
@@ -789,6 +822,14 @@ private:
 
         // Its id in m_batches, given when the parse opens it so its pieces can name it in the turn's crossings.
         uint64_t id{0};
+
+        // Where in a fast lane run's local replies each sibling's next reply goes, and which part holds it.
+        struct run_mark
+        {
+            uint32_t pos;
+            uint32_t part;
+        };
+        std::vector<run_mark> run_marks;
     };
 
     // Crossed for and unanswered, per connection, past which the read is
@@ -870,6 +911,9 @@ private:
                      std::string& out) const;
     // Every slot of a finished batch, a slot whose parts would not merge answered as an error.
     void batch_render(const shard_batch& b, std::string& out) const;
+    // A fast lane run's local replies with each sibling's spliced in at its marks.
+    void run_render(const shard_batch& b, const slot_tag& tag,
+                    const socketley::ipc::first_inline<std::string>& parts, std::string& out) const;
 
     // True when no key names another shard, which is the case a hash tag is
     // written to produce.

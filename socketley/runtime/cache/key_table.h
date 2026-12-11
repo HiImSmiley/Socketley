@@ -318,6 +318,13 @@ public:
         const size_t i = locate(k, hash_of(k));
         return const_iterator(this, i == NPOS ? m_cap : i);
     }
+    // The value under k, or null, with the hash a look-ahead already took (hash_for_prefetch()'s) and no iterator,
+    // whose constructor walks to the next live slot.
+    V* find_value(std::string_view k, uint64_t h)
+    {
+        const size_t i = locate(k, h);
+        return i == NPOS ? nullptr : &m_slots[i].e()->second;
+    }
     size_t count(std::string_view k) const { return locate(k, hash_of(k)) == NPOS ? 0 : 1; }
     bool   contains(std::string_view k) const { return count(k) != 0; }
 

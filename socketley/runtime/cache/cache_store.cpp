@@ -486,6 +486,32 @@ const std::string* cache_store::check_expiry_and_get_ptr(std::string_view key)
     return &it->second;
 }
 
+const std::string* cache_store::get_ptr_hashed(std::string_view key, uint64_t h)
+{
+    if (__builtin_expect(!m_expiry.empty(), 0))
+        return check_expiry_and_get_ptr(key);
+    std::string* v = m_data.find_value(key, h);
+    if (__builtin_expect(v == nullptr, 0))
+        return nullptr;
+    __builtin_prefetch(v->data(), 0, 1);
+    touch_lru(key);
+    return v;
+}
+
+bool cache_store::set_hashed(std::string_view key, uint64_t h, std::string_view value)
+{
+    // Only an existing string that does not grow under a memory limit; anything else is set()'s.
+    std::string* v = m_data.find_value(key, h);
+    if (__builtin_expect(v == nullptr || (m_max_memory != 0 && value.size() > v->size()), 0))
+        return set(key, value);
+    drop_expiry(key);
+    track_sub(stored_string(*v));
+    v->assign(value.data(), value.size());
+    track_add(stored_string(*v));
+    touch_lru(key);
+    return true;
+}
+
 // ─── Lists ───
 
 bool cache_store::lpush(std::string_view key, std::string_view val)
@@ -3886,11 +3912,8 @@ void cache_store::drop_lru(std::string_view key)
     track_sub(lru_key_copies(key.size()));
 }
 
-void cache_store::touch_lru(std::string_view key)
+void cache_store::touch_lru_ordered(std::string_view key)
 {
-    if (__builtin_expect(m_max_memory == 0, 1))
-        return;  // No memory limit, skip LRU tracking
-
     // A hit relinks the node with no allocation; only a key new to the order
     // is copied, and that copy is counted.
     if (m_lru.touch(key))
