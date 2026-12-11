@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <initializer_list>
 
 #include "conditional.h"
@@ -54,43 +55,98 @@ void response_close_ok(std::string& x, std::string_view prefix)
     tags(x, prefix, {"</", "prop><", "status>HTTP/1.1 200 OK</", "status></", "propstat></", "response>"});
 }
 
+namespace
+{
+
+char* two(char* p, unsigned v)
+{
+    p[0] = static_cast<char>('0' + v / 10);
+    p[1] = static_cast<char>('0' + v % 10);
+    return p + 2;
+}
+
+char* put(char* p, std::string_view s)
+{
+    std::memcpy(p, s.data(), s.size());
+    return p + s.size();
+}
+
+// 2006-01-02T15:04:05.000Z, 24 bytes, of a year 0..9999.
+constexpr size_t iso8601_len = 24;
+char* iso8601_at(char* p, const civil::utc_fields& f)
+{
+    const auto y = static_cast<unsigned>(f.year);
+    p = two(two(p, y / 100), y % 100);
+    *p++ = '-';
+    p = two(p, f.month);
+    *p++ = '-';
+    p = two(p, f.day);
+    *p++ = 'T';
+    p = two(p, f.hour);
+    *p++ = ':';
+    p = two(p, f.minute);
+    *p++ = ':';
+    p = two(p, f.second);
+    *p++ = '.';
+    *p++ = static_cast<char>('0' + f.milli / 100);
+    p = two(p, f.milli % 100);
+    *p++ = 'Z';
+    return p;
+}
+
+// Mon, 02 Jan 2006 15:04:05 GMT, 29 bytes, of a year 0..9999: http_date_append's text from fields already made.
+constexpr size_t http_date_len = 29;
+char* http_date_at(char* p, const civil::utc_fields& f)
+{
+    static constexpr char days[] = "SunMonTueWedThuFriSat";
+    static constexpr char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const auto y = static_cast<unsigned>(f.year);
+    std::memcpy(p, days + 3 * f.weekday, 3);
+    p[3] = ',';
+    p[4] = ' ';
+    p = two(p + 5, f.day);
+    *p++ = ' ';
+    std::memcpy(p, months + 3 * (f.month - 1), 3);
+    p[3] = ' ';
+    p = two(two(p + 4, y / 100), y % 100);
+    *p++ = ' ';
+    p = two(p, f.hour);
+    *p++ = ':';
+    p = two(p, f.minute);
+    *p++ = ':';
+    p = two(p, f.second);
+    return put(p, " GMT");
+}
+
+bool four_digits(const civil::utc_fields& f)
+{
+    return f.year >= 0 && f.year <= 9999;
+}
+
+bool plain(std::string_view s)
+{
+    return xml::first_special(s.data(), s.size()) == s.size();
+}
+
+}   // namespace
+
 // 2006-01-02T15:04:05.000Z of a time in UTC ms, after `x`.
 static void iso8601_append(std::string& x, int64_t ms)
 {
     const civil::utc_fields f = civil::utc_of(ms);
-    if (f.year < 0 || f.year > 9999)
+    if (!four_digits(f))
     {
         x += civil::iso8601_of(ms);
         return;
     }
-    char b[24];
-    const auto two = [&b](int at, unsigned v)
-    {
-        b[at] = static_cast<char>('0' + v / 10);
-        b[at + 1] = static_cast<char>('0' + v % 10);
-    };
-    const auto y = static_cast<unsigned>(f.year);
-    two(0, y / 100);
-    two(2, y % 100);
-    b[4] = '-';
-    two(5, f.month);
-    b[7] = '-';
-    two(8, f.day);
-    b[10] = 'T';
-    two(11, f.hour);
-    b[13] = ':';
-    two(14, f.minute);
-    b[16] = ':';
-    two(17, f.second);
-    b[19] = '.';
-    b[20] = static_cast<char>('0' + f.milli / 100);
-    two(21, f.milli % 100);
-    b[23] = 'Z';
+    char b[iso8601_len];
+    iso8601_at(b, f);
     x.append(b, sizeof b);
 }
 
-void collection_response(std::string& x, std::string_view href, std::string_view name, int64_t mtime_ms,
-                         std::string_view extra)
+// The piecewise writers, for an entry with a byte to escape or a year outside 0..9999.
+static void collection_response_slow(std::string& x, std::string_view href, std::string_view name, int64_t mtime_ms,
+                                     std::string_view extra)
 {
     response_open(x, "D", href);
     text_to(x, "D", "displayname", name);
@@ -105,16 +161,15 @@ void collection_response(std::string& x, std::string_view href, std::string_view
     response_close_ok(x, "D");
 }
 
-void file_response(std::string& x, std::string_view href, std::string_view name, uint64_t size,
-                   std::string_view content_type, std::string_view etag, int64_t mtime_ms, std::string_view extra)
+static void file_response_slow(std::string& x, std::string_view href, std::string_view name, std::string_view size,
+                               std::string_view content_type, std::string_view etag, int64_t mtime_ms,
+                               std::string_view extra)
 {
     response_open(x, "D", href);
     text_to(x, "D", "displayname", name);
     x += "<D:resourcetype/>";
-    char digits[24];
-    const auto len = std::to_chars(digits, digits + sizeof digits, size).ptr - digits;
-    text_to(x, "D", "getcontentlength", std::string_view(digits, static_cast<size_t>(len)));
-    text_to(x, "D", "getcontenttype", content_type.empty() ? std::string_view("application/octet-stream") : content_type);
+    text_to(x, "D", "getcontentlength", size);
+    text_to(x, "D", "getcontenttype", content_type);
     // The tag's quotes as references, as the text "\"etag\"" escaped writes them.
     x += "<D:getetag>&quot;";
     xml::escape_to(x, etag);
@@ -125,6 +180,68 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
     x += "</D:creationdate>";
     x += extra;
     response_close_ok(x, "D");
+}
+
+namespace
+{
+constexpr std::string_view r_open = "<D:response><D:href>", r_name = "</D:href><D:propstat><D:prop><D:displayname>",
+                           r_close = "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                           c_type = "</D:displayname><D:resourcetype><D:collection/></D:resourcetype>",
+                           c_mod = "<D:getlastmodified>", c_mod_end = "</D:getlastmodified>",
+                           f_len = "</D:displayname><D:resourcetype/><D:getcontentlength>",
+                           f_type = "</D:getcontentlength><D:getcontenttype>",
+                           f_etag = "</D:getcontenttype><D:getetag>&quot;",
+                           f_mod = "&quot;</D:getetag><D:getlastmodified>",
+                           f_created = "</D:getlastmodified><D:creationdate>", f_end = "</D:creationdate>";
+}   // namespace
+
+// A PROPFIND lists hundreds of these: an entry whose texts need no escape is sized once and written through a pointer.
+void collection_response(std::string& x, std::string_view href, std::string_view name, int64_t mtime_ms,
+                         std::string_view extra)
+{
+    const civil::utc_fields f = civil::utc_of(mtime_ms > 0 ? mtime_ms : 0);
+    if (!four_digits(f) || !plain(href) || !plain(name))
+    {
+        collection_response_slow(x, href, name, mtime_ms, extra);
+        return;
+    }
+    const size_t dated = mtime_ms > 0 ? c_mod.size() + http_date_len + c_mod_end.size() : 0;
+    const size_t n = r_open.size() + href.size() + r_name.size() + name.size() + c_type.size() + dated + extra.size() +
+                     r_close.size();
+    x.resize_and_overwrite(x.size() + n, [&](char* b, size_t len)
+    {
+        char* p = put(put(put(put(b + len - n, r_open), href), r_name), name);
+        p = put(p, c_type);
+        if (mtime_ms > 0)
+            p = put(http_date_at(put(p, c_mod), f), c_mod_end);
+        put(put(p, extra), r_close);
+        return len;
+    });
+}
+
+void file_response(std::string& x, std::string_view href, std::string_view name, uint64_t size,
+                   std::string_view content_type, std::string_view etag, int64_t mtime_ms, std::string_view extra)
+{
+    const std::string_view type = content_type.empty() ? std::string_view("application/octet-stream") : content_type;
+    char digits[24];
+    const std::string_view len(digits, static_cast<size_t>(std::to_chars(digits, digits + sizeof digits, size).ptr - digits));
+    const civil::utc_fields f = civil::utc_of(mtime_ms);
+    if (!four_digits(f) || !plain(href) || !plain(name) || !plain(type) || !plain(etag))
+    {
+        file_response_slow(x, href, name, len, type, etag, mtime_ms, extra);
+        return;
+    }
+    const size_t n = r_open.size() + href.size() + r_name.size() + name.size() + f_len.size() + len.size() + f_type.size() +
+                     type.size() + f_etag.size() + etag.size() + f_mod.size() + http_date_len + f_created.size() +
+                     iso8601_len + f_end.size() + extra.size() + r_close.size();
+    x.resize_and_overwrite(x.size() + n, [&](char* b, size_t total)
+    {
+        char* p = put(put(put(put(b + total - n, r_open), href), r_name), name);
+        p = put(put(put(put(put(put(p, f_len), len), f_type), type), f_etag), etag);
+        p = iso8601_at(put(http_date_at(put(p, f_mod), f), f_created), f);
+        put(put(put(p, f_end), extra), r_close);
+        return total;
+    });
 }
 
 std::string element(std::string_view ns, std::string_view name, std::string_view inner, std::string_view prefix)

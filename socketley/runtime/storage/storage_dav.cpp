@@ -1921,8 +1921,8 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                 // A Nextcloud client refuses an item with no modify time ("invalid modification time") and a folder
                 // has none of its own: the bucket's creation, which no change below it moves (its ETag does).
                 const int64_t folder_ms = c2->nextcloud ? m_store.bucket_created_ms(bucket) : 0;
-                dir_response(x, dav_href(bucket, prefix, v), shown, folder_ms, {},
-                             dav_lockdiscovery(bucket, prefix, v) + *quota + nc_dir(0, prefix));
+                const std::string folder_href = dav_href(bucket, prefix, v);
+                dir_response(x, folder_href, shown, folder_ms, {}, dav_lockdiscovery(bucket, prefix, v) + *quota + nc_dir(0, prefix));
                 if (children)
                 {
                     // A child's locks are told only where it has one, which keeps a large folder's listing as it was.
@@ -1934,15 +1934,22 @@ void storage_run::dav_propfind(const std::shared_ptr<conn>& c, const std::string
                     for (size_t i = 0; i < pg.prefixes.size(); ++i)
                         dir_response(x, dav_href(bucket, pg.prefixes[i], v), last_name(pg.prefixes[i]), folder_ms, {},
                                      locks(pg.prefixes[i]) + nc_dir(i + 1, pg.prefixes[i]));
-                    // One href's room for every entry.
-                    std::string href;
+                    // One href's and one extra's room for every entry; most have no extra at all.
+                    std::string href, extra;
                     for (const list_entry& e : pg.objects)
                         if (e.key != prefix)
-                            file_response(x, (dav_href_to(href, bucket, e.key, v), href), last_name(e.key), e.meta,
-                                          locks(e.key) + (c2->nextcloud ? nextcloud::oc_props(file_id_of(e.meta, bucket, e.key), false,
-                                                                                              writable, e.meta.size,
-                                                                                              nextcloud::previewable(e.meta.content_type.str()))
-                                                                        : std::string()));
+                        {
+                            extra.clear();
+                            if (m_locks.size())
+                                extra = locks(e.key);
+                            if (c2->nextcloud)
+                                extra += nextcloud::oc_props(file_id_of(e.meta, bucket, e.key), false, writable, e.meta.size,
+                                                             nextcloud::previewable(e.meta.content_type.str()));
+                            // A file of the folder is the folder's href and its name, encoded a byte at a time.
+                            href.assign(folder_href);
+                            url_encode_to(href, std::string_view(e.key).substr(prefix.size()), true);
+                            file_response(x, href, last_name(e.key), e.meta, extra);
+                        }
                 }
                 x += "</D:multistatus>";
                 app_reply(c2, 207, shaped_propfind(c2->body, std::move(x)), "application/xml; charset=utf-8");

@@ -36,6 +36,8 @@
 #include "shared/util/ascii.h"
 #include "shared/util/base64.h"
 #include "shared/util/xml_doc.h"
+#include "shared/http/conditional.h"
+#include "shared/util/civil_time.h"
 #include "shared/util/inflate.h"
 
 using namespace socketley::mail;
@@ -1029,6 +1031,92 @@ TEST_CASE("xml: elements know their namespace through prefixes and defaults, att
     std::string s3 = "<";
     socketley::xml::escape_to(s3, "k\r\x01\x1f'", true);
     CHECK(s3 == "<k&#xD;&#x1;&#x1F;&apos;");
+}
+
+// The entries as the piecewise writers made them before the one-pass ones, from the plain escape and dates.
+static std::string dav_file_ref(std::string_view href, std::string_view name, uint64_t size, std::string_view type,
+                                std::string_view etag, int64_t ms, std::string_view extra)
+{
+    using socketley::xml::escape;
+    const int64_t secs = ms >= 0 ? ms / 1000 : (ms - 999) / 1000;
+    return "<D:response><D:href>" + escape(href) + "</D:href><D:propstat><D:prop><D:displayname>" + escape(name) +
+           "</D:displayname><D:resourcetype/><D:getcontentlength>" + std::to_string(size) +
+           "</D:getcontentlength><D:getcontenttype>" + escape(type.empty() ? "application/octet-stream" : type) +
+           "</D:getcontenttype><D:getetag>&quot;" + escape(etag) + "&quot;</D:getetag><D:getlastmodified>" +
+           socketley::http::http_date_of(secs) + "</D:getlastmodified><D:creationdate>" + socketley::civil::iso8601_of(ms) +
+           "</D:creationdate>" + std::string(extra) + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+}
+
+static std::string dav_collection_ref(std::string_view href, std::string_view name, int64_t ms, std::string_view extra)
+{
+    using socketley::xml::escape;
+    return "<D:response><D:href>" + escape(href) + "</D:href><D:propstat><D:prop><D:displayname>" + escape(name) +
+           "</D:displayname><D:resourcetype><D:collection/></D:resourcetype>" +
+           (ms > 0 ? "<D:getlastmodified>" + socketley::http::http_date_of(ms / 1000) + "</D:getlastmodified>" : std::string()) +
+           std::string(extra) + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";
+}
+
+TEST_CASE("dav: a file's and a folder's response written in one pass are the bytes the piecewise writers made")
+{
+    namespace dav = socketley::http::dav;
+    const std::vector<std::string> names = {
+        "a", "plain-name.jpg", "b c&d.txt", "<tag>", "\"quoted\"", "it's", "50% off", "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac.txt",
+        "tab\there", "ctl\x01\x1f", "line\nend\r", "a long name of more than sixteen bytes & then <more>", "&",
+        "0123456789abcdef0123456789abcdef", std::string(300, 'x'), ""};
+    const std::vector<int64_t> times = {
+        0, 1, 999, 1000, -1, -999, -1000, -1001, 1700000000123, 1700000000999,
+        2147483647000, 2147483648000, 2147483647999,                   // 2038
+        951782400000, 951868799999, 1709164800000, 1709251199999,      // 2000-02-29, 2024-02-29
+        4107542399999, 4107542400000,                                   // 2100-02-28/03-01, no leap day
+        253402300799999, 253402300800000, -62167219200000, -62167219200001, -9000000000000000};
+    const std::vector<std::string> extras = {
+        "", "<D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:owner>a&amp;b</D:owner></D:activelock>"
+            "</D:lockdiscovery>",
+        "<D:quota-available-bytes>1234</D:quota-available-bytes><D:quota-used-bytes>0</D:quota-used-bytes>"};
+    const std::vector<std::pair<std::string, std::string>> types = {{"", ""}, {"image/jpeg", "d41d8cd98f00b204e9800998ecf8427e"},
+                                                                    {"text/plain; charset=\"x\"", "ab\"c"},
+                                                                    {"a<b", "&"}, {"", "0123456789abcdef0123456789abcdef-12"}};
+    const std::vector<uint64_t> sizes = {0, 1, 4096, 18446744073709551615ull};
+    size_t n = 0, bad = 0;
+    std::string seen;
+    for (const std::string& name : names)
+        for (const int64_t ms : times)
+        {
+            const std::string href = "/~dav/b/dir/" + name;
+            for (const std::string& extra : extras)
+            {
+                std::string x = "<prior/>", c = "<prior/>";
+                dav::collection_response(c, href + "/", name, ms, extra);
+                if (c != "<prior/>" + dav_collection_ref(href + "/", name, ms, extra) && ++bad < 4)
+                    seen += c + "\n";
+                ++n;
+                for (const auto& [type, etag] : types)
+                    for (const uint64_t size : sizes)
+                    {
+                        x.resize(8);
+                        dav::file_response(x, href, name, size, type, etag, ms, extra);
+                        if (x != "<prior/>" + dav_file_ref(href, name, size, type, etag, ms, extra) && ++bad < 4)
+                            seen += x + "\n";
+                        ++n;
+                    }
+            }
+        }
+    INFO(seen);
+    CHECK(bad == 0);
+    CHECK(n > 20000);
+    // Every millisecond pattern of a day's edges in four centuries, and random instants, through the dates.
+    std::mt19937_64 rng(7);
+    for (int i = 0; i < 200000; ++i)
+    {
+        const int64_t ms = static_cast<int64_t>(rng() % 320000000000000ull) - 62200000000000;
+        std::string x;
+        dav::file_response(x, "/h", "n", 1, "t", "e", ms, "");
+        if (x != dav_file_ref("/h", "n", 1, "t", "e", ms, ""))
+        {
+            CHECK(x == dav_file_ref("/h", "n", 1, "t", "e", ms, ""));
+            break;
+        }
+    }
 }
 
 TEST_CASE("dav: an entry's XML is written byte for byte, and escape_to matches a byte-at-a-time escape at every position")

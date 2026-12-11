@@ -35,7 +35,14 @@ struct object_checksum
     uint16_t composite{0};
 
     object_checksum() : m_small{} {}
-    object_checksum(const object_checksum& o) : m_small{} { set(o.algo, o.raw_bytes(), o.composite); }
+    // A listing copies every entry's: a CRC's eight bytes as they are, a longer one's 32 on a heap of its own.
+    object_checksum(const object_checksum& o) : algo(o.algo), composite(o.composite), m_small{}
+    {
+        if (o.big())
+            std::memcpy(m_big = new uint8_t[32], o.m_big, 32);
+        else
+            std::memcpy(m_small, o.m_small, sizeof m_small);
+    }
     object_checksum(object_checksum&& o) noexcept : algo(o.algo), composite(o.composite), m_small{}
     {
         std::memcpy(m_small, o.m_small, sizeof m_small);

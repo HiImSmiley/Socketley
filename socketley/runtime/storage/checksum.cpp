@@ -71,20 +71,6 @@ std::string_view checksum_name(checksum_algo a)
     return {};
 }
 
-size_t checksum_raw_len(checksum_algo a)
-{
-    switch (a)
-    {
-        case checksum_algo::crc32:
-        case checksum_algo::crc32c:    return 4;
-        case checksum_algo::crc64nvme: return 8;
-        case checksum_algo::sha1:      return 20;
-        case checksum_algo::sha256:    return 32;
-        case checksum_algo::none:      break;
-    }
-    return 0;
-}
-
 size_t checksum_b64_len(checksum_algo a)
 {
     return (checksum_raw_len(a) + 2) / 3 * 4;
