@@ -668,6 +668,30 @@ void conn_server::read_done(const std::shared_ptr<server_conn>& c, struct io_uri
             return;
         }
     }
+    else if (!c->in_held && c->in.empty() && wants_read(*c) && c->need == 0 && m_hooks.takes_reads(*c))
+    {
+        // Handed over where it lies, at the point serve() would have parsed it, so the bytes are copied only once.
+        const bool more = got.more;
+        c->rd_heard = true;
+        m_hooks.take_read(c, std::string_view(got.data(), n));
+        got.give_back();
+        if (c->dead)
+            return;
+        c->rbuf.took(n);
+        if (more && c->rbuf.size() != ring.bytes)
+            m_reads.withdraw(c->rd);
+        if (m_bounded)
+        {
+            if (c->address_counted)
+                uncount_address(*c);
+            c->began = c->in.empty() ? 0 : c->last;
+            count_unfinished(c);
+        }
+        if (!holds(*c))
+            flush(c);
+        after_serve(c);
+        return;
+    }
     else
     {
         if (c->in_held)

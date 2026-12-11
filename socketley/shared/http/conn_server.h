@@ -152,6 +152,11 @@ public:
     virtual std::shared_ptr<server_conn> make_conn() = 0;
     // The requests `c->in` holds answered into `c->out`, in order, until one waits or the bytes run out.
     virtual void serve(const std::shared_ptr<server_conn>& c) = 0;
+    // Whether a read of this connection is handed to take_read() where it lies rather than copied into `in` and
+    // served, asked only while `in` is empty, as a relay that passes the bytes on at once wants.
+    virtual bool takes_reads(const server_conn&) const { return false; }
+    // One read's bytes, valid only for the call: what the runtime does not pass on now it appends to `c->in`.
+    virtual void take_read(const std::shared_ptr<server_conn>&, std::string_view) {}
     // Called once a connection is open and reading.
     virtual void accepted(const std::shared_ptr<server_conn>&) {}
     // Whether a connection the runtime's limits turn away is still opened, its `refused` set, for accepted() to tell

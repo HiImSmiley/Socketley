@@ -270,6 +270,16 @@ void leg_hooks::serve(const std::shared_ptr<http::server_conn>& c)
         run.pump(*g);
 }
 
+bool leg_hooks::takes_reads(const http::server_conn& c) const
+{
+    return !static_cast<const leg&>(c).gated;
+}
+
+void leg_hooks::take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes)
+{
+    run.pump(static_cast<leg&>(*c), bytes);
+}
+
 void leg_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
 {
     // An HTTP service's stream is opened by the first request let through, a TCP service's at once.
@@ -353,7 +363,7 @@ void leg_hooks::connected(const std::shared_ptr<http::server_conn>& c, int res)
         static_cast<leg&>(*c).why = reset_code::unreachable;
 }
 
-void tunnel_run::pump(leg& g)
+void tunnel_run::pump(leg& g, std::string_view fresh)
 {
     if (!g.l || !g.l->s.is_open(g.stream))
     {
@@ -361,11 +371,20 @@ void tunnel_run::pump(leg& g)
         g.cleared = 0;
         return;
     }
-    const size_t limit = g.gated ? g.cleared : g.in.size();
+    if (!g.in.empty() && !fresh.empty())
+    {
+        g.in.append(fresh);
+        fresh = {};
+    }
+    const std::string_view from = fresh.empty() ? g.in.view() : fresh;
+    const size_t limit = g.gated ? g.cleared : from.size();
     const size_t backlog = link_backlog(*g.l);
     const size_t room = backlog < g.l->out_high ? g.l->out_high - backlog : 0;
-    const size_t n = g.l->s.send(g.stream, std::string_view(g.in).substr(0, std::min(limit, room)), g.l->out);
-    g.in.consume(n);
+    const size_t n = g.l->s.send(g.stream, from.substr(0, std::min(limit, room)), link_wire(*g.l));
+    if (fresh.empty())
+        g.in.consume(n);
+    else if (n < fresh.size())
+        g.in.append(fresh.substr(n));
     if (g.gated)
         g.cleared -= n;
     m_c.bytes_in += n;
@@ -377,7 +396,7 @@ void tunnel_run::pump(leg& g)
         g.parked = true;
         g.l->parked.push_back(g.stream);
     }
-    flush_link(*g.l);
+    push_link(*g.l);
     if (g.near_closed && (g.gated ? g.cleared == 0 : g.in.empty()))
     {
         g.l->s.close(g.stream, g.l->out);
@@ -687,6 +706,38 @@ void tunnel_run::flush_link(link& l)
     l.out.clear();
 }
 
+std::string& tunnel_run::link_wire(link& l)
+{
+    const auto t = l.transport.lock();
+    if (!t || t->dead)
+        return l.out;
+    std::string* to = m_edge ? &t->out : m_up->dial.plain_out();
+    if (!to)
+        return l.out;
+    if (!l.out.empty())
+    {
+        if (to->empty())
+            to->swap(l.out);
+        else
+            to->append(l.out);
+        l.out.clear();
+    }
+    return *to;
+}
+
+void tunnel_run::push_link(link& l)
+{
+    if (!l.out.empty())
+        return flush_link(l);
+    const auto t = l.transport.lock();
+    if (!t || t->dead || t->out.empty())
+        return;
+    if (m_edge)
+        m_front->srv.flush(t);
+    else
+        m_up->dial.push();
+}
+
 void tunnel_run::end_link(link& l, std::string_view why)
 {
     const auto t = l.transport.lock();
@@ -991,18 +1042,33 @@ void front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
         run.front_request(c);
         return;
     }
-    std::shared_ptr<link> l = f.l;
+    from_link(c, c->in.view());
+    c->in.clear();
+}
+
+bool front_hooks::takes_reads(const http::server_conn& c) const
+{
+    return static_cast<const front_conn&>(c).l != nullptr;
+}
+
+void front_hooks::take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes)
+{
+    from_link(c, bytes);
+}
+
+bool front_hooks::from_link(const std::shared_ptr<http::server_conn>& c, std::string_view bytes)
+{
+    std::shared_ptr<link> l = static_cast<front_conn&>(*c).l;
     l->last_heard = wall::now_sec();
-    if (!l->s.feed(c->in, l->out))
+    if (!l->s.feed(bytes, l->out))
     {
         LOG_INFO(("tunnel " + std::string(run.m_owner.get_name()) + ": " + l->who + " broke the protocol: " +
                   l->s.error()).c_str());
-        c->in.clear();
         srv.close_conn(c);
-        return;
+        return false;
     }
-    c->in.clear();
     run.flush_link(*l);
+    return true;
 }
 
 bool front_hooks::written(const std::shared_ptr<http::server_conn>& c)

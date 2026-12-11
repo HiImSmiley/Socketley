@@ -48,6 +48,10 @@ public:
     void dial(std::string_view request);
     // Plaintext for the far side once upgraded; through TLS where the target is https.
     void send(std::string_view plain);
+    // The upgraded connection's unsent bytes, for a caller that writes into them itself and then push()es; null where
+    // TLS of OpenSSL's sits between, or no connection is upgraded.
+    std::string* plain_out();
+    void push();
     // What send() was given and the socket has not taken.
     size_t backlog() const;
     bool connecting() const { return !m_srv.empty() && !m_upgraded; }
@@ -67,6 +71,9 @@ public:
 
     std::shared_ptr<http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<http::server_conn>& c) override;
+    // Past the upgrade, a cleartext connection's reads go to the far side's protocol as they lie.
+    bool takes_reads(const http::server_conn& c) const override;
+    void take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes) override;
     bool written(const std::shared_ptr<http::server_conn>& c) override;
     bool keeps_open(const http::server_conn&) const override { return true; }
     void closing(const std::shared_ptr<http::server_conn>& c) override;

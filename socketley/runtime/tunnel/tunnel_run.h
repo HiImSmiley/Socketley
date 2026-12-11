@@ -159,6 +159,9 @@ public:
 
     std::shared_ptr<http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<http::server_conn>& c) override;
+    // A leg past every gate relays its reads to its stream as they lie.
+    bool takes_reads(const http::server_conn& c) const override;
+    void take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes) override;
     void accepted(const std::shared_ptr<http::server_conn>& c) override;
     bool written(const std::shared_ptr<http::server_conn>& c) override;
     void wrote(const std::shared_ptr<http::server_conn>& c, size_t n) override;
@@ -180,8 +183,13 @@ public:
 
     std::shared_ptr<http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<http::server_conn>& c) override;
+    // A link's reads go to its session as they lie.
+    bool takes_reads(const http::server_conn& c) const override;
+    void take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes) override;
     bool written(const std::shared_ptr<http::server_conn>& c) override;
     bool keeps_open(const http::server_conn& c) const override;
+    // A link's bytes read, false once it broke the protocol and was closed.
+    bool from_link(const std::shared_ptr<http::server_conn>& c, std::string_view bytes);
     // written() hands a link's parked frames on after the last answer, so that answer goes the ring's way.
     bool fin_at_once(const http::server_conn&) const override { return false; }
     void closing(const std::shared_ptr<http::server_conn>& c) override;
@@ -227,6 +235,11 @@ private:
     void tick();
     // What the link has to say sent on its transport, through TLS at an agent.
     void flush_link(link& l);
+    // Where a stream's frames are written: the transport's own unsent bytes, after what the link queued before them,
+    // so they are copied once; the link's queue where OpenSSL's records come between (an agent's https dial).
+    std::string& link_wire(link& l);
+    // The transport written to by link_wire() asked to send.
+    void push_link(link& l);
     // What the link has handed its transport and the transport not yet written.
     size_t link_backlog(const link& l) const;
     // The streams that waited for the transport, read again now that it has written everything.
@@ -235,8 +248,9 @@ private:
     void drop_link(link& l);
     // A link at the edge told why it ends and closed once that is written, so the far side reads the reason, not a cut.
     void end_link(link& l, std::string_view why);
-    // The leg's buffered bytes handed to its stream as far as the credit goes.
-    void pump(leg& g);
+    // The leg's buffered bytes, then `fresh` read after them, handed to its stream as far as the credit goes; what is
+    // left of `fresh` is kept in `in`.
+    void pump(leg& g, std::string_view fresh = {});
     void leg_done_writing(const std::shared_ptr<leg>& g);
     // A leg to `target` (`host:port`) for a stream the far side opened from `peer`, refused when it cannot be begun.
     void dial_leg(link& l, uint32_t stream, std::string_view target, std::string_view peer);

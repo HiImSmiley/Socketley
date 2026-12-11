@@ -283,6 +283,30 @@ void upgrade_dial::send(std::string_view plain)
     m_srv.flush(c);
 }
 
+std::string* upgrade_dial::plain_out()
+{
+    const auto c = conn();
+    if (!c || c->dead || !m_upgraded || static_cast<dial_conn&>(*c).ssl)
+        return nullptr;
+    return &c->out;
+}
+
+void upgrade_dial::push()
+{
+    if (const auto c = conn(); c && !c->dead)
+        m_srv.flush(c);
+}
+
+bool upgrade_dial::takes_reads(const http::server_conn& c) const
+{
+    return m_upgraded && !static_cast<const dial_conn&>(c).ssl;
+}
+
+void upgrade_dial::take_read(const std::shared_ptr<http::server_conn>& c, std::string_view bytes)
+{
+    from_far(c, bytes);
+}
+
 size_t upgrade_dial::backlog() const
 {
     const auto c = conn();
