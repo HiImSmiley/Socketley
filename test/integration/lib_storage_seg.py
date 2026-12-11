@@ -528,6 +528,84 @@ def spread(phase, n):
     check("%s: every key reads whole from every shard" % phase, not wrong, "%d wrong: %s" % (len(wrong), wrong[:5]))
 
 
+def shard_compact():
+    """Readers on every shard read records while overwrites and deletes compact each shard's log, twice."""
+    c = conn()
+    request(c, "PUT", "/scmp")
+    keep = ["k%04d" % i for i in range(400)]
+    rounds = 2
+    # Version 0 of every kept key is a body of its own, so an older version read at a newer place tells itself.
+    # `done` is the version whose PUT was answered, `begun` the one whose PUT may be under way.
+    done = {k: 0 for k in keep}
+    begun = {k: 0 for k in keep}
+    lock = threading.Lock()
+
+    def want(k, v):
+        return body("%s#%d" % (k, v), 1500 + v * 40)
+
+    bad = sum(request(c, "PUT", "/scmp/" + k, want(k, 0))[0] != 200 for k in keep)
+    check("400 small objects put across four shards", bad == 0, "%d failed" % bad)
+    errors = []
+    reads = [0]
+    halt = threading.Event()
+
+    def reader(t):
+        rc = conn()
+        i = t
+        while not halt.is_set():
+            k = keep[i % len(keep)]
+            with lock:
+                lo = done[k]
+            try:
+                st, data, _ = request(rc, "GET", "/scmp/" + k)
+            except Exception as e:
+                errors.append("%s: %s" % (k, e))
+                rc = conn()
+                continue
+            with lock:
+                hi = begun[k]
+            # A read that raced an overwrite may answer either version, nothing else.
+            if st != 200 or data not in [want(k, v) for v in range(lo, hi + 1)]:
+                errors.append("%s: %d, %d bytes (v%d..v%d)" % (k, st, len(data), lo, hi))
+            reads[0] += 1
+            i += 13
+
+    rs = [threading.Thread(target=reader, args=(t,)) for t in range(16)]
+    for r in rs:
+        r.start()
+    before = stat("seg_compactions")
+    per_round = []
+    wc = conn()
+    for rnd in range(1, rounds + 1):
+        at = stat("seg_compactions")
+        # Dead bytes past half of every shard's log: each kept key overwritten, and as many again put and deleted.
+        gone = ["g%d-%04d" % (rnd, i) for i in range(3000)]
+        for k in gone:
+            request(wc, "PUT", "/scmp/" + k, body(k, 1500))
+        for k in keep:
+            with lock:
+                begun[k] = rnd
+            st, _, _ = request(wc, "PUT", "/scmp/" + k, want(k, rnd))
+            with lock:
+                done[k] = rnd if st == 200 else done[k]
+        for k in gone:
+            request(wc, "DELETE", "/scmp/" + k)
+        deadline = time.time() + 20
+        while time.time() < deadline and stat("seg_compactions") < at + 3:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        per_round.append(stat("seg_compactions") - at)
+    halt.set()
+    for r in rs:
+        r.join()
+    check("the shards' logs were compacted in both rounds", all(n >= 3 for n in per_round),
+          "seg_compactions rose by %s" % per_round)
+    check("readers on every shard read the latest version whole across them (%d reads)" % reads[0],
+          not errors and reads[0] > 1000, "%d wrong: %s" % (len(errors), "; ".join(errors[:5])))
+    wrong = sum(1 for k in keep if request(c, "GET", "/scmp/" + k)[:2] != (200, want(k, rounds)))
+    check("after them every kept key reads its last version", wrong == 0, "%d wrong" % wrong)
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "buckets":
@@ -538,6 +616,8 @@ def main():
         whole(sys.argv[2], sys.argv[3], sys.argv[4], *sys.argv[5:7])
     elif cmd == "compact":
         compact()
+    elif cmd == "shard-compact":
+        shard_compact()
     elif cmd == "compacted":
         compacted()
     elif cmd == "change":
