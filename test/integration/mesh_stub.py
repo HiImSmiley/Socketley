@@ -136,15 +136,33 @@ def _hsalsa20(key, nonce16):
     return struct.pack("<8I", x[0], x[5], x[10], x[15], x[6], x[7], x[8], x[9])
 
 
-def nacl_box(private, their_public, nonce24, plain):
-    """NaCl's crypto_box (X25519, HSalsa20, XSalsa20-Poly1305): the tag, then the sealed bytes."""
+def _box_stream(private, their_public, nonce24, n):
+    """XSalsa20's stream under crypto_box's key for these two keys: the Poly1305 key, then `n` bytes to xor."""
     shared = _hsalsa20(private.exchange(X25519PublicKey.from_public_bytes(their_public)), bytes(16))
     sub = _hsalsa20(shared, nonce24[:16])
     stream = b""
-    for block in range((32 + len(plain) + 63) // 64):
+    for block in range((32 + n + 63) // 64):
         stream += struct.pack("<16I", *_salsa20(_salsa_words(sub, nonce24[16:] + struct.pack("<Q", block)), True))
+    return stream
+
+
+def nacl_box(private, their_public, nonce24, plain):
+    """NaCl's crypto_box (X25519, HSalsa20, XSalsa20-Poly1305): the tag, then the sealed bytes."""
+    stream = _box_stream(private, their_public, nonce24, len(plain))
     sealed = bytes(a ^ b for a, b in zip(plain, stream[32:]))
     return poly1305.Poly1305.generate_tag(stream[:32], sealed) + sealed
+
+
+def nacl_box_open(private, their_public, nonce24, boxed):
+    """crypto_box_open: the plain bytes, or None when the tag is not of these keys and this nonce."""
+    if len(boxed) < 16:
+        return None
+    stream = _box_stream(private, their_public, nonce24, len(boxed) - 16)
+    try:
+        poly1305.Poly1305.verify_tag(stream[:32], boxed[16:], boxed[:16])
+    except Exception:
+        return None
+    return bytes(a ^ b for a, b in zip(boxed[16:], stream[32:]))
 
 
 def disco_call_me_maybe(private, their_disco, endpoints):
