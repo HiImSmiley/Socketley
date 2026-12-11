@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 
 #include <fcntl.h>
@@ -4912,11 +4913,11 @@ void object_store::drop_rename(std::string name, std::function<void(st)> cb)
     }
     ++m_inflight;
     auto alive = m_alive;
-    // Renamed out of the way and removed at the next start, so deleting a
+    // Renamed out of the way and removed by a helper thread, so deleting a
     // bucket with a great many empty directories does not walk them here.
     const std::string trash = ".trash/" + name + "." + tmp_name();
     const bool q = m_io->renameat(m_root_fd, name, m_root_fd, trash,
-        [this, alive, name, cb](int64_t r)
+        [this, alive, name, cb, gone = m_opts.dir + "/" + trash](int64_t r)
         {
             if (!*alive)
                 return;
@@ -4931,11 +4932,15 @@ void object_store::drop_rename(std::string name, std::function<void(st)> cb)
                 return;
             }
             const bool q2 = m_io->fsync(m_root_fd, false,
-                [this, alive, name, cb](int64_t r2)
+                [this, alive, name, cb, gone](int64_t r2)
                 {
                     if (!*alive)
                         return;
                     ++m_totals.fsyncs;
+                    // Only once the rename is durable, and off the loop: a bucket's segments hold its records now.
+                    if (r2 >= 0 && m_hash && m_hash->enabled())
+                        m_hash->submit(m_hash->next_lane(),
+                                       [gone] { std::error_code ec; std::filesystem::remove_all(gone, ec); }, [] {});
                     forget_bucket(name);
                     --m_inflight;
                     cb(r2 < 0 ? st::io_error : st::ok);

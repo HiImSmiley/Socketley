@@ -22,6 +22,8 @@
 #                  the files: the record reads and the file is removed; a file
 #                  whose record over it a torn tail cut off is what reads
 #   encryption     an AES256 body is a record and the log holds no plaintext
+#   trash          a bucket emptied and deleted leaves the disk while the
+#                  runtime runs, not at its next start
 #   shards         keys of four shards read from every shard (the owner says
 #                  where its record lies), and again under 2 and 1 shards
 #   damage         what a test of object files checks of a changed file, of a
@@ -193,6 +195,11 @@ fi
 if want encryption; then
 echo "-- encryption"
 run_lib sg1 "$P1" sse "$D1"
+fi
+
+if want trash; then
+echo "-- trash"
+run_lib sg1 "$P1" trash "$D1"
 fi
 
 if want shards; then

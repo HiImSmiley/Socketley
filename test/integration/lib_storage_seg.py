@@ -606,6 +606,23 @@ def shard_compact():
     check("after them every kept key reads its last version", wrong == 0, "%d wrong" % wrong)
 
 
+def trash(data_dir):
+    """A bucket emptied and deleted leaves the disk while the runtime runs: its records lie in it, not in files."""
+    c = conn()
+    request(c, "PUT", "/trsh")
+    keys = ["k%05d" % i for i in range(2000)]
+    put = sum(1 for k in keys if request(c, "PUT", "/trsh/" + k, body(k, 3000))[0] == 200)
+    check("2,000 small objects written", put == len(keys), "%d answered 200" % put)
+    held = du(os.path.join(data_dir, "trsh"))
+    gone = sum(1 for k in keys if request(c, "DELETE", "/trsh/" + k)[0] == 204)
+    st = request(c, "DELETE", "/trsh")[0]
+    check("the emptied bucket was deleted", gone == len(keys) and st == 204, "%d deletes, bucket %d" % (gone, st))
+    trash_dir = os.path.join(data_dir, ".trash")
+    left = lambda: os.listdir(trash_dir) if os.path.isdir(trash_dir) else []
+    check("its directory left .trash while the runtime runs (it held %d KiB)" % (held // 1024),
+          wait_until(lambda: not left(), 10), "still there: %s" % left()[:3])
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "buckets":
@@ -630,6 +647,8 @@ def main():
         beats(sys.argv[2], sys.argv[3])
     elif cmd == "sse":
         sse(sys.argv[2])
+    elif cmd == "trash":
+        trash(sys.argv[2])
     elif cmd == "damage":
         damage(sys.argv[2], sys.argv[3])
     elif cmd == "spread":
