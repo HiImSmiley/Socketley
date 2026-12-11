@@ -743,10 +743,12 @@ def rollforward(port, data):
     replaced."""
     import shutil
     rb = "verroll"
+    # Larger than a record of the segment log may be, since what this rolls forward is a file.
+    pad = b"." * 70000
     req("PUT", "/" + rb)
-    put("rf", b"the old latest", bucket=rb)
+    put("rf", b"the old latest" + pad, bucket=rb)
     old = open(key_file(data, rb, "rf"), "rb").read()
-    put("rf", b"the answered put", bucket=rb)
+    put("rf", b"the answered put" + pad, bucket=rb)
     new = open(key_file(data, rb, "rf"), "rb").read()
     set_versioning("Enabled", bucket=rb)
     st, v_old = put("rv", b"the version it replaced")
@@ -767,7 +769,7 @@ def rollforward(port, data):
     st, h, body = get("rf", bucket=rb)
     st2, p = list_versions(bucket=rb, prefix="rf")
     check("a pooled put from before the bucket was versioned is rolled forward, as its null version",
-          (st, body, h.get("x-amz-version-id")) == (200, b"the answered put", "null") and
+          (st, body, h.get("x-amz-version-id")) == (200, b"the answered put" + pad, "null") and
           [(e[2], e[3]) for e in p["entries"]] == [("null", True)], (st, body, h, p))
     st, h, body = get("rv")
     st2, _, body2 = get("rv", v_old)
