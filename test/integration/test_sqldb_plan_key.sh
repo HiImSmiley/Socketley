@@ -8,6 +8,8 @@
 #   * a SET or RESET of a planner switch (enable_*) the cached key does not see: the old plan reused
 #   * a SET search_path, SET ROLE under "$user", RESET ALL or SET LOCAL the kept path does not see
 #   * the temporary schema made after the path was kept, missing from an explicit pg_temp in it
+#   * a lifted ORDER BY literal keyed without its class: f(x, 1) after f(x, 1.5) runs the numeric overload
+#   * the same for an operator, an unknown string or NULL, a COLLATE or a direction on the argument
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -90,6 +92,52 @@ SELECT id FROM k WHERE d = '01/02/2020';
 SET datestyle = 'ISO, DMY'; SELECT id FROM k WHERE d = '01/02/2020';
 SQL
 )" "1 31" "a date read by the DateStyle set after the text was planned"
+
+# An ORDER BY argument lifted into the plan key keeps its class: each overload as Postgres resolves it, every time
+# (### binds looser than +, as any operator of its own does there).
+s >/dev/null <<'SQL'
+CREATE TABLE o (x int, s text); INSERT INTO o VALUES (1, 'b'), (2, 'B'), (3, 'a');
+CREATE FUNCTION g(a int, b int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a';
+CREATE FUNCTION g(a int, b numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT -a';
+CREATE FUNCTION g(a int, b text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a % 3';
+CREATE OPERATOR ### (LEFTARG = int, RIGHTARG = int, FUNCTION = g);
+CREATE OPERATOR ### (LEFTARG = int, RIGHTARG = numeric, FUNCTION = g);
+CREATE OPERATOR ### (LEFTARG = int, RIGHTARG = text, FUNCTION = g);
+SQL
+ok "$(s <<'SQL'
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 1)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 1.5)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 1)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, '1')) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 1.5)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 1)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 3000000000)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, NULL)) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, '7')) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY g(x, 2)) q;
+SQL
+)" "123 321 123 312 321 123 321 312 312 123" "an overloaded function in ORDER BY: int, numeric, int, text, numeric, int, bigint, NULL, text, int"
+
+ok "$(s <<'SQL'
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### 1) + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### 1.5) + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### 1) + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### '1') + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### '1'::text) + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### 2.5) + 10), x) q;
+SELECT string_agg(x::text, '') FROM (SELECT x FROM o ORDER BY abs((x ### 2) + 10), x) q;
+SQL
+)" "123 321 123 123 312 321 123" "an overloaded operator in ORDER BY: int, numeric, int, unknown as int, text, numeric, int"
+
+ok "$(s <<'SQL'
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || ' ' COLLATE "C")) q;
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || ' ' COLLATE "und-x-icu")) q;
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || ' ' COLLATE "C")) q;
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || ' ' COLLATE "und-x-icu")) q;
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || ' ' COLLATE "C") DESC) q;
+SELECT string_agg(s, '') FROM (SELECT s FROM o ORDER BY ltrim(s || '  ' COLLATE "C")) q;
+SQL
+)" "Bab abB Bab abB baB Bab" "COLLATE and DESC on a lifted ORDER BY argument: C, ICU, C, ICU, C descending, C"
 
 echo ""
 echo "plan key: $PASS/$TOTAL passed"

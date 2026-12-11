@@ -1,6 +1,7 @@
 #include "sql_lex.h"
 
 #include <cstring>
+#include <utility>
 
 #include "../util/xxhash.h"
 #include "sql_token.h"
@@ -1130,10 +1131,10 @@ public:
             put_token(tk::op, "-");
             after(tk::op, "-");
         }
-        if ((t.k == tk::number || t.k == tk::string) && m_value && !closed() && lift(t, false))
+        if ((t.k == tk::number || t.k == tk::string) && m_value && liftable() && lift(t, false))
             return;
         const std::string_view s = m_t.substr(t.off, t.len);
-        if (t.k == tk::op && s == "-" && m_value && !closed())
+        if (t.k == tk::op && s == "-" && m_value && liftable())
         {
             m_minus = true;
             return;
@@ -1159,6 +1160,11 @@ public:
 private:
     // Inside a typmod, an ORDER BY / GROUP BY / PARTITION BY list or DISTINCT ON's parentheses: nothing is lifted.
     bool closed() const { return m_typmod >= 0 || m_zone >= 0; }
+    // But a function's argument in an ORDER BY item is a value: the item is no bare constant, which would be a position.
+    bool liftable() const
+    {
+        return !closed() || (m_typmod < 0 && m_order && !m_distinct && m_depth > m_zone && m_depth < 64 && (m_calls >> m_depth & 1u));
+    }
 
     void put_token(tk k, std::string_view s)
     {
@@ -1266,16 +1272,23 @@ private:
     void after(tk k, std::string_view s)
     {
         m_prev = k;
+        // A quoted name before a parenthesis is a function's; a word is, unless it is one of the grammar's.
+        const bool fn = std::exchange(m_fn, k == tk::ident);
         const int type = m_type;
         m_type = 0;
         switch (k)
         {
         case tk::lparen:
             ++m_depth;
+            if (m_depth < 64)
+                m_calls = (m_calls & ~(uint64_t{1} << m_depth)) | (uint64_t{fn} << m_depth);
             if (type >= 2 && m_typmod < 0)   // a type's word before it; AS ( is a CTE's body
                 m_typmod = m_depth;
             if (m_distinct_on && m_zone < 0)
+            {
                 m_zone = m_depth;
+                m_order = false;
+            }
             m_distinct_on = false;
             m_value = true;
             return;
@@ -1325,10 +1338,20 @@ private:
              kw("into")))
             m_zone = -1;
         if (kw("by") && m_by_ok && m_zone < 0)
+        {
             m_zone = m_depth;
-        m_by_ok = kw("order") || kw("group") || kw("partition");
+            m_order = m_by_order;
+        }
+        m_by_order = kw("order");
+        m_by_ok = m_by_order || kw("group") || kw("partition");
+        // Only an ORDER BY list asks whether a parenthesis is a call's.
+        if (m_order && m_zone >= 0 && !m_value)
+            m_fn = !(kw("by") || kw("in") || kw("exists") || kw("any") || kw("some") || kw("all") || kw("array") ||
+                     kw("values") || kw("over") || kw("filter") || kw("within") || kw("lateral") || kw("as") ||
+                     kw("using") || kw("on") || kw("from") || kw("is") || kw("distinct") || kw("case"));
         m_distinct_on = m_after_distinct && kw("on");
         m_after_distinct = kw("distinct");
+        m_distinct = m_distinct || m_after_distinct;
         // After AS (CAST's) or ::, the words of a type's name, up to the four of `timestamp(3) with time zone`.
         if (kw("as"))
             m_type = 1;
@@ -1349,6 +1372,10 @@ private:
     bool m_minus{false};
     bool m_ended{false};
     bool m_by_ok{false}, m_distinct_on{false}, m_after_distinct{false};
+    bool m_by_order{false}, m_order{false};   // the word before BY was ORDER; the zone is an ORDER BY list
+    bool m_distinct{false};                   // DISTINCT seen: its ORDER BY must match its expressions as written
+    bool m_fn{false};                         // the token before a parenthesis names a function
+    uint64_t m_calls{0};                      // per depth below 64: its parenthesis is a function call's
 };
 
 struct tee_sink

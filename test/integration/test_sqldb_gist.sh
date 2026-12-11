@@ -12,6 +12,7 @@
 #   * a point or box operator off at an edge, a box kept with its corners unordered, an I/O form unlike box_out
 #   * an index read that misses rows a scan of every row finds (a cell cover too small, an empty or infinite range)
 #   * KNN out of distance order, NULLs not last, or a box's distance taken to its centre
+#   * a KNN query planned anew for every point, its point left in the plan key as written
 #   * an EXCLUDE conflict let through, refused with other words, checked per row where DEFERRABLE says the statement
 #   * a Lua class's consistent called without its strategy or leaf, a split losing entries, a delete leaving one
 #   * a GiST read under SERIALIZABLE that records no predicate, so write skew over it commits on both sides
@@ -345,6 +346,19 @@ SQL
 )" \
    '6642|0.3394112549695444 5971|0.4440720662234892 13529|0.4606517122512382 12858|0.8514693182963201 14200|0.896771988857815 18705|0.9998499887483115 7313|1.0667708282475665 3779,15842,3108,16513,10666,4450,11337,8955,15171,9995,8284,17184,2437,9626,18224,17553,12008,5121,2068,1397,14500,9324,18895,7613,16882 15116,14445,2382,7558,8229,1711,3053,15787,9269,9940,1040,8598,3724,10611,16458,16827,16156,17498,15485,11282,4395,18169,4093,4764,3422 11058,19287,5211,17274,13440,7224,4842,19656,2829,13071 20002 671 20002 20001 Limit   ->  Index Scan using kp_p on kp         Order By: (p <-> '\''(50,50)'\''::point)' \
    'KNN over points: the nearest by a gist index, beside the sort of every row'
+
+# A nearest-neighbour query's point is a value of its plan key: twelve points, one key, its plan kept and run by each.
+knn_hits() { "$BIN" stats db | sed -n 's/^db_plan_cache_hits://p'; }
+h0=$(knn_hits); got=; want=
+for v in 3 7 11 19 23 31 37 43 53 61 71 89; do
+    got+="$(s <<<"SELECT id FROM kp ORDER BY p <-> point($v, $((v * 3 % 97))) LIMIT 4") "
+done
+h1=$(knn_hits)
+for v in 3 7 11 19 23 31 37 43 53 61 71 89; do
+    want+="$(s <<<"SELECT id FROM (SELECT id, p <-> point($v, $((v * 3 % 97))) AS d FROM kp) x ORDER BY d, id LIMIT 4") "
+done
+ok "$got" "$want" 'KNN with twelve points through one plan key: the nearest rows of each, as the sort of every row'
+ok "$(( h1 - h0 >= 9 ))" 1 "KNN with twelve points: one plan key, its plan found from the third on (hits $h0->$h1)"
 
 # Rows an index search finds, fetched in key order by one cursor: matches close together and far apart, rows this
 # transaction deleted or wrote, and an UPDATE through the index, each as a scan of every row counts them.

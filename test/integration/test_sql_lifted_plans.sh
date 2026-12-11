@@ -22,6 +22,9 @@
 #     and its position, or a division by zero, a duplicate key, a NOT NULL not raised
 #   * the lifted plan never used: a statement's third run with new values parsed and planned again (no plan cache hit,
 #     no point read), or a write through it not seen by the next read
+#   * a function's argument in an ORDER BY item left in the key (a GiST nearest-neighbour query planned anew for every
+#     point), or lifted where it must match as written: beside SELECT DISTINCT, after GROUP BY, the select list's own
+#     expression, a bare position (1) or (1)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -73,6 +76,9 @@ INSERT INTO pt SELECT g, 'p' || g FROM generate_series(0, 199) g;
 CREATE TABLE tv (v varchar(3), c char(3), ts timestamp(2), n numeric(6,1));
 CREATE INDEX t_n_big ON t (n) WHERE n > 10;
 CREATE INDEX t_s ON t (s);
+CREATE TABLE pts (id int PRIMARY KEY, p point);
+INSERT INTO pts SELECT g, point((g * 7919 % 1009) / 10.0, (g * 104729 % 1013) / 10.0) FROM generate_series(1, 2000) g;
+CREATE INDEX pts_p ON pts USING gist (p);
 ANALYZE;
 SQL
 )
@@ -122,6 +128,12 @@ SELECT id, s FROM t WHERE s LIKE '${lk[r]}' ORDER BY id LIMIT 4;
 SELECT id FROM t WHERE id IN (${inl[r]}) ORDER BY id;
 SELECT id FROM t ORDER BY id LIMIT $r OFFSET $((r * 3));
 SELECT k FROM t GROUP BY 1 ORDER BY 1 DESC LIMIT $r;
+SELECT id FROM pts ORDER BY p <-> point($((r * 23)), $((r * 7))) LIMIT 4;
+SELECT id FROM t ORDER BY abs(id - $((r * 37))), id LIMIT 3;
+SELECT abs(k - $r) AS a, id FROM t WHERE id < 30 ORDER BY abs(k - $r), id LIMIT 3;
+SELECT DISTINCT abs(k - $r) FROM t ORDER BY abs(k - $r) LIMIT 3;
+SELECT k, count(*) FROM t GROUP BY k ORDER BY abs(k - $r), k LIMIT 3;
+SELECT id, s FROM t WHERE id < 40 ORDER BY substr(s, $r, 1), (1), id LIMIT 3;
 SELECT octet_length('a$r'::char(4)), bit_length('a$r'::char(4)), length('a$r'::char(4)), 'a$r'::char(4) || '|';
 SELECT '$r'::int + 1, '$r'::text || 'x', pg_typeof('$r'::int), pg_typeof('$r'::text), '$r'::int::text = '$r';
 SELECT 10 / ${dz[r]}, 10 % ${dz[r]};
@@ -153,6 +165,13 @@ for v in 3 5 7 9 11 13 15 17 19 21 23 25; do run "$P" -c "SELECT s FROM t WHERE 
 h1=$(stat db_plan_cache_hits); p1=$(stat db_point_statements)
 # One more catalog change (a late statistics read) may land in the loop and start the key over: eight, not ten.
 ok "$(( h1 - h0 >= 8 && p1 - p0 >= 7 ))" 1 "twelve runs of one shape with twelve values: their key found, the point path read (hits $h0->$h1, points $p0->$p1)"
+# A nearest-neighbour query's point is a value: one key for every point, its plan the GiST index's.
+want=$(for v in 3 5 7 9 11 13 15 17 19 21 23 25; do run "$PGP" -c "SELECT string_agg(id::text, ',') FROM (SELECT id FROM pts ORDER BY p <-> point($v, $((v * 3))) LIMIT 4) x"; done)
+h0=$(stat db_plan_cache_hits)
+got=$(for v in 3 5 7 9 11 13 15 17 19 21 23 25; do run "$P" -c "SELECT id FROM pts ORDER BY p <-> point($v, $((v * 3))) LIMIT 4" | paste -sd,; done)
+h1=$(stat db_plan_cache_hits)
+ok "$got" "$want" "twelve nearest-neighbour queries, twelve points: Postgres' rows"
+ok "$(( h1 - h0 >= 8 ))" 1 "twelve nearest-neighbour queries, twelve points: one key, its plan kept (hits $h0->$h1)"
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
