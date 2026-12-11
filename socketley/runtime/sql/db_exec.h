@@ -222,9 +222,18 @@ public:
              const std::vector<bool>* outer_nulls, eval_context& cx, datum& out, bool& null, db_error& err) const;
 
 private:
+    // A built-in integer operator over two registers, run inline: its kind, the operands' and the result's widths.
+    struct int_step
+    {
+        enum class kind : uint8_t { none, add, sub, mul, eq, ne, lt, le, gt, ge };
+        kind k{kind::none};
+        uint8_t wa{0}, wb{0}, wt{0};
+        uint16_t ra{0}, rb{0};
+    };
     const program* m_p{nullptr};
     std::vector<resolved> m_ops;                  // the typed arithmetic's operator, by step
     std::vector<std::vector<type_oid>> m_types;   // a call's argument types, by step
+    std::vector<int_step> m_ints;                 // by step
 };
 
 // Marks `once` on each step of a call, cast or typed operator whose inputs are constants, parameters, the outer row or

@@ -270,6 +270,35 @@ SQL
 ok "$(echo "$late" | grep -o ERROR | wc -l)/$([ "$late" = "$first" ] && echo same || echo "differs: $late | $first")" '3/same' \
    'a compiled loop: errors on a later turn named as on the first'
 
+# Integer steps run inline: mixed widths, NULL, a compare of a product, each width's overflow, in a block and compiled
+# (RAISE writes a boolean by its output function, t; text || boolean casts it, true).
+ok "$(s <<'SQL'
+DO $$ DECLARE s bigint := 0; m smallint := 0; k int := 0; z int; big int := 0;
+BEGIN FOR i IN 1..1000 LOOP
+  s := s + i; m := m + 1; k := k - i * 2; z := z + 1;
+  IF i::bigint * 4000000 > 2000000000 THEN big := big + 1; END IF;
+END LOOP; RAISE NOTICE '% % % % %', s, m, k, z IS NULL, big; END $$;
+CREATE FUNCTION fl_int(n int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE s bigint := 0; m smallint := 0; k int := 0; z int; big int := 0;
+BEGIN FOR i IN 1..n LOOP
+  s := s + i; m := m + 1; k := k - i * 2; z := z + 1;
+  IF i::bigint * 4000000 > 2000000000 THEN big := big + 1; END IF;
+END LOOP; RETURN s || ' ' || m || ' ' || k || ' ' || (z IS NULL) || ' ' || big; END $$;
+SELECT fl_int(1000);
+SQL
+)" 'NOTICE:  500500 1000 -1001000 t 500 500500 1000 -1001000 true 500' 'integer steps of mixed widths, NULL and a compare, in a block and a compiled loop'
+ok "$(ec <<'SQL' | grep -oE 'ERROR:  [a-z]+ out of range' | tr '\n' ',' | sed 's/,$//'
+DO $$ DECLARE x int := 2147483600; BEGIN FOR i IN 1..100 LOOP x := x + 1; END LOOP; END $$;
+DO $$ DECLARE x smallint := 32760; y smallint := 1; BEGIN FOR i IN 1..100 LOOP x := x + y; END LOOP; END $$;
+DO $$ DECLARE x bigint := 9223372036854775800; BEGIN FOR i IN 1..100 LOOP x := x + i; END LOOP; END $$;
+DO $$ DECLARE x int := 1; BEGIN FOR i IN 1..40 LOOP x := x * 2; END LOOP; END $$;
+CREATE FUNCTION fl_ovf(x bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN FOR i IN 1..100 LOOP x := x - i; END LOOP; RETURN x; END $$;
+SELECT fl_ovf(-9223372036854775800);
+SQL
+)" 'ERROR:  integer out of range,ERROR:  smallint out of range,ERROR:  bigint out of range,ERROR:  integer out of range,ERROR:  bigint out of range' \
+   'an integer step past its width: integer, smallint and bigint out of range, a product, a compiled loop'
+
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

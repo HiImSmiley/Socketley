@@ -1808,6 +1808,21 @@ bool simple_evaluator::eval(const program& p, std::span<const std::pair<datum, b
     return true;
 }
 
+namespace
+{
+
+uint8_t int_width(type_oid t) { return t == types::int2 ? 2 : t == types::int4 ? 4 : t == types::int8 ? 8 : 0; }
+
+// The kind of a built-in operator's function by its name: the registry names an operator's function as the operator.
+uint8_t int_kind(std::string_view name)
+{
+    using K = uint8_t;
+    return name == "+" ? K{1} : name == "-" ? K{2} : name == "*" ? K{3} : name == "=" ? K{4} : name == "<>" ? K{5}
+         : name == "<" ? K{6} : name == "<=" ? K{7} : name == ">" ? K{8} : name == ">=" ? K{9} : K{0};
+}
+
+}   // namespace
+
 std::unique_ptr<scalar_program> scalar_program::make(const program& p)
 {
     if (p.volatile_ || p.regs.size() > max_regs || !p.domains.empty())
@@ -1816,6 +1831,14 @@ std::unique_ptr<scalar_program> scalar_program::make(const program& p)
     s->m_p = &p;
     s->m_ops.resize(p.code.size());
     s->m_types.resize(p.code.size());
+    s->m_ints.resize(p.code.size());
+    // An integer step of two registers whose widths are known; a compare's result is bool, arithmetic's an integer.
+    const auto ints = [&](size_t pc, uint8_t k, reg a, reg b, type_oid result) {
+        const uint8_t wa = int_width(p.regs[a].oid), wb = int_width(p.regs[b].oid);
+        const uint8_t wt = k >= 4 ? uint8_t{1} : int_width(result);
+        if (k && wa && wb && wt && (k >= 4 ? result == types::bool_ : true))
+            s->m_ints[pc] = {static_cast<int_step::kind>(k), wa, wb, wt, static_cast<uint16_t>(a), static_cast<uint16_t>(b)};
+    };
     unsigned depth = 0;
     for (size_t pc = 0; pc < p.code.size(); ++pc)
     {
@@ -1838,14 +1861,20 @@ std::unique_ptr<scalar_program> scalar_program::make(const program& p)
         case opcode::is_not_false:
         case opcode::is_unknown:
         case opcode::is_not_unknown:
+        case opcode::choose:
+        case opcode::copy:
+            break;
         case opcode::eq:
         case opcode::ne:
         case opcode::lt:
         case opcode::le:
         case opcode::gt:
         case opcode::ge:
-        case opcode::choose:
-        case opcode::copy:
+            if (in.b < p.regs.size() && in.c < p.regs.size())
+            {
+                const auto k = static_cast<uint8_t>(4 + static_cast<int>(in.op) - static_cast<int>(opcode::eq));
+                ints(pc, k, static_cast<reg>(in.b), static_cast<reg>(in.c), types::bool_);
+            }
             break;
         case opcode::cast:
             if (in.b >= p.regs.size())
@@ -1879,6 +1908,8 @@ std::unique_ptr<scalar_program> scalar_program::make(const program& p)
                 t.push_back(p.regs[r].oid);
             if (in.d && !t.empty())
                 t[0] = in.d;
+            else if (!fi->routine && in.args.size() == 2 && fi->args.size() == 2)
+                ints(pc, int_kind(fi->name), in.args[0], in.args[1], fi->result);
             break;
         }
         case opcode::add:
@@ -1895,6 +1926,9 @@ std::unique_ptr<scalar_program> scalar_program::make(const program& p)
                 !s->m_ops[pc].func || !s->m_ops[pc].func->fn)
                 return nullptr;
             s->m_types[pc] = {in.type.oid, in.type.oid};
+            if (in.op == opcode::add || in.op == opcode::sub || in.op == opcode::mul)
+                if (const func_info* fi = s->m_ops[pc].func; !fi->routine && in.b < p.regs.size() && in.c < p.regs.size())
+                    ints(pc, int_kind(fi->name), static_cast<reg>(in.b), static_cast<reg>(in.c), fi->result);
             break;
         }
         default:
@@ -1955,6 +1989,45 @@ bool scalar_program::run(std::span<const std::pair<datum, bool>> params, const s
         if (!live)
             continue;
         const reg a = in.a;
+        if (const int_step is = m_ints[pc]; is.k != int_step::kind::none)
+        {
+            using K = int_step::kind;
+            if (n[is.ra] || n[is.rb])
+            {
+                n[a] = true;
+                v[a] = datum{};
+                continue;
+            }
+            const auto get = [&](reg r, uint8_t w) -> int64_t { return w == 8 ? v[r].i64 : w == 4 ? v[r].i32 : v[r].i16; };
+            const int64_t x = get(is.ra, is.wa), y = get(is.rb, is.wb);
+            if (is.k >= K::eq)
+            {
+                const bool r = is.k == K::eq ? x == y : is.k == K::ne ? x != y : is.k == K::lt ? x < y
+                             : is.k == K::le ? x <= y : is.k == K::gt ? x > y : x >= y;
+                put(a, r ? 1 : 0);
+                continue;
+            }
+            int64_t r = 0;
+            const bool over = is.k == K::add ? __builtin_add_overflow(x, y, &r) : is.k == K::sub ? __builtin_sub_overflow(x, y, &r)
+                                                                                 : __builtin_mul_overflow(x, y, &r);
+            const int64_t lo = is.wt == 2 ? INT16_MIN : is.wt == 4 ? INT32_MIN : INT64_MIN;
+            const int64_t hi = is.wt == 2 ? INT16_MAX : is.wt == 4 ? INT32_MAX : INT64_MAX;
+            if (over || r < lo || r > hi)
+            {
+                err = db_error{"22003", is.wt == 2 ? "smallint out of range" : is.wt == 4 ? "integer out of range"
+                                                                                       : "bigint out of range"};
+                return false;
+            }
+            v[a] = datum{};
+            if (is.wt == 8)
+                v[a].i64 = r;
+            else if (is.wt == 4)
+                v[a].i32 = static_cast<int32_t>(r);
+            else
+                v[a].i16 = static_cast<int16_t>(r);
+            n[a] = false;
+            continue;
+        }
         switch (in.op)
         {
         case opcode::param:
