@@ -737,7 +737,7 @@ void mqtt_run::ws_frames(conn& c)
     size_t at = 0;
     while (!c.dead && at < c.ws_in.size())
     {
-        ws_frame_view f;
+        ws_frame_view f{};   // g++ 12 with the profile cannot see that every path past `incomplete` set it.
         const ws_parse r = ws_parse_frame_inplace(c.ws_in.data() + at, c.ws_in.size() - at, f);
         if (r == ws_parse::incomplete)
             break;
