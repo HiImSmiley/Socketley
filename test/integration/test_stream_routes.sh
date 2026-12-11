@@ -297,8 +297,9 @@ PY
 for _ in $(seq 1 30); do n=$(cached); [ "$n" -ge $((N + NEW)) ] 2>/dev/null && break; sleep 0.5; done
 sleep 0.5; [ "$n" = $((N + NEW)) ] && n=$(cached)
 [ "$n" = $((N + NEW)) ] && ok || bad "the cache stream holds every record once after the restart, none sent again" "$n of $((N + NEW))"
-if [ $((N + NEW)) -eq 0 ]; then
-    echo "  SKIP: stats count what the routes delivered -- no Kafka client is installed, so nothing was routed"
+# A restarted stream counts from 0: only the record sent after the restart is counted.
+if [ "$NEW" -eq 0 ]; then
+    echo "  SKIP: stats count what the routes delivered -- kcat is not installed to send a record after the restart"
 else
 for _ in $(seq 1 20); do
     st=$("$BIN" stats rt 2>/dev/null | awk -F: '$1 ~ /route_delivered$/ {s += $2} END {print s + 0}')
@@ -317,7 +318,11 @@ frow=$(awk -F'\t' '$7 ~ /\/flaky/' <<<"$out")
 [ "$(cut -f4 <<<"$frow")" -ge 1 ] 2>/dev/null && grep -q 500 <<<"$(cut -f6 <<<"$frow")" && ok \
     || bad "the flaky rule counts its dead letters and names its last error (500)" "$frow"
 drow=$(awk -F'\t' '$7 ~ /db:\/\/shop/' <<<"$out")
-[ "$(cut -f2 <<<"$drow")" -ge 1 ] 2>/dev/null && ok || bad "the db rule counts what it delivered" "$drow"
+if [ "$NEW" -eq 0 ]; then
+    echo "  SKIP: the db rule counts what it delivered -- kcat is not installed to send a record after the restart"
+else
+    [ "$(cut -f2 <<<"$drow")" -ge 1 ] 2>/dev/null && ok || bad "the db rule counts what it delivered" "$drow"
+fi
 grep -q '__route\.[0-9]' <<<"$("$BIN" rt lag 2>&1)" && ok || bad "a rule's position is a group in lag (__route.<n>)" "$("$BIN" rt lag 2>&1 | head -5)"
 lst=$("$BIN" rt dlq flaky list 2>&1)
 # A line: <partition>:<offset>, the origin (<topic>/<partition>/<offset>), the reason, the value.
