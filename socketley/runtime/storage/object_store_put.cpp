@@ -33,6 +33,25 @@ st write_status(int64_t res)
 
 }   // namespace
 
+body_home object_store::home_for(std::string_view bucket_name, const body_shape& shape) const
+{
+    const bucket* b = find_bucket(bucket_name);
+    if (!b || b->closing || m_opts.seg_max == 0)
+        return body_home::own_file;
+    // A record is written whole, so its size is known before the first byte and small.
+    if (!shape.known || shape.size > m_opts.seg_max)
+        return body_home::own_file;
+    // A record is never written again, so a body changed where it lies, or read where another object's file puts it,
+    // has a file of its own.
+    if (shape.changes || shape.part)
+        return body_home::own_file;
+    // A versioned bucket's bodies are files for now: a version made noncurrent is moved into versions/ as its file.
+    if (shape.versioned || b->vstate != versioning::off)
+        return body_home::own_file;
+    // An encrypted body is a record like any other: the record holds the bytes its file would, sealed chunks and all.
+    return body_home::segment;
+}
+
 void put_op::begin(object_store* store, std::string bucket, std::string key, object_meta meta,
                    uint64_t expected, bool size_known, bool plain, const sse_seal_spec* seal, bool wide)
 {

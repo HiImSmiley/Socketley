@@ -377,6 +377,32 @@ struct store_options
     uint64_t    compact_floor{4096};
     sync_mode   sync{sync_mode::always};
     uint32_t    sync_interval_ms{1000};
+    // A body up to this many bytes is a record of its bucket's segment log (home_for); 0 keeps every body in a file of
+    // its own. Named so a test can move it.
+    uint64_t    seg_max{64u << 10};
+};
+
+// Where a body is kept: a file of its own under data/, or a record of its bucket's segment log under seg/.
+enum class body_home : uint8_t
+{
+    own_file,
+    segment,
+};
+
+// What home_for() decides a body's home by.
+struct body_shape
+{
+    uint64_t size{0};
+    // The size was promised before the first byte, as a Content-Length promises it.
+    bool     known{false};
+    // The body is changed where it lies after its commit: a drive's range write, an append.
+    bool     changes{false};
+    // The write makes a version that another write may make noncurrent.
+    bool     versioned{false};
+    // Encrypted as it is staged.
+    bool     sealed{false};
+    // A part of an upload, or a body placed into another object's file.
+    bool     part{false};
 };
 
 // How long a stop lets the store's writes finish before it gives up on a clean marker, inside the daemon's two-second startup bound together with the wait below.
@@ -1069,6 +1095,10 @@ public:
 
     // The largest body a pooled file takes, since a start reads it whole to roll it forward.
     static constexpr uint64_t pooled_max = 1u << 20;
+
+    // The one place that chooses a body's home, asked by every path that writes a body: begin_put and a drive's
+    // staging.
+    body_home home_for(std::string_view bucket, const body_shape& shape) const;
 
     // The step that makes a written body the object, run here when this shard owns the key and by the owner otherwise.
     void commit(commit_request req, std::function<void(put_result)> cb);
