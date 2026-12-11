@@ -3572,12 +3572,14 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     {
                         auto slot = std::make_shared<env::host_slot>();
                         db_error err;
-                        const auto a = e.cx.host->next_row_id(t.rowid_state, id, err, [slot] {
+                        // Named, not a temporary of the call: G++ 12 frees a std::function temporary in a coroutine twice.
+                        std::function<void()> ready = [slot] {
                             if (slot->wake)
                                 std::exchange(slot->wake, nullptr)();
                             else
                                 slot->fired = true;
-                        });
+                        };
+                        const auto a = e.cx.host->next_row_id(t.rowid_state, id, err, std::move(ready));
                         if (a == session_host::answer::ok)
                             break;
                         if (a == session_host::answer::error)
@@ -3585,11 +3587,12 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             e.fail(err);
                             SQL_FAIL();
                         }
-                        co_await wait_awaiter{e, [slot](std::function<void()> cb) {
-                                                  if (slot->fired)
-                                                      return cb();
-                                                  slot->wake = std::move(cb);
-                                              }};
+                        std::function<void(std::function<void()>)> arm = [slot](std::function<void()> cb) {
+                            if (slot->fired)
+                                return cb();
+                            slot->wake = std::move(cb);
+                        };
+                        co_await wait_awaiter{e, std::move(arm)};
                     }
                     datum d{};
                     d.i64 = id;
