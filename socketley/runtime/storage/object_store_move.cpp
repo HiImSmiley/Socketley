@@ -188,7 +188,7 @@ void object_store::move_record(std::shared_ptr<move_state> mv, std::function<voi
     }
     mv->meta = found->second;
     seglog::span sp;
-    if (!b->seg || b->seg->read(off->second, 1, sp) != seglog::read_status::ok || sp.len == 0)
+    if (!b->seg || b->seg->read(off->second.off, 1, sp) != seglog::read_status::ok || sp.len == 0)
     {
         move_end(mv, st::io_error);
         return;
@@ -239,11 +239,11 @@ void object_store::move_record(std::shared_ptr<move_state> mv, std::function<voi
         }
         bm->seg_renaming.insert(mv->from);
         mv->record = true;
-        seg_append(*bm, seg_move_key(mv->from), &mv->to, static_cast<int64_t>(now_ms()), [this, mv](int64_t marked)
+        seg_append(*bm, seg_move_key(mv->from), &mv->to, static_cast<int64_t>(now_ms()), [this, mv](const seg_loc& marked)
         {
             if (!*mv->alive)
                 return;
-            if (marked < 0)
+            if (marked.off < 0)
             {
                 move_end(mv, st::io_error);
                 return;

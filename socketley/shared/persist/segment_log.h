@@ -73,6 +73,8 @@ struct span
     uint32_t len{0};
     int64_t first{0};
     int64_t next{-1};
+    // The base of the segment `fd` is.
+    int64_t seg{0};
 };
 
 enum class read_status : uint8_t { ok, out_of_range, offline };
@@ -300,6 +302,9 @@ public:
     {
         int64_t base{0};
         int64_t last{0};
+        // Where the batch lies: the base of its segment and its position there.
+        int64_t seg{0};
+        uint64_t pos{0};
     };
     // The batch at `batch` takes the next offsets and `leader_epoch`, written into it in place; it must stay valid,
     // and `keep` alive, until when_durable() has answered for `last`. LogAppendTime stamps `now_ms` and reseals it.
@@ -330,6 +335,10 @@ public:
         std::string path;
     };
     std::vector<segment_info> segments() const;
+    // The descriptor of the segment whose base is named, -1 when there is none; valid as a span's is.
+    int segment_fd(int64_t base) const;
+    // The file of the segment whose base is named.
+    std::string segment_path(int64_t base) const;
     // Told each segment sealed, its base, the log's end then (what it holds is below) and its file, after its index
     // went to its files: tiered storage uploads it, an owner snapshots its producers at the end.
     void on_sealed(std::function<void(int64_t base, int64_t end, const std::string& path)> fn) { m_on_sealed = std::move(fn); }

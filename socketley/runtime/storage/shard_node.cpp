@@ -119,7 +119,7 @@ void shard_node::change_header(uint32_t owner, std::string bucket, std::string k
 }
 
 void shard_node::locate(uint32_t owner, std::string bucket, std::string key,
-                        std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb)
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb)
 {
     auto alive = m_alive;
     m_transport.call_patiently(owner, wire::encode_locate(bucket, key), [this, alive, cb](bool ok, std::string_view reply)
@@ -129,14 +129,14 @@ void shard_node::locate(uint32_t owner, std::string bucket, std::string key,
         st s = st::io_error;
         std::string path;
         uint64_t pos = 0;
-        uint32_t len = 0;
-        if (!ok || !wire::decode_located(reply, s, path, pos, len))
+        uint32_t len = 0, gen = 0;
+        if (!ok || !wire::decode_located(reply, s, path, pos, len, gen))
         {
             ++m_c.peer_failures;
-            cb(st::io_error, {}, 0, 0);
+            cb(st::io_error, {}, 0, 0, 0);
             return;
         }
-        cb(s, std::move(path), pos, len);
+        cb(s, std::move(path), pos, len, gen);
     });
 }
 
@@ -1350,9 +1350,9 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
                 reply(false, {});
                 return;
             }
-            m_store.locate(bucket, key, [reply](st s, std::string path, uint64_t pos, uint32_t len)
+            m_store.locate(bucket, key, [reply](st s, std::string path, uint64_t pos, uint32_t len, uint32_t gen)
             {
-                reply(true, wire::encode_located(s, path, pos, len));
+                reply(true, wire::encode_located(s, path, pos, len, gen));
             });
             return;
         }

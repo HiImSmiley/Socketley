@@ -296,20 +296,21 @@ bool decode_locate(std::string_view payload, std::string& bucket, std::string& k
     return open_request(r, op::locate) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap);
 }
 
-std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len)
+std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen)
 {
     bytes::writer w;
     w.u8(static_cast<uint8_t>(s));
     w.bytes(path);
     w.u64(pos);
     w.u32(len);
+    w.u32(gen);
     return w.take();
 }
 
-bool decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len)
+bool decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len, uint32_t& gen)
 {
     bytes::reader r(reply);
-    return status_byte(r, s) && r.bytes(path, name_cap) && r.u64(pos) && r.u32(len) &&
+    return status_byte(r, s) && r.bytes(path, name_cap) && r.u64(pos) && r.u32(len) && r.u32(gen) &&
            // The path names a file below the bucket's seg/, which nothing in it may climb out of.
            (path.empty() || (path.starts_with("seg/") && path.find("..") == std::string::npos));
 }

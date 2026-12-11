@@ -74,7 +74,7 @@ public:
     void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace, change_origin who,
               std::function<void(st)> cb) override;
     void locate(uint32_t owner, std::string bucket, std::string key,
-                std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb) override;
+                std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb) override;
 
     // ── The file layer's messages, carried and not read ─────────────────────
     // `handler` answers the body of every message a sibling's fs_call or fs_each sends this shard.

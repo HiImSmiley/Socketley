@@ -517,6 +517,13 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
                 }
                 if (!is_encrypted(o.meta) && !is_compressed(o.meta) && !is_tiered(o.meta))
                 {
+                    // A record's body comes whole in the prefetch, with no descriptor to read it from again.
+                    if (off + n <= o.prefetch.size())
+                    {
+                        state->body.assign(o.prefetch, static_cast<size_t>(off), static_cast<size_t>(n));
+                        done(true);
+                        return;
+                    }
                     if (!m_io.pread(state->fd, state->body.data(), static_cast<uint32_t>(n), o.data_off + off,
                                     [state, done, n](int64_t res) { done(res == static_cast<int64_t>(n)); }))
                         done(false);

@@ -173,6 +173,27 @@ inline st errno_status(int64_t res)
 }
 
 // Same size, bytes and time: the version the index names, whatever wrote it.
+// Where a key's record lies: its offset in the bucket's log and, once known under the log's current compaction count
+// `gen`, its batch's segment (by base), position and length, which a read takes without asking the log.
+struct seg_loc
+{
+    int64_t  off{0};
+    int64_t  seg{-1};
+    uint64_t pos{0};
+    uint32_t len{0};
+    uint32_t gen{0};
+    seg_loc() = default;
+    seg_loc(int64_t o) : off(o) {}   // NOLINT: an offset alone is a place not yet known
+};
+
+// Another shard's segment file, open: the descriptor is closed when the last read through it lets it go.
+struct seg_file
+{
+    std::string path;
+    uint32_t gen{0};
+    std::shared_ptr<const int> fd;
+};
+
 inline bool same_version(const object_meta& a, const object_meta& b)
 {
     return a.size == b.size && a.mtime_ms == b.mtime_ms && a.md5 == b.md5 && a.parts == b.parts;
@@ -863,9 +884,9 @@ public:
                       change_origin who, std::function<void(st)> cb) = 0;
     // Where the owner keeps the key's record (object_store::locate); a transport with no siblings knows of none.
     virtual void locate(uint32_t, std::string, std::string,
-                        std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb)
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb)
     {
-        cb(st::no_such_key, {}, 0, 0);
+        cb(st::no_such_key, {}, 0, 0, 0);
     }
 };
 
@@ -1101,8 +1122,9 @@ public:
                       std::function<void(st, const object_meta&)> cb);
     // Asked by a sibling of a key this shard owns: the segment file below the bucket's directory and the batch in it
     // that hold the key's record, an empty path when its latest version is a file, or no_such_key.
+    // `gen` is the log's compaction count the place holds under (bucket::seg_gen).
     void locate(std::string_view bucket, std::string_view key,
-                std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb);
+                std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb);
     st list(std::string_view bucket, const list_query& q, list_page& out) const;
     // The same walk, reported to `v` as it goes.
     st list_walk(std::string_view bucket, const list_query& q, list_visitor& v) const;
@@ -1540,7 +1562,13 @@ private:
         // This shard's segment log of the bucket (seg/<nshards>.<shard>/), opened at its first record, and the keys
         // whose latest version is a record of it, at the record's offset: an entry here means no file under data/.
         std::unique_ptr<seglog::log> seg;
-        std::unordered_map<std::string, int64_t, string_hash, string_equal> seg_at;
+        std::unordered_map<std::string, seg_loc, string_hash, string_equal> seg_at;
+        // Counted up by each compaction applied, which moves records: a place found under an older count is asked of
+        // the log again.
+        uint32_t    seg_gen{0};
+        // Other shards' segment files of the bucket that this shard read records from, kept open by path with their
+        // owner's count, so a read of one is a pread alone.
+        std::vector<seg_file> seg_files;
         // The bytes of its records that no key reads, the bytes its active segment holds, which the store rolls
         // itself so the new file's directory is synced, and whether a compaction of it is under way.
         uint64_t    seg_dead{0};
@@ -1664,7 +1692,7 @@ private:
     // Appends `key`'s record (`image`, or a tombstone when null) and runs `then(offset)` once it is durable, -1 when
     // the log failed.
     void seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                    std::function<void(int64_t offset)> then, bool dead = false);
+                    std::function<void(const seg_loc& at)> then, bool dead = false);
     // The log key of the mark a rename of the record `from` leaves until its old key is gone: no valid key starts so.
     static std::string seg_move_key(std::string_view from) { return "\xff" + std::string(from); }
     // The rename mark of `from` ended, not waited for: a start that still finds it only asks again.
@@ -1679,7 +1707,7 @@ private:
     // The key's file under data/ removed and its directory synced, before the record that replaced it is answered.
     void seg_drop_file(bucket& b, const std::string& key, std::function<void(bool)> then);
     // The key's record opened as open_object opens a file: the descriptor of its segment, the body at data_off.
-    void open_seg(bucket& b, const std::string& key, int64_t offset, size_t prefetch, std::function<void(open_result)> cb);
+    void open_seg(bucket& b, const std::string& key, seg_loc& at, size_t prefetch, std::function<void(open_result)> cb);
     // A sibling's read of another shard's key that found no file: the record asked of its owner, read where it lies.
     void open_foreign_seg(std::string bucket, std::string key, size_t prefetch, int tries,
                           std::function<void(open_result)> cb);

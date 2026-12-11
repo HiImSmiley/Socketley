@@ -2832,11 +2832,11 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
         // A record is ended by its tombstone, durable before the journal says the key is gone.
         if (bp->seg_at.contains(rm->key))
         {
-            seg_append(*bp, rm->key, nullptr, when, [this, rm, done, journal_it](int64_t off)
+            seg_append(*bp, rm->key, nullptr, when, [this, rm, done, journal_it](const seg_loc& at)
             {
                 if (!*rm->alive)
                     return;
-                if (off < 0)
+                if (at.off < 0)
                 {
                     done(rm, st::io_error, rm->existed);
                     return;

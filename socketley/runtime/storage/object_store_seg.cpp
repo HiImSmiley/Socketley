@@ -351,6 +351,7 @@ void object_store::seg_maybe_compact(bucket& b)
             bp->seg_compacting = false;
             return;
         }
+        ++bp->seg_gen;
         const uint64_t freed = c->bytes_before > c->bytes_after ? c->bytes_before - c->bytes_after : 0;
         const uint64_t was = bp->seg_dead;
         bp->seg_dead -= std::min(bp->seg_dead, freed);
@@ -372,18 +373,18 @@ void object_store::seg_maybe_compact(bucket& b)
 void object_store::encode_latest(std::string& out, const bucket& b, const std::string& key, const object_meta& m) const
 {
     if (const auto it = b.seg_at.find(key); it != b.seg_at.end())
-        encode_seg_put_record(out, key, m, it->second);
+        encode_seg_put_record(out, key, m, it->second.off);
     else
         encode_put_record(out, key, m);
 }
 
 void object_store::seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                              std::function<void(int64_t offset)> then, bool dead)
+                              std::function<void(const seg_loc& at)> then, bool dead)
 {
     seglog::log* lg = seg_log(b);
     if (!lg)
     {
-        then(-1);
+        then(seg_loc(-1));
         return;
     }
     if (m_opts.sync != sync_mode::always)
@@ -398,7 +399,7 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
         std::string why;
         if (!lg->roll(why))
         {
-            then(-1);
+            then(seg_loc(-1));
             return;
         }
         seg_sync_dirs(b, {seg_dir(b)});
@@ -408,9 +409,14 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
     seglog::log::appended at;
     if (!lg->append_copy(std::move(batch), now, at))
     {
-        then(-1);
+        then(seg_loc(-1));
         return;
     }
+    seg_loc placed(at.base);
+    placed.seg = at.seg;
+    placed.pos = at.pos;
+    placed.len = static_cast<uint32_t>(n);
+    placed.gen = b.seg_gen;
     b.seg_active += n;
     // A tombstone is read by nobody: it waits for its compaction, which drops it with the record it ended.
     if (!image || dead)
@@ -419,17 +425,17 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
         m_totals.seg_dead += n;
         seg_maybe_compact(b);
     }
-    lg->when_durable(at.last + 1, [this, alive = m_alive, bname = b.name, off = at.base, then = std::move(then)](bool ok)
+    lg->when_durable(at.last + 1, [this, alive = m_alive, bname = b.name, placed, then = std::move(then)](bool ok)
     {
         if (!*alive)
             return;
         // A record is answered once the names of the files it lies in are durable too.
         if (bucket* bp = find_bucket(bname); ok && bp && bp->seg_dirs_pending)
         {
-            bp->seg_after_dirs.push_back([off, then](bool dirs) { then(dirs ? off : -1); });
+            bp->seg_after_dirs.push_back([placed, then](bool dirs) { then(dirs ? placed : seg_loc(-1)); });
             return;
         }
-        then(ok ? off : -1);
+        then(ok ? placed : seg_loc(-1));
     });
 }
 
@@ -440,7 +446,7 @@ void object_store::seg_end_record(bucket& b, const std::string& key, int64_t mti
         then(true);
         return;
     }
-    seg_append(b, key, nullptr, mtime_ms, [then = std::move(then)](int64_t off) { then(off >= 0); });
+    seg_append(b, key, nullptr, mtime_ms, [then = std::move(then)](const seg_loc& at) { then(at.off >= 0); });
 }
 
 void object_store::seg_drop_file(bucket& b, const std::string& key, std::function<void(bool)> then)
@@ -505,8 +511,9 @@ void object_store::commit_seg(const commit_ptr& c)
         commit_done(c, st::no_such_bucket);
         return;
     }
-    seg_append(*b, c->req.key, &c->req.image, c->req.meta.mtime_ms, [this, c](int64_t off)
+    seg_append(*b, c->req.key, &c->req.image, c->req.meta.mtime_ms, [this, c](const seg_loc& at)
     {
+        const int64_t off = at.off;
         if (!*c->alive)
             return;
         bucket* bs = find_bucket(c->req.bucket);
@@ -527,7 +534,7 @@ void object_store::commit_seg(const commit_ptr& c)
         encode_seg_put_record(rec, c->req.key, c->req.meta, off);
         journal_append(*bs, rec, nullptr);
         apply_put(*bs, c->req.key, c->req.meta);
-        bs->seg_at[c->req.key] = off;
+        bs->seg_at[c->req.key] = at;
         ++m_totals.seg_puts;
         std::string().swap(c->req.image);
         const auto answer = [this, c]()
@@ -629,12 +636,15 @@ struct seg_read
     std::function<void(open_result)> cb;
     std::string buf;
     size_t prefetch{0};
+    // The descriptor read from: the log's own, or another shard's file that `held` keeps open.
     int fd{-1};
     uint64_t pos{0};
+    std::shared_ptr<const int> held;
 };
 
-// The key's record in the batch `s.buf` read from `s.pos`, made the open_result a file's open gives; false when the
-// batch is not one or holds no record of the key.
+// The key's record in the batch `s.buf` read from `s.pos` of `s.fd`, made the open_result a file's open gives; false
+// when the batch is not one or holds no record of the key. A body the caller's prefetch holds whole comes with no
+// descriptor; any other gets one of the caller's own, which a compaction or a roll after this read leaves open.
 bool seg_result(seg_read& s, open_result& out)
 {
     seglog::batch_view bv;
@@ -655,100 +665,130 @@ bool seg_result(seg_read& s, open_result& out)
     decoded_header d = decode_object_header(value);
     if (d.status != header_status::ok || d.key != s.key)
         return false;
+    const size_t body_at = static_cast<size_t>(value.data() - s.buf.data()) + d.header_len;
+    const uint64_t body = stored_size(d.meta);
+    const size_t have = value.size() > d.header_len ? value.size() - d.header_len : 0;
+    const size_t n = s.prefetch ? static_cast<size_t>(std::min<uint64_t>({have, s.prefetch, body})) : 0;
     out.status   = st::ok;
-    out.fd       = s.fd;
-    out.data_off = s.pos + static_cast<uint64_t>(value.data() - s.buf.data()) + d.header_len;
+    out.data_off = s.pos + body_at;
     out.fs       = std::move(d.fs);
-    if (s.prefetch && value.size() > d.header_len)
-        out.prefetch = std::string(value.substr(d.header_len,
-            std::min<uint64_t>({value.size() - d.header_len, s.prefetch, stored_size(d.meta)})));
-    out.meta = std::move(d.meta);
+    out.meta     = std::move(d.meta);
+    if (s.prefetch && n >= body)
+    {
+        // The read's own buffer becomes the body: no copy, no descriptor.
+        out.fd = -1;
+        s.buf.erase(0, body_at);
+        s.buf.resize(n);
+        out.prefetch = std::move(s.buf);
+        return true;
+    }
+    out.fd = ::fcntl(s.fd, F_DUPFD_CLOEXEC, 0);
+    if (out.fd < 0)
+    {
+        out = open_result{st::io_error, -1, {}, 0, {}};
+        return true;
+    }
+    if (n > 0)
+        out.prefetch.assign(s.buf, body_at, n);
     return true;
 }
 
 }   // namespace
 
-void object_store::open_seg(bucket& b, const std::string& key, int64_t offset, size_t prefetch,
+void object_store::open_seg(bucket& b, const std::string& key, seg_loc& at, size_t prefetch,
                             std::function<void(open_result)> cb)
 {
-    seglog::span sp;
-    if (!b.seg || b.seg->read(offset, 1, sp) != seglog::read_status::ok || sp.first != offset || sp.len == 0)
-    {
-        cb({st::io_error, -1, {}, 0, {}});
-        return;
-    }
-    // The caller's own descriptor of the segment, which a compaction or a roll after this read leaves open.
-    const int fd = ::fcntl(sp.fd, F_DUPFD_CLOEXEC, 0);
+    // A place known under this compaction count is read as it is; another is asked of the log once and kept.
+    int fd = b.seg && at.seg >= 0 && at.gen == b.seg_gen ? b.seg->segment_fd(at.seg) : -1;
     if (fd < 0)
     {
-        cb({st::io_error, -1, {}, 0, {}});
-        return;
+        seglog::span sp;
+        if (!b.seg || b.seg->read(at.off, 1, sp) != seglog::read_status::ok || sp.first != at.off || sp.len == 0)
+        {
+            cb({st::io_error, -1, {}, 0, {}});
+            return;
+        }
+        fd = sp.fd;
+        at.seg = sp.seg;
+        at.pos = sp.pos;
+        at.len = sp.len;
+        at.gen = b.seg_gen;
     }
     auto s = std::make_shared<seg_read>();
     s->key = key;
     s->cb = std::move(cb);
     s->prefetch = prefetch;
     s->fd = fd;
-    s->pos = sp.pos;
-    s->buf.resize(sp.len);
+    s->pos = at.pos;
+    s->buf.resize_and_overwrite(at.len, [](char*, size_t n) { return n; });
     auto alive = m_alive;
-    const bool q = m_io->pread(fd, s->buf.data(), sp.len, sp.pos, [this, alive, s](int64_t n)
+    // The log keeps a descriptor a compaction replaced open for its delete delay, past any read under way; a bucket
+    // gone meanwhile took its log's, so what was read then is no answer.
+    const seglog::log* lg = b.seg.get();
+    const bool q = m_io->pread(fd, s->buf.data(), at.len, at.pos, [this, alive, s, lg, bname = b.name](int64_t n)
     {
         if (!*alive)
+            return;
+        if (const bucket* bp = find_bucket(bname); !bp || bp->seg.get() != lg)
         {
-            ::close(s->fd);
+            s->cb({st::no_such_bucket, -1, {}, 0, {}});
             return;
         }
         open_result out;
         if (n != static_cast<int64_t>(s->buf.size()) || !seg_result(*s, out))
         {
             LOG_WARN(("storage: the record of \"" + s->key + "\" is not where its index says").c_str());
-            m_loop->close_fd(s->fd);
             s->cb({st::io_error, -1, {}, 0, {}});
             return;
         }
         s->cb(std::move(out));
     });
     if (!q)
-    {
-        m_loop->close_fd(fd);
         s->cb({st::io_error, -1, {}, 0, {}});
-    }
 }
 
 void object_store::locate(std::string_view bucket_name, std::string_view key,
-                          std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb)
+                          std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
     {
-        cb(st::no_such_bucket, {}, 0, 0);
+        cb(st::no_such_bucket, {}, 0, 0, 0);
         return;
     }
     const auto it = b->seg_at.find(key);
     if (it == b->seg_at.end())
     {
-        cb(b->objects.contains(key) ? st::ok : st::no_such_key, {}, 0, 0);
+        cb(b->objects.contains(key) ? st::ok : st::no_such_key, {}, 0, 0, 0);
         return;
     }
-    seglog::span sp;
-    if (!b->seg || b->seg->read(it->second, 1, sp) != seglog::read_status::ok || sp.len == 0)
+    seg_loc& at = it->second;
+    if (!b->seg)
     {
-        cb(st::io_error, {}, 0, 0);
+        cb(st::io_error, {}, 0, 0, 0);
         return;
     }
-    // The segment that holds the offset: the last whose base is not past it.
-    std::string path;
-    for (const auto& si : b->seg->segments())
-        if (si.base <= it->second)
-            path = si.path;
+    if (at.seg < 0 || at.gen != b->seg_gen || b->seg->segment_fd(at.seg) < 0)
+    {
+        seglog::span sp;
+        if (b->seg->read(at.off, 1, sp) != seglog::read_status::ok || sp.first != at.off || sp.len == 0)
+        {
+            cb(st::io_error, {}, 0, 0, 0);
+            return;
+        }
+        at.seg = sp.seg;
+        at.pos = sp.pos;
+        at.len = sp.len;
+        at.gen = b->seg_gen;
+    }
+    const std::string path = b->seg->segment_path(at.seg);
     const std::string base = m_opts.dir + "/" + b->name + "/";
     if (!path.starts_with(base))
     {
-        cb(st::io_error, {}, 0, 0);
+        cb(st::io_error, {}, 0, 0, 0);
         return;
     }
-    cb(st::ok, path.substr(base.size()), sp.pos, sp.len);
+    cb(st::ok, path.substr(base.size()), at.pos, at.len, b->seg_gen);
 }
 
 void object_store::open_foreign_seg(std::string bucket_name, std::string key, size_t prefetch, int tries,
@@ -760,9 +800,37 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
         return;
     }
     auto alive = m_alive;
+    // A read through a file held open; one that finds no record of the key there lets the file go and asks again.
+    auto read = [this, alive, bucket_name, tries](std::shared_ptr<seg_read> r, std::string path)
+    {
+        r->fd = *r->held;
+        const bool q = m_io->pread(r->fd, r->buf.data(), static_cast<uint32_t>(r->buf.size()), r->pos,
+            [this, alive, r, bucket_name, path, tries](int64_t n)
+            {
+                if (!*alive)
+                    return;
+                open_result out;
+                if (n == static_cast<int64_t>(r->buf.size()) && seg_result(*r, out))
+                {
+                    r->held.reset();
+                    r->cb(std::move(out));
+                    return;
+                }
+                if (bucket* bq = find_bucket(bucket_name))
+                    std::erase_if(bq->seg_files, [&](const seg_file& f) { return f.path == path; });
+                r->held.reset();
+                if (tries > 0)
+                    open_foreign_seg(bucket_name, r->key, r->prefetch, tries - 1, std::move(r->cb));
+                else
+                    r->cb({st::io_error, -1, {}, 0, {}});
+            });
+        if (!q)
+            r->cb({st::io_error, -1, {}, 0, {}});
+    };
     const uint32_t owner = owner_of(bucket_name, key);
     m_peers->locate(owner, bucket_name, key,
-        [this, alive, bucket_name, key, prefetch, tries, cb](st s, std::string path, uint64_t pos, uint32_t len) mutable
+        [this, alive, bucket_name, key, prefetch, tries, read, cb](st s, std::string path, uint64_t pos, uint32_t len,
+                                                                     uint32_t gen) mutable
         {
             if (!*alive)
                 return;
@@ -785,9 +853,20 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
             r->cb = std::move(cb);
             r->prefetch = prefetch;
             r->pos = pos;
-            r->buf.resize(len);
+            r->buf.resize_and_overwrite(len, [](char*, size_t n) { return n; });
+            for (const auto& f : b->seg_files)
+                if (f.path == path && f.gen == gen)
+                {
+                    r->held = f.fd;
+                    break;
+                }
+            if (r->held)
+            {
+                read(std::move(r), std::move(path));
+                return;
+            }
             const bool q = m_io->openat(b->dir_fd, path, O_RDONLY | O_CLOEXEC, 0,
-                [this, alive, r, bucket_name, tries](int64_t fd)
+                [this, alive, r, bucket_name, path, gen, tries, read](int64_t fd)
                 {
                     if (!*alive)
                     {
@@ -804,33 +883,24 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
                             r->cb({st::io_error, -1, {}, 0, {}});
                         return;
                     }
-                    r->fd = static_cast<int>(fd);
-                    const bool q2 = m_io->pread(r->fd, r->buf.data(), static_cast<uint32_t>(r->buf.size()), r->pos,
-                        [this, alive, r, bucket_name, tries](int64_t n)
-                        {
-                            if (!*alive)
-                            {
-                                ::close(r->fd);
-                                return;
-                            }
-                            open_result out;
-                            if (n == static_cast<int64_t>(r->buf.size()) && seg_result(*r, out))
-                            {
-                                r->cb(std::move(out));
-                                return;
-                            }
-                            // A compaction rewrote the file between the owner's answer and this read.
-                            m_loop->close_fd(r->fd);
-                            if (tries > 0)
-                                open_foreign_seg(bucket_name, r->key, r->prefetch, tries - 1, std::move(r->cb));
-                            else
-                                r->cb({st::io_error, -1, {}, 0, {}});
-                        });
-                    if (!q2)
+                    r->held = std::shared_ptr<const int>(new int(static_cast<int>(fd)), [](const int* p)
                     {
-                        m_loop->close_fd(r->fd);
-                        r->cb({st::io_error, -1, {}, 0, {}});
+                        ::close(*p);
+                        delete p;
+                    });
+                    if (bucket* bq = find_bucket(bucket_name); bq && !bq->closing)
+                    {
+                        // The owner's newer count names other files than an older one did, which are let go.
+                        const size_t cut = path.rfind('/');
+                        const std::string_view dir(path.data(), cut == std::string::npos ? 0 : cut + 1);
+                        std::erase_if(bq->seg_files, [&](const seg_file& f)
+                        {
+                            return f.path == path || (f.gen != gen && f.path.starts_with(dir) &&
+                                                      f.path.find('/', dir.size()) == std::string::npos);
+                        });
+                        bq->seg_files.push_back({path, gen, r->held});
                     }
+                    read(r, path);
                 });
             if (!q)
                 r->cb({st::io_error, -1, {}, 0, {}});
@@ -842,7 +912,7 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
 void object_store::seg_unmark(std::string_view bucket_name, std::string_view from)
 {
     if (bucket* b = find_bucket(bucket_name); b && !b->closing)
-        seg_append(*b, seg_move_key(from), nullptr, static_cast<int64_t>(now_ms()), [](int64_t) {});
+        seg_append(*b, seg_move_key(from), nullptr, static_cast<int64_t>(now_ms()), [](const seg_loc&) {});
 }
 
 void object_store::seg_settle_moves()
@@ -923,7 +993,7 @@ void object_store::seg_out(bucket& b, const std::string& key, std::function<void
 {
     const auto it = b.seg_at.find(key);
     seglog::span sp;
-    if (it == b.seg_at.end() || !b.seg || b.seg->read(it->second, 1, sp) != seglog::read_status::ok || sp.len == 0)
+    if (it == b.seg_at.end() || !b.seg || b.seg->read(it->second.off, 1, sp) != seglog::read_status::ok || sp.len == 0)
     {
         then(it == b.seg_at.end() ? st::ok : st::io_error);
         return;

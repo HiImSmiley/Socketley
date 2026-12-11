@@ -124,8 +124,9 @@ std::string encode_locate(std::string_view bucket, std::string_view key);
 bool        decode_locate(std::string_view payload, std::string& bucket, std::string& key);
 // The answer: the segment file below the bucket's directory and the batch in it, or an empty path for a key whose
 // latest version is a file.
-std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len);
-bool        decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len);
+std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen);
+bool        decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len,
+                           uint32_t& gen);
 bool        decode_hot_drop(std::string_view payload, std::string& bucket, std::string& key);
 std::string encode_hot_owner_started(uint32_t shard);
 bool        decode_hot_owner_started(std::string_view payload, uint32_t& shard);

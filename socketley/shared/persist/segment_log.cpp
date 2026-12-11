@@ -873,6 +873,19 @@ std::vector<log::segment_info> log::segments() const
     return out;
 }
 
+int log::segment_fd(int64_t base) const
+{
+    for (const auto& s : m_segs)
+        if (s.base == base)
+            return s.fd;
+    return -1;
+}
+
+std::string log::segment_path(int64_t base) const
+{
+    return path_of(base, ".log");
+}
+
 bool log::start_at(int64_t offset)
 {
     if (m_offline || m_destroyed || in_flight() || !m_queued.empty() || m_room || offset < 0)
@@ -1188,6 +1201,8 @@ bool log::queue(char* data, uint32_t len, std::string owned, std::shared_ptr<con
     active->size += len;
     out.base = base;
     out.last = b.last_offset();
+    out.seg = active->base;
+    out.pos = p.pos;
     m_end = b.last_offset() + 1;
     p.end = m_end;
     m_recent.emplace_back(m_end, active->size);
@@ -1818,6 +1833,7 @@ read_status log::read(int64_t offset, uint32_t max_bytes, span& out)
             out.pos = pos;
             out.len = static_cast<uint32_t>(len);
             out.next = next;
+            out.seg = s.base;
             if (next >= 0)
             {
                 m_cursor[m_cursor_next] = {next, {s.base, pos + len}};
