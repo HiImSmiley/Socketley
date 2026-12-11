@@ -12,6 +12,7 @@
 #include "db_exec_internal.h"
 #include "db_gist.h"
 #include "db_gist_tree.h"
+#include "db_pl_ints.h"
 #include "db_plpgsql.h"
 #include "db_trigger.h"
 #include "db_hnsw.h"
@@ -2256,10 +2257,12 @@ struct fast_loop
         const scalar_program* sp{nullptr};   // the value or the condition (none: always)
         uint32_t to{0};                      // assign: the slot; test: the op after a false condition; jump: the next
         const pl_step* st{nullptr};
+        const program* prog{nullptr};        // what `sp` runs
     };
     std::vector<op> ops;
     std::vector<std::unique_ptr<scalar_program>> progs;
     const scalar_program* cond{nullptr};   // WHILE's
+    std::unique_ptr<pl_ints> ints;         // the body as integer steps over registers, where it is one
     arena scratch;
     eval_context cx;
 
@@ -2302,7 +2305,7 @@ struct fast_loop
                 const scalar_program* sp = make(st.value);
                 if (!sp)
                     return false;
-                ops.push_back({O::assign, sp, st.slot, &st});
+                ops.push_back({O::assign, sp, st.slot, &st, &st.value});
                 break;
             }
             case K::if_:
@@ -2314,11 +2317,11 @@ struct fast_loop
                     if (!sp)
                         return false;
                     const size_t test = ops.size();
-                    ops.push_back({O::test, sp, 0, &st});
+                    ops.push_back({O::test, sp, 0, &st, &cond});
                     if (!build(loop, body))
                         return false;
                     ends.push_back(ops.size());
-                    ops.push_back({O::jump, nullptr, 0, &st});
+                    ops.push_back({O::jump, nullptr, 0, &st, nullptr});
                     ops[test].to = static_cast<uint32_t>(ops.size());
                 }
                 if (!build(loop, st.otherwise))
@@ -2335,13 +2338,59 @@ struct fast_loop
                 const scalar_program* sp = st.cond ? make(*st.cond) : nullptr;
                 if (st.cond && !sp)
                     return false;
-                ops.push_back({st.k == K::exit_ ? O::exit_ : O::continue_, sp, 0, &st});
+                ops.push_back({st.k == K::exit_ ? O::exit_ : O::continue_, sp, 0, &st, st.cond ? &*st.cond : nullptr});
                 break;
             }
             default:
                 return false;
             }
         return true;
+    }
+
+    // The frame's integers into the registers, before the first turn.
+    void load(pl_place f)
+    {
+        for (const uint32_t s : ints->slots())
+            ints->load(s, f.slots.values[s], f.slots.nulls[s]);
+    }
+
+    // Up to 256 turns over the registers, `i` a FOR's next value: 1 more to come, 0 the loop ended (its values in the
+    // frame again), -1 failed with `at` at the step.
+    int run_ints(env& e, const pl_body& t, pl_place f, int64_t& i, int64_t upper, int64_t step, bool reverse, bool& any,
+                 const pl_step*& at)
+    {
+        uint32_t ran = 0;
+        int32_t idx = -1;
+        db_error err;
+        const pl_ints::stop s = ints->run(256, i, upper, step, reverse, ran, err, idx);
+        any = any || ran;
+        if (s == pl_ints::stop::turns)
+            return 1;
+        for (const uint32_t slot : ints->slots())
+            if (ints->writes(slot))
+            {
+                datum d{};
+                bool null = true;
+                ints->store(slot, d, null);
+                f.slots.values[slot] = d;
+                f.slots.nulls[slot] = null;
+            }
+        if (s == pl_ints::stop::error)
+        {
+            if (idx >= 0)
+                at = ops[static_cast<size_t>(idx)].st;
+            e.fail(std::move(err));
+            return -1;
+        }
+        if (s == pl_ints::stop::not_null)
+        {
+            const op& o = ops[static_cast<size_t>(idx)];
+            at = o.st;
+            e.fail("22004", "null value cannot be assigned to variable \"" + t.var_names[o.to - t.vars_first] +
+                                "\" declared NOT NULL");
+            return -1;
+        }
+        return 0;
     }
 
     // One turn: 0 the next, 1 an EXIT of this loop, -1 failed with `at` at the step.
@@ -2397,13 +2446,32 @@ struct fast_loop
 };
 
 // The loop's fast form, or none when a step needs the general one.
-std::unique_ptr<fast_loop> fast_loop_of(env& e, const pl_step& loop)
+std::unique_ptr<fast_loop> fast_loop_of(env& e, const pl_body& t, const pl_step& loop)
 {
     auto fl = std::make_unique<fast_loop>();
     if (!fl->build(loop, loop.body))
         return nullptr;
     if (loop.k == pl_step::kind::while_ && !(loop.cond && (fl->cond = fl->make(*loop.cond))))
         return nullptr;
+    {
+        std::vector<pl_ints::stmt> body;
+        body.reserve(fl->ops.size());
+        for (const fast_loop::op& o : fl->ops)
+        {
+            const bool nn = o.k == fast_loop::op::kind::assign && o.to >= t.vars_first &&
+                            o.to - t.vars_first < t.var_not_null.size() && t.var_not_null[o.to - t.vars_first];
+            body.push_back({static_cast<pl_ints::stmt::kind>(o.k), o.prog, o.to, nn});
+        }
+        std::vector<uint8_t> widths(t.frame.size(), 0);
+        for (size_t i = 0; i < widths.size(); ++i)
+        {
+            const type_oid w = t.frame[i].oid;
+            widths[i] = w == types::int2 ? 2 : w == types::int4 ? 4 : w == types::int8 ? 8 : 0;
+        }
+        fl->ints = pl_ints::make(body, loop.k == pl_step::kind::while_ ? &*loop.cond : nullptr, widths,
+                                 loop.k == pl_step::kind::for_int ? static_cast<int64_t>(loop.slot) : -1, opcode::outer,
+                                 loop.k == pl_step::kind::loop);
+    }
     fl->cx = e.cx;
     fl->cx.out = &fl->scratch;
     return fl;
@@ -2446,9 +2514,31 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
         case K::while_:
         {
             size_t live = a.bytes();
-            if (auto fl = fast_loop_of(e, st))
+            if (auto fl = fast_loop_of(e, t, st))
             {
                 const pl_step* first = st.body.empty() ? &st : &st.body.front();
+                if (fl->ints)
+                {
+                    fl->load(f);
+                    int64_t i = 0;
+                    bool any = false;
+                    for (;;)
+                    {
+                        const int r = fl->run_ints(e, t, f, i, 0, 1, false, any, at);
+                        if (r < 0)
+                            co_return false;
+                        if (!r)
+                            break;
+                        if (e.interrupted())
+                        {
+                            at = first;
+                            co_return false;
+                        }
+                        co_await checkpoint_awaiter{e};
+                    }
+                    at = &st;
+                    break;
+                }
                 for (uint32_t turns = 1;; ++turns)
                 {
                     if (st.k == K::while_)
@@ -2527,9 +2617,31 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
             }
             bool any = false;
             size_t live = a.bytes();
-            auto fl = fast_loop_of(e, st);
+            auto fl = fast_loop_of(e, t, st);
+            const bool by_ints = fl && fl->ints;
+            if (by_ints)
+            {
+                fl->load(f);
+                int64_t i = b[0];
+                for (;;)
+                {
+                    const int r = fl->run_ints(e, t, f, i, b[1], b[2], st.reverse, any, at);
+                    if (r < 0)
+                        co_return false;
+                    if (!r)
+                        break;
+                    if (e.interrupted())
+                    {
+                        at = st.body.empty() ? &st : &st.body.front();
+                        co_return false;
+                    }
+                    co_await checkpoint_awaiter{e};
+                }
+                at = &st;
+                fl.reset();
+            }
             uint32_t turns = 0;
-            for (int64_t i = b[0]; st.reverse ? i >= b[1] : i <= b[1]; i += st.reverse ? -b[2] : b[2])
+            for (int64_t i = b[0]; !by_ints && (st.reverse ? i >= b[1] : i <= b[1]); i += st.reverse ? -b[2] : b[2])
             {
                 any = true;
                 datum d{};

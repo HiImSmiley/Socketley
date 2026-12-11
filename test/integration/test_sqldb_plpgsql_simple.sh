@@ -299,6 +299,50 @@ SQL
 )" 'ERROR:  integer out of range,ERROR:  smallint out of range,ERROR:  bigint out of range,ERROR:  integer out of range,ERROR:  bigint out of range' \
    'an integer step past its width: integer, smallint and bigint out of range, a product, a compiled loop'
 
+# Each loop twice: as written, its body integer steps alone that run over registers, and with a text assignment more
+# on the loop's first line, which keeps it on the general way.  Answers, errors and their lines the same.
+int_loops=$(cat <<'SQL'
+DO $$ DECLARE s bigint := 0; c int := 0; d int := 0; t text; BEGIN
+FOR i IN 1..100000 LOOP @
+  CONTINUE WHEN i % 7 = 0;
+  IF i % 3 = 0 THEN s := s + i / 3; ELSIF i % 3 = 1 THEN c := c + 1; ELSE d := d - (i % 5); END IF;
+  EXIT WHEN s > 100000000;
+END LOOP; RAISE NOTICE 'a % % %', s, c, d; END $$;
+DO $$ DECLARE s bigint := 1; t text; BEGIN
+FOR i IN REVERSE 1000..1 BY 7 LOOP @ s := s * 3 % 1000003 + i; END LOOP; RAISE NOTICE 'b %', s; END $$;
+DO $$ DECLARE k int := 0; m bigint := 1; t text; BEGIN
+WHILE k > -500 LOOP @ k := k - 3; m := -m + k; END LOOP; RAISE NOTICE 'c % %', k, m; END $$;
+DO $$ DECLARE z int; n int := 0; q smallint := 0; t text; BEGIN
+FOR i IN 1..300 LOOP @ z := z + 1; IF z IS NULL THEN n := n + 1; END IF; IF i > 250 THEN EXIT; END IF; q := q + 2; END LOOP;
+RAISE NOTICE 'd % % %', z IS NULL, n, q; END $$;
+DO $$ DECLARE x int := 0; t text; BEGIN FOR i IN 1..100 LOOP @ x := x + 100 / (50 - i); END LOOP; END $$;
+DO $$ DECLARE x int := 0; t text; BEGIN FOR i IN 1..100 LOOP @ x := x + i % (60 - i); END LOOP; END $$;
+DO $$ DECLARE x int := -2147483648; y int; t text; BEGIN FOR i IN 1..3 LOOP @ y := x % (-1); y := x / (-1); END LOOP; END $$;
+DO $$ DECLARE x bigint := -9223372036854775807; y bigint; t text; BEGIN FOR i IN 1..3 LOOP @ x := x - 1; y := -x; END LOOP; END $$;
+DO $$ DECLARE m smallint := 0; t text; BEGIN FOR i IN 1..100 LOOP @ m := i * 1000; END LOOP; END $$;
+DO $$ DECLARE nn int NOT NULL := 0; z int; t text; BEGIN FOR i IN 1..100 LOOP @ nn := nn + 1; IF i = 77 THEN nn := z; END IF; END LOOP; END $$;
+DO $$ DECLARE s bigint := 0; t text; BEGIN FOR i IN 2147483000..2147483647 LOOP @ s := s + i; END LOOP; RAISE NOTICE 'e %', s; END $$;
+SQL
+)
+il() { timeout 120 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 |
+       grep -E '^(ERROR|NOTICE|CONTEXT)' | tr '\n' ' ' | sed 's/ $//'; }
+fast=$(echo "${int_loops//@/}" | il)
+general="t := 'x';"
+slow=$(echo "${int_loops//@/$general}" | il)
+ok "$fast" "$slow" 'integer loops over registers answer as the general way: branches, CONTINUE/EXIT WHEN, REVERSE BY, WHILE, NULL, each error'
+# The same loops as functions, whose compiled bodies read their frame another way.
+as_fns() { awk '/^DO \$\$/ { n++; sub(/^DO \$\$/, "CREATE OR REPLACE FUNCTION il_" n "() RETURNS void LANGUAGE plpgsql AS $$") }
+                /END \$\$;/ { sub(/END \$\$;/, "END $$; SELECT il_" n "();") } { print }'; }
+ffast=$(echo "${int_loops//@/}" | as_fns | il)
+fslow=$(echo "${int_loops//@/$general}" | as_fns | il)
+ok "$ffast" "$fslow" 'integer loops of functions over registers answer as the general way'
+ok "$(echo "$ffast" | grep -oE "NOTICE:  [a-e][-0-9 t]+|ERROR:  [a-z ]+" | sed 's/ *$//' | tr '\n' ',' | sed 's/,$//')" \
+   "$(echo "$fast" | grep -oE "NOTICE:  [a-e][-0-9 t]+|ERROR:  [a-z ]+" | sed 's/ *$//' | tr '\n' ',' | sed 's/,$//')" \
+   'integer loops of functions: the values and errors of the blocks'
+ok "$(echo "$fast" | grep -oE "NOTICE:  [a-e][-0-9 t]+|ERROR:  [a-z ]+" | sed 's/ *$//' | tr '\n' ',' | sed 's/,$//')" \
+   "NOTICE:  a 100014155 13094 -26188,NOTICE:  b 348802,NOTICE:  c -501 -253,NOTICE:  d t 251 500,ERROR:  division by zero,ERROR:  division by zero,ERROR:  integer out of range,ERROR:  bigint out of range,ERROR:  smallint out of range,ERROR:  null value cannot be assigned to variable,NOTICE:  e 1391569193628" \
+   'integer loops over registers: their values and errors'
+
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

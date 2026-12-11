@@ -17,6 +17,7 @@
 
 #include "db_bind_internal.h"
 #include "db_exec_internal.h"
+#include "db_pl_ints.h"
 #include "db_plpgsql.h"
 #include "db_pgcatalog.h"
 #include "db_ruleutils.h"
@@ -8614,6 +8615,7 @@ struct db_session::pl_fast
     const program* cond{nullptr};                 // WHILE's
     const scalar_program* cond_sp{nullptr};
     std::vector<std::unique_ptr<scalar_program>> scalars;
+    std::unique_ptr<pl_ints> ints;                // the body as integer steps over registers, where it is one
     std::vector<std::pair<datum, bool>> slots;    // the frame as values, those in `used` set
     std::vector<uint32_t> used, written;
     arena a[2];                                   // the values' bytes, moved to the other one as they pile up
@@ -9872,6 +9874,25 @@ bool db_session::pl_fast_start(pl_run& r, pl_loop_state& l)
             f->slots[i].second = false;
         }
     }
+    if (l.st->k == pl_stmt::kind::for_int || l.st->k == pl_stmt::kind::while_)
+    {
+        std::vector<pl_ints::stmt> body;
+        body.reserve(f->ops.size());
+        for (const pl_fast::op& o : f->ops)
+            body.push_back({static_cast<pl_ints::stmt::kind>(o.k), o.prog, o.to, o.not_null});
+        std::vector<uint8_t> widths(r.values.size(), 0);
+        for (size_t i = 0; i < widths.size(); ++i)
+        {
+            const type_oid t = r.frame->slots[i].type.oid;
+            widths[i] = t == types::int2 ? 2 : t == types::int4 ? 4 : t == types::int8 ? 8 : 0;
+        }
+        f->ints = pl_ints::make(body, f->cond, widths,
+                                l.st->k == pl_stmt::kind::for_int ? static_cast<int64_t>(l.slot) : -1, opcode::param,
+                                false);
+        if (f->ints)
+            for (const uint32_t s : f->ints->slots())
+                f->ints->load(s, f->slots[s].first, f->slots[s].second);
+    }
     l.fast = std::move(f);
     return true;
 }
@@ -9914,6 +9935,55 @@ void db_session::pl_fast_run(std::shared_ptr<pl_run> r, std::shared_ptr<pl_loop_
         auto hold = std::move(l->fast);
         pl_end(*r, *l, std::move(e), false);
     };
+    if (f.ints)
+    {
+        // The registers' values into the slots, which `end` writes back as text.
+        const auto ints_end = [&]() {
+            for (const uint32_t s : f.ints->slots())
+                if (f.ints->writes(s))
+                    f.ints->store(s, f.slots[s].first, f.slots[s].second);
+            end();
+        };
+        for (;;)
+        {
+            uint32_t ran = 0;
+            int32_t at = -1;
+            const pl_ints::stop s = f.ints->run(256, l->i, l->upper, l->step, st.strict, ran, e, at);
+            if (ran && st.k == K::for_int)
+                l->any = true;
+            if (s == pl_ints::stop::error)
+            {
+                failed_at = at >= 0 ? f.ops[static_cast<size_t>(at)].st : nullptr;
+                return ints_end();
+            }
+            if (s == pl_ints::stop::not_null)
+            {
+                const pl_fast::op& o = f.ops[static_cast<size_t>(at)];
+                e = db_error{"22004", "null value cannot be assigned to variable \"" +
+                                      r->block->vars[o.to - r->vars_first].name + "\" declared NOT NULL"};
+                failed_at = o.st;
+                return ints_end();
+            }
+            if (s != pl_ints::stop::turns)
+                return ints_end();
+            if (pl_late(*r))
+            {
+                e = cancelled();
+                if (!st.body.empty())
+                    failed_at = &st.body[0];
+                return ints_end();
+            }
+            if (mono_us() - from > 1000)
+            {
+                std::weak_ptr<bool> alive = m_alive;
+                m_engine.later([this, alive, r, l] {
+                    if (!alive.expired())
+                        pl_turn(r, l, {});
+                });
+                return;
+            }
+        }
+    }
     for (uint32_t turns = 1;; ++turns)
     {
         if (st.k == K::while_)
