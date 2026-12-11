@@ -1167,7 +1167,14 @@ bool object_store::change_on_disk(const change_note& n) const
     };
     const auto rolled = m_rolled_over.find(n.bucket + '\0' + n.key);
     object_meta latest, kept;
-    const bool has_latest = header_at(base + "/data/" + object_rel_path(n.key), latest);
+    bool has_latest = header_at(base + "/data/" + object_rel_path(n.key), latest);
+    // A record of the segment log has no file: its header is the one the start read from the log.
+    if (const bucket* b = find_bucket(n.bucket); !has_latest && b && b->seg_at.contains(n.key))
+        if (const auto o = b->objects.find(n.key); o != b->objects.end())
+        {
+            latest     = o->second;
+            has_latest = true;
+        }
     const bool has_kept   = !n.version_id.empty() && header_at(base + "/" + version_rel_path(n.key, n.version_id), kept);
 
     if (n.event == ev_delete || n.event == ev_lc_delete)
