@@ -1283,7 +1283,8 @@ task<bool> child_keys(env& e, const target_table::referencing& rf, const referen
         const step st = cur->next(k, row);
         if (st == step::wait)
         {
-            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+            const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+            co_await wait_awaiter{e, wait_arm};
             continue;
         }
         if (st == step::error)
@@ -1912,7 +1913,10 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
         if (!co_await act_on_children(e, *rf, t, *old, nw ? nw : rf->cloned ? moved_to : nullptr, cs))
             co_return false;
     if (e.t->held_back())
-        co_await wait_awaiter{e, [&](std::function<void()> cb) { e.t->when_caught_up(std::move(cb)); }};
+    {
+        const auto wait_arm = [&](std::function<void()> cb) { e.t->when_caught_up(std::move(cb)); };
+        co_await wait_awaiter{e, wait_arm};
+    }
     co_return true;
 }
 
@@ -3572,14 +3576,12 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     {
                         auto slot = std::make_shared<env::host_slot>();
                         db_error err;
-                        // Named, not a temporary of the call: G++ 12 frees a std::function temporary in a coroutine twice.
-                        std::function<void()> ready = [slot] {
+                        const auto a = e.cx.host->next_row_id(t.rowid_state, id, err, [slot] {
                             if (slot->wake)
                                 std::exchange(slot->wake, nullptr)();
                             else
                                 slot->fired = true;
-                        };
-                        const auto a = e.cx.host->next_row_id(t.rowid_state, id, err, std::move(ready));
+                        });
                         if (a == session_host::answer::ok)
                             break;
                         if (a == session_host::answer::error)
@@ -3587,12 +3589,12 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             e.fail(err);
                             SQL_FAIL();
                         }
-                        std::function<void(std::function<void()>)> arm = [slot](std::function<void()> cb) {
+                        const auto wait_arm = [slot](std::function<void()> cb) {
                             if (slot->fired)
                                 return cb();
                             slot->wake = std::move(cb);
                         };
-                        co_await wait_awaiter{e, std::move(arm)};
+                        co_await wait_awaiter{e, wait_arm};
                     }
                     datum d{};
                     d.i64 = id;
@@ -3737,7 +3739,8 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                                     const step st = cur->next(k, row);
                                     if (st == step::wait)
                                     {
-                                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                                        const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                                        co_await wait_awaiter{e, wait_arm};
                                         continue;
                                     }
                                     if (st == step::row && k.starts_with(prefix))
@@ -3822,7 +3825,8 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             });
                             if (g != step::wait)
                                 break;
-                            co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                            const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                            co_await wait_awaiter{e, wait_arm};
                         }
                         if (g == step::error)
                         {

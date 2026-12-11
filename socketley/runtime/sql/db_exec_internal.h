@@ -223,16 +223,22 @@ private:
 
 // Suspends until `arm` has registered its callback and the callback ran; the env resumes the coroutine then.
 //
-// The constructor is load-bearing. G++ 12, which builds the release packages, destroys a brace-initialized aggregate
-// temporary inside a co_await expression twice: as an aggregate, `co_await wait_awaiter{e, f}` freed `arm` twice
-// after the resume, and the worker aborted with "double free" on the first wait (an INSERT drawing a SERIAL's
-// nextval). G++ 13 and later are correct, so no local build showed it. The same holds for any aggregate with a
-// member that has a destructor, built with braces inside a co_await: give it a constructor or name it first.
+// The constructors are load-bearing: G++ 12, which builds the release packages, destroys twice a temporary inside a
+// co_await operand that binds to a template constructor's parameter (a lambda turned into a std::function) or is
+// the object of a member call. A lambda capturing a shared_ptr lost one reference too many and its slot was freed
+// while armed: COPY FROM and an INSERT into a table without a primary key crashed the shard. So an arm comes as a
+// named callable or as a std::function, and a lambda written into the braces does not compile. An aggregate is
+// destroyed twice as well, hence no aggregate. G++ 13 and later are correct, so only the package build showed it.
 struct wait_awaiter
 {
-    wait_awaiter(env& e_, std::function<void(std::function<void()>)> arm_) : e(e_), arm(std::move(arm_)) {}
+    using arm_fn = std::function<void(std::function<void()>)>;
+    wait_awaiter(env& e_, arm_fn&& arm_) : e(e_), arm(std::move(arm_)) {}
+    template <class F>
+    wait_awaiter(env& e_, F& arm_) : e(e_), arm(arm_) {}
+    template <class F>
+    wait_awaiter(env&, F&&) = delete;
     env& e;
-    std::function<void(std::function<void()>)> arm;
+    arm_fn arm;
     bool await_ready() const noexcept { return false; }
     // false (go on at once) when the callback ran while it was armed.
     bool await_suspend(std::coroutine_handle<> h);

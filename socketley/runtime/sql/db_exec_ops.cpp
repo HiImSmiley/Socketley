@@ -1060,7 +1060,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     }, true);
                     if (g != step::wait)
                         break;
-                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                    const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                    co_await wait_awaiter{e, wait_arm};
                 }
                 if (g == step::error)
                 {
@@ -1105,7 +1106,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                         st = cur->next_run(run, room);
                     if (st == step::wait)
                     {
-                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                        co_await wait_awaiter{e, wait_arm};
                         continue;
                     }
                     if (st == step::error)
@@ -1284,7 +1286,8 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                 const step st = cur->next(k, row);
                 if (st == step::wait)
                 {
-                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                    co_await wait_awaiter{e, wait_arm};
                     continue;
                 }
                 if (st == step::error)
@@ -1329,7 +1332,8 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                         }, true);
                         if (g != step::wait)
                             break;
-                        co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                        const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                        co_await wait_awaiter{e, wait_arm};
                     }
                     if (g == step::error)
                     {
@@ -1431,7 +1435,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 const step st = cur->next(k, row);
                 if (st == step::wait)
                 {
-                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                    co_await wait_awaiter{e, wait_arm};
                     continue;
                 }
                 if (st == step::error)
@@ -1538,7 +1543,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     }, true);
                     if (got != step::wait)
                         break;
-                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                    const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                    co_await wait_awaiter{e, wait_arm};
                 }
                 if (got == step::error)
                 {
@@ -1594,7 +1600,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     const step st = cur->next(k, row);
                     if (st == step::wait)
                     {
-                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                        co_await wait_awaiter{e, wait_arm};
                         continue;
                     }
                     if (st == step::error)
@@ -1673,7 +1680,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     const step st = cur->next(k, row);
                     if (st == step::wait)
                     {
-                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                        co_await wait_awaiter{e, wait_arm};
                         continue;
                     }
                     if (st == step::error)
@@ -1721,7 +1729,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 const step st = cur->next(k, row);
                 if (st == step::wait)
                 {
-                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                    co_await wait_awaiter{e, wait_arm};
                     continue;
                 }
                 if (st == step::error)
@@ -1802,7 +1811,10 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
         {
             g = e.opt.vectors->ensure(n.index, n.cls, n.options);
             if (g->st == vec::hnsw_graph::state::building)
-                co_await wait_awaiter{e, [g](std::function<void()> cb) { g->waiters.push_back(std::move(cb)); }};
+            {
+                const auto wait_arm = [g](std::function<void()> cb) { g->waiters.push_back(std::move(cb)); };
+                co_await wait_awaiter{e, wait_arm};
+            }
             exact = exact || g->st != vec::hnsw_graph::state::ready || !g->usable() || !g->prepare(q, qp) || !g->fits(qp);
         }
         else
@@ -1829,9 +1841,10 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
             if (!exact && far)
             {
                 told = std::make_shared<vec::remote_graphs::found>();
-                co_await wait_awaiter{e, [&](std::function<void()> cb) {
+                const auto wait_arm = [&](std::function<void()> cb) {
                     far->search(n.table, n.index, n.cls, n.options, q, ef, e.t->snapshot_ts(), told, std::move(cb));
-                }};
+                };
+                co_await wait_awaiter{e, wait_arm};
                 // A wider search the owner cannot answer ends the iterative scan: an exact read would repeat rows.
                 if (told->exact && round > 0)
                     break;
@@ -1852,7 +1865,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     const step st = cur->next(k, row);
                     if (st == step::wait)
                     {
-                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                        co_await wait_awaiter{e, wait_arm};
                         continue;
                     }
                     if (st == step::error)
@@ -1869,9 +1883,10 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
             {
                 // On a helper thread: the loop serves the other sessions meanwhile.
                 auto got = std::make_shared<vec::hnsw_registry::neighbours>();
-                co_await wait_awaiter{e, [&](std::function<void()> cb) {
+                const auto wait_arm = [&](std::function<void()> cb) {
                     e.opt.vectors->search(g, qp, ef, e.t->snapshot_ts(), got, std::move(cb));
-                }};
+                };
+                co_await wait_awaiter{e, wait_arm};
                 near = std::move(*got);
                 found_n = near.size();
                 if (!lazy)
@@ -1905,7 +1920,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                         }, true);
                         if (got != step::wait)
                             break;
-                        co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                        const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                        co_await wait_awaiter{e, wait_arm};
                     }
                     if (got == step::error)
                     {
@@ -1960,7 +1976,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                             }, true);
                             if (got != step::wait)
                                 break;
-                            co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                            const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                            co_await wait_awaiter{e, wait_arm};
                         }
                         if (got == step::error)
                         {
@@ -2122,7 +2139,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         const step st = cur->next(k, row);
                         if (st == step::wait)
                         {
-                            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                            const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                            co_await wait_awaiter{e, wait_arm};
                             continue;
                         }
                         if (st == step::error)
@@ -2184,7 +2202,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                             const step st = cur->next(k, row);
                             if (st == step::wait)
                             {
-                                co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                                const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                                co_await wait_awaiter{e, wait_arm};
                                 continue;
                             }
                             if (st == step::error)
@@ -2270,7 +2289,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         const step st = cur->next_run(run, row_run::cap);
                         if (st == step::wait)
                         {
-                            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                            const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                            co_await wait_awaiter{e, wait_arm};
                             continue;
                         }
                         if (st == step::error)
@@ -2372,7 +2392,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                             const step st = x.cur->next(k, row);
                             if (st == step::wait)
                             {
-                                co_await wait_awaiter{e, [&](std::function<void()> cb) { x.cur->when_ready(std::move(cb)); }};
+                                const auto wait_arm = [&](std::function<void()> cb) { x.cur->when_ready(std::move(cb)); };
+                                co_await wait_awaiter{e, wait_arm};
                                 continue;
                             }
                             if (st == step::error)
@@ -2463,7 +2484,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                 const step st = cur->next(k, row);
                 if (st == step::wait)
                 {
-                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    const auto wait_arm = [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); };
+                    co_await wait_awaiter{e, wait_arm};
                     continue;
                 }
                 if (st == step::error)
@@ -2505,7 +2527,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                     }, true);
                     if (g != step::wait)
                         break;
-                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                    const auto wait_arm = [ready](std::function<void()> cb) { *ready = std::move(cb); };
+                    co_await wait_awaiter{e, wait_arm};
                 }
                 if (g == step::error)
                 {
@@ -6608,14 +6631,15 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                     continue;
                 }
                 // Until the session hands over more (or the end).
-                co_await wait_awaiter{e, [slot = e.copy.slot](std::function<void()> cb) {
-                                          if (slot->fired)
-                                          {
-                                              slot->fired = false;
-                                              return cb();
-                                          }
-                                          slot->wake = std::move(cb);
-                                      }};
+                const auto wait_arm = [slot = e.copy.slot](std::function<void()> cb) {
+                    if (slot->fired)
+                    {
+                        slot->fired = false;
+                        return cb();
+                    }
+                    slot->wake = std::move(cb);
+                };
+                co_await wait_awaiter{e, wait_arm};
                 continue;
             }
             // Postgres' CONTEXT: the line, or the column and its value when one does not read.
@@ -8691,12 +8715,13 @@ stream split_op(const node& top, env& e, const row_ref* outer)
             }
             if (st != step::wait)
                 break;
-            co_await wait_awaiter{e, [s](std::function<void()> cb) {
+            const auto wait_arm = [s](std::function<void()> cb) {
                 if (s->fired)
                     cb();
                 else
                     s->wake = std::move(cb);
-            }};
+            };
+            co_await wait_awaiter{e, wait_arm};
         }
         if (keys.empty())
         {
@@ -8766,12 +8791,15 @@ stream split_op(const node& top, env& e, const row_ref* outer)
             if (i && guard.r)
             {
                 if (fr->open)
-                    co_await wait_awaiter{e, [fr](std::function<void()> cb) {
+                {
+                    const auto wait_arm = [fr](std::function<void()> cb) {
                         if (fr->open)
                             fr->wake = std::move(cb);
                         else
                             cb();
-                    }};
+                    };
+                    co_await wait_awaiter{e, wait_arm};
+                }
                 if (e.failed())
                     SQL_FAIL();
                 if (fr->got[i] == 3)
