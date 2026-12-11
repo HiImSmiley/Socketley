@@ -295,8 +295,10 @@ workspace "Socketley"
             -- sol2 stack_field.hpp:116 reads a string literal through a longer array type, which the profile-driven
             -- inlining makes -Warray-bounds see at link time, past the system-header exemption; and a clone of
             -- cache_store's incr reads past its 24-byte to_chars buffer by GCC 16's ranges, where 20 digits are its most.
-            buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
-            linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
+            -- Hot is what covers 99.9 % of the counts, not GCC's 99 %: each runtime runs alone in its process, and a broad one
+            -- (sql, mail, storage) left most of its own hot code under the one line the whole profile draws.
+            buildoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "--param=hot-bb-count-ws-permille=999", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
+            linkoptions { "-fprofile-use=" .. _OPTIONS["pgo-dir"], "-fprofile-partial-training", "--param=hot-bb-count-ws-permille=999", "-Wno-missing-profile", "-Wno-array-bounds", "-Wno-stringop-overread" }
             -- llvm-bolt reorders the linked binary next, which needs its symbols and relocations; it is stripped after.
             symbols "On"
             buildoptions { "-g0" }
