@@ -1229,9 +1229,7 @@ void object_store::version_probe_step(std::shared_ptr<version_probe> p)
         p->cb({st::no_such_bucket, -1, {}, 0, {}});
         return;
     }
-    const bool nc = p->noncurrent;
-    open_file(nc ? b->dir_fd : b->data_fd, nc ? version_rel_path(p->key, p->version_id) : object_rel_path(p->key),
-              p->key, p->prefetch, [this, p](open_result o)
+    auto then = [this, p](open_result o)
     {
         if (!*p->alive)
             return;
@@ -1257,7 +1255,12 @@ void object_store::version_probe_step(std::shared_ptr<version_probe> p)
         }
         p->noncurrent = !p->noncurrent;
         version_probe_step(p);
-    });
+    };
+    // The latest is opened as any GET opens it, so one that is a record of the segment log is read from there.
+    if (p->noncurrent)
+        open_file(b->dir_fd, version_rel_path(p->key, p->version_id), p->key, p->prefetch, std::move(then));
+    else
+        open_object_now(p->bname, p->key, p->prefetch, std::move(then));
 }
 
 void object_store::stat_version(std::string_view bucket_name, std::string_view key, std::string version_id,
