@@ -79,14 +79,14 @@ def scaled(recs, s):
     out = []
     for tag, p in recs:
         if tag in (TOPN, INDIR):
-            p = topn_flat([[round(t * s), {v: round(c * s) for v, c in vals.items()}] for t, vals in topn_groups(p)])
+            p = topn_flat([[t * s, {v: c * s for v, c in vals.items()}] for t, vals in topn_groups(p)])
         elif tag in (IOR, TIME):
             p = list(p)
         elif is_counter(tag):
-            p = [round(c * s) for c in p]
+            p = [c * s for c in p]
         elif tag == SUMMARY:
             runs, sum_max = struct.unpack('<II', p)
-            p = struct.pack('<II', runs, min(round(sum_max * s), 0xffffffff))
+            p = struct.pack('<II', runs, min(sum_max * s, 0xffffffff))
         out.append([tag, p])
     return out
 
@@ -144,11 +144,12 @@ if not parts:
 top = max(m for _, _, m in parts)
 acc = {}
 for name, files, mass in parts:
-    s = top / mass
+    # A whole factor: every counter of a part times the same integer keeps its flow, which GCC checks edge by edge.
+    s = max(1, round(top / mass))
     for f, (head, recs) in files.items():
         recs = scaled(recs, s)
         acc[f] = (head, merged(acc[f][1], recs, f) if f in acc else recs)
-    print(f'weigh: {name} {mass:.3e} x{s:.1f}')
+    print(f'weigh: {name} {mass:.3e} x{s}')
 for f in os.listdir(prof):
     if f.endswith('.gcda'):
         os.remove(os.path.join(prof, f))
