@@ -129,12 +129,32 @@ def gcda_dir(part):
     return None
 
 
+# What every part runs to start its runtimes rather than to serve them (the CLI, the daemon, a worker's start): weighed
+# as it ran, else the factor of a part that served little makes it the hottest code of the profile.
+SETUP_DIRS = ('socketley/cli', 'socketley/daemon', 'socketley/runtime/worker')
+
+
+def setup_objects():
+    out = set()
+    for d in SETUP_DIRS:
+        if os.path.isdir(d):
+            out |= {f[:-4] + '.gcda' for f in os.listdir(d) if f.endswith('.cpp')}
+    return out
+
+
+def is_setup(f):
+    return f.split('#')[-1] in SETUP
+
+
 parts_dir, prof = sys.argv[1], sys.argv[2]
+SETUP = setup_objects()
+if not SETUP:
+    sys.exit('error: weigh.py runs from the source tree, which has socketley/cli')
 parts = []
 for name in sorted(os.listdir(parts_dir)):
     d = gcda_dir(os.path.join(parts_dir, name))
     files = {f: read(os.path.join(d, f)) for f in os.listdir(d) if f.endswith('.gcda')} if d else {}
-    mass = sum(sum(p) for _, recs in files.values() for tag, p in recs if tag == ARCS)
+    mass = sum(sum(p) for f, (_, recs) in files.items() if not is_setup(f) for tag, p in recs if tag == ARCS)
     if mass:
         parts.append((name, files, mass))
     else:
@@ -147,7 +167,7 @@ for name, files, mass in parts:
     # A whole factor: every counter of a part times the same integer keeps its flow, which GCC checks edge by edge.
     s = max(1, round(top / mass))
     for f, (head, recs) in files.items():
-        recs = scaled(recs, s)
+        recs = scaled(recs, 1 if is_setup(f) else s)
         acc[f] = (head, merged(acc[f][1], recs, f) if f in acc else recs)
     print(f'weigh: {name} {mass:.3e} x{s}')
 for f in os.listdir(prof):

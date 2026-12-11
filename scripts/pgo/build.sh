@@ -30,7 +30,8 @@ for part in $(python3 scripts/pgo/train.py --parts); do
     GCOV_PREFIX=$PARTS/$part GCOV_PREFIX_STRIP=0 PGO_ONLY=$part bash scripts/pgo/train.sh "$BIN" "${SOCKETLEY_PGO_SECONDS:-6}"
 done
 python3 scripts/pgo/weigh.py "$PARTS" "$PROF"
-rm -rf "$PARTS"
+# SOCKETLEY_PGO_KEEP_PARTS leaves each part's own profile for a look at how they were weighed.
+[ -n "${SOCKETLEY_PGO_KEEP_PARTS:-}" ] || rm -rf "$PARTS"
 n=$(find "$PROF" -name '*.gcda' | wc -l)
 echo "pgo: $n profiles"
 [ "$n" -gt 50 ] || { echo "error: the training wrote no profile"; exit 2; }
