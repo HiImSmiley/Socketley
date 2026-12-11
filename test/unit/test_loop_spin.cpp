@@ -267,7 +267,10 @@ TEST_CASE("a spin costs no more CPU than the sleeps it saves")
         INFO("every " << gap.count() << " us: " << a.cpu_us << " us of CPU for " << a.messages << " messages spinning, "
                       << b.cpu_us << " us for " << b.messages << " only sleeping");
         CHECK(per_a < 1.25 * per_b);
-        // And neither holds the core.
-        CHECK(static_cast<double>(a.cpu_us) < 0.9 * a.wall_us);
+        // And the spin holds no core the loop that only sleeps leaves idle, where a slower core takes the whole of it.
+        const double busy_a = static_cast<double>(a.cpu_us) / a.wall_us;
+        const double busy_b = static_cast<double>(b.cpu_us) / b.wall_us;
+        INFO("busy " << busy_a << " spinning, " << busy_b << " only sleeping");
+        CHECK(busy_a < std::max(0.9, busy_b + 0.05));
     }
 }
