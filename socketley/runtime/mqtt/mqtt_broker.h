@@ -699,8 +699,6 @@ private:
     std::vector<local_ref<message>> m_spare;
     static constexpr size_t spare_max = 64;
     static constexpr size_t spare_bytes_max = 64 * 1024;
-    // The buffers the next PUBLISH's topic and payload are read into.
-    std::string m_pub_topic, m_pub_payload;
     bool on_ack(connection& c, const frame& f);
     // A SUBSCRIBE whose filters are granted one after the other, a script's answer awaited between them.
     struct subscribe_state

@@ -512,8 +512,14 @@ static void clear_props(properties& p)
 
 bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& err)
 {
-    out.topic.clear();
-    out.payload.clear();
+    return read_publish(f, level, out, out.topic, out.payload, err);
+}
+
+bool read_publish(const frame& f, uint8_t level, publish_packet& out, std::string& topic, std::string& payload,
+                  refusal& err)
+{
+    topic.clear();
+    payload.clear();
     out.packet_id = 0;
     clear_props(out.props);
     out.dup    = f.flags & 0x08;
@@ -524,13 +530,13 @@ bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& e
     if (out.qos == 0 && out.dup)
         return fail(err, reason::malformed, "a QoS 0 PUBLISH marked as a repeat");
     reader r(f.body);
-    if (!r.utf8(out.topic))
+    if (!r.utf8(topic))
         return fail(err, reason::malformed, "the PUBLISH's topic is no UTF-8 string");
-    if (out.topic.find_first_of("+#") != std::string::npos)
+    if (topic.find_first_of("+#") != std::string::npos)
         return fail(err, reason::topic_name_invalid, "a PUBLISH to a wildcard");
-    if (!levels_ok(out.topic))
+    if (!levels_ok(topic))
         return fail(err, reason::topic_name_invalid, "a PUBLISH to a topic of more levels than the broker takes");
-    if (out.topic.empty() && level < level_5)
+    if (topic.empty() && level < level_5)
         return fail(err, reason::topic_name_invalid, "a PUBLISH without a topic");
     if (out.qos > 0)
     {
@@ -541,7 +547,7 @@ bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& e
     }
     if (level == level_5 && !read_properties(r, ctx::publish, out.props, err))
         return false;
-    out.payload.assign(r.rest());
+    payload.assign(r.rest());
     return true;
 }
 

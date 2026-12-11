@@ -226,6 +226,9 @@ frame_status take_frame(std::string_view in, uint32_t max_size, frame& out);
 // Each takes the frame's body and flags and the protocol level the connection speaks.
 bool read_connect(const frame& f, connect_packet& out, refusal& err);
 bool read_publish(const frame& f, uint8_t level, publish_packet& out, refusal& err);
+// The same, its topic and payload read into `topic` and `payload` and not into `out`'s.
+bool read_publish(const frame& f, uint8_t level, publish_packet& out, std::string& topic, std::string& payload,
+                  refusal& err);
 bool read_ack(const frame& f, uint8_t level, ack_packet& out, refusal& err);
 // The same checks, with no properties made for the usual acknowledgement that carries none.
 bool read_ack(const frame& f, uint8_t level, ack_head& out, refusal& err);

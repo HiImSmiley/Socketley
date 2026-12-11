@@ -727,12 +727,11 @@ bool broker::on_publish(connection& c, const frame& f)
         protocol_failure(c, reason::protocol_error, "a PUBLISH before the connection is accepted");
         return false;
     }
+    // The topic and payload are read straight into a spare message's buffers.
+    local_ref<message> m = fresh_message();
     publish_packet p;
-    // The topic and payload are read into the buffers the last message left behind.
-    p.topic.swap(m_pub_topic);
-    p.payload.swap(m_pub_payload);
     refusal err;
-    if (!read_publish(f, c.level, p, err))
+    if (!read_publish(f, c.level, p, m->topic, m->payload, err))
     {
         protocol_failure(c, err.code, err.why);
         return false;
@@ -752,23 +751,23 @@ bool broker::on_publish(connection& c, const frame& f)
                 protocol_failure(c, reason::topic_alias_invalid, "a topic alias past the maximum");
                 return false;
             }
-            if (p.topic.empty())
+            if (m->topic.empty())
             {
                 if (alias > c.aliases.size() || c.aliases[alias - 1].empty())
                 {
                     protocol_failure(c, reason::protocol_error, "a topic alias that was never set");
                     return false;
                 }
-                p.topic = c.aliases[alias - 1];
+                m->topic = c.aliases[alias - 1];
             }
             else
             {
                 if (alias > c.aliases.size())
                     c.aliases.resize(alias);
-                c.aliases[alias - 1] = p.topic;
+                c.aliases[alias - 1] = m->topic;
             }
         }
-        else if (p.topic.empty())
+        else if (m->topic.empty())
         {
             protocol_failure(c, reason::protocol_error, "a PUBLISH without a topic or an alias");
             return false;
@@ -797,7 +796,7 @@ bool broker::on_publish(connection& c, const frame& f)
         protocol_failure(c, reason::receive_max_exceeded, "more unanswered messages than the Receive Maximum");
         return false;
     }
-    if (p.props.payload_format.value_or(0) == 1 && !valid_utf8(p.payload))
+    if (p.props.payload_format.value_or(0) == 1 && !valid_utf8(m->payload))
     {
         if (p.qos == 0)
         {
@@ -807,20 +806,12 @@ bool broker::on_publish(connection& c, const frame& f)
         ack(reason::payload_format_invalid);
         return true;
     }
-    if (p.topic.front() == '$' || !m_hooks.may_write(s.username, s.client_id, p.topic))
+    if (m->topic.front() == '$' || !m_hooks.may_write(s.username, s.client_id, m->topic))
     {
         ++m_stats.denied_publish;
         ack(reason::not_authorized);
         return true;
     }
-    local_ref<message> m = fresh_message();
-    m->topic.swap(p.topic);
-    m->payload.swap(p.payload);
-    m_pub_topic.swap(p.topic);
-    m_pub_payload.swap(p.payload);
-    // A large payload's buffer is not kept for the small ones after it.
-    if (m_pub_payload.capacity() > spare_bytes_max)
-        std::string().swap(m_pub_payload);
     m->qos            = p.qos;
     m->retain         = p.retain;
     m->payload_format = p.props.payload_format;
