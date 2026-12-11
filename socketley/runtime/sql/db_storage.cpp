@@ -487,7 +487,7 @@ private:
             page_no rt = m_at.catalog_page;
             if (m_tree != catalog_tree)
             {
-                const step st = m_s.settled(m_s.root_of(m_at.catalog_page, m_tree, rt, m_missing));
+                const step st = m_s.settled(m_s.root_at(m_at, m_version, m_tree, rt, m_missing));
                 if (st != step::row)
                     return st;
             }
@@ -517,6 +517,7 @@ disk_store::~disk_store()
 
 bool disk_store::open(const options& o, socketley::file_io* io, std::string& why)
 {
+    std::fill(std::begin(m_roots), std::end(m_roots), root_hit{});
     m_opts = o;
     if (::mkdir(o.dir.c_str(), 0700) != 0 && errno != EEXIST)
         return why = o.dir + ": " + std::strerror(errno), false;
@@ -709,6 +710,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
 
 bool disk_store::open_mirror(const std::string& dir, int pages_fd, uint32_t shard, std::string& why)
 {
+    std::fill(std::begin(m_roots), std::end(m_roots), root_hit{});
     m_opts.dir = dir;
     m_shared = std::make_unique<shared_pages>();
     if (!m_shared->attach(pages_fd, why))
@@ -793,6 +795,7 @@ void disk_store::fail_pending()
 
 void disk_store::close()
 {
+    std::fill(std::begin(m_roots), std::end(m_roots), root_hit{});
     m_reader.reset();
     fail_pending();
     m_wal.close();
@@ -888,6 +891,17 @@ step disk_store::root_of(page_no catalog, tree_id t, page_no& out, page_no& miss
     return step::row;
 }
 
+step disk_store::root_at(const root& at, uint64_t version, tree_id t, page_no& out, page_no& missing)
+{
+    root_hit& h = m_roots[t % std::size(m_roots)];
+    if (version && h.version == version && h.catalog == at.catalog_page && h.tree == t)
+        return out = h.page, step::row;
+    const step st = root_of(at.catalog_page, t, out, missing);
+    if (st == step::row && version)
+        h = {version, at.catalog_page, t, out};
+    return st;
+}
+
 step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_view& out, std::function<void()> ready)
 {
     if (!m_broken.empty())
@@ -897,7 +911,7 @@ step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_vie
     page_no rt = s.at().catalog_page, missing = 0;
     if (t != catalog_tree)
     {
-        const step st = settled(root_of(s.at().catalog_page, t, rt, missing));
+        const step st = settled(root_at(s.at(), s.version(), t, rt, missing));
         if (st == step::wait)
             bring(missing, std::move(ready));
         if (st != step::row)
@@ -922,7 +936,7 @@ step disk_store::tree_pages(const snapshot& s, tree_id t, uint64_t& pages, std::
     page_no rt = s.at().catalog_page, missing = 0;
     if (t != catalog_tree)
     {
-        const step st = settled(root_of(s.at().catalog_page, t, rt, missing));
+        const step st = settled(root_at(s.at(), s.version(), t, rt, missing));
         if (st == step::wait)
             bring(missing, std::move(ready));
         if (st != step::row)
@@ -945,7 +959,7 @@ step disk_store::split_keys(const snapshot& s, tree_id t, size_t want, std::stri
     if (m_reader)
         m_reader->reading(epoch_of(s));
     page_no rt = 0, missing = 0;
-    const step st = settled(root_of(s.at().catalog_page, t, rt, missing));
+    const step st = settled(root_at(s.at(), s.version(), t, rt, missing));
     if (st == step::wait)
         bring(missing, std::move(ready));
     if (st == step::end)
@@ -987,7 +1001,7 @@ step disk_store::newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts,
     page_no rt = at.catalog_page, missing = 0;
     if (t != catalog_tree)
     {
-        const step st = root_of(at.catalog_page, t, rt, missing);
+        const step st = root_at(at, m_versions->current_version(), t, rt, missing);
         if (st == step::wait)
             bring(missing, std::move(ready));
         if (st == step::end)

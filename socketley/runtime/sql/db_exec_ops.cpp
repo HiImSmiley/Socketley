@@ -2013,6 +2013,10 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
     batch out;
+    row_run run;   // an item's index entries, read in place on their pages
+    // A get that waits wakes the scan through this one slot, armed again before each wait.
+    auto ready = std::make_shared<std::function<void()>>();
+    std::string trow;   // the row a key found, its buffer kept from one get to the next
     std::vector<range_check> probes;
     // The table's scan is counted once a round, each index its conditions read once too (BitmapAnd, BitmapOr).
     scan_tally tally(e, n.table, n.table, false);
@@ -2208,10 +2212,9 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                     const std::string* stop = ki < q.ends.size() ? &q.ends[ki] : nullptr;
                     list.clear();
                     auto cur = e.t->scan(c.index, item, false, stop ? *stop : keys::prefix_end(item), true);
-                    for (;;)
+                    for (bool past = false; !past;)
                     {
-                        std::string_view k, row;
-                        const step st = cur->next(k, row);
+                        const step st = cur->next_run(run, row_run::cap);
                         if (st == step::wait)
                         {
                             co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
@@ -2222,18 +2225,27 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                             e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
                             SQL_FAIL();
                         }
-                        // The stop bounds the write set's rows, not the pages': past the item ends its rows.
-                        if (st == step::end || (stop ? k >= std::string_view(*stop) : !k.starts_with(item)))
+                        if (st == step::end)
                             break;
-                        std::string_view table_key, values;
-                        if (!read_entry(row, table_key, values))
+                        for (size_t r = 0; r < run.n; ++r)
                         {
-                            e.fail("XX001", "an index entry that does not decode");
-                            SQL_FAIL();
+                            // The stop bounds the write set's rows, not the pages': past the item ends its rows.
+                            const std::string_view k = run.keys[r];
+                            if (stop ? k >= std::string_view(*stop) : !k.starts_with(item))
+                            {
+                                past = true;
+                                break;
+                            }
+                            std::string_view table_key, values;
+                            if (!read_entry(run.rows[r], table_key, values))
+                            {
+                                e.fail("XX001", "an index entry that does not decode");
+                                SQL_FAIL();
+                            }
+                            if (c.spans && !gist::span_meets(q, values))
+                                continue;
+                            list.emplace_back(table_key);
                         }
-                        if (c.spans && !gist::span_meets(q, values))
-                            continue;
-                        list.emplace_back(table_key);
                     }
                     if (q.k == gin::search::kind::tree)
                     {
@@ -2430,11 +2442,10 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
             for (const std::string& tkey : keys)
             {
                 // The row by its key, as this transaction sees it; an entry whose row is gone is skipped.
-                std::string trow;
                 step g;
                 for (;;)
                 {
-                    auto ready = std::make_shared<std::function<void()>>();
+                    *ready = nullptr;
                     g = e.t->get(n.table, tkey, trow, [ready] {
                         if (*ready)
                             (*ready)();

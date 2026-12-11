@@ -350,6 +350,8 @@ private:
 
     // The root of tree `t` in the state of catalog root `catalog`; `wait` with `missing` while a catalog page is out.
     step root_of(page_no catalog, tree_id t, page_no& out, page_no& missing);
+    // root_of for published state `version`, remembered: every publish (a relocation too) takes a new version.
+    step root_at(const root& at, uint64_t version, tree_id t, page_no& out, page_no& missing);
     // Applies `commits` with their commit_ts to `base`; false with the pages to bring in first, or false with `why`
     // for a failure.  A bundle is applied a span of keys at a time, so its pages need not fit the pool at once: the
     // spans done stay done for the next try of the same batch.
@@ -513,6 +515,14 @@ private:
     uint32_t m_ckpt_holds{0};
     std::vector<std::function<void(bool)>> m_ckpt_held;   // checkpoints asked for while held
     std::string m_row;             // the bytes a get() answered, valid until the next call
+    struct root_hit
+    {
+        uint64_t version{0};
+        page_no catalog{0};
+        tree_id tree{0};
+        page_no page{0};
+    };
+    root_hit m_roots[16]{};        // root_at's, by tree; version 0 is no published state
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};
     uint64_t m_apply_tries{0};             // applies that stopped for pages to read, each try counted
