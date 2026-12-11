@@ -13,7 +13,9 @@ import lib_kafka as kf      # noqa: E402
 import lib_mqtt as mq       # noqa: E402
 import lib_sql_pg as pg     # noqa: E402
 
-BIN, T, SECS, PB = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4])
+# train.py --parts names the parts, for a build that trains each into a profile of its own.
+PARTS = sys.argv[1:] == ['--parts']
+BIN, T, SECS, PB = ('', '', 0.0, 0) if PARTS else (sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]))
 CERT, KEY = os.path.join(T, 'cert.pem'), os.path.join(T, 'key.pem')
 R = random.Random(20261211)
 TLS = ssl.create_default_context()
@@ -405,7 +407,7 @@ def room_client(i, end):
     s.close()
 
 
-def train_server():
+def make_site():
     site = os.path.join(T, 'www')
     os.makedirs(os.path.join(site, 'img'), exist_ok=True)
     files = []
@@ -427,6 +429,11 @@ def train_server():
                 '  return { status = 200, body = "hello " .. (req.path or "") }\nend\n')
     with open(os.path.join(T, 'echo.lua'), 'w') as f:
         f.write('function on_client_message(id, msg) self.send(id, msg) return true end\n')
+    return files
+
+
+def train_server(files):
+    site = os.path.join(T, 'www')
     create('server', 'web', PB + 100, '--http', site, '--http-cache', '--shards', '2')
     create('server', 'webs', PB + 140, '--http', site, '--tls', '--cert', CERT, '--key', KEY)
     create('server', 'lua', PB + 150, '--lua', os.path.join(T, 'h.lua'))
@@ -441,11 +448,13 @@ def train_server():
     for_a_while(ws_client(PB + 170, True), 2, SECS / 2)
     for_a_while(tcp_echo, 4, SECS / 2)
     for_a_while(room_client, 8, SECS / 2)
-    return files
 
 
 # ── proxy: HTTP to a server, plain and TLS in front, and TCP ────────────────────────────────────────────────────────
-def train_proxy(files):
+def train_proxy(files, alone):
+    if alone:
+        create('server', 'web', PB + 100, '--http', os.path.join(T, 'www'), '--http-cache', '--shards', '2')
+        create('server', 'tcp', PB + 180, '--send-to', 'sender')
     create('proxy', 'px', PB + 1000, '--backend', f'127.0.0.1:{PB + 100}')
     create('proxy', 'pxs', PB + 1020, '--backend', f'127.0.0.1:{PB + 100}', '--tls', '--cert', CERT, '--key', KEY)
     create('proxy', 'pxt', PB + 1040, '--backend', f'127.0.0.1:{PB + 180}', '--protocol', 'tcp')
@@ -1587,17 +1596,23 @@ STEPS = [('cache', train_cache), ('server', None), ('proxy', None), ('client', t
          ('db', train_db), ('sql', train_sql), ('stream', train_stream), ('storage', train_storage), ('web', None),
          ('search', train_search), ('mail', train_mail), ('dns', train_dns), ('idp', train_idp), ('mcp', train_mcp),
          ('metrics', train_metrics), ('tunnel', train_tunnel), ('sync', train_sync), ('mesh', train_mesh)]
+if PARTS:
+    print(' '.join(name for name, _ in STEPS))
+    sys.exit(0)
 only = set(filter(None, os.environ.get('PGO_ONLY', '').split(',')))
-files = ['/']
+files = None
 for name, fn in STEPS:
     if only and name not in only:
         continue
     t0 = time.time()
     try:
+        if name in ('server', 'proxy', 'web'):
+            files = files or make_site()
         if name == 'server':
-            files = train_server()
+            train_server(files)
         elif name == 'proxy':
-            train_proxy(files)
+            # Alone it starts the backends the server part would have started.
+            train_proxy(files, bool(only) and 'server' not in only)
         elif name == 'web':
             train_web(files)
         else:

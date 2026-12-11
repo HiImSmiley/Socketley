@@ -22,7 +22,15 @@ make -C make-pgo config="$CONFIG" clean >/dev/null
 make -C make-pgo config="$CONFIG" "$@" socketley
 BIN=$(find bin -path '*-pgo/socketley' -newer "$PROF" -type f | head -1)
 [ -x "$BIN" ] || { echo "error: no instrumented binary"; exit 2; }
-bash scripts/pgo/train.sh "$BIN" "${SOCKETLEY_PGO_SECONDS:-6}"
+# Each part trains into a profile of its own, and weigh.py merges them scaled to one sum: a runtime runs in a process of
+# its own, so its hot paths are judged against its own counts, not a busier runtime's.
+PARTS=$ROOT/make-pgo/parts
+rm -rf "$PARTS"
+for part in $(python3 scripts/pgo/train.py --parts); do
+    GCOV_PREFIX=$PARTS/$part GCOV_PREFIX_STRIP=0 PGO_ONLY=$part bash scripts/pgo/train.sh "$BIN" "${SOCKETLEY_PGO_SECONDS:-6}"
+done
+python3 scripts/pgo/weigh.py "$PARTS" "$PROF"
+rm -rf "$PARTS"
 n=$(find "$PROF" -name '*.gcda' | wc -l)
 echo "pgo: $n profiles"
 [ "$n" -gt 50 ] || { echo "error: the training wrote no profile"; exit 2; }
