@@ -63,6 +63,10 @@ inline bool knn_serves(gin::opclass c) { return c == gin::opclass::point_ops || 
 void knn_probe_key(uint8_t part, double qx, double qy, std::string& out);
 uint64_t knn_code(std::string_view key);
 void knn_start(uint64_t span, size_t n, size_t per, double qx, double qy, std::vector<knn_cell>& out);
+// Around knn_start's own cell `c` (size under 32): its ring `r` of cells on its grid (the 8r inside the plane), and the
+// least distance from q to anything outside rings 0..r, infinity once they cover the plane.
+void knn_ring(const knn_cell& c, uint32_t r, std::vector<knn_cell>& out);
+double knn_beyond(const knn_cell& c, uint32_t r, double qx, double qy);
 
 // EXCLUDE's locks of a value on a part of class `c` (a range's, a point's or a box's): on a coarse grid every few
 // levels, the cells the value reaches at the finest level where they are at most two per axis in update mode and the

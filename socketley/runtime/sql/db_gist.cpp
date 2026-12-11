@@ -615,6 +615,33 @@ void knn_start(uint64_t span, size_t n, size_t per, double qx, double qy, std::v
         out.push_back({0, 32, 0, 0});
 }
 
+void knn_ring(const knn_cell& c, uint32_t r, std::vector<knn_cell>& out)
+{
+    out.clear();
+    const int64_t n = int64_t{1} << (32 - c.size), cx = static_cast<int64_t>(c.x >> c.size),
+                  cy = static_cast<int64_t>(c.y >> c.size), d = r;
+    for (int64_t iy = cy - d; iy <= cy + d; ++iy)
+        for (int64_t ix = cx - d; ix <= cx + d; ix += (iy == cy - d || iy == cy + d) ? 1 : 2 * d)
+            if (ix >= 0 && ix < n && iy >= 0 && iy < n)
+                out.push_back({0, c.size, static_cast<uint64_t>(ix) << c.size, static_cast<uint64_t>(iy) << c.size});
+}
+
+double knn_beyond(const knn_cell& c, uint32_t r, double qx, double qy)
+{
+    const int64_t n = int64_t{1} << (32 - c.size), cx = static_cast<int64_t>(c.x >> c.size),
+                  cy = static_cast<int64_t>(c.y >> c.size), d = r;
+    double least = INFINITY;
+    if (cx - d > 0)
+        least = std::min(least, qx - coord_low(static_cast<uint64_t>(cx - d) << c.size));
+    if (cx + d < n - 1)
+        least = std::min(least, coord_high((static_cast<uint64_t>(cx + d + 1) << c.size) - 1) - qx);
+    if (cy - d > 0)
+        least = std::min(least, qy - coord_low(static_cast<uint64_t>(cy - d) << c.size));
+    if (cy + d < n - 1)
+        least = std::min(least, coord_high((static_cast<uint64_t>(cy + d + 1) << c.size) - 1) - qy);
+    return std::max(least, 0.0);
+}
+
 bool class_for(const std::string& named, type_oid t, const std::string& tname, bool btree_gist, gin::opclass& out,
                std::string& sqlstate, std::string& message)
 {

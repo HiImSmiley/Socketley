@@ -13,6 +13,7 @@
 #   * an index read that misses rows a scan of every row finds (a cell cover too small, an empty or infinite range)
 #   * KNN out of distance order, NULLs not last, or a box's distance taken to its centre
 #   * a KNN query planned anew for every point, its point left in the plan key as written
+#   * a KNN cell split unread by a density estimate losing its rows, in a cluster, a sparse field or past an exponent
 #   * an EXCLUDE conflict let through, refused with other words, checked per row where DEFERRABLE says the statement
 #   * a Lua class's consistent called without its strategy or leaf, a split losing entries, a delete leaving one
 #   * a GiST read under SERIALIZABLE that records no predicate, so write skew over it commits on both sides
@@ -359,6 +360,22 @@ for v in 3 7 11 19 23 31 37 43 53 61 71 89; do
 done
 ok "$got" "$want" 'KNN with twelve points through one plan key: the nearest rows of each, as the sort of every row'
 ok "$(( h1 - h0 >= 9 ))" 1 "KNN with twelve points: one plan key, its plan found from the third on (hits $h0->$h1)"
+
+# Densities a walk's estimate misjudges: a tight cluster in a sparse field, points far out past another exponent, a
+# point between them; cells the estimate splits unread must still give up every row a sort of all rows finds.
+s <<'SQL' >/dev/null
+CREATE TABLE kq (id int PRIMARY KEY, p point);
+INSERT INTO kq SELECT g, point(500 + (g * 7919 % 1009) / 100000.0, 500 + (g * 104729 % 1013) / 100000.0) FROM generate_series(1, 6000) g;
+INSERT INTO kq SELECT 10000 + g, point((g * 7919 % 1009) * 0.99, (g * 104729 % 1013) * 0.98) FROM generate_series(1, 300) g;
+INSERT INTO kq SELECT 20000 + g, point(1000000 + g * 3.5, 2 + g * 0.25) FROM generate_series(1, 200) g;
+CREATE INDEX kq_p ON kq USING gist (p);
+SQL
+got=; want=
+for at in '500.004, 500.006' '500.02, 500' '499, 501' '510, 480' '0, 0' '1000, 1000' '20000, 30' '1000300, 20' '-5, 1e6'; do
+    got+="$(s <<<"SELECT string_agg(id::text, ',') FROM (SELECT id FROM kq ORDER BY p <-> point($at) LIMIT 25) x")|"
+    want+="$(s <<<"SELECT string_agg(id::text, ',') FROM (SELECT id FROM (SELECT id, p <-> point($at) AS d FROM kq) y ORDER BY d, id LIMIT 25) x")|"
+done
+ok "$got" "$want" 'KNN in a cluster, beside it, in a sparse field and past another exponent: the nearest 25 as the sort of every row'
 
 # Rows an index search finds, fetched in key order by one cursor: matches close together and far apart, rows this
 # transaction deleted or wrote, and an UPDATE through the index, each as a scan of every row counts them.

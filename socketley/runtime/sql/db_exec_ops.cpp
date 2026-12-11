@@ -1377,7 +1377,7 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
     struct item
     {
         double d;
-        uint8_t kind;   // 0 a row, 1 an index entry, 2 a cell: at one distance rows go first
+        uint8_t kind;   // 0 a row, 1 an index entry, 2 a cell, 3 the plane past the rings: at one distance rows go first
         gist::knn_cell cell;
         std::string_view key, row;   // in `held`
     };
@@ -1402,6 +1402,14 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
         arena held;   // the keys and rows the heap's items view
         std::vector<uint64_t> expanded;   // a Lua class's nodes read, each reached by more than one edge read once
         std::vector<gist::knn_cell> roots;
+        // The points read so far and the area in codes they lay in: a cell they say holds more than a read takes is
+        // split unread.
+        double dense_n = 0, dense_area = 0;
+        // A point's walk reads the cells in rings around q's own, the rest of the plane one item at the rings' edge;
+        // past the second ring the cells on the path to the root cover it, any entry they read again taken once.
+        gist::knn_cell centre{};
+        uint32_t ring = 0;
+        std::vector<gist::knn_cell> beyond;
         if (lua)
         {
             if (!qnull)
@@ -1440,7 +1448,19 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     break;
             }
             if (seen == probe_n)
+            {
                 gist::knn_start(last - first, seen - 1, 4, q.x, q.y, roots);
+                dense_n = static_cast<double>(seen - 1);
+                dense_area = static_cast<double>(last - first);
+                if (!roots.empty() && roots[0].size < 32)
+                {
+                    centre = roots[0];
+                    ring = 1;
+                    beyond.assign(roots.begin() + 1, roots.end());
+                    gist::knn_ring(centre, 1, roots);
+                    roots.insert(roots.begin(), centre);
+                }
+            }
             else
                 gist::knn_roots(n.gist_cls, roots);
         }
@@ -1448,6 +1468,8 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
             gist::knn_roots(n.gist_cls, roots);
         for (const gist::knn_cell& c : roots)
             heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
+        if (ring)
+            heap.push_back({gist::knn_beyond(centre, ring, q.x, q.y), 3, centre, {}, {}});
         std::make_heap(heap.begin(), heap.end(), later);
         std::unordered_set<std::string_view> taken;
         std::string from, to, trow;
@@ -1482,6 +1504,23 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                         co_yield &out;
                     shape(out, n.out);
                     want = std::min<uint32_t>(batch_rows, want * 2);
+                }
+                continue;
+            }
+            if (it.kind == 3)
+            {
+                if (++ring <= 2)
+                {
+                    gist::knn_ring(centre, ring, roots);
+                    heap.push_back({gist::knn_beyond(centre, ring, q.x, q.y), 3, centre, {}, {}});
+                    std::push_heap(heap.begin(), heap.end(), later);
+                }
+                else
+                    roots = std::move(beyond);
+                for (const gist::knn_cell& c : roots)
+                {
+                    heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
+                    std::push_heap(heap.begin(), heap.end(), later);
                 }
                 continue;
             }
@@ -1606,6 +1645,22 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 continue;
             }
             // A cell: its entries once they are few, else its four quarters.
+            const auto quarters = [&](const gist::knn_cell& cell) {
+                const uint64_t h = 1ull << (cell.size - 1);
+                for (int qd4 = 0; qd4 < 4; ++qd4)
+                {
+                    gist::knn_cell c{cell.level, static_cast<uint8_t>(cell.size - 1), cell.x + (qd4 & 1 ? h : 0),
+                                     cell.y + (qd4 & 2 ? h : 0)};
+                    heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
+                    std::push_heap(heap.begin(), heap.end(), later);
+                }
+            };
+            const double area = std::ldexp(1.0, 2 * it.cell.size);
+            if (it.cell.size > 0 && dense_n > 0 && area * dense_n > static_cast<double>(cell_cap) * dense_area)
+            {
+                quarters(it.cell);
+                continue;
+            }
             gist::knn_range(n.gist_cls, n.part, it.cell, from, to);
             got_keys.clear();
             got_end.clear();
@@ -1637,16 +1692,14 @@ stream gist_knn_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     got_end.push_back(static_cast<uint32_t>(got_keys.size()));
                 }
             }
+            if (dense_n > 0)
+            {
+                dense_n += static_cast<double>(got_end.size() + (more ? 1 : 0));
+                dense_area += area;
+            }
             if (more)
             {
-                const uint64_t h = 1ull << (it.cell.size - 1);
-                for (int qd4 = 0; qd4 < 4; ++qd4)
-                {
-                    gist::knn_cell c{it.cell.level, static_cast<uint8_t>(it.cell.size - 1), it.cell.x + (qd4 & 1 ? h : 0),
-                                     it.cell.y + (qd4 & 2 ? h : 0)};
-                    heap.push_back({gist::knn_bound(n.gist_cls, c, q.x, q.y), 2, c, {}, {}});
-                    std::push_heap(heap.begin(), heap.end(), later);
-                }
+                quarters(it.cell);
                 continue;
             }
             for (size_t g = 0, at = 0; g < got_end.size(); at = got_end[g++])
