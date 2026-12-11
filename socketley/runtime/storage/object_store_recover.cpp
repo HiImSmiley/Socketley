@@ -830,6 +830,9 @@ bool object_store::recover_bucket(const std::string& name, recovery_report& rep,
             return false;
         }
     }
+    // Records a split of another shard count left in the bucket's logs are files before anything reads the files.
+    if (!seg_convert(base, rep, err))
+        return false;
 
     // When the bucket came to be, kept in a file of its own because a
     // directory's mtime moves with every object written under it.
@@ -977,6 +980,13 @@ bool object_store::recover_bucket(const std::string& name, recovery_report& rep,
     // A journal of format 2 records a key's latest version only, so a versioned bucket with one is read from its files.
     r.versions = versioned_dir;
     r.scan     = r.scan || (r.versions && r.format < journal_format);
+    // The keys the journal put in the segment log have no file to be found by: the log names them again after the walk.
+    if (r.scan)
+    {
+        for (const auto& [k, off] : b->seg_at)
+            b->objects.erase(k);
+        b->seg_at.clear();
+    }
     r.b    = b.get();
     m_buckets.emplace(name, std::move(b));
     out.push_back(std::move(r));
@@ -1007,6 +1017,12 @@ bool object_store::finish_bucket(recovering& r, recovery_report& rep, std::strin
         // A journal of the format before versions were recorded is written again in the one that has them.
         changed = changed || r.format < journal_format;
     }
+
+    // The segment log after the files, whose records stand in front of a file of the same key.
+    const uint64_t seg_before = rep.seg_records + rep.seg_files_dropped;
+    if (!recover_seg(b, r.scan, rep, err))
+        return false;
+    changed = changed || (r.scan && rep.seg_records + rep.seg_files_dropped != seg_before);
 
     uint64_t bytes = 0;
     for (const auto& [k, m] : b.objects)
@@ -1276,9 +1292,18 @@ bool object_store::load_journal(bucket& b, std::string& bad_why, bool& torn, boo
                 if (d.status == record_status::ok)
                 {
                     if (d.rec.type == record_type::put)
+                    {
                         b.objects[d.rec.key] = d.rec.meta;
+                        if (d.rec.seg_off >= 0)
+                            b.seg_at[d.rec.key] = d.rec.seg_off;
+                        else
+                            b.seg_at.erase(d.rec.key);
+                    }
                     else if (d.rec.type == record_type::del)
+                    {
                         b.objects.erase(d.rec.key);
+                        b.seg_at.erase(d.rec.key);
+                    }
                     else if (d.rec.type == record_type::vput)
                         place_version(b.versions[d.rec.key], d.rec.meta);
                     else if (const auto v = b.versions.find(d.rec.key); v != b.versions.end())
@@ -1328,6 +1353,7 @@ bool object_store::load_journal(bucket& b, std::string& bad_why, bool& torn, boo
     if (corrupt || other_layout)
     {
         b.objects.clear();
+        b.seg_at.clear();
         b.versions.clear();
         b.j.records = 0;
         valid_end   = 0;
@@ -1581,7 +1607,7 @@ bool object_store::rewrite_journal_sync(bucket& b, std::string& err)
     };
     for (const auto& [k, m] : b.objects)
     {
-        encode_put_record(buf, k, m);
+        encode_latest(buf, b, k, m);
         spill();
     }
     uint64_t versions = 0;
@@ -1672,8 +1698,11 @@ void object_store::close(bool clean)
     // A mode that skips syncs syncs everything here, since the marker says the files need not be read again.
     const bool synced = m_opts.sync == sync_mode::always ||
                         (m_root_fd >= 0 && ::syncfs(m_root_fd) == 0 && m_syncfs_failed.load() == 0);
-    if (clean && synced && !working() && !m_journal_lost && !m_sync_lost && m_unsettled_moves == 0 && settle_journals() &&
-        m_root_fd >= 0)
+    bool logs_settled = true;
+    for (const auto& [name, b] : m_buckets)
+        logs_settled = logs_settled && (!b->seg || b->seg->settled()) && b->seg_dirs_pending == 0;
+    if (clean && synced && logs_settled && !working() && !m_journal_lost && !m_sync_lost && m_unsettled_moves == 0 &&
+        settle_journals() && m_root_fd >= 0)
     {
         const std::string marker = m_opts.dir + "/.clean." + std::to_string(m_opts.shard);
         const int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -1687,6 +1716,11 @@ void object_store::close(bool clean)
 
     for (auto& [name, b] : m_buckets)
     {
+        // A log with nothing in flight writes its active segment's indexes; one with a chain out is the ring's to free.
+        if (b->seg && b->seg->settled())
+            b->seg->close_clean();
+        if (b->seg && m_seg_ring)
+            m_seg_ring->retire(std::move(b->seg));
         pool_close(*b);
         for (int* fd : {&b->dir_fd, &b->data_fd, &b->tmp_fd, &b->j.fd, &b->dump_fd})
             if (*fd >= 0)

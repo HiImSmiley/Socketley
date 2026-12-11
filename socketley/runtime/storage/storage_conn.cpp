@@ -844,6 +844,8 @@ void storage_run::on_turn()
         m_ftp->on_loop_turn();
     if (m_wsd)
         m_wsd->on_loop_turn();
+    // Last, after everything that may have committed a record this turn: each log's records go as one chain.
+    m_store.on_loop_turn();
 }
 
 // A stop answers what its clients wait for before it closes them: no connection taken from here on, each drive's
@@ -978,7 +980,12 @@ void storage_run::stop()
     // Nothing new can arrive, so the journal writes, syncs and compaction already begun are let finish, which is what lets close() mark the stop clean.
     const auto give_up = std::chrono::steady_clock::now() + stop_drain_bound;
     while (m_store.busy() && std::chrono::steady_clock::now() < give_up)
+    {
+        m_store.on_loop_turn();
         m_loop.poll_completions(10);
+    }
+    // No room of zeros is begun on the threads about to end.
+    m_store.set_hash_pool(nullptr);
     // A test's stop held past its drain, longer the higher the shard, so a start beside it meets shards that let go one by one.
     if (const auto v = settings::number<long>("SOCKETLEY_STORAGE_STOP_HOLD_MS"))
         std::this_thread::sleep_for(std::chrono::milliseconds(*v * (m_store.options().shard + 1)));

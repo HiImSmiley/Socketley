@@ -62,6 +62,7 @@
 #include "s3_acl.h"
 #include "sse.h"
 #include "../../shared/persist/group_sync.h"
+#include "../../shared/persist/segment_log.h"
 #include "../../shared/persist/sync_mode.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/file_io.h"
@@ -332,6 +333,14 @@ struct store_totals
     uint64_t start_files_read{0};
     // Empty files every bucket's pool holds ready for a small put, durable in pool/.
     uint64_t pool_ready{0};
+    // Bodies committed as records of a segment log, the bytes its records hold that no key reads any longer, and the
+    // compactions that gave those back.
+    uint64_t seg_puts{0};
+    uint64_t seg_dead{0};
+    uint64_t seg_compactions{0};
+    // Records written to files of their own because they were to be changed where they lie, or a start found them in
+    // the logs of another shard count.
+    uint64_t seg_moved_out{0};
 };
 
 struct recovery_report
@@ -348,6 +357,9 @@ struct recovery_report
     uint64_t corrupt_files{0};
     // Answered puts whose rename a crash took, moved into place from their pool file.
     uint64_t rolled_forward{0};
+    // Records the segment logs held of the latest version of a key, and files a newer record stood in front of.
+    uint64_t seg_records{0};
+    uint64_t seg_files_dropped{0};
     // Commits in place a crash cut short, applied from their journals.
     uint64_t applied{0};
     // Noncurrent versions and delete markers read from the files, and copies a crash left of a version kept elsewhere.
@@ -596,6 +608,9 @@ struct commit_request
     // Made visible and not synced (fs::staging::commit_visible): the body and the rename are left to the commit that
     // follows, which syncs both.
     bool        relaxed{false};
+    // A body whose home is the segment log (home_for): header and body as its file would hold them, carried to the
+    // owner, which appends it to its log; `tmp_name` is then empty.
+    std::string image;
 };
 
 // A body being written, from the first byte to the commit.
@@ -815,6 +830,10 @@ private:
     bool                             m_tmp_committed{false};
     put_condition                    m_cond;
     bool                             m_relaxed{false};
+    // A body whose home is the segment log: what its file would hold is built here and carried to the owner's log.
+    bool                             m_seg{false};
+    std::string                      m_image;
+    void image_write(const char* p, size_t n, uint64_t off);
     mutable bool                     m_want_ready{false};
     std::function<void(put_result)>  m_done;
     std::function<void()>            m_ready_cb;
@@ -842,6 +861,12 @@ public:
     // Renames the object `from`, which `owner` holds, to `to`; object_store::move says how.
     virtual void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace,
                       change_origin who, std::function<void(st)> cb) = 0;
+    // Where the owner keeps the key's record (object_store::locate); a transport with no siblings knows of none.
+    virtual void locate(uint32_t, std::string, std::string,
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb)
+    {
+        cb(st::no_such_key, {}, 0, 0);
+    }
 };
 
 class object_store
@@ -1074,6 +1099,10 @@ public:
     // The same for a key the caller knows is another shard's, whose header is read once and kept until its owner's drop.
     void stat_foreign(std::string_view bucket, std::string_view key,
                       std::function<void(st, const object_meta&)> cb);
+    // Asked by a sibling of a key this shard owns: the segment file below the bucket's directory and the batch in it
+    // that hold the key's record, an empty path when its latest version is a file, or no_such_key.
+    void locate(std::string_view bucket, std::string_view key,
+                std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb);
     st list(std::string_view bucket, const list_query& q, list_page& out) const;
     // The same walk, reported to `v` as it goes.
     st list_walk(std::string_view bucket, const list_query& q, list_visitor& v) const;
@@ -1256,14 +1285,20 @@ public:
     store_totals totals() const;
     // The filesystem syncs --fsync interval made, and those that failed.
     uint64_t syncfs_rounds() const { return m_syncfs_rounds.load(std::memory_order_relaxed); }
+    // The syncs the segment logs made (their records' and their directories'), and the appends that made none.
+    uint64_t seg_syncs() const;
+    uint64_t seg_skipped_syncs() const { return m_seg_skipped; }
     uint64_t syncfs_failed() const { return m_syncfs_failed.load(std::memory_order_relaxed); }
     const store_options& options() const { return m_opts; }
 
     // The quota may move under a serving store; what is held stays held.
     void set_max_bytes(uint64_t bytes) { m_opts.max_bytes = bytes; }
 
-    // Where a body's digests are taken when it is big; null takes them in line.
-    void set_hash_pool(hash_pool* pool) { m_hash = pool; }
+    // Where a body's digests are taken when it is big, and the segment logs' rooms of zeros written; null takes them
+    // in line.
+    void set_hash_pool(hash_pool* pool);
+    // The end of a loop turn: what the segment logs took this turn submitted, one chain a log.
+    void on_loop_turn();
 
     // This shard's keys of `bucket` whose folding is `folded` (fold_key's), other than `folded` itself, for a file
     // protocol that ignores case (share_P76 6, "Groß/Klein"); every shard asked holds its own.
@@ -1500,6 +1535,25 @@ private:
         // Lanes held until the end of a change's events is durable, and what waits for there to be none.
         uint32_t    settling{0};
         std::vector<std::function<void()>> settled_cbs;
+        // This shard's segment log of the bucket (seg/<nshards>.<shard>/), opened at its first record, and the keys
+        // whose latest version is a record of it, at the record's offset: an entry here means no file under data/.
+        std::unique_ptr<seglog::log> seg;
+        std::unordered_map<std::string, int64_t, string_hash, string_equal> seg_at;
+        // The bytes of its records that no key reads, the bytes its active segment holds, which the store rolls
+        // itself so the new file's directory is synced, and whether a compaction of it is under way.
+        uint64_t    seg_dead{0};
+        uint64_t    seg_active{0};
+        bool        seg_compacting{false};
+        // When the last compaction that was applied had been planned: a tombstone older than it ended records that
+        // compaction already let go of, durably, so the next one may drop it.
+        int64_t     seg_cleaned_ms{0};
+        bool        seg_failed{false};
+        // The log's directory syncs under way through the ring, which every record's answer waits for, and those answers.
+        uint32_t    seg_dirs_pending{0};
+        bool        seg_dirs_failed{false};
+        std::vector<std::function<void(bool)>> seg_after_dirs;
+        // Some shard made the bucket's seg/, so a read of another shard's key that finds no file asks its owner.
+        bool        seg_seen{false};
     };
 
     bucket* find_bucket(std::string_view name);
@@ -1589,6 +1643,49 @@ private:
     void ensure_dirs(const std::string& bucket_name, const std::string& rel,
                      std::function<void(int leaf_fd, st)> cb, bool repaired = false);
     void apply_put(bucket& b, const std::string& key, const object_meta& meta);
+    // ── The segment log (object_store_seg.cpp) ──────────────────────────────
+    // The bucket's log, opened or made at its first record; null when it cannot be, and the body then has a file.
+    seglog::log* seg_log(bucket& b);
+    std::string seg_dir(const bucket& b) const;
+    // The bytes a record of `key` holding `m`'s image takes in its log, for the count of what no key reads.
+    static uint64_t seg_record_bytes(std::string_view key, const object_meta& m);
+    // The record of `key` let go of, its bytes counted as dead; called where the key's latest version changes.
+    void seg_forget(bucket& b, std::string_view key);
+    // A compaction of the log begun on a thread once more than half its bytes are read by nobody.
+    void seg_maybe_compact(bucket& b);
+    // `dirs` synced one after another on the ring, then `done`; the bucket's records are answered only after.
+    void seg_sync_dirs(bucket& b, std::vector<std::string> dirs, std::function<void(bool)> done = {});
+    // Appends `key`'s record (`image`, or a tombstone when null) and runs `then(offset)` once it is durable, -1 when
+    // the log failed.
+    void seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
+                    std::function<void(int64_t offset)> then);
+    // The key's record ended by a durable tombstone before a file takes its place; at once when it has none.
+    void seg_end_record(bucket& b, const std::string& key, int64_t mtime_ms, std::function<void(bool)> then);
+    // A commit of a body that is a record: appended, durable, then the key's old file removed, then indexed.
+    void commit_seg(const commit_ptr& c);
+    // A commit whose record cannot be one after all (a log that failed, a bucket versioned since): its image written
+    // to a file in tmp/ and committed as a body is.
+    void seg_to_tmp(const commit_ptr& c, bool restamp);
+    // The key's file under data/ removed and its directory synced, before the record that replaced it is answered.
+    void seg_drop_file(bucket& b, const std::string& key, std::function<void(bool)> then);
+    // The key's record opened as open_object opens a file: the descriptor of its segment, the body at data_off.
+    void open_seg(bucket& b, const std::string& key, int64_t offset, size_t prefetch, std::function<void(open_result)> cb);
+    // A sibling's read of another shard's key that found no file: the record asked of its owner, read where it lies.
+    void open_foreign_seg(std::string bucket, std::string key, size_t prefetch, int tries,
+                          std::function<void(open_result)> cb);
+    // Whether some shard has made the bucket's seg/; looked for until it is there.
+    bool seg_seen(std::string_view bucket);
+    // `then` once the key's latest version is a file of its own: at once when it is, after seg_out when it is a record.
+    void as_file(std::string_view bucket, const std::string& key, std::function<void(st)> then);
+    // The key's record written to a file of its own, synced and named, then ended by its tombstone; run under the
+    // key's lane by whatever changes an object where it lies.
+    void seg_out(bucket& b, const std::string& key, std::function<void(st)> then);
+    // A put record of `key` for the journal, a segment put when the key's latest version is a record.
+    void encode_latest(std::string& out, const bucket& b, const std::string& key, const object_meta& m) const;
+    // At open, before a bucket's files are read: the records of its logs of another shard count written out to files.
+    bool seg_convert(const std::string& base, recovery_report& rep, std::string& err);
+    // At open, after them: the bucket's log of this split opened, and with `replay` its records taken as the index.
+    bool recover_seg(bucket& b, bool replay, recovery_report& rep, std::string& err);
     void apply_delete(bucket& b, const std::string& key);
     // Opens the object file at `rel` below `dir_fd` and reads its header, which must be `key`'s.
     void open_file(int dir_fd, std::string rel, std::string key, size_t prefetch, std::function<void(open_result)> cb);
@@ -1681,6 +1778,10 @@ private:
     bool          m_syncfs_covers{true};
     // An exclusive flock on .lock.<shard>, holding the shard count, from open until close has written or declined the marker.
     int           m_lock_fd{-1};
+    // Before the buckets, so the logs they hold go before the ring they were written through.
+    std::unique_ptr<seglog::ring_owner> m_seg_ring;
+    uint64_t m_seg_dir_syncs{0};
+    uint64_t m_seg_skipped{0};
     std::map<std::string, std::unique_ptr<bucket>, std::less<>> m_buckets;
     // The buckets being made, each with the creates that came while it was.
     std::unordered_map<std::string, std::vector<std::function<void(st)>>, string_hash, string_equal> m_creating;

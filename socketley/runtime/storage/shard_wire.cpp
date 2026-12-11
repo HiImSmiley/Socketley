@@ -13,6 +13,8 @@ namespace
 constexpr size_t name_cap   = 4096;
 constexpr size_t query_cap  = 64 * 1024;
 constexpr size_t record_cap = 128 * 1024;
+// A segment record's image: a body of at most seg_max behind a header of at most 64 KiB.
+constexpr size_t image_cap  = 2u << 20;
 
 bytes::writer begin(op o)
 {
@@ -80,7 +82,7 @@ bool request_op(std::string_view payload, op& out)
     uint32_t m = 0;
     uint8_t  o = 0;
     if (!r.u32(m) || m != magic || !r.u8(o) || o < static_cast<uint8_t>(op::commit) ||
-        o > static_cast<uint8_t>(op::search))
+        o > static_cast<uint8_t>(op::locate))
         return false;
     out = static_cast<op>(o);
     return true;
@@ -115,6 +117,7 @@ std::string encode_commit(const commit_request& req)
     }
     w.bytes(req.moved_from);
     w.flag(req.relaxed);
+    w.bytes(req.image);
     return w.take();
 }
 
@@ -141,7 +144,7 @@ bool decode_commit(std::string_view payload, commit_request& out)
             return false;
     }
     // Every shard of a node runs the same binary, so the flag is always there: a commit cut before it is no commit.
-    if (!r.bytes(out.moved_from, name_cap) || !r.flag(out.relaxed))
+    if (!r.bytes(out.moved_from, name_cap) || !r.flag(out.relaxed) || !r.bytes(out.image, image_cap))
         return false;
     return decode_record(rec, key, out.meta) && key == out.key;
 }
@@ -277,6 +280,38 @@ bool decode_hot_drop(std::string_view payload, std::string& bucket, std::string&
 {
     bytes::reader r(payload);
     return open_request(r, op::hot_drop) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap);
+}
+
+std::string encode_locate(std::string_view bucket, std::string_view key)
+{
+    bytes::writer w = begin(op::locate);
+    w.bytes(bucket);
+    w.bytes(key);
+    return w.take();
+}
+
+bool decode_locate(std::string_view payload, std::string& bucket, std::string& key)
+{
+    bytes::reader r(payload);
+    return open_request(r, op::locate) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap);
+}
+
+std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len)
+{
+    bytes::writer w;
+    w.u8(static_cast<uint8_t>(s));
+    w.bytes(path);
+    w.u64(pos);
+    w.u32(len);
+    return w.take();
+}
+
+bool decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len)
+{
+    bytes::reader r(reply);
+    return status_byte(r, s) && r.bytes(path, name_cap) && r.u64(pos) && r.u32(len) &&
+           // The path names a file below the bucket's seg/, which nothing in it may climb out of.
+           (path.empty() || (path.starts_with("seg/") && path.find("..") == std::string::npos));
 }
 
 std::string encode_hot_owner_started(uint32_t shard)

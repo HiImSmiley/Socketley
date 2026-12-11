@@ -105,6 +105,8 @@ run_lib() {   # label runtime mode args...
 echo "=== Integration: GetObject and HeadObject by partNumber ==="
 command -v python3 >/dev/null 2>&1 || { echo "  FAIL: python3 is required"; exit 1; }
 # Read by the workers the daemon starts: a part list over 48 bytes goes after the body.
+# This test reads and edits object files, so every body is one; test_storage_seg_log.sh checks the same of records.
+export SOCKETLEY_STORAGE_SEG_MAX=0
 export SOCKETLEY_STORAGE_PART_LIST_MAX=48
 daemon_start "$BIN"
 

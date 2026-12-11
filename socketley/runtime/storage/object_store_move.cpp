@@ -106,7 +106,8 @@ void object_store::move_local(std::string_view bucket_name, std::string_view fro
     mv->replace = replace;
     mv->who     = std::move(who);
     mv->cb      = std::move(cb);
-    lane_enter(*b, mv->from, [this, mv]()
+    // A file takes a second name and a record has none, so a record is written out to a file of its own first.
+    const auto body = [this, mv]()
     {
         mv->laned = true;
         bucket* bp = find_bucket(mv->bname);
@@ -129,6 +130,21 @@ void object_store::move_local(std::string_view bucket_name, std::string_view fro
         }
         mv->meta = found->second;
         move_slot(mv);
+    };
+    lane_enter(*b, mv->from, [this, mv, body]()
+    {
+        as_file(mv->bname, mv->from, [this, mv, body](st s)
+        {
+            if (!*mv->alive)
+                return;
+            if (s == st::ok)
+            {
+                body();
+                return;
+            }
+            mv->laned = true;
+            move_end(mv, s);
+        });
     });
 }
 

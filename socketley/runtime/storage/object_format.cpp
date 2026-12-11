@@ -1895,6 +1895,15 @@ void encode_put_record(std::string& out, std::string_view key, const object_meta
     meta_record(out, record_type::put, key, m);
 }
 
+void encode_seg_put_record(std::string& out, std::string_view key, const object_meta& m, int64_t seg_off)
+{
+    std::string p;
+    p.push_back(static_cast<char>(record_type::sput));
+    bytes::append64(p, static_cast<uint64_t>(seg_off));
+    encode_meta(p, key, m);
+    frame_record(out, p);
+}
+
 void encode_delete_record(std::string& out, std::string_view key, int64_t mtime_ms)
 {
     std::string p;
@@ -1948,6 +1957,17 @@ decoded_record decode_journal_record(std::string_view bytes)
     if (type == record_type::put || type == record_type::vput)
     {
         if (!decode_meta(rest, d.rec.key, d.rec.meta))
+        {
+            d.status = record_status::corrupt;
+            return d;
+        }
+    }
+    else if (type == record_type::sput)
+    {
+        reader r{rest};
+        d.rec.type    = record_type::put;
+        d.rec.seg_off = static_cast<int64_t>(r.u64());
+        if (!r.ok || d.rec.seg_off < 0 || !decode_meta(r.in, d.rec.key, d.rec.meta))
         {
             d.status = record_status::corrupt;
             return d;

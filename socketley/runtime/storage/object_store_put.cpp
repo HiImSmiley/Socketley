@@ -173,6 +173,20 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
     }
 
     object_store::bucket* b = store->find_bucket(m_bucket);
+    // A body whose home is the segment log is built in memory, as its file would hold it, and has no file opened.
+    body_shape shape;
+    shape.size   = expected;
+    shape.known  = size_known;
+    shape.sealed = seal != nullptr;
+    shape.part   = !plain || wide;
+    if (store->home_for(m_bucket, shape) == body_home::segment)
+    {
+        erase_if(m_meta.extra, [](const auto& e) { return e.first == stored_md5_extra; });
+        m_seg     = true;
+        m_opening = false;
+        m_image.reserve(m_cap + (seal ? sse_overhead : 0));
+        return;
+    }
     if (may_pool && store->take_pooled(*b, m_tmp_name, m_tmp_fd))
     {
         m_pooled  = true;
@@ -427,7 +441,7 @@ void put_op::pump()
         bool progress = false;
 
         // A full buffer goes to the file as soon as there is one.
-        if (!m_opening && m_tmp_fd >= 0 && (!m_placed || m_place_fd >= 0))
+        if (!m_opening && (m_tmp_fd >= 0 || m_seg) && (!m_placed || m_place_fd >= 0))
         {
             for (stage& s : m_stage)
                 if (s.state == stage_state::full)
@@ -485,6 +499,12 @@ void put_op::flush(stage& s)
         return;
     }
     auto self = shared_from_this();
+    if (m_seg)
+    {
+        image_write(s.data.get(), s.fill, s.file_off);
+        on_write_done(s, static_cast<int64_t>(s.fill));
+        return;
+    }
     stage* sp = &s;
     int         fd  = m_tmp_fd;
     const char* p   = s.data.get();
@@ -589,6 +609,13 @@ void put_op::write_sealed_tail()
     const uint64_t at  = index * (sse_chunk + sse_overhead);
     const int      fd  = m_placed ? m_place_fd : m_tmp_fd;
     const uint64_t off = m_placed ? m_place_off + at : m_header_len + at;
+    if (m_seg)
+    {
+        image_write(m_tail.data(), m_tail.size(), off);
+        m_tail_sealed = true;
+        maybe_finish();
+        return;
+    }
     m_tail_writing = true;
     auto self = shared_from_this();
     const bool queued = m_store->m_io->pwrite(fd, m_tail.data(), static_cast<uint32_t>(m_tail.size()), off,
@@ -625,6 +652,12 @@ void put_op::write_sealed(stage& s, size_t lead, size_t n, bool last)
     }
     auto self = shared_from_this();
     stage* sp = &s;
+    if (m_seg)
+    {
+        image_write(p, len, off);
+        on_write_done(s, static_cast<int64_t>(len));
+        return;
+    }
     const bool queued = m_store->m_io->pwrite(fd, p, static_cast<uint32_t>(len), off,
         [self, sp](int64_t r)
         {
@@ -820,6 +853,11 @@ void put_op::maybe_finish()
             write_sealed_tail();
         return;
     }
+    if (!m_header_done && m_seg)
+    {
+        image_write(m_header.data(), m_header.size(), 0);
+        m_header_done = true;
+    }
     if (!m_header_done)
     {
         if (m_header_writing)
@@ -849,6 +887,12 @@ void put_op::maybe_finish()
     }
 
     m_sync_started = true;
+    // A record is made durable by the owner's log, with the others of its turn.
+    if (m_seg)
+    {
+        commit_body(-1);
+        return;
+    }
     // A body whose bucket sends events is synced by its owner's commit, beside the record of its event.
     if (!m_placed && !m_committer && m_store->owns(m_bucket, m_key) && m_store->m_sink &&
         m_store->bucket_notify(m_bucket))
@@ -917,6 +961,8 @@ void put_op::commit_body(int body_fd)
     req.who         = m_who;
     req.body_fd     = body_fd;
     req.relaxed     = m_relaxed;
+    if (m_seg)
+        req.image = std::move(m_image);
     auto self = shared_from_this();
     auto done = [self](put_result r2)
     {
@@ -930,6 +976,13 @@ void put_op::commit_body(int body_fd)
         m_committer(std::move(req), std::move(done));
     else
         m_store->commit(std::move(req), std::move(done));
+}
+
+void put_op::image_write(const char* p, size_t n, uint64_t off)
+{
+    if (m_image.size() < off + n)
+        m_image.resize(off + n);
+    std::memcpy(m_image.data() + off, p, n);
 }
 
 void put_op::fail(st why)

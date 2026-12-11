@@ -118,6 +118,28 @@ void shard_node::change_header(uint32_t owner, std::string bucket, std::string k
     });
 }
 
+void shard_node::locate(uint32_t owner, std::string bucket, std::string key,
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len)> cb)
+{
+    auto alive = m_alive;
+    m_transport.call_patiently(owner, wire::encode_locate(bucket, key), [this, alive, cb](bool ok, std::string_view reply)
+    {
+        if (!*alive)
+            return;
+        st s = st::io_error;
+        std::string path;
+        uint64_t pos = 0;
+        uint32_t len = 0;
+        if (!ok || !wire::decode_located(reply, s, path, pos, len))
+        {
+            ++m_c.peer_failures;
+            cb(st::io_error, {}, 0, 0);
+            return;
+        }
+        cb(s, std::move(path), pos, len);
+    });
+}
+
 void shard_node::move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace,
                       change_origin who, std::function<void(st)> cb)
 {
@@ -1318,6 +1340,20 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
             const st s = m_store.list_versions(bucket, q, page);
             ++m_c.list_pages_served;
             reply(true, wire::encode_version_page(s, page));
+            return;
+        }
+        case wire::op::locate:
+        {
+            std::string bucket, key;
+            if (!wire::decode_locate(payload, bucket, key))
+            {
+                reply(false, {});
+                return;
+            }
+            m_store.locate(bucket, key, [reply](st s, std::string path, uint64_t pos, uint32_t len)
+            {
+                reply(true, wire::encode_located(s, path, pos, len));
+            });
             return;
         }
         case wire::op::hot_drop:

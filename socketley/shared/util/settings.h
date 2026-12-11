@@ -240,6 +240,8 @@ inline constexpr setting table[] = {
      "bytes a multipart object's part list takes in its header"},
     {"SOCKETLEY_STORAGE_COMPACT_FLOOR", kind::number, audience::test, 0, no_max, "4096",
      "records a bucket's journal holds before it is compacted"},
+    {"SOCKETLEY_STORAGE_SEG_MAX", kind::number, audience::test, 0, 1 << 20, "65536",
+     "bytes a body may have to be a record of its bucket's segment log, 0 for every body a file of its own"},
     {"SOCKETLEY_STORAGE_LIFECYCLE_DAY_SECS", kind::number, audience::test, 1, 86400, "86400",
      "seconds a lifecycle rule counts as a day"},
     {"SOCKETLEY_SHARE_BURN_GRACE_SECS", kind::number, audience::test, 0, no_max / 1000, "600",

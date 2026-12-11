@@ -943,8 +943,9 @@ enum class journal_header_status : uint8_t
 journal_header_status journal_header_check(std::string_view bytes, uint32_t shard, uint32_t nshards,
                                            uint32_t* format = nullptr);
 
-// put and del name a key's latest object; vput and vdel add and remove one of its other versions.
-enum class record_type : uint8_t { put = 1, del = 2, vput = 3, vdel = 4 };
+// put and del name a key's latest object; vput and vdel add and remove one of its other versions; sput is a put whose
+// body is a record of the bucket's segment log, which decodes as a put with seg_off set.
+enum class record_type : uint8_t { put = 1, del = 2, vput = 3, vdel = 4, sput = 5 };
 
 struct journal_record
 {
@@ -953,12 +954,16 @@ struct journal_record
     object_meta meta;        // put, vput
     int64_t     mtime_ms{0}; // del
     std::string version_id;  // vdel
+    // put: the offset of the record in the segment log that holds the body, -1 for a body in a file of its own.
+    int64_t     seg_off{-1};
 };
 
 // A version of `key` that is not its latest object: a noncurrent one, or a delete marker.
 void encode_version_record(std::string& out, std::string_view key, const object_meta& m);
 void encode_version_drop_record(std::string& out, std::string_view key, std::string_view version_id);
 void encode_put_record(std::string& out, std::string_view key, const object_meta& m);
+// A put whose body is the record at `seg_off` of the bucket's segment log on the key's owner.
+void encode_seg_put_record(std::string& out, std::string_view key, const object_meta& m, int64_t seg_off);
 void encode_delete_record(std::string& out, std::string_view key, int64_t mtime_ms);
 
 enum class record_status : uint8_t

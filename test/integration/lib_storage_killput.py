@@ -214,10 +214,11 @@ def list_bucket(bucket):
 
 
 def data_files(bucket):
-    n = 0
+    """The names of the bucket's object files, each the SHA-256 of its key."""
+    names = set()
     for root, _, files in os.walk(os.path.join(DATA, bucket, "data")):
-        n += len(files)
-    return n
+        names.update(files)
+    return names
 
 
 print("=== a worker killed with SIGKILL mid-upload, %d rounds (seed %d) ===" % (ROUNDS, SEED))
@@ -328,9 +329,11 @@ for rnd in range(ROUNDS):
         for key in listing:
             if (bucket, key) not in dict(known):
                 bad.append((bucket, key, "a key no operation ever named"))
-        nfiles = data_files(bucket)
-        if nfiles != len(listing):
-            bad.append((bucket, "object files", nfiles, "listed", len(listing)))
+        # A small body is a record of the bucket's log, with no file: each file is a listed key's, none an orphan.
+        files = data_files(bucket)
+        named = {hashlib.sha256(k.encode()).hexdigest() for k in listing}
+        if not files <= named:
+            bad.append((bucket, "object files of no listed key", len(files - named), "listed", len(listing)))
     check("round %d: every acknowledged operation is in effect, every in-flight key is whole old, whole new or absent, "
           "every listed key reads back as listed, every object file is listed" % rnd, not bad, bad[:5])
     for k in counts:

@@ -17549,7 +17549,15 @@ and
 .B start_files_read
 (object and version files whose headers the last start read: 0 when every journal was trusted),
 .B pool_ready
-(empty files the buckets' pools hold durable for small puts, 0 after a start until the first put).
+(empty files the buckets' pools hold durable for small puts, 0 after a start until the first put),
+.B seg_puts
+(bodies of at most 64 KiB committed as records of their bucket's segment log, which syncs a turn's records at once),
+.B seg_dead_bytes
+(bytes of those logs no key reads any longer: replaced, deleted and tombstones),
+.B seg_compactions
+(compactions of a log that was more than half dead) and
+.B seg_moved_out
+(records written to files of their own: an object changed in place, or a start under another shard count).
 For uploads, lifecycle and connections:
 .BR multipart_uploads ,
 .BR multipart_parts ,

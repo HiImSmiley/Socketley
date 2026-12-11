@@ -126,6 +126,10 @@ object_store::object_store(event_loop& loop, file_io& io, store_options opts)
     // A lower compaction floor, for a test that wants compactions without thousands of writes.
     if (const auto v = settings::number<uint64_t>("SOCKETLEY_STORAGE_COMPACT_FLOOR"))
         m_opts.compact_floor = *v;
+    // A test switch, no user option: a test that edits object files on disk keeps every body a file.
+    if (const auto v = settings::number<uint64_t>("SOCKETLEY_STORAGE_SEG_MAX"))
+        m_opts.seg_max = *v;
+    m_seg_ring = std::make_unique<seglog::ring_owner>(loop);
 }
 
 const std::string& object_store::hot_id(std::string_view bucket_name, std::string_view key)
@@ -721,6 +725,12 @@ void object_store::sync_pool_round(const std::string& bucket_name)
 
 void object_store::drop_tmp(bucket& b, const std::string& tmp, bool pooled, std::function<void()> then)
 {
+    // A record's body (commit_request::image) has no file to drop.
+    if (tmp.empty())
+    {
+        then();
+        return;
+    }
     if (!pooled)
     {
         if (!m_io->unlinkat(b.tmp_fd, tmp, 0, [](int64_t) {})) {}
@@ -805,7 +815,7 @@ bool object_store::busy() const
     if (working())
         return true;
     for (const auto& [name, b] : m_buckets)
-        if (b->j.writing)
+        if (b->j.writing || (b->seg && !b->seg->settled()) || b->seg_dirs_pending)
             return true;
     return false;
 }
@@ -1236,7 +1246,7 @@ void object_store::compact_step(std::shared_ptr<bool> alive, const std::string& 
     {
         auto it = b->objects.lower_bound(b->dump_key);
         for (; it != b->objects.end() && buf->size() < compact_chunk; ++it, wrote_records = true)
-            encode_put_record(*buf, it->first, it->second);
+            encode_latest(*buf, *b, it->first, it->second);
         b->dump_versions = it == b->objects.end();
         b->dump_key      = b->dump_versions ? std::string{} : it->first;
     }
@@ -1579,6 +1589,8 @@ void object_store::apply_put(bucket& b, const std::string& key, const object_met
 {
     hot_drop(b.name, key);
     count_change(b, key);
+    // The record of the version replaced is read by nobody now; a commit of a record names its own after this.
+    seg_forget(b, key);
     auto it = b.objects.find(key);
     // A name made (or a delete marker's removed one back), removed by a delete marker, or replaced by another file
     // (a rename over it brings that file's id); a write of the file's bytes keeps its id and is no change of names.
@@ -1629,6 +1641,7 @@ void object_store::apply_delete(bucket& b, const std::string& key)
 {
     hot_drop(b.name, key);
     count_change(b, key);
+    seg_forget(b, key);
     auto it = b.objects.find(key);
     if (it == b.objects.end())
     {
@@ -1843,7 +1856,7 @@ void object_store::commit(commit_request req, std::function<void(put_result)> cb
     bucket* b = find_bucket(req.bucket);
     if (!m_peers || !b || b->closing)
     {
-        if (b && !b->closing)
+        if (b && !b->closing && !req.tmp_name.empty())
             if (!m_io->unlinkat(b->tmp_fd, req.tmp_name, 0, [](int64_t) {})) {}
         cb({b && !b->closing ? st::io_error : st::no_such_bucket, req.meta});
         return;
@@ -1865,7 +1878,7 @@ void object_store::commit(commit_request req, std::function<void(put_result)> cb
             --bp->active_ops;
             // A body that did not become the object is nobody's, and a name
             // the owner already renamed is not there to remove.
-            if (r.status != st::ok)
+            if (r.status != st::ok && !tmp.empty())
                 if (!m_io->unlinkat(bp->tmp_fd, tmp, 0, [](int64_t) {})) {}
         }
         // The owner's answer carries only the version it gave, which goes on the metadata the body was written with.
@@ -1898,14 +1911,14 @@ void object_store::commit_local(commit_request req, std::function<void(put_resul
         // that another shard's key would then be missing from.
         LOG_WARN(("storage: a commit for a key that shard " + std::to_string(owner_of(req.bucket, req.key)) +
                   " owns reached shard " + std::to_string(m_opts.shard)).c_str());
-        if (!m_io->unlinkat(b->tmp_fd, req.tmp_name, 0, [](int64_t) {})) {}
+        if (!req.tmp_name.empty() && !m_io->unlinkat(b->tmp_fd, req.tmp_name, 0, [](int64_t) {})) {}
         refuse(st::io_error);
         return;
     }
     // The owner decides whether a write makes a version, so it writes nothing by a versioning it may hold an old copy of.
     if (!versioning_settled(*b))
     {
-        if (!m_io->unlinkat(b->tmp_fd, req.tmp_name, 0, [](int64_t) {})) {}
+        if (!req.tmp_name.empty() && !m_io->unlinkat(b->tmp_fd, req.tmp_name, 0, [](int64_t) {})) {}
         refuse(st::unavailable);
         return;
     }
@@ -2119,6 +2132,15 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
         commit_done(c, st::no_such_bucket);
         return;
     }
+    // A record is a record unless the bucket came to keep versions meanwhile or its log will not take it: then a file.
+    if (!rq.image.empty())
+    {
+        if (restamp || versioned(*bp, rq.key) || !seg_log(*bp))
+            seg_to_tmp(c, restamp);
+        else
+            commit_seg(c);
+        return;
+    }
     // A change of the bucket's versioning while the body was synced gives it another version, and its event with it.
     if (decide_version(*bp, c->req))
     {
@@ -2132,13 +2154,25 @@ void object_store::commit_staged(const commit_ptr& c, bool restamp)
     }
     if (restamp || versioned(*bp, rq.key))
     {
-        const uint64_t ticket = c->ticket;
-        commit_versioned(rq.bucket, rq.key, rq.tmp_name, rq.pooled, rq.meta, restamp,
-                         [this, c](bool made) { commit_release(*c, made); },
-                         [this, ticket, cb = std::move(c->cb)](put_result r)
-                         {
-                             after_staged(ticket, [cb, r = std::move(r)]() mutable { cb(std::move(r)); });
-                         });
+        // The latest a version keeps is moved into versions/ as its file, so a record is written out first.
+        as_file(rq.bucket, rq.key, [this, c, restamp](st s)
+        {
+            if (!*c->alive)
+                return;
+            if (s != st::ok)
+            {
+                commit_refuse(c, s);
+                return;
+            }
+            const commit_request& rv = c->req;
+            const uint64_t ticket = c->ticket;
+            commit_versioned(rv.bucket, rv.key, rv.tmp_name, rv.pooled, rv.meta, restamp,
+                             [this, c](bool made) { commit_release(*c, made); },
+                             [this, ticket, cb = std::move(c->cb)](put_result r)
+                             {
+                                 after_staged(ticket, [cb, r = std::move(r)]() mutable { cb(std::move(r)); });
+                             });
+        });
         return;
     }
     c->rel = object_rel_path(rq.key);
@@ -2215,7 +2249,20 @@ void object_store::commit_into(const commit_ptr& c, int leaf, st why)
                 ::raise(SIGKILL);
             if (c->req.pooled)
             {
-                commit_pooled(*br, c, leaf);
+                // A file in front of a record ends the record before the answer, which a pooled commit gives at once.
+                seg_end_record(*br, c->req.key, c->req.meta.mtime_ms, [this, c, leaf, let_leaf_go](bool ok)
+                {
+                    if (!*c->alive)
+                        return;
+                    bucket* bp2 = find_bucket(c->req.bucket);
+                    if (!bp2 || !ok)
+                    {
+                        let_leaf_go(leaf);
+                        commit_done(c, bp2 ? st::io_error : st::no_such_bucket);
+                        return;
+                    }
+                    commit_pooled(*bp2, c, leaf);
+                });
                 return;
             }
             // The rename is in the directory now and durable once the
@@ -2240,12 +2287,24 @@ void object_store::commit_into(const commit_ptr& c, int leaf, st why)
                 }
                 // The object is durable: its file is synced, renamed and its
                 // directory synced.  The journal record is only the index
-                // of it, written behind the answer and synced in a group.
-                std::string rec;
-                encode_put_record(rec, c->req.key, c->req.meta);
-                journal_append(*bs, rec, nullptr);
-                apply_put(*bs, c->req.key, c->req.meta);
-                invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
+                // of it, written behind the answer and synced in a group. A record of the key it replaces is
+                // ended first, so the answered write has one home.
+                seg_end_record(*bs, c->req.key, c->req.meta.mtime_ms, [this, c](bool ok)
+                {
+                    if (!*c->alive)
+                        return;
+                    bucket* bt = find_bucket(c->req.bucket);
+                    if (!bt || !ok)
+                    {
+                        commit_done(c, bt ? st::io_error : st::no_such_bucket);
+                        return;
+                    }
+                    std::string rec;
+                    encode_put_record(rec, c->req.key, c->req.meta);
+                    journal_append(*bt, rec, nullptr);
+                    apply_put(*bt, c->req.key, c->req.meta);
+                    invalidate_siblings(c->req.bucket, c->req.key, [this, c]() { commit_done(c, st::ok); });
+                });
             };
             // No directory opened: there was no sync to make (commit_staged).
             if (c->req.relaxed || leaf < 0)
@@ -2396,7 +2455,9 @@ void object_store::commit_apply(const commit_ptr& c)
     // Only a version no other is kept beside is written over, and only while it is still the one the journal was
     // written against.
     const auto cur = bp->objects.find(rq.key);
-    if (!m_hash || versioned(*bp, rq.key) || cur == bp->objects.end() || !same_version(cur->second, rq.base))
+    // A record has no file of its own to write over, so its caller commits a whole file, which takes it out of the log.
+    if (!m_hash || versioned(*bp, rq.key) || cur == bp->objects.end() || !same_version(cur->second, rq.base) ||
+        bp->seg_at.contains(rq.key))
     {
         commit_refuse(c, st::not_supported);
         return;
@@ -2698,8 +2759,19 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
                 --m_inflight;
                 lane_settle(bname, key, ticket, made);
             };
-            remove_versioned(rm->bname, rm->key, rm->version_id, std::move(rm->only_if), rm->bypass, rm->cause,
-                             std::move(rm->who), std::move(release), std::move(rm->cb), std::move(rm->cond));
+            // The latest a delete marker covers is kept under its id as its file, so a record is written out first.
+            as_file(rm->bname, rm->key, [this, rm, release, done](st s)
+            {
+                if (!*rm->alive)
+                    return;
+                if (s != st::ok)
+                {
+                    done(rm, s, false);
+                    return;
+                }
+                remove_versioned(rm->bname, rm->key, rm->version_id, std::move(rm->only_if), rm->bypass, rm->cause,
+                                 std::move(rm->who), release, std::move(rm->cb), std::move(rm->cond));
+            });
             return;
         }
         const auto found = bp->objects.find(rm->key);
@@ -2756,6 +2828,22 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
             rm->ticket = stage_change(*bp, n);
             if (killed_after_event(rm->ticket, rm->key))
                 return;
+        }
+        // A record is ended by its tombstone, durable before the journal says the key is gone.
+        if (bp->seg_at.contains(rm->key))
+        {
+            seg_append(*bp, rm->key, nullptr, when, [this, rm, done, journal_it](int64_t off)
+            {
+                if (!*rm->alive)
+                    return;
+                if (off < 0)
+                {
+                    done(rm, st::io_error, rm->existed);
+                    return;
+                }
+                journal_it(rm);
+            });
+            return;
         }
         std::string rel = object_rel_path(rm->key);
         rm->dir = rel.substr(0, 2);
@@ -3050,7 +3138,7 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
     tc->cb    = noted_header(*b, key, change, std::move(cb));
     tc->change = std::move(change);
 
-    lane_enter(*b, tc->key, [this, tc]()
+    auto body = [this, tc]()
     {
         bucket* bp = find_bucket(tc->bname);
         if (!bp)
@@ -3179,6 +3267,19 @@ void object_store::change_header_local(std::string_view bucket_name, std::string
         });
         if (!q)
             tags_written(tc, st::io_error, false);
+    };
+    // A header is changed where its object lies, so a record is written out to a file of its own first.
+    lane_enter(*b, tc->key, [this, tc, body]()
+    {
+        as_file(tc->bname, tc->key, [tc, body, this](st s)
+        {
+            if (!*tc->alive)
+                return;
+            if (s != st::ok)
+                tags_written(tc, s, false);
+            else
+                body();
+        });
     });
 }
 
@@ -3733,7 +3834,7 @@ void object_store::replace_body(std::string bucket_name, std::string key, std::s
     tc->meta       = std::move(now);
     tc->cb         = [cb](st s, std::string) { cb(s); };
     // The hold open_tmp took is the one tags_written lets go of.
-    lane_enter(*b, tc->key, [this, tc, was = std::move(was), tmp = std::move(tmp)]()
+    auto body = [this, tc, was = std::move(was), tmp]()
     {
         bucket* bp = find_bucket(tc->bname);
         if (!bp)
@@ -3792,6 +3893,23 @@ void object_store::replace_body(std::string bucket_name, std::string key, std::s
             // Renamed into place, the file holds the new layout whether or not its directory's sync then failed.
             tags_written(tc, r < 0 ? errno_status(r) : st::ok, *renamed);
         });
+    };
+    // A body is replaced where its object lies, so a record is written out to a file of its own first.
+    lane_enter(*b, tc->key, [this, tc, body, tmp = std::move(tmp)]()
+    {
+        as_file(tc->bname, tc->key, [this, tc, body, tmp](st s)
+        {
+            if (!*tc->alive)
+                return;
+            if (s == st::ok)
+            {
+                body();
+                return;
+            }
+            if (bucket* bq = find_bucket(tc->bname))
+                if (!m_io->unlinkat(bq->tmp_fd, tmp, 0, [](int64_t) {})) {}
+            tags_written(tc, s, false);
+        });
     });
 }
 
@@ -3822,6 +3940,27 @@ void object_store::open_object_now(std::string_view bucket_name, std::string_vie
     if (!b || b->closing)
     {
         cb({st::no_such_bucket, -1, {}, 0, {}});
+        return;
+    }
+    if (!b->seg_at.empty())
+        if (const auto it = b->seg_at.find(key_sv); it != b->seg_at.end())
+        {
+            open_seg(*b, it->first, it->second, prefetch, std::move(cb));
+            return;
+        }
+    // Another shard's key with no file may be a record of its owner's log, which the owner says where to read.
+    if (m_peers && m_opts.nshards > 1 && !owns(bucket_name, key_sv))
+    {
+        open_file(b->data_fd, object_rel_path(key_sv), std::string(key_sv), prefetch,
+            [this, bn = std::string(bucket_name), k = std::string(key_sv), prefetch, cb = std::move(cb)](open_result o) mutable
+            {
+                if (o.status != st::no_such_key || o.delete_marker || !seg_seen(bn))
+                {
+                    cb(std::move(o));
+                    return;
+                }
+                open_foreign_seg(std::move(bn), std::move(k), prefetch, 2, std::move(cb));
+            });
         return;
     }
     open_file(b->data_fd, object_rel_path(key_sv), std::string(key_sv), prefetch, std::move(cb));
@@ -4658,6 +4797,12 @@ void object_store::forget_bucket(const std::string& name)
         return;
     bucket& bb = *it->second;
     pool_close(bb);
+    // The log goes with the bucket's directory into .trash; the ring frees it once a chain still out has landed.
+    if (bb.seg && m_seg_ring)
+    {
+        bb.seg->abandon();
+        m_seg_ring->retire(std::move(bb.seg));
+    }
     for (int* fd : {&bb.dir_fd, &bb.data_fd, &bb.tmp_fd, &bb.j.fd, &bb.dump_fd})
         if (*fd >= 0)
         {

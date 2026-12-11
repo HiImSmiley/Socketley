@@ -132,6 +132,8 @@ head -c 32 /dev/urandom > "$KEY"
 chmod 600 "$KEY"
 # Read by the workers the daemon starts: a part list over 48 bytes goes after the body, and a put of a
 # killme/ key kills its worker right after its rename.
+# This test reads and edits object files, so every body is one; test_storage_seg_log.sh checks the same of records.
+export SOCKETLEY_STORAGE_SEG_MAX=0
 export SOCKETLEY_STORAGE_PART_LIST_MAX=48 SOCKETLEY_STORAGE_KILL_AFTER_RENAME=killme/
 daemon_start "$BIN"
 
