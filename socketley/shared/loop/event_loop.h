@@ -457,6 +457,12 @@ private:
     // about to make anyway.
     int enter_get_events();
     int enter_wait_timeout(struct io_uring_cqe** cqe, struct __kernel_timespec* ts);
+    // The CQ read from memory only: liburing's peek enters the ring whenever the kernel flags queued task work.
+    bool look_cqe(struct io_uring_cqe*& cqe);
+    // Every entry of the loop goes through here, so what each one carries and asks for is said at its call.
+    int enter(unsigned min_complete, unsigned flags, struct __kernel_timespec* ts = nullptr);
+    // The queued SQEs handed over without reaping: liburing's submit also reaps whenever task work is queued.
+    void submit_only();
 
     // Stamp the owner identity and the descriptors named onto a submission and
     // count it, taking the number written into the SQE rather than req->fd,
@@ -493,6 +499,10 @@ private:
     static constexpr uint64_t SPIN_NS = 500;
     // Whether the kernel sets IORING_SQ_TASKRUN for this ring, known at init().
     bool m_taskrun_flag{false};
+    // How enter() names the ring: the registered index and its flag once registration took, plus no-iowait.
+    int m_enter_fd{-1};
+    unsigned m_enter_flags{0};
+    bool m_ext_arg{false};
     // The window a spin is judged over: whether another task waited for this core, and whether the loop spun longer
     // than it worked, since a spin holds a core and pays only while neither is so.
     static constexpr uint64_t WINDOW_NS = 10'000'000;

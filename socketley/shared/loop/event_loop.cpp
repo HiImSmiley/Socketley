@@ -397,8 +397,7 @@ inline struct io_uring_sqe* event_loop::get_sqe()
 // as a permanent per-connection failure.
 struct io_uring_sqe* event_loop::get_sqe_when_full()
 {
-    io_uring_submit(&m_ring);
-    m_pending_submissions = 0;
+    submit_only();
 
     struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
     if (!sqe)
@@ -1210,8 +1209,11 @@ bool event_loop::init()
     // A loop waits with its accepts and receives armed, which the kernel counts as I/O wait unless told otherwise, so
     // a host idle but for socketley read one blocked task per process in its load average and its iowait.
     // io_uring_set_iowait() arrived in liburing 2.10 and the floor is 2.7, so an older build keeps the kernel's default.
+    m_enter_flags = 0;
 #if IO_URING_VERSION_MAJOR > 2 || (IO_URING_VERSION_MAJOR == 2 && IO_URING_VERSION_MINOR >= 10)
-    if (io_uring_set_iowait(&m_ring, false) < 0)
+    if (io_uring_set_iowait(&m_ring, false) >= 0)
+        m_enter_flags = IORING_ENTER_NO_IOWAIT;
+    else
     {
         // Said once per process, because every shard's loop would say the same thing about the same kernel.
         static std::atomic<bool> said{false};
@@ -1222,7 +1224,10 @@ bool event_loop::init()
 
     // Register the ring fd itself, which removes an fget/fput per io_uring
     // syscall for about 1-3% throughput.
-    io_uring_register_ring_fd(&m_ring);
+    if (io_uring_register_ring_fd(&m_ring) == 1)
+        m_enter_flags |= IORING_ENTER_REGISTERED_RING;
+    m_enter_fd = m_ring.enter_ring_fd;
+    m_ext_arg = (m_ring.features & IORING_FEAT_EXT_ARG) != 0;
 
     m_multishot_supported = supports_multishot_accept();
     // Only worth probing when multishot itself works; the flag lives in the same
@@ -1282,8 +1287,7 @@ void event_loop::flush()
     // ring dereferences an unmapped queue.
     if (m_ring_open && m_pending_submissions > 0)
     {
-        io_uring_submit(&m_ring);
-        m_pending_submissions = 0;
+        submit_only();
     }
 }
 
@@ -1431,8 +1435,7 @@ bool event_loop::rearm_poll_out_after_half_close(int res, io_request* req, uint3
     // Both entries or neither, since a linked timeout left without its poll would hold up whatever came next.
     if (io_uring_sq_space_left(&m_ring) < 2)
     {
-        io_uring_submit(&m_ring);
-        m_pending_submissions = 0;
+        submit_only();
         if (io_uring_sq_space_left(&m_ring) < 2)
             return false;
     }
@@ -1526,16 +1529,43 @@ void event_loop::run_after_batch()
     }
 }
 
+inline bool event_loop::look_cqe(struct io_uring_cqe*& cqe)
+{
+    cqe = nullptr;
+    return __io_uring_peek_cqe(&m_ring, &cqe, nullptr) == 0 && cqe;
+}
+
 // ─── one ring entry ─────────────────────────────────────────────────────────
-// The counter is zeroed here and in the sibling below, on the entry that handed
-// the SQEs to the kernel and on no path that only peeked.
+// Each entry carries every SQE written since the last, so the counter is zeroed
+// here and nowhere else; a short submission leaves the rest in the queue for the next.
+inline int event_loop::enter(unsigned min_complete, unsigned flags, struct __kernel_timespec* ts)
+{
+    struct io_uring_sq& sq = m_ring.sq;
+    const unsigned tail = sq.sqe_tail;
+    if (sq.sqe_head != tail)
+    {
+        sq.sqe_head = tail;
+        *sq.ktail = tail;
+    }
+    const unsigned to_submit = tail - IO_URING_READ_ONCE(*sq.khead);
+    m_pending_submissions = 0;
+    if (!ts)
+        return io_uring_enter2(static_cast<unsigned>(m_enter_fd), to_submit, min_complete, flags | m_enter_flags,
+                               nullptr, 0);
+    struct io_uring_getevents_arg arg{};
+    arg.ts = reinterpret_cast<uint64_t>(ts);
+    return io_uring_enter2(static_cast<unsigned>(m_enter_fd), to_submit, min_complete,
+                           flags | m_enter_flags | IORING_ENTER_EXT_ARG, &arg, sizeof(arg));
+}
+
+inline void event_loop::submit_only()
+{
+    if (enter(0, 0) < 0) {}
+}
+
 inline int event_loop::enter_get_events()
 {
-    if (m_pending_submissions == 0)
-        return io_uring_get_events(&m_ring);
-    const int rc = io_uring_submit_and_get_events(&m_ring);
-    m_pending_submissions = 0;
-    return rc;
+    return enter(0, IORING_ENTER_GETEVENTS);
 }
 
 // Like io_uring_wait_cqe_timeout this can come back non-negative with no
@@ -1543,10 +1573,14 @@ inline int event_loop::enter_get_events()
 inline int event_loop::enter_wait_timeout(struct io_uring_cqe** cqe,
                                           struct __kernel_timespec* ts)
 {
-    if (m_pending_submissions == 0)
-        return io_uring_wait_cqe_timeout(&m_ring, cqe, ts);
-    const int rc = io_uring_submit_and_wait_timeout(&m_ring, cqe, 1, ts, nullptr);
-    m_pending_submissions = 0;
+    // A kernel before 5.11 takes no timeout on the entry, and liburing then queues a timeout SQE of its own.
+    if (!m_ext_arg)
+    {
+        m_pending_submissions = 0;
+        return io_uring_submit_and_wait_timeout(&m_ring, cqe, 1, ts, nullptr);
+    }
+    const int rc = enter(1, IORING_ENTER_GETEVENTS, ts);
+    look_cqe(*cqe);
     return rc;
 }
 
@@ -1584,9 +1618,9 @@ bool event_loop::spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& 
             // Work is queued, so this entry runs it and posts what it completes: the one entry a spin pays for.
             const bool entered = enter_get_events() >= 0;
             end = socketley::turn_clock::read_ns();
-            return entered && io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe;
+            return entered && look_cqe(cqe);
         }
-        if (io_uring_cq_ready(&m_ring) && io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe)
+        if (io_uring_cq_ready(&m_ring) && look_cqe(cqe))
         {
             end = socketley::turn_clock::read_ns();
             return true;
@@ -1608,8 +1642,10 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         return 0;
 
     struct io_uring_cqe* cqe = nullptr;
-    if (io_uring_peek_cqe(&m_ring, &cqe) != 0)
-        cqe = nullptr;
+    // Work the kernel flags as queued is taken in at once, with the queued submissions in the same entry.
+    if (!look_cqe(cqe) && (IO_URING_READ_ONCE(*m_ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))
+        && enter_get_events() >= 0)
+        look_cqe(cqe);
     uint64_t stamped = 0;
 
     if (cqe)
@@ -1627,7 +1663,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         // ring is entered.
         if (enter_get_events() < 0)
             return 0;
-        if (io_uring_peek_cqe(&m_ring, &cqe) != 0 || !cqe)
+        if (!look_cqe(cqe))
             return 0;
     }
     else
@@ -1642,7 +1678,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         // The queued answers go out before the spin, since a completion the entry carrying them brings back (a send
         // done inline) is no spin's catch and must not keep the score up.
         if (spin && m_pending_submissions > 0
-            && (enter_get_events() < 0 || (io_uring_peek_cqe(&m_ring, &cqe) == 0 && cqe)))
+            && (enter_get_events() < 0 || look_cqe(cqe)))
             spin = false;
         spin = spin && !cqe;
         // The clock is read where a spin or a sleep starts and ends, and the last read is the turn's own.
@@ -1700,22 +1736,20 @@ void event_loop::run()
     {
         // Flush pending submissions, then peek first so a completion that
         // already landed skips the blocking wait entirely.
-        if (m_pending_submissions > 0)
-        {
-            io_uring_submit_and_wait(&m_ring, 1);
-            m_pending_submissions = 0;
-        }
+        if (m_pending_submissions > 0 && enter(1, IORING_ENTER_GETEVENTS) < 0) {}
 
-        if (io_uring_peek_cqe(&m_ring, &cqe) != 0)
+        if (!look_cqe(cqe))
         {
             // Ring is empty: block until at least one CQE arrives.  Any signal
             // ends the wait with -EINTR, and one that is not a stop request of
             // ours -- a ptrace attach, a SIGSTOP -- must not end the daemon.
-            const int rc = io_uring_wait_cqe(&m_ring, &cqe);
+            const int rc = enter(1, IORING_ENTER_GETEVENTS);
             if (rc == -EINTR)
                 continue;
             if (rc < 0)
                 break;
+            if (!look_cqe(cqe))
+                continue;
         }
 
         socketley::turn_clock::stamp();
@@ -2640,8 +2674,7 @@ bool event_loop::reserve_sqes(unsigned n)
         return false;
     if (io_uring_sq_space_left(&m_ring) >= n)
         return true;
-    io_uring_submit(&m_ring);
-    m_pending_submissions = 0;
+    submit_only();
     return io_uring_sq_space_left(&m_ring) >= n;
 }
 

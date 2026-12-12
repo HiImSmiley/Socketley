@@ -5613,6 +5613,46 @@ project "test_loop_spin"
 -- Its own copy of raft.cpp, built with the planted defects the harness has to
 -- catch; the daemon's copy is compiled without them.
 
+project "test_loop_enter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    links_core()
+
+    includedirs {
+        ".",
+        "thirdparty/doctest",
+        "socketley",
+        "sdk/include/linux"
+    }
+
+    files { "test/unit/test_loop_enter.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── Test: Raft, as whole simulated clusters ───
+--
+-- Its own copy of raft.cpp, built with the planted defects the harness has to
+-- catch; the daemon's copy is compiled without them.
+
 project "test_raft"
     kind "ConsoleApp"
     language "C++"
