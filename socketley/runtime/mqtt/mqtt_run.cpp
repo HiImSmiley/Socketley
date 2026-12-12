@@ -1028,6 +1028,41 @@ void mqtt_run::flush(conn& c)
 {
     if (c.dead || c.wr_pending)
         return;
+    // A closing connection is written at once: it can leave the table before the turn ends.
+    if (c.closing)
+    {
+        flush_now(c);
+        return;
+    }
+    if (!c.flush_due)
+    {
+        c.flush_due = true;
+        m_flush_due.push_back(c.id);
+    }
+    if (!m_flush_armed)
+    {
+        m_flush_armed = true;
+        m_loop.after_batch([this] { flush_listed(); });
+    }
+}
+
+void mqtt_run::flush_listed()
+{
+    m_flush_armed = false;
+    m_flush_spare.swap(m_flush_due);
+    for (const uint64_t id : m_flush_spare)
+        if (conn* c = find(id))
+        {
+            c->flush_due = false;
+            flush_now(*c);
+        }
+    m_flush_spare.clear();
+}
+
+void mqtt_run::flush_now(conn& c)
+{
+    if (c.dead || c.wr_pending)
+        return;
     if (c.sending_at >= c.sending.size())
     {
         c.sending.clear();

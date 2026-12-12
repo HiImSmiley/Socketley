@@ -122,6 +122,8 @@ private:
         // The ring had no buffer to give, or no room for a write, so it is asked again on a later turn.
         bool rearm{false};
         bool reflush{false};
+        // Listed for the write at the end of the turn's dispatch.
+        bool flush_due{false};
         // The broker holds its next packet, so it is not read until it may go on.
         bool paused{false};
         // Owed more than m_read_hold: a peer that does not read what it is sent is not read either until it has.
@@ -219,7 +221,12 @@ private:
     // What OpenSSL has encrypted, moved to the end of what the connection owes.
     void queue_tls_out(conn& c);
     std::string m_tls_out;
+    // A write is made once at the end of a turn's dispatch, so what its completions made for one connection goes in one.
     void flush(conn& c);
+    void flush_now(conn& c);
+    void flush_listed();
+    std::vector<uint64_t> m_flush_due, m_flush_spare;
+    bool m_flush_armed{false};
     void write_done(conn& c, int res);
     void close_conn(conn& c);
     void settle();
