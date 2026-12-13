@@ -3741,7 +3741,13 @@ bool cache_instance::slot_render(const slot_tag& tag, const socketley::ipc::firs
                 out.append("\r\n", 2);
             }
             for (const auto& p : parts)
-                out.append(p);
+            {
+                // MGET answers a key of another type as missing, which GET on its own refuses.
+                if (resp && p.starts_with("-WRONGTYPE"))
+                    out.append(resp::RESP_NULL, 5);
+                else
+                    out.append(p);
+            }
             if (!resp)
                 out.append("end\n", 4);
             return true;
