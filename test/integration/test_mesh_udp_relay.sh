@@ -136,7 +136,7 @@ check "--udp-relay at a node is refused" '[ "$rc" -ne 0 ] && [[ "$out" == *"--ud
 "$BIN" create mesh r1 --mode relay --to "$TO" --join "$KR" -p "$PR" --bind 203.0.113.1 --udp-relay "$U1-$U2" -s >/dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(stat_of r1 state)" = linked ] && break; sleep 0.1; done
 check "the relay says the ports it gives sessions on" '[ "$(stat_of r1 udp_relay)" = "$U1-$U2" ] && [ "$(stat_of r1 state)" = linked ]' \
-    "$("$BIN" stats r1 2>&1 | grep -E "state|udp_relay|why")"
+    "$("$BIN" stats r1 2>&1 | grep -E "state|udp_relay|why"); home: $("$BIN" stats home 2>&1 | grep -E "^(total_connections|shed_)" | tr '\n' ' ')"
 
 acli create mesh a --mode node --to "$TO" --join "$K" --hostname a -p 41695 --no-dns -s >/dev/null 2>&1
 bcli create mesh b --mode node --to "$TO" --join "$K" --hostname b -p 41696 --no-dns -s >/dev/null 2>&1
@@ -157,6 +157,8 @@ for _ in $(seq 1 450); do
 done
 check "with no way of their own found, both are given a port of the relay and send there" '[ -n "$way" ]' \
     "a: $(acli a peers 2>&1 | grep -P '^b\t'); b: $(bcli b peers 2>&1 | grep -P '^a\t'); home: $("$BIN" stats home | grep -E 'udp_sessions|relays'); r1: $("$BIN" stats r1 | grep udp_ | tr '\n' ' '); a: $(acli stats a | grep -E 'udp_ways|disco|direct|home_relay' | tr '\n' ' ')"
+# A node shows udp-relay once its WireGuard endpoint is the relay's port, and its bind reaches the relay after that.
+for _ in $(seq 1 120); do [ "$(stat_of r1 udp_binds)" -ge 2 ] 2>/dev/null && break; sleep 0.1; done
 check "the coordination and the relay hold one session, bound by both" \
     '[ "$(stat_of home udp_sessions)" = 1 ] && [ "$(stat_of r1 udp_sessions)" = 1 ] && [ "$(stat_of r1 udp_binds)" -ge 2 ]' \
     "$("$BIN" stats home | grep udp_sessions); $("$BIN" stats r1 | grep udp_ | tr '\n' ' ')"
