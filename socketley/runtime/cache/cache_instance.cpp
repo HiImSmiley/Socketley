@@ -3482,6 +3482,20 @@ static void append_score(std::string& rb, double sc)
 // message lost 88% of the writes on a 200,000 message burst -- and `split` is
 // the one thing separating a client stream from a replication frame, which is
 // framed precisely because it contains a newline.
+namespace
+{
+// Four bytes held for a reply's length, written after the reply: inline, where append(4, '\0') is a library call.
+inline void hold_length(std::string& o)
+{
+    if (o.capacity() - o.size() < 4) [[unlikely]]
+        o.reserve(std::max(o.size() + 4, 2 * o.capacity()));
+    o.push_back('\0');
+    o.push_back('\0');
+    o.push_back('\0');
+    o.push_back('\0');
+}
+}   // namespace
+
 void cache_instance::serve_payload(std::string_view payload, std::string& out, bool split)
 {
     // The re-entrant case, where a command that publishes reaches Lua and a
@@ -5642,7 +5656,7 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                             m_store.prefetch_entry(ring[(rh + 1) & 7]);
                     }
                     const size_t la = o.size();
-                    o.append(4, '\0');
+                    hold_length(o);
                     bool served = false;
                     if (lane && ((vh == fnv1a("get") && argc == 2) || (vh == fnv1a("set") && argc == 3)))
                     {
@@ -5694,7 +5708,7 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                     --rn;
                     const size_t pos = fc.start;
                     const size_t la = o.size();
-                    o.append(4, '\0');
+                    hold_length(o);
                     if (!lane || !resp_fast_serve(fc, o))
                     {
                         const std::string_view cmd(one.data() + pos, fc.end - pos);
