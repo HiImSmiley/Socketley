@@ -70,16 +70,9 @@
 //
 // ─── ON REACHING INSIDE THE CLASS ───────────────────────────────────────────
 //
-// Invariants 2 and 4 are about m_lru, m_current_memory and the
-// element counters, all private.  There are three ways to get at them: add a
-// friend declaration to cache_store.h, add a test-only accessor, or redefine
-// the access specifier for this translation unit.  The first two change
-// socketley/ to suit a test; the third does not, so that is what is done here.
-// It is confined to the include below and undone immediately after, and the
-// standard headers cache_store.h needs are pulled in *before* it so the macro
-// never reaches libstdc++.  cache_store.cpp is compiled normally and linked in;
-// member access affects neither layout nor mangling, so the two translation
-// units agree on the object.
+// Invariants 2 and 4 are about m_lru, m_current_memory and the element
+// counters, all private: cache_store names test_access<cache_store> its
+// friend, and the specialization below reads them.
 //
 // ─── WHAT THIS TARGET DOES NOT COVER ────────────────────────────────────────
 //
@@ -124,11 +117,30 @@
 
 #include "fuzz_common.h"
 
-// See "ON REACHING INSIDE THE CLASS" above.  Every header cache_store.h needs
-// is already included, so this macro is never in effect over libstdc++.
-#define private public
 #include "../../socketley/runtime/cache/cache_store.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<cache_store>
+{
+    static constexpr auto expiry_entry_overhead = cache_store::expiry_entry_overhead;
+    static auto& m_current_memory(auto& o) { return o.m_current_memory; }
+    static auto& m_data(auto& o) { return o.m_data; }
+    static auto& m_eviction(auto& o) { return o.m_eviction; }
+    static auto& m_expiry(auto& o) { return o.m_expiry; }
+    static auto& m_hash_fields(auto& o) { return o.m_hash_fields; }
+    static auto& m_hashes(auto& o) { return o.m_hashes; }
+    static auto& m_list_elems(auto& o) { return o.m_list_elems; }
+    static auto& m_lists(auto& o) { return o.m_lists; }
+    static auto& m_lru(auto& o) { return o.m_lru; }
+    static auto& m_max_memory(auto& o) { return o.m_max_memory; }
+    static auto& m_set_elems(auto& o) { return o.m_set_elems; }
+    static auto& m_sets(auto& o) { return o.m_sets; }
+    static auto& m_streams(auto& o) { return o.m_streams; }
+    static auto& m_zset_members(auto& o) { return o.m_zset_members; }
+    static auto& m_zsets(auto& o) { return o.m_zsets; }
+};
+using in_store = test_access<cache_store>;
 
 namespace {
 
@@ -639,20 +651,20 @@ void check_structure(cache_store& s)
     for (int& c : lru_count) c = 0;
 
     size_t order_n = 0;
-    s.m_lru.each_cold_first([&](const std::string& k, char&) {
+    in_store::m_lru(s).each_cold_first([&](const std::string& k, char&) {
         const int i = key_index(k);
         CACHE_CHECK(i >= 0, "the LRU order holds a key that no operation ever wrote");
         lru_count[i]++;
         CACHE_CHECK(lru_count[i] == 1,
                     "the same key appears twice in the LRU order — eviction will walk the stale "
                     "node and delete the live key it names");
-        const auto h = s.m_lru.locate(k);
+        const auto h = in_store::m_lru(s).locate(k);
         CACHE_CHECK(h != nullptr && socketley::util::lru_index<char>::key(h) == k,
                     "an LRU node does not name the map entry holding its own key");
         order_n++;
         return true;
     });
-    CACHE_CHECK(s.m_lru.size() == order_n,
+    CACHE_CHECK(in_store::m_lru(s).size() == order_n,
                 "the LRU map and the LRU order hold different numbers of keys");
 
     // --- 4b: an LRU entry names a live key, and (with a limit) every live key
@@ -670,12 +682,12 @@ void check_structure(cache_store& s)
         CACHE_CHECK(i >= 0, "the store holds a key that no operation ever wrote");
         live_count[i]++;
     };
-    for (const auto& e : s.m_data)   count_live(e.first);
-    for (const auto& e : s.m_lists)  count_live(e.first);
-    for (const auto& e : s.m_sets)   count_live(e.first);
-    for (const auto& e : s.m_hashes) count_live(e.first);
-    for (const auto& e : s.m_zsets)  count_live(e.first);
-    for (const auto& e : s.m_streams) count_live(e.first);
+    for (const auto& e : in_store::m_data(s))   count_live(e.first);
+    for (const auto& e : in_store::m_lists(s))  count_live(e.first);
+    for (const auto& e : in_store::m_sets(s))   count_live(e.first);
+    for (const auto& e : in_store::m_hashes(s)) count_live(e.first);
+    for (const auto& e : in_store::m_zsets(s))  count_live(e.first);
+    for (const auto& e : in_store::m_streams(s)) count_live(e.first);
 
     for (int i = 0; i < NKEYS; i++)
     {
@@ -684,7 +696,7 @@ void check_structure(cache_store& s)
         if (lru_count[i])
             CACHE_CHECK(live_count[i] == 1,
                         "the LRU holds a key that is in none of the data maps");
-        if (s.m_max_memory != 0 && live_count[i])
+        if (in_store::m_max_memory(s) != 0 && live_count[i])
             CACHE_CHECK(lru_count[i] == 1,
                         "a live key is absent from the LRU while a memory limit is configured — "
                         "it can never be evicted");
@@ -693,15 +705,15 @@ void check_structure(cache_store& s)
     // --- the element counters feed structural_overhead(); a drifted one
     //     corrupts the reported figure permanently ---
     size_t list_elems = 0, set_elems = 0, hash_fields = 0;
-    for (const auto& e : s.m_lists)  list_elems  += e.second.size();
-    for (const auto& e : s.m_sets)   set_elems   += e.second.size();
-    for (const auto& e : s.m_hashes) hash_fields += e.second.size();
-    CACHE_CHECK(s.m_list_elems  == list_elems,  "m_list_elems has drifted from the deques it counts");
-    CACHE_CHECK(s.m_set_elems   == set_elems,   "m_set_elems has drifted from the sets it counts");
-    CACHE_CHECK(s.m_hash_fields == hash_fields, "m_hash_fields has drifted from the hashes it counts");
+    for (const auto& e : in_store::m_lists(s))  list_elems  += e.second.size();
+    for (const auto& e : in_store::m_sets(s))   set_elems   += e.second.size();
+    for (const auto& e : in_store::m_hashes(s)) hash_fields += e.second.size();
+    CACHE_CHECK(in_store::m_list_elems(s)  == list_elems,  "m_list_elems has drifted from the deques it counts");
+    CACHE_CHECK(in_store::m_set_elems(s)   == set_elems,   "m_set_elems has drifted from the sets it counts");
+    CACHE_CHECK(in_store::m_hash_fields(s) == hash_fields, "m_hash_fields has drifted from the hashes it counts");
     size_t zset_members = 0;
-    for (const auto& e : s.m_zsets) zset_members += e.second.size();
-    CACHE_CHECK(s.m_zset_members == zset_members, "m_zset_members has drifted from the sorted sets it counts");
+    for (const auto& e : in_store::m_zsets(s)) zset_members += e.second.size();
+    CACHE_CHECK(in_store::m_zset_members(s) == zset_members, "m_zset_members has drifted from the sorted sets it counts");
 
     // --- 2: the reported payload is never below what the strings must allocate ---
     //
@@ -711,38 +723,38 @@ void check_structure(cache_store& s)
     // cache_store's own rules.
     auto key_floor = [&](std::string_view k) {
         size_t bytes = string_floor(k.size());
-        if (s.m_lru.contains(k))
+        if (in_store::m_lru(s).contains(k))
             bytes += heap_block(k.size());
         return bytes;
     };
 
     size_t floor_bytes = 0;
-    for (const auto& e : s.m_data)
+    for (const auto& e : in_store::m_data(s))
         floor_bytes += key_floor(e.first) + string_floor(e.second.size());
-    for (const auto& e : s.m_lists)
+    for (const auto& e : in_store::m_lists(s))
     {
         floor_bytes += key_floor(e.first);
         for (const auto& x : e.second) floor_bytes += string_floor(x.size());
     }
-    for (const auto& e : s.m_sets)
+    for (const auto& e : in_store::m_sets(s))
     {
         floor_bytes += key_floor(e.first);
         for (const auto& x : e.second) floor_bytes += string_floor(x.size());
     }
-    for (const auto& e : s.m_hashes)
+    for (const auto& e : in_store::m_hashes(s))
     {
         floor_bytes += key_floor(e.first);
         for (const auto& f : e.second)
             floor_bytes += string_floor(f.first.size()) + string_floor(f.second.size());
     }
     // A member's bytes are at least its length, packed or in its node.
-    for (const auto& e : s.m_zsets)
+    for (const auto& e : in_store::m_zsets(s))
     {
         floor_bytes += key_floor(e.first);
         for (const auto& [sc, m] : e.second.order) floor_bytes += m.size();
     }
     // A stream's values sit in its blocks, one byte each at least.
-    for (const auto& e : s.m_streams)
+    for (const auto& e : in_store::m_streams(s))
     {
         floor_bytes += key_floor(e.first);
         e.second.walk({}, stream_id::max(), false, [&](const stream_log::entry& en) {
@@ -754,12 +766,12 @@ void check_structure(cache_store& s)
     // set_detail() runs vsnprintf, so it is only reached on the failing branch:
     // this walk happens after every step and formatting a message nobody reads
     // costs more than the whole rest of the check.
-    if (s.m_current_memory < floor_bytes || s.get_memory_used() < floor_bytes)
+    if (in_store::m_current_memory(s) < floor_bytes || s.get_memory_used() < floor_bytes)
     {
         set_detail("independent floor for the strings resident is %zu bytes; the store's own "
                    "m_current_memory is %zu, get_memory_used() is %zu",
-                   floor_bytes, s.m_current_memory, s.get_memory_used());
-        CACHE_FINDING("mem-floor", s.m_current_memory >= floor_bytes,
+                   floor_bytes, in_store::m_current_memory(s), s.get_memory_used());
+        CACHE_FINDING("mem-floor", in_store::m_current_memory(s) >= floor_bytes,
                       "the store reports less memory than its own strings must have allocated — "
                       "a configured maxmemory can be exceeded by the difference");
         CACHE_CHECK(s.get_memory_used() >= floor_bytes,
@@ -768,10 +780,10 @@ void check_structure(cache_store& s)
     }
 
     // --- 2b: an empty store owes nothing ---
-    if (s.m_data.empty() && s.m_lists.empty() && s.m_sets.empty() && s.m_hashes.empty() && s.m_zsets.empty()
-        && s.m_streams.empty() && s.m_lru.empty())
+    if (in_store::m_data(s).empty() && in_store::m_lists(s).empty() && in_store::m_sets(s).empty() && in_store::m_hashes(s).empty() && in_store::m_zsets(s).empty()
+        && in_store::m_streams(s).empty() && in_store::m_lru(s).empty())
     {
-        CACHE_FINDING("mem-baseline", s.m_current_memory == 0,
+        CACHE_FINDING("mem-baseline", in_store::m_current_memory(s) == 0,
                       "every key is gone but the store still believes it holds payload — "
                       "a missed decrement, and the error only ever accumulates");
     }
@@ -992,7 +1004,7 @@ void snapshot_lru(world& w, lru_snapshot& snap)
         snap.present[i] = (w.sh[i].type != T_NONE);
     }
     int p = 0;
-    w.store.m_lru.each_cold_first([&](const std::string& k, char&) {
+    in_store::m_lru(w.store).each_cold_first([&](const std::string& k, char&) {
         const int i = key_index(k);
         if (i >= 0)
             snap.pos[i] = p;
@@ -1098,8 +1110,8 @@ void check_save_load(world& w)
     }
 
     cache_store dst;
-    dst.set_max_memory(src.m_max_memory);
-    dst.set_eviction(src.m_eviction);
+    dst.set_max_memory(in_store::m_max_memory(src));
+    dst.set_eviction(in_store::m_eviction(src));
     CACHE_CHECK(dst.load(w.tmp_path), "load() rejected a file that save() had just written");
 
     // The loaded store has to satisfy every structural invariant on its own.
@@ -1210,11 +1222,11 @@ void check_save_load(world& w)
     // it is holding — the defect that once left a reloaded store reporting
     // zero; more than one class per string above the original means it is
     // charging for something twice.
-    size_t loaded_strings = dst.m_data.size() * 2 + dst.m_lists.size()
-                          + dst.m_sets.size() + dst.m_hashes.size() + dst.m_zsets.size()
-                          + dst.m_list_elems + dst.m_set_elems + dst.m_hash_fields * 2
-                          + dst.m_zset_members * 2;
-    for (const auto& e : dst.m_streams) loaded_strings += 2 + e.second.size();
+    size_t loaded_strings = in_store::m_data(dst).size() * 2 + in_store::m_lists(dst).size()
+                          + in_store::m_sets(dst).size() + in_store::m_hashes(dst).size() + in_store::m_zsets(dst).size()
+                          + in_store::m_list_elems(dst) + in_store::m_set_elems(dst) + in_store::m_hash_fields(dst) * 2
+                          + in_store::m_zset_members(dst) * 2;
+    for (const auto& e : in_store::m_streams(dst)) loaded_strings += 2 + e.second.size();
     CACHE_FINDING("load-usage",
                   dst.get_memory_used() <= src.get_memory_used() + 16 * loaded_strings,
                   "a store reports far more memory after save/load than the store it was written "
@@ -1319,7 +1331,7 @@ bool run_step(world& w, const step& s)
         if (!had_limit)  return false;   // nothing may be refused for memory at all
         if (!can_evict)  return true;    // nothing may be freed to make room
         bool alone = true;
-        w.store.m_lru.each_cold_first([&](const std::string& lk, char&) {
+        in_store::m_lru(w.store).each_cold_first([&](const std::string& lk, char&) {
             alone = lk == named || (kept != nullptr && lk == *kept);
             return alone;                // a candidate was still standing there
         });
@@ -1625,7 +1637,7 @@ bool run_step(world& w, const step& s)
             const bool existed = (e.type != T_NONE);
             // Read before the call: the exemption below is expressed in nodes
             // the store actually added, not in a number written out here.
-            const size_t nodes_before = w.store.m_expiry.size();
+            const size_t nodes_before = in_store::m_expiry(w.store).size();
             const bool ok = (s.op == OP_EXPIRE)
                           ? w.store.set_expiry(k, elapsed ? 0 : TTL_LONG_S)
                           : w.store.set_expiry_ms(k, elapsed ? 0 : TTL_LONG_MS);
@@ -1669,9 +1681,9 @@ bool run_step(world& w, const step& s)
             // its own node is charging for payload on a path that stores none,
             // and that is still a finding.
             const size_t used_after   = w.store.get_memory_used();
-            const size_t nodes_after  = w.store.m_expiry.size();
+            const size_t nodes_after  = in_store::m_expiry(w.store).size();
             const size_t nodes_added  = nodes_after > nodes_before ? nodes_after - nodes_before : 0;
-            const size_t allowance    = nodes_added * cache_store::expiry_entry_overhead;
+            const size_t allowance    = nodes_added * in_store::expiry_entry_overhead;
 
             if (ok && had_limit && usage_before <= w.max_mem
                 && used_after > w.max_mem + allowance)
@@ -2500,7 +2512,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     // The string table without the 1024 slots cache_store() reserves for a first load.  check_structure() walks it
     // twice a step, and a walk costs every slot, so the reserve was four fifths of this target's time; twelve keys
     // never fill it either way, and a table that has to grow puts the rebuild (and SCAN across one) in reach.
-    w.store.m_data = string_map();
+    in_store::m_data(w.store) = string_map();
     {
         // /dev/shm keeps save()/load() off the disk; the pid keeps two
         // concurrent fuzzer workers from writing the same file.

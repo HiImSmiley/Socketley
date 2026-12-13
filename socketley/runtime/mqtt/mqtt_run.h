@@ -32,6 +32,7 @@
 #include "../../shared/loop/write_queue.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/util/test_access.h"
 
 class mqtt_instance;
 class tls_context;
@@ -48,6 +49,7 @@ class mqtt_lua;
 
 class mqtt_run : public io_handler, public broker_io, public broker_hooks, public request_origin
 {
+    friend struct ::test_access<mqtt_run>;
 public:
     mqtt_run(mqtt_instance& owner, event_loop& loop);
     ~mqtt_run() override;

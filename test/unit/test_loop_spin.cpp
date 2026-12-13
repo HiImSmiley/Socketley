@@ -24,10 +24,17 @@
 #include <vector>
 #include <liburing.h>
 
-// Opened so a case can turn the spin off and measure the loop that only sleeps beside the one that spins.
-#define private public
 #include "shared/loop/event_loop.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<event_loop>
+{
+    static constexpr auto SPIN_SCORE_MAX = event_loop::SPIN_SCORE_MAX;
+    static auto& m_spin_score(auto& o) { return o.m_spin_score; }
+    static auto& m_taskrun_flag(auto& o) { return o.m_taskrun_flag; }
+};
+using in_loop = test_access<event_loop>;
 
 // ─── WHAT THIS EXISTS TO CATCH ──────────────────────────────────────────────
 //
@@ -132,7 +139,7 @@ uint64_t turn_for(event_loop& loop, double seconds, int timeout_ms, uint64_t* sp
     const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     while (std::chrono::steady_clock::now() < until)
     {
-        if (spinning && loop.m_taskrun_flag && loop.m_spin_score > 0)
+        if (spinning && in_loop::m_taskrun_flag(loop) && in_loop::m_spin_score(loop) > 0)
             ++*spinning;
         loop.poll_completions(timeout_ms);
     }
@@ -145,7 +152,7 @@ template <class Measure>
 uint64_t against_baseline(double seconds, int timeout_ms, uint64_t& baseline, Measure&& measure)
 {
     fixture quiet;
-    quiet.loop.m_taskrun_flag = false;
+    in_loop::m_taskrun_flag(quiet.loop) = false;
     const uint64_t before = turn_for(quiet.loop, seconds, timeout_ms);
     const uint64_t used = measure();
     const uint64_t after = turn_for(quiet.loop, seconds, timeout_ms);
@@ -187,7 +194,7 @@ TEST_CASE("a loop nobody writes to takes no CPU")
     const uint64_t used = against_baseline(1.0, 20, baseline, [&] { return turn_for(f.loop, 1.0, 20, &spinning); });
     INFO("the loop thread took " << used << " us of CPU in 1 s with nothing to read, " << baseline
                                  << " us without a spin; " << spinning << " turns began spinning");
-    CHECK(spinning <= static_cast<uint64_t>(event_loop::SPIN_SCORE_MAX));
+    CHECK(spinning <= static_cast<uint64_t>(in_loop::SPIN_SCORE_MAX));
     CHECK(used < 2 * baseline + 1000);
 }
 
@@ -216,7 +223,7 @@ TEST_CASE("the spin ends within milliseconds of the last message")
     const uint64_t used = against_baseline(1.0, 1, baseline, [&] { return turn_for(f.loop, 1.0, 1, &spinning); });
     INFO("the loop thread took " << used << " us of CPU in the second after the last message, " << baseline
                                  << " us without a spin; " << spinning << " turns began spinning");
-    CHECK(spinning <= static_cast<uint64_t>(event_loop::SPIN_SCORE_MAX));
+    CHECK(spinning <= static_cast<uint64_t>(in_loop::SPIN_SCORE_MAX));
     CHECK(used < 2 * baseline + 1000);
 }
 
@@ -259,7 +266,7 @@ TEST_CASE("a spin costs no more CPU than the sleeps it saves")
     {
         fixture spinning;
         fixture sleeping;
-        sleeping.loop.m_taskrun_flag = false;
+        in_loop::m_taskrun_flag(sleeping.loop) = false;
         const paced_run a = serve_paced(spinning, gap);
         const paced_run b = serve_paced(sleeping, gap);
         const double per_a = static_cast<double>(a.cpu_us) / static_cast<double>(a.messages);

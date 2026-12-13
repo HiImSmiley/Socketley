@@ -20,6 +20,7 @@
 #include "event_loop_definitions.h"
 #include "inline_gate.h"
 #include "op_timing.h"
+#include "../util/test_access.h"
 
 namespace socketley { class orderly_close; }
 
@@ -62,6 +63,7 @@ public:
 
 class event_loop
 {
+    friend struct test_access<event_loop>;
 public:
     explicit event_loop(uint32_t queue_depth = 2048);
     ~event_loop();

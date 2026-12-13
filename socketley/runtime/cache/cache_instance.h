@@ -37,6 +37,7 @@
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/net/unix_companion.h"
 #include "../../shared/cluster/replica_role.h"
+#include "../../shared/util/test_access.h"
 
 struct client_connection
 {
@@ -383,6 +384,7 @@ struct cache_fast_cmd
 class cache_instance : public runtime_instance, public request_sink,
                       public request_origin
 {
+    friend struct test_access<cache_instance>;
 public:
     cache_instance(std::string_view name);
     ~cache_instance() override;

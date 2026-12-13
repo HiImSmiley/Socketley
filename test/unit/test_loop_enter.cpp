@@ -18,10 +18,16 @@
 #include <vector>
 #include <liburing.h>
 
-// Opened so a case can read the submission queue's indices beside the kernel's.
-#define private public
 #include "shared/loop/event_loop.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<event_loop>
+{
+    static auto& m_pending_submissions(auto& o) { return o.m_pending_submissions; }
+    static auto& m_ring(auto& o) { return o.m_ring; }
+};
+using in_loop = test_access<event_loop>;
 
 // ─── WHAT THIS EXISTS TO CATCH ──────────────────────────────────────────────
 //
@@ -103,7 +109,7 @@ TEST_CASE("a sleeping turn hands its queued submissions over in the entry it sle
     fixture f;
     REQUIRE(::write(f.far, "hello", 5) == 5);
     REQUIRE(f.reader->arm());
-    REQUIRE(f.loop.m_pending_submissions > 0);
+    REQUIRE(in_loop::m_pending_submissions(f.loop) > 0);
     const auto from = std::chrono::steady_clock::now();
     uint32_t got = 0;
     for (int i = 0; i < 4 && f.reader->bytes < 5; i++)
@@ -135,13 +141,13 @@ TEST_CASE("flush hands the queue to the kernel without waiting for its completio
 {
     fixture f;
     REQUIRE(f.reader->arm());
-    const unsigned tail = f.loop.m_ring.sq.sqe_tail;
-    REQUIRE(IO_URING_READ_ONCE(*f.loop.m_ring.sq.khead) != tail);
+    const unsigned tail = in_loop::m_ring(f.loop).sq.sqe_tail;
+    REQUIRE(IO_URING_READ_ONCE(*in_loop::m_ring(f.loop).sq.khead) != tail);
     const auto from = std::chrono::steady_clock::now();
     f.loop.flush();
     CHECK(ms_since(from) < 100.0);
-    CHECK(f.loop.m_pending_submissions == 0);
-    CHECK(IO_URING_READ_ONCE(*f.loop.m_ring.sq.khead) == tail);
+    CHECK(in_loop::m_pending_submissions(f.loop) == 0);
+    CHECK(IO_URING_READ_ONCE(*in_loop::m_ring(f.loop).sq.khead) == tail);
     // What the kernel took arrives at the next turn.
     REQUIRE(::write(f.far, "abc", 3) == 3);
     for (int i = 0; i < 4 && f.reader->bytes < 3; i++)

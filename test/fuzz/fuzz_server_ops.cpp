@@ -99,16 +99,27 @@
 #include "shared/runtime/runtime_manager.h"
 #include "shared/loop/write_queue.h"
 
-// Reaching inside the class, for the same reason and by the same means as
-// fuzz_cache_ops: invariant 4 is about m_conn_pool, m_conn_retired, m_clients
-// and m_conn_idx, all private, and the alternatives are a friend declaration or
-// a test-only accessor — both of which change socketley/ to suit a test.  Every
-// header server_instance.h needs is included above, so the macro is never in
-// effect over libstdc++ or over sol2.  server_instance.cpp is compiled normally
-// and linked in; member access affects neither layout nor mangling.
-#define private public
 #include "runtime/server/server_instance.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<server_instance>
+{
+    static constexpr auto MAX_FDS = server_instance::MAX_FDS;
+    static decltype(auto) conn_ops_pending(auto& o, auto&&... a) { return o.conn_ops_pending(static_cast<decltype(a)&&>(a)...); }
+    static auto& m_accept_armed(auto& o) { return o.m_accept_armed; }
+    static auto& m_accept_backoff_armed(auto& o) { return o.m_accept_backoff_armed; }
+    static auto& m_clients(auto& o) { return o.m_clients; }
+    static auto& m_conn_idx(auto& o) { return o.m_conn_idx; }
+    static auto& m_conn_pool(auto& o) { return o.m_conn_pool; }
+    static auto& m_conn_retired(auto& o) { return o.m_conn_retired; }
+    static auto& m_listen_fd(auto& o) { return o.m_listen_fd; }
+    static auto& m_udp(auto& o) { return o.m_udp; }
+    static auto& m_udp_fd(auto& o) { return o.m_udp_fd; }
+    static auto& m_udp_recv_armed(auto& o) { return o.m_udp_recv_armed; }
+    static auto& m_udp_recv_rearm_due(auto& o) { return o.m_udp_recv_rearm_due; }
+};
+using in_server = test_access<server_instance>;
 
 namespace {
 
@@ -624,12 +635,12 @@ std::unique_ptr<server_instance> make_instance(world& w)
 // the whole thing is walked once at the end of the input.
 void check_pool(server_instance* rt, bool deep)
 {
-    const size_t n = rt->m_conn_pool.size();
+    const size_t n = in_server::m_conn_pool(*rt).size();
     const size_t from = deep ? 0 : (n > 4 ? n - 4 : 0);
     for (size_t i = from; i < n; i++)
     {
-        auto* c = rt->m_conn_pool[i].get();
-        RT_FINDING("pool-armed", !rt->conn_ops_pending(c),
+        auto* c = in_server::m_conn_pool(*rt)[i].get();
+        RT_FINDING("pool-armed", !in_server::conn_ops_pending(*rt, c),
                    "a connection struct is in the pool with an operation still armed on it "
                    "— the next accept is handed a struct the kernel is still writing into");
         RT_FINDING("pool-owner-set", c->read_req.owner == nullptr && c->write_req.owner == nullptr
@@ -654,11 +665,11 @@ void check_instance(server_instance* rt, bool deep)
     // The dispatch index and the owning map have to agree.  Every completion is
     // routed through m_conn_idx first, so an entry that points at a struct the
     // map no longer owns is a dispatch into freed storage.
-    for (const auto& [fd, up] : rt->m_clients)
+    for (const auto& [fd, up] : in_server::m_clients(*rt))
     {
-        RT_CHECK(fd >= 0 && fd < server_instance::MAX_FDS,
+        RT_CHECK(fd >= 0 && fd < in_server::MAX_FDS,
                  "m_clients holds a descriptor outside the dispatch index");
-        RT_CHECK(rt->m_conn_idx[fd] == up.get(),
+        RT_CHECK(in_server::m_conn_idx(*rt)[fd] == up.get(),
                  "the dispatch index does not point at the connection m_clients holds for that fd");
         RT_CHECK(up->fd == fd,
                  "a connection's own fd disagrees with the key it is filed under");
@@ -667,8 +678,8 @@ void check_instance(server_instance* rt, bool deep)
     // A retired struct is one the ring has not finished with.  reap_retired()
     // moves it to the pool the moment that stops being true, so one sitting here
     // with nothing armed is one nothing will ever come back for.
-    for (const auto& up : rt->m_conn_retired)
-        RT_FINDING("retired-idle", rt->conn_ops_pending(up.get()),
+    for (const auto& up : in_server::m_conn_retired(*rt))
+        RT_FINDING("retired-idle", in_server::conn_ops_pending(*rt, up.get()),
                    "a connection struct is on the retired list with nothing armed on it — "
                    "no completion will arrive to put it back, so it is held until the "
                    "instance is destroyed");
@@ -687,14 +698,14 @@ void check_instance(server_instance* rt, bool deep)
     // deliberately left standing and the completion that would lower it is
     // dropped rather than dispatched, so the state is stale by design until
     // setup() puts it right.
-    if (rt->get_state() == runtime_running && !rt->m_udp && rt->m_listen_fd >= 0)
+    if (rt->get_state() == runtime_running && !in_server::m_udp(*rt) && in_server::m_listen_fd(*rt) >= 0)
     {
         RT_FINDING("listener-without-accept",
-                   rt->m_accept_armed || rt->m_accept_backoff_armed,
+                   in_server::m_accept_armed(*rt) || in_server::m_accept_backoff_armed(*rt),
                    "a running server has a bound listener with nothing armed to accept on "
                    "it — the port answers and every connection sits in the backlog for ever");
         RT_FINDING("accept-armed-without-inflight",
-                   !rt->m_accept_armed || g_loop->owner_inflight(rt) > 0,
+                   !in_server::m_accept_armed(*rt) || g_loop->owner_inflight(rt) > 0,
                    "the accept request is marked occupied although the ring owes this owner "
                    "nothing — the completion that would free it is never coming, so no accept "
                    "chain can ever be armed on this request again");
@@ -704,10 +715,10 @@ void check_instance(server_instance* rt, bool deep)
     // excludes because it is a different socket and a different completion.  A
     // refused recvmsg re-arms from on_loop_turn() and not from a timer, so what
     // must be true is that one of the two is standing.
-    if (rt->get_state() == runtime_running && rt->m_udp && rt->m_udp_fd >= 0)
+    if (rt->get_state() == runtime_running && in_server::m_udp(*rt) && in_server::m_udp_fd(*rt) >= 0)
     {
         RT_FINDING("udp-socket-without-read",
-                   rt->m_udp_recv_armed || rt->m_udp_recv_rearm_due,
+                   in_server::m_udp_recv_armed(*rt) || in_server::m_udp_recv_rearm_due(*rt),
                    "a running UDP server has a bound socket with no read armed on it and "
                    "nothing owed that would arm one — the port answers, `ps` counts it, and "
                    "every datagram sent to it is dropped for the life of the runtime");
@@ -719,7 +730,7 @@ void check_instance(server_instance* rt, bool deep)
     // next client to take it would inherit a backlog it never created and be
     // closed at the cap for somebody else's traffic.  reset() clears it, so
     // this is a check that reset() is actually reached.
-    for (const auto& up : rt->m_conn_pool)
+    for (const auto& up : in_server::m_conn_pool(*rt))
         RT_FINDING("pool-cache-pending", up->cache_pending == 0,
                    "a connection struct is in the pool still counting cache requests it "
                    "was never answered for — the next client to take it inherits the "
@@ -730,12 +741,12 @@ void check_instance(server_instance* rt, bool deep)
         // Nothing may be in two places at once.  The pool hands its structs to
         // the next accept, so one that is also indexed is one two connections
         // are about to share.
-        for (const auto& up : rt->m_conn_pool)
+        for (const auto& up : in_server::m_conn_pool(*rt))
         {
             const auto* c = up.get();
-            for (const auto& [fd, owned] : rt->m_clients)
+            for (const auto& [fd, owned] : in_server::m_clients(*rt))
                 RT_CHECK(owned.get() != c, "a struct is in the pool and in m_clients at once");
-            for (const auto& r : rt->m_conn_retired)
+            for (const auto& r : in_server::m_conn_retired(*rt))
                 RT_CHECK(r.get() != c, "a struct is in the pool and on the retired list at once");
         }
     }

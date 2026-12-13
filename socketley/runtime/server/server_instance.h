@@ -31,6 +31,7 @@
 #include "../../shared/util/transparent_string.h"
 #include "../../shared/http/ws_protocol.h"
 #include <linux/time_types.h>
+#include "../../shared/util/test_access.h"
 
 class runtime_manager;
 
@@ -679,6 +680,7 @@ inline bool same_udp_peer(const udp_peer_addr& a, const udp_peer_addr& b)
 
 class server_instance : public runtime_instance, public request_origin
 {
+    friend struct test_access<server_instance>;
 public:
     server_instance(std::string_view name);
     ~server_instance() override;

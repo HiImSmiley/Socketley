@@ -235,18 +235,26 @@
 #include "shared/loop/write_queue.h"
 #include "shared/http/http_framing.h"
 
-// Reaching inside the class, for the same reason and by the same means as
-// fuzz_server_ops and fuzz_cache_ops: the invariants are about m_backend_pool,
-// m_client_pool, m_backend_struct_pool, m_conn_idx and m_client_slots, all
-// private, and the deadline sweep is a private member function — and the
-// alternatives are a friend declaration or a test-only accessor, both of which
-// change socketley/ to suit a test.  Every header proxy_instance.h needs is
-// included above, so the macro is never in effect over libstdc++ or over sol2.
-// proxy_instance.cpp is compiled normally and linked in; member access affects
-// neither layout nor mangling.
-#define private public
 #include "runtime/proxy/proxy_instance.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<proxy_instance>
+{
+    static constexpr auto MAX_FDS = proxy_instance::MAX_FDS;
+    static constexpr auto POOL_IDLE_TIMEOUT_SEC = proxy_instance::POOL_IDLE_TIMEOUT_SEC;
+    static auto& m_backend_pool(auto& o) { return o.m_backend_pool; }
+    static auto& m_backend_slots(auto& o) { return o.m_backend_slots; }
+    static auto& m_backend_struct_pool(auto& o) { return o.m_backend_struct_pool; }
+    static auto& m_circuit_breakers(auto& o) { return o.m_circuit_breakers; }
+    static auto& m_client_pool(auto& o) { return o.m_client_pool; }
+    static auto& m_client_slots(auto& o) { return o.m_client_slots; }
+    static auto& m_conn_idx(auto& o) { return o.m_conn_idx; }
+    static auto& m_group_breakers(auto& o) { return o.m_group_breakers; }
+    static auto& m_mesh(auto& o) { return o.m_mesh; }
+    static decltype(auto) response_deadline_sweep(auto& o, auto&&... a) { return o.response_deadline_sweep(static_cast<decltype(a)&&>(a)...); }
+};
+using in_proxy = test_access<proxy_instance>;
 
 namespace {
 
@@ -593,7 +601,7 @@ void print_program()
             case OP_CONFIG:     std::fprintf(stderr, "config %s = %d;%s\n",
                                              config_knob_name(s.a), s.b,
                                              (s.a % 8) == 6 ? hook_mode_name(s.b) : ""); break;
-            case OP_DEADLINE:   std::fputs("expire every deadline; rt.response_deadline_sweep();\n", stderr); break;
+            case OP_DEADLINE:   std::fputs("expire every deadline; in_proxy::response_deadline_sweep(rt);\n", stderr); break;
             case OP_AGE:        std::fputs("age the pool's idle stamps and the open breakers;\n", stderr); break;
             case OP_STATS:      std::fputs("rt.get_stats();\n", stderr); break;
             default:            std::fprintf(stderr, "/* op %u */\n", s.op); break;
@@ -1757,9 +1765,9 @@ void client_send(world& w, int idx, int shape)
     // having written nothing.  There closing is false at this instant, the
     // ledger moves normally, and the finding still fires.
     bool proxy_ending = false;
-    if (w.rt && c.proxy_fd >= 0 && c.proxy_fd < proxy_instance::MAX_FDS)
+    if (w.rt && c.proxy_fd >= 0 && c.proxy_fd < in_proxy::MAX_FDS)
     {
-        const auto* cc = w.rt->m_client_slots[c.proxy_fd];
+        const auto* cc = in_proxy::m_client_slots(*w.rt)[c.proxy_fd];
         // client_conn_close as well as closing, because `closing` is the
         // teardown and the undertaking comes before it.
         //
@@ -2199,17 +2207,17 @@ bool bsock_request_coming(const world& w, const backend_sock& b)
     for (int i = 0; i < NCLIENTS; i++)
     {
         const int fd = w.cli[i].proxy_fd;
-        if (fd < 0 || fd >= proxy_instance::MAX_FDS || !rt->m_client_slots[fd])
+        if (fd < 0 || fd >= in_proxy::MAX_FDS || !in_proxy::m_client_slots(*rt)[fd])
             continue;
-        const int bfd = rt->m_client_slots[fd]->ex.backend_fd;
-        if (bfd < 0 || bfd >= proxy_instance::MAX_FDS || rt->m_conn_idx[bfd].side != conn_backend)
+        const int bfd = in_proxy::m_client_slots(*rt)[fd]->ex.backend_fd;
+        if (bfd < 0 || bfd >= in_proxy::MAX_FDS || in_proxy::m_conn_idx(*rt)[bfd].side != conn_backend)
             continue;
         struct sockaddr_in me{};
         socklen_t melen = sizeof(me);
         if (::getsockname(bfd, reinterpret_cast<struct sockaddr*>(&me), &melen) != 0 ||
             ntohs(me.sin_port) != b.peer_port)
             continue;
-        const auto* bc = rt->m_conn_idx[bfd].backend;
+        const auto* bc = in_proxy::m_conn_idx(*rt)[bfd].backend;
         return bc->write_pending || !bc->write_queue.empty() ||
                (bc->ssl != nullptr && tls_context::has_pending_out(bc->ssl));
     }
@@ -2565,10 +2573,10 @@ std::unique_ptr<proxy_instance> make_instance(world& w)
 void check_struct_pools(proxy_instance* rt, bool deep)
 {
     {
-        const size_t n = rt->m_client_pool.size();
+        const size_t n = in_proxy::m_client_pool(*rt).size();
         for (size_t i = deep ? 0 : (n > 4 ? n - 4 : 0); i < n; i++)
         {
-            auto* c = rt->m_client_pool[i].get();
+            auto* c = in_proxy::m_client_pool(*rt)[i].get();
             RT_FINDING("pool-owner-set",
                        c->read_req.owner == nullptr && c->write_req.owner == nullptr &&
                        c->splice_in_req.owner == nullptr && c->splice_out_req.owner == nullptr &&
@@ -2592,10 +2600,10 @@ void check_struct_pools(proxy_instance* rt, bool deep)
         }
     }
     {
-        const size_t n = rt->m_backend_struct_pool.size();
+        const size_t n = in_proxy::m_backend_struct_pool(*rt).size();
         for (size_t i = deep ? 0 : (n > 4 ? n - 4 : 0); i < n; i++)
         {
-            auto* c = rt->m_backend_struct_pool[i].get();
+            auto* c = in_proxy::m_backend_struct_pool(*rt)[i].get();
             RT_FINDING("pool-owner-set",
                        c->read_req.owner == nullptr && c->write_req.owner == nullptr &&
                        c->splice_in_req.owner == nullptr && c->splice_out_req.owner == nullptr,
@@ -2696,7 +2704,7 @@ void check_backend_pool(world& w, proxy_instance* rt)
     for (int i = 0; i < NBSOCK; i++)
         w.bs[i].pool_seen = false;
 
-    for (const auto& pool : rt->m_backend_pool)
+    for (const auto& pool : in_proxy::m_backend_pool(*rt))
     {
         for (const auto& pb : pool)
         {
@@ -2709,9 +2717,9 @@ void check_backend_pool(world& w, proxy_instance* rt)
                        "outstanding, and the operation then belongs to a connection it was "
                        "never part of");
 
-            if (pb.fd < proxy_instance::MAX_FDS)
+            if (pb.fd < in_proxy::MAX_FDS)
                 RT_FINDING("pooled-fd-indexed",
-                           rt->m_conn_idx[pb.fd].side == conn_none,
+                           in_proxy::m_conn_idx(*rt)[pb.fd].side == conn_none,
                            "a descriptor in the backend pool is still in the dispatch index, "
                            "so a completion naming it would be routed into a connection that "
                            "has been given away");
@@ -2889,15 +2897,15 @@ void check_instance(world& w, bool deep)
     for (int i = 0; i < NCLIENTS; i++)
     {
         const int fd = w.cli[i].proxy_fd;
-        if (fd < 0 || fd >= proxy_instance::MAX_FDS)
+        if (fd < 0 || fd >= in_proxy::MAX_FDS)
             continue;
-        if (!rt->m_client_slots[fd])
+        if (!in_proxy::m_client_slots(*rt)[fd])
             continue;
-        RT_CHECK(rt->m_conn_idx[fd].side == conn_client &&
-                 rt->m_conn_idx[fd].client == rt->m_client_slots[fd],
+        RT_CHECK(in_proxy::m_conn_idx(*rt)[fd].side == conn_client &&
+                 in_proxy::m_conn_idx(*rt)[fd].client == in_proxy::m_client_slots(*rt)[fd],
                  "the dispatch index does not point at the connection the slot holds for "
                  "that descriptor");
-        RT_CHECK(rt->m_client_slots[fd]->fd == fd,
+        RT_CHECK(in_proxy::m_client_slots(*rt)[fd]->fd == fd,
                  "a connection's own fd disagrees with the slot it is filed under");
     }
 
@@ -2909,25 +2917,25 @@ void check_instance(world& w, bool deep)
     // slot is a pointer into storage nobody owns.  As far as a descriptor can
     // be numbered in this process (init_once() caps that at 4096): the tables
     // are indexed by descriptor, so no entry past it is ever written.
-    const int fd_end = std::min<int>(proxy_instance::MAX_FDS, static_cast<int>(fuzzrt::fd_scan_limit()));
+    const int fd_end = std::min<int>(in_proxy::MAX_FDS, static_cast<int>(fuzzrt::fd_scan_limit()));
     for (int fd = 0; fd < fd_end; fd++)
     {
-        const auto& e = rt->m_conn_idx[fd];
-        if (rt->m_client_slots[fd])
+        const auto& e = in_proxy::m_conn_idx(*rt)[fd];
+        if (in_proxy::m_client_slots(*rt)[fd])
         {
-            RT_CHECK(e.side == conn_client && e.client == rt->m_client_slots[fd],
+            RT_CHECK(e.side == conn_client && e.client == in_proxy::m_client_slots(*rt)[fd],
                      "a client slot is not the one the dispatch index names for its fd");
         }
-        if (rt->m_backend_slots[fd])
+        if (in_proxy::m_backend_slots(*rt)[fd])
         {
-            RT_CHECK(e.side == conn_backend && e.backend == rt->m_backend_slots[fd],
+            RT_CHECK(e.side == conn_backend && e.backend == in_proxy::m_backend_slots(*rt)[fd],
                      "a backend slot is not the one the dispatch index names for its fd");
         }
         if (e.side == conn_client)
-            RT_CHECK(rt->m_client_slots[fd] != nullptr,
+            RT_CHECK(in_proxy::m_client_slots(*rt)[fd] != nullptr,
                      "the dispatch index names a client connection nothing owns");
         else if (e.side == conn_backend)
-            RT_CHECK(rt->m_backend_slots[fd] != nullptr,
+            RT_CHECK(in_proxy::m_backend_slots(*rt)[fd] != nullptr,
                      "the dispatch index names a backend connection nothing owns");
     }
 }
@@ -3042,13 +3050,13 @@ void expire_deadlines(world& w)
     for (int i = 0; i < NCLIENTS; i++)
     {
         const int fd = w.cli[i].proxy_fd;
-        if (fd < 0 || fd >= proxy_instance::MAX_FDS || !rt->m_client_slots[fd])
+        if (fd < 0 || fd >= in_proxy::MAX_FDS || !in_proxy::m_client_slots(*rt)[fd])
             continue;
-        auto* c = rt->m_client_slots[fd];
+        auto* c = in_proxy::m_client_slots(*rt)[fd];
         if (c->ex.awaiting_response) c->ex.response_deadline = past;
         if (c->ex.awaiting_headers)  c->ex.header_deadline = past;
     }
-    rt->response_deadline_sweep();
+    in_proxy::response_deadline_sweep(*rt);
 }
 
 // The same for the two other clocks the proxy reads: a pooled socket is stale
@@ -3061,16 +3069,16 @@ void age_state(world& w)
     if (!rt)
         return;
     const auto past = std::chrono::steady_clock::now() -
-                      std::chrono::seconds(proxy_instance::POOL_IDLE_TIMEOUT_SEC + 5);
-    for (auto& pool : rt->m_backend_pool)
+                      std::chrono::seconds(in_proxy::POOL_IDLE_TIMEOUT_SEC + 5);
+    for (auto& pool : in_proxy::m_backend_pool(*rt))
         for (auto& pb : pool)
             pb.idle_since = past;
     const auto opened = std::chrono::steady_clock::now() -
-                        std::chrono::seconds(rt->m_mesh.circuit_timeout + 1);
-    for (auto& cb : rt->m_circuit_breakers)
+                        std::chrono::seconds(in_proxy::m_mesh(*rt).circuit_timeout + 1);
+    for (auto& cb : in_proxy::m_circuit_breakers(*rt))
         if (cb.current == circuit_breaker::open)
             cb.opened_at = opened;
-    for (auto& [key, cb] : rt->m_group_breakers)
+    for (auto& [key, cb] : in_proxy::m_group_breakers(*rt))
     {
         (void)key;
         if (cb.current == circuit_breaker::open)

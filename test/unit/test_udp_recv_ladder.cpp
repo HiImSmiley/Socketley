@@ -11,12 +11,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-// Reaching inside the class by the same means and for the same reason as
-// fuzz_server_ops: what is asserted here is which ear is armed on a UDP
-// server, and every member that says so is private.
-#define private public
 #include "runtime/server/server_instance.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<server_instance>
+{
+    static auto& m_udp_fd(auto& o) { return o.m_udp_fd; }
+    static auto& m_udp_peers(auto& o) { return o.m_udp_peers; }
+    static auto& m_udp_recv_armed(auto& o) { return o.m_udp_recv_armed; }
+};
+using in_server = test_access<server_instance>;
 
 // ─── WHAT THIS EXISTS TO CATCH ──────────────────────────────────────────────
 //
@@ -118,8 +123,8 @@ TEST_CASE("a UDP server whose first read the ring refused still hears")
 
     // The precondition, stated so a run that never reached it cannot be read
     // as a pass: the socket is bound and the read on it was refused.
-    REQUIRE(rt.m_udp_fd >= 0);
-    REQUIRE(rt.m_udp_recv_armed == false);
+    REQUIRE(in_server::m_udp_fd(rt) >= 0);
+    REQUIRE(in_server::m_udp_recv_armed(rt) == false);
 
     // The ring has room from here, exactly as it does one turn after a full
     // submission queue has been drained.
@@ -131,7 +136,7 @@ TEST_CASE("a UDP server whose first read the ring refused still hears")
     REQUIRE(send_datagram(port, "hello\n"));
     turns(loop, rt, 64);
 
-    CHECK_MESSAGE(rt.m_udp_peers.size() == 1u,
+    CHECK_MESSAGE(in_server::m_udp_peers(rt).size() == 1u,
                   "a UDP server whose read the ring refused never armed another one: "
                   "the port is bound, the runtime is running, and every datagram sent "
                   "to it is dropped by the kernel for the life of the process");
@@ -152,13 +157,13 @@ TEST_CASE("control: the same server on a ring with room hears the same datagram"
     rt.set_event_loop(&loop);
     REQUIRE(rt.start(loop));
 
-    REQUIRE(rt.m_udp_fd >= 0);
-    REQUIRE(rt.m_udp_recv_armed == true);
+    REQUIRE(in_server::m_udp_fd(rt) >= 0);
+    REQUIRE(in_server::m_udp_recv_armed(rt) == true);
 
     REQUIRE(send_datagram(port, "hello\n"));
     turns(loop, rt, 64);
 
-    CHECK(rt.m_udp_peers.size() == 1u);
+    CHECK(in_server::m_udp_peers(rt).size() == 1u);
 
     rt.stop(loop);
     loop.shutdown_ring();

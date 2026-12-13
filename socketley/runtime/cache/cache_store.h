@@ -22,6 +22,7 @@
 
 #include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
+#include "../../shared/util/test_access.h"
 
 using string_map = key_table<std::string>;
 using list_inner = list_items;
@@ -132,6 +133,7 @@ inline std::string cache_float_text(double v)
 
 class cache_store
 {
+    friend struct test_access<cache_store>;
 public:
     cache_store()
     {

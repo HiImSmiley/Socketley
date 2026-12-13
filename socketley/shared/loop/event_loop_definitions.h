@@ -5,6 +5,7 @@
 #include <string_view>
 #include <unistd.h>
 #include "op_timing_fwd.h"
+#include "../util/test_access.h"
 
 // Branch prediction hints for hot-path optimization
 #ifndef SOCKETLEY_LIKELY
@@ -186,6 +187,7 @@ inline bool parse_cpu_set(std::string_view spec, cpu_set_spec& out, std::string&
 
 class io_handler
 {
+    friend struct test_access<io_handler>;
 public:
     virtual ~io_handler() = default;
     virtual void on_cqe(struct io_uring_cqe* cqe) = 0;

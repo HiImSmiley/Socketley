@@ -230,6 +230,7 @@ struct proxy_exchange
 // An HTTP/2 session and one stream's protocol state, opaque here for the same reason the storage keeps them so:
 // only the file that frames a stream includes the codec, HPACK and the session's own header.
 #include "../../shared/http/h3_endpoint.h"
+#include "../../shared/util/test_access.h"
 
 namespace socketley::mux { struct request; }
 
@@ -745,6 +746,7 @@ class proxy_h3_host;
 
 class proxy_instance : public runtime_instance
 {
+    friend struct test_access<proxy_instance>;
     friend class proxy_h3_host;
 
 public:

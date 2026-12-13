@@ -160,8 +160,6 @@
 
 #include "fuzz_common.h"
 
-// Everything event_loop.h needs, included before the macro below so that it is
-// never in effect over libstdc++, liburing or the kernel headers.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -177,14 +175,40 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-// The same idiom fuzz_cache_ops.cpp uses, for the same reason and with the same
-// justification: the alternative is a friend declaration or a test-only
-// accessor in socketley/, and neither of those should exist to suit a test.
-// Member access affects neither layout nor mangling, so event_loop.cpp compiled
-// normally and this translation unit agree on the object.
-#define private public
 #include "../../socketley/shared/loop/event_loop.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<event_loop>
+{
+    static constexpr auto MAX_FIXED_FILES = event_loop::MAX_FIXED_FILES;
+    using cqe_outcome = event_loop::cqe_outcome;
+    static decltype(auto) dispatch_cqe(auto& o, auto&&... a) { return o.dispatch_cqe(static_cast<decltype(a)&&>(a)...); }
+    static decltype(auto) init_fd_tables(auto& o, auto&&... a) { return o.init_fd_tables(static_cast<decltype(a)&&>(a)...); }
+    static auto& m_buf_rings(auto& o) { return o.m_buf_rings; }
+    static auto& m_bufs_registered(auto& o) { return o.m_bufs_registered; }
+    static auto& m_direct_accept_supported(auto& o) { return o.m_direct_accept_supported; }
+    static auto& m_fd_armed(auto& o) { return o.m_fd_armed; }
+    static auto& m_fd_cancels(auto& o) { return o.m_fd_cancels; }
+    static auto& m_fd_table_size(auto& o) { return o.m_fd_table_size; }
+    static auto& m_file_bitmap(auto& o) { return o.m_file_bitmap; }
+    static auto& m_files_registered(auto& o) { return o.m_files_registered; }
+    static auto& m_fixed_armed(auto& o) { return o.m_fixed_armed; }
+    static auto& m_multishot_supported(auto& o) { return o.m_multishot_supported; }
+    static auto& m_owners(auto& o) { return o.m_owners; }
+    static auto& m_registered_file_count(auto& o) { return o.m_registered_file_count; }
+    static auto& m_ring(auto& o) { return o.m_ring; }
+    static auto& m_ring_open(auto& o) { return o.m_ring_open; }
+    static auto& m_signal_req(auto& o) { return o.m_signal_req; }
+};
+using in_loop = test_access<event_loop>;
+
+template <>
+struct test_access<io_handler>
+{
+    static auto& m_loop_token(auto& o) { return o.m_loop_token; }
+};
+using in_handler = test_access<io_handler>;
 
 // Completion flags this target sets deliberately.  Spelled with a fallback
 // because a build host's liburing headers may predate them, and a target that
@@ -622,13 +646,13 @@ uint32_t slot_by_type_sum(const world& w, uint32_t s)
 {
     uint32_t total = 0;
     for (uint8_t t = 0; t < op_type_count; t++)
-        total += w.loop->m_owners[s].by_type[t];
+        total += in_loop::m_owners(*w.loop)[s].by_type[t];
     return total;
 }
 
 void check_slot(world& w, uint32_t s, const char* where)
 {
-    const auto& slot = w.loop->m_owners[s];
+    const auto& slot = in_loop::m_owners(*w.loop)[s];
 
     if (slot.inflight != w.exp_inflight[s])
     {
@@ -678,23 +702,23 @@ void check_descriptors(world& w, const char* where)
         if (fd < 0) continue;
         const uint32_t t = static_cast<uint32_t>(fd);
 
-        if (w.loop->m_fd_armed[t] != w.exp_fd_armed[i])
+        if (in_loop::m_fd_armed(*w.loop)[t] != w.exp_fd_armed[i])
         {
             set_detail("at %s: descriptor %d is counted %u times by the loop, %u by the "
-                       "ledger", where, fd, static_cast<unsigned>(w.loop->m_fd_armed[t]),
+                       "ledger", where, fd, static_cast<unsigned>(in_loop::m_fd_armed(*w.loop)[t]),
                        w.exp_fd_armed[i]);
-            LOOP_FINDING("fd-armed-drift", w.loop->m_fd_armed[t] == w.exp_fd_armed[i],
+            LOOP_FINDING("fd-armed-drift", in_loop::m_fd_armed(*w.loop)[t] == w.exp_fd_armed[i],
                          "the count of submissions naming a descriptor has drifted from "
                          "what was submitted — this is the count close_fd() and the "
                          "connection pool ask before giving the number away");
             g_detail[0] = 0;
         }
-        if (w.loop->m_fd_cancels[t] != w.exp_fd_cancels[i])
+        if (in_loop::m_fd_cancels(*w.loop)[t] != w.exp_fd_cancels[i])
         {
             set_detail("at %s: descriptor %d has %u cancels outstanding by the loop, %u by "
                        "the ledger", where, fd,
-                       static_cast<unsigned>(w.loop->m_fd_cancels[t]), w.exp_fd_cancels[i]);
-            LOOP_FINDING("fd-cancel-drift", w.loop->m_fd_cancels[t] == w.exp_fd_cancels[i],
+                       static_cast<unsigned>(in_loop::m_fd_cancels(*w.loop)[t]), w.exp_fd_cancels[i]);
+            LOOP_FINDING("fd-cancel-drift", in_loop::m_fd_cancels(*w.loop)[t] == w.exp_fd_cancels[i],
                          "the count of cancels the loop still owes a completion for on a "
                          "descriptor has drifted — a number released while one is queued "
                          "lets that cancel take back the next owner's I/O");
@@ -744,12 +768,12 @@ void check_descriptors(world& w, const char* where)
         if (w.fixed[i] < 0) continue;
         const uint32_t idx = static_cast<uint32_t>(w.fixed[i]);
 
-        if (w.loop->m_fixed_armed[idx] != w.exp_fixed_armed[i])
+        if (in_loop::m_fixed_armed(*w.loop)[idx] != w.exp_fixed_armed[i])
         {
             set_detail("at %s: fixed-file index %u is counted %u times by the loop, %u by "
                        "the ledger", where, idx,
-                       static_cast<unsigned>(w.loop->m_fixed_armed[idx]), w.exp_fixed_armed[i]);
-            LOOP_FINDING("fixed-armed-drift", w.loop->m_fixed_armed[idx] == w.exp_fixed_armed[i],
+                       static_cast<unsigned>(in_loop::m_fixed_armed(*w.loop)[idx]), w.exp_fixed_armed[i]);
+            LOOP_FINDING("fixed-armed-drift", in_loop::m_fixed_armed(*w.loop)[idx] == w.exp_fixed_armed[i],
                          "the count of submissions naming a fixed-file index has drifted "
                          "from what was submitted — the index is what the kernel resolves "
                          "when it consumes the SQE, one level up from a descriptor number");
@@ -758,7 +782,7 @@ void check_descriptors(world& w, const char* where)
 
         if (!w.fixed_free_req[i]) continue;
 
-        const bool in_use = ((w.loop->m_file_bitmap[idx / 64] >> (idx % 64)) & 1u) != 0;
+        const bool in_use = ((in_loop::m_file_bitmap(*w.loop)[idx / 64] >> (idx % 64)) & 1u) != 0;
         if (w.exp_fixed_armed[i] > 0)
         {
             set_detail("at %s: fixed-file index %u was released with %u submissions still "
@@ -890,8 +914,8 @@ void fake_owner::on_cqe(struct io_uring_cqe* cqe)
 void sq_reset(world& w)
 {
     w.khead = 0;
-    w.loop->m_ring.sq.sqe_tail = 0;
-    w.loop->m_ring.sq.sqe_head = 0;
+    in_loop::m_ring(*w.loop).sq.sqe_tail = 0;
+    in_loop::m_ring(*w.loop).sq.sqe_head = 0;
 }
 
 // close_fd(), predicted from the ledger and from what the harness knows about
@@ -1102,7 +1126,7 @@ bool do_arm(world& w, int ri, uint8_t kind, uint8_t a, uint8_t b, bool in_handle
     if (oi >= 0)
     {
         fake_owner& o = w.owners[oi];
-        LOOP_CHECK(o.m_loop_token == tok,
+        LOOP_CHECK(in_handler::m_loop_token(o) == tok,
                    "the submission was stamped with an identity its owner does not hold");
         if (!o.registered)
         {
@@ -1118,7 +1142,7 @@ bool do_arm(world& w, int ri, uint8_t kind, uint8_t a, uint8_t b, bool in_handle
             o.registered = true;
             o.token      = tok;
             w.last_token[slot] = tok;
-            LOOP_CHECK(w.loop->m_owners[slot].handler == &o,
+            LOOP_CHECK(in_loop::m_owners(*w.loop)[slot].handler == &o,
                        "the owner table's slot does not point at the handler it was just "
                        "registered for");
         }
@@ -1201,13 +1225,13 @@ bool do_cqe(world& w, int ri, uint8_t res_sel, uint8_t flag_sel, uint8_t aux)
     w.cqe_t2 = more ? IO_TARGET_NONE : rec.t2;
     w.cqe_final = !more;
 
-    const auto outcome = w.loop->dispatch_cqe(&cqe);
+    const auto outcome = in_loop::dispatch_cqe(*w.loop, &cqe);
 
     w.cqe_t1 = IO_TARGET_NONE;
     w.cqe_t2 = IO_TARGET_NONE;
     w.cqe_req = -1;
 
-    LOOP_CHECK(outcome == event_loop::cqe_outcome::next,
+    LOOP_CHECK(outcome == in_loop::cqe_outcome::next,
                "an ordinary completion was reported as the loop's stop signal");
 
     if (expect_dispatch)
@@ -1274,8 +1298,8 @@ bool do_cqe(world& w, int ri, uint8_t res_sel, uint8_t flag_sel, uint8_t aux)
             !w.owners[rec.owner].registered)
         {
             LOOP_FINDING("owner-slot-not-released",
-                         w.loop->m_owners[rec.slot].handler == nullptr ||
-                         w.loop->m_owners[rec.slot].token != 0,
+                         in_loop::m_owners(*w.loop)[rec.slot].handler == nullptr ||
+                         in_loop::m_owners(*w.loop)[rec.slot].token != 0,
                          "an owner slot whose registration was revoked and whose last "
                          "submission has reported still points at the retired handler — a "
                          "later object at the same address is mistaken for it");
@@ -1293,30 +1317,30 @@ void setup(world& w)
     w.loop = new event_loop(64);
     event_loop& L = *w.loop;
 
-    LOOP_CHECK(L.init_fd_tables(), "the descriptor tables could not be allocated");
+    LOOP_CHECK(in_loop::init_fd_tables(L), "the descriptor tables could not be allocated");
 
     // A ring the kernel never sees.  ring_fd is deliberately invalid: the one
     // path that still reaches a syscall (free_fixed_file_slot's unregister)
     // fails with EBADF, which is a return value that code already ignores.
-    std::memset(&L.m_ring, 0, sizeof(L.m_ring));
-    L.m_ring.ring_fd = -1;
-    L.m_ring.enter_ring_fd = -1;
-    L.m_ring.sq.khead         = &w.khead;
-    L.m_ring.sq.ktail         = &w.khead;
-    L.m_ring.sq.kflags        = &w.khead;
-    L.m_ring.sq.kdropped      = &w.khead;
-    L.m_ring.sq.array         = &w.khead;
-    L.m_ring.sq.sqes          = w.sqes;
-    L.m_ring.sq.ring_entries  = 8;
-    L.m_ring.sq.ring_mask     = 7;
-    L.m_ring_open = true;
+    std::memset(&in_loop::m_ring(L), 0, sizeof(in_loop::m_ring(L)));
+    in_loop::m_ring(L).ring_fd = -1;
+    in_loop::m_ring(L).enter_ring_fd = -1;
+    in_loop::m_ring(L).sq.khead         = &w.khead;
+    in_loop::m_ring(L).sq.ktail         = &w.khead;
+    in_loop::m_ring(L).sq.kflags        = &w.khead;
+    in_loop::m_ring(L).sq.kdropped      = &w.khead;
+    in_loop::m_ring(L).sq.array         = &w.khead;
+    in_loop::m_ring(L).sq.sqes          = w.sqes;
+    in_loop::m_ring(L).sq.ring_entries  = 8;
+    in_loop::m_ring(L).sq.ring_mask     = 7;
+    in_loop::m_ring_open(L) = true;
 
     // The feature flags decide which branch each submit_* helper takes; turning
     // them on is what makes the multishot and fixed-file shapes reachable.
-    L.m_multishot_supported     = true;
-    L.m_direct_accept_supported = true;
-    L.m_files_registered        = true;
-    L.m_registered_file_count   = 4096;
+    in_loop::m_multishot_supported(L)     = true;
+    in_loop::m_direct_accept_supported(L) = true;
+    in_loop::m_files_registered(L)        = true;
+    in_loop::m_registered_file_count(L)   = 4096;
 
     for (uint16_t g = 0; g < NGROUPS; g++)
     {
@@ -1325,10 +1349,10 @@ void setup(world& w)
         w.base[g] = static_cast<char*>(std::calloc(BUFS_PER_GROUP, BUF_SIZE));
         LOOP_CHECK(w.ring[g] != nullptr && w.base[g] != nullptr,
                    "the harness could not allocate a provided-buffer group");
-        L.m_buf_rings[g].ring      = w.ring[g];
-        L.m_buf_rings[g].base      = w.base[g];
-        L.m_buf_rings[g].buf_count = BUFS_PER_GROUP;
-        L.m_buf_rings[g].buf_size  = BUF_SIZE;
+        in_loop::m_buf_rings(L)[g].ring      = w.ring[g];
+        in_loop::m_buf_rings(L)[g].base      = w.base[g];
+        in_loop::m_buf_rings(L)[g].buf_count = BUFS_PER_GROUP;
+        in_loop::m_buf_rings(L)[g].buf_size  = BUF_SIZE;
         w.ring_tail[g] = w.ring[g]->tail;
     }
 
@@ -1336,7 +1360,7 @@ void setup(world& w)
     {
         w.owners[i].idx = i;
         w.owners[i].registered = false;
-        w.owners[i].m_loop_token = 0;
+        in_handler::m_loop_token(w.owners[i]) = 0;
     }
     for (int i = 0; i < NFDS; i++)
     {
@@ -1347,7 +1371,7 @@ void setup(world& w)
         }
         w.fd_open[i] = fd_is_open(fds().fd[i]);
         LOOP_CHECK(!w.fd_open[i] ||
-                   static_cast<uint32_t>(fds().fd[i]) < L.m_fd_table_size,
+                   static_cast<uint32_t>(fds().fd[i]) < in_loop::m_fd_table_size(L),
                    "the harness opened a descriptor outside the loop's tracked range");
     }
 }
@@ -1360,11 +1384,11 @@ void teardown(world& w)
     if (w.loop)
     {
         for (uint16_t g = 0; g < NGROUPS; g++)
-            w.loop->m_buf_rings[g] = buf_ring_pool{};
-        w.loop->m_ring_open   = false;
-        w.loop->m_bufs_registered = false;
-        w.loop->m_files_registered = false;
-        std::memset(&w.loop->m_ring, 0, sizeof(w.loop->m_ring));
+            in_loop::m_buf_rings(*w.loop)[g] = buf_ring_pool{};
+        in_loop::m_ring_open(*w.loop)   = false;
+        in_loop::m_bufs_registered(*w.loop) = false;
+        in_loop::m_files_registered(*w.loop) = false;
+        std::memset(&in_loop::m_ring(*w.loop), 0, sizeof(in_loop::m_ring(*w.loop)));
         delete w.loop;
         w.loop = nullptr;
     }
@@ -1406,8 +1430,8 @@ bool run_step(world& w, const step& s)
             std::memset(&cqe, 0, sizeof(cqe));
             cqe.user_data = (static_cast<__u64>(static_cast<uint32_t>(fd)) << 1) | 1u;
             cqe.res = RES_TABLE[s.c % NRES];
-            const auto outcome = L.dispatch_cqe(&cqe);
-            LOOP_CHECK(outcome == event_loop::cqe_outcome::next,
+            const auto outcome = in_loop::dispatch_cqe(L, &cqe);
+            LOOP_CHECK(outcome == in_loop::cqe_outcome::next,
                        "a cancel acknowledgement was reported as the loop's stop signal");
             if (w.exp_fd_cancels[i] > 0)
             {
@@ -1428,15 +1452,15 @@ bool run_step(world& w, const step& s)
             cqe.res = RES_TABLE[s.c % NRES];
             uint32_t before[NFDS];
             for (int i = 0; i < NFDS; i++)
-                before[i] = fds().fd[i] >= 0 ? L.m_fd_armed[fds().fd[i]] : 0u;
-            const auto outcome = L.dispatch_cqe(&cqe);
-            LOOP_CHECK(outcome == event_loop::cqe_outcome::next,
+                before[i] = fds().fd[i] >= 0 ? in_loop::m_fd_armed(L)[fds().fd[i]] : 0u;
+            const auto outcome = in_loop::dispatch_cqe(L, &cqe);
+            LOOP_CHECK(outcome == in_loop::cqe_outcome::next,
                        "a removal's answer was reported as the loop's stop signal");
             for (int i = 0; i < NFDS; i++)
             {
                 if (fds().fd[i] < 0) continue;
                 LOOP_FINDING("null-req-side-effects",
-                             L.m_fd_armed[fds().fd[i]] == before[i],
+                             in_loop::m_fd_armed(L)[fds().fd[i]] == before[i],
                              "a completion carrying no request changed the loop's "
                              "accounting — the removal helpers deliberately arm nothing, so "
                              "anything counted here has no arm to answer it");
@@ -1448,10 +1472,10 @@ bool run_step(world& w, const step& s)
         {
             struct io_uring_cqe cqe;
             std::memset(&cqe, 0, sizeof(cqe));
-            cqe.user_data = static_cast<__u64>(reinterpret_cast<std::uintptr_t>(&L.m_signal_req));
+            cqe.user_data = static_cast<__u64>(reinterpret_cast<std::uintptr_t>(&in_loop::m_signal_req(L)));
             cqe.res = 8;
-            const auto outcome = L.dispatch_cqe(&cqe);
-            LOOP_CHECK(outcome == event_loop::cqe_outcome::stop,
+            const auto outcome = in_loop::dispatch_cqe(L, &cqe);
+            LOOP_CHECK(outcome == in_loop::cqe_outcome::stop,
                        "the stop eventfd's completion did not end the drain — the daemon "
                        "would go on dispatching into runtimes that are shutting down");
             return true;
@@ -1524,10 +1548,10 @@ bool run_step(world& w, const step& s)
             // counted here would be an arm with no disarm to answer it.
             req_rec& r = w.reqs[s.a % NREQS];
             sq_reset(w);
-            const uint32_t before = w.loop->m_owners[0].inflight;
+            const uint32_t before = in_loop::m_owners(*w.loop)[0].inflight;
             if (s.op == OP_TIMEOUT_REMOVE) L.submit_timeout_remove(&r.req);
             else                           L.submit_poll_remove(&r.req);
-            LOOP_FINDING("removal-armed", w.loop->m_owners[0].inflight == before,
+            LOOP_FINDING("removal-armed", in_loop::m_owners(*w.loop)[0].inflight == before,
                          "a removal helper counted a submission of its own — it produces a "
                          "completion the loop deliberately skips, so nothing will ever "
                          "answer that count and the owner never drains");
@@ -1594,10 +1618,10 @@ bool run_step(world& w, const step& s)
             // its books must be untouched by this.
             const int i = s.a % NFDS;
             if (fds().fd[i] < 0 || !w.fd_open[i] || w.fd_close_req[i]) return false;
-            const uint32_t armed_before = L.m_fd_armed[fds().fd[i]];
+            const uint32_t armed_before = in_loop::m_fd_armed(L)[fds().fd[i]];
             ::close(fds().fd[i]);
             if (::dup2(fds().master, fds().fd[i]) < 0) {}
-            LOOP_CHECK(L.m_fd_armed[fds().fd[i]] == armed_before,
+            LOOP_CHECK(in_loop::m_fd_armed(L)[fds().fd[i]] == armed_before,
                        "reissuing a descriptor number changed the loop's count of the "
                        "submissions naming it");
             return true;
@@ -1610,7 +1634,7 @@ bool run_step(world& w, const step& s)
                 fake_owner& o = w.owners[i];
                 uint32_t expect = 0;
                 for (uint32_t sl = 1; sl < OWNER_SLOTS; sl++)
-                    if (L.m_owners[sl].handler == &o) expect += w.exp_inflight[sl];
+                    if (in_loop::m_owners(L)[sl].handler == &o) expect += w.exp_inflight[sl];
                 const uint32_t got = L.owner_inflight(&o);
                 if (got != expect)
                 {
@@ -1672,7 +1696,7 @@ void drain_and_verify(world& w)
             struct io_uring_cqe cqe;
             std::memset(&cqe, 0, sizeof(cqe));
             cqe.user_data = (static_cast<__u64>(static_cast<uint32_t>(fd)) << 1) | 1u;
-            L.dispatch_cqe(&cqe);
+            in_loop::dispatch_cqe(L, &cqe);
             w.exp_fd_cancels[i]--;
             ledger_settle_fd(w, i);
         }
@@ -1680,11 +1704,11 @@ void drain_and_verify(world& w)
 
     for (uint32_t s = 1; s < OWNER_SLOTS; s++)
     {
-        if (L.m_owners[s].inflight == 0 && w.exp_inflight[s] == 0)
+        if (in_loop::m_owners(L)[s].inflight == 0 && w.exp_inflight[s] == 0)
             continue;
         set_detail("owner slot %u still reports %u submissions in flight at the end of the "
-                   "program (ledger says %u)", s, L.m_owners[s].inflight, w.exp_inflight[s]);
-        LOOP_FINDING("owner-leak", L.m_owners[s].inflight == 0 && w.exp_inflight[s] == 0,
+                   "program (ledger says %u)", s, in_loop::m_owners(L)[s].inflight, w.exp_inflight[s]);
+        LOOP_FINDING("owner-leak", in_loop::m_owners(L)[s].inflight == 0 && w.exp_inflight[s] == 0,
                      "every submission in the program has reported and an owner slot is "
                      "still armed — the handler that holds it can never be told it is "
                      "quiescent, so the storage its requests live in is never freed");
@@ -1701,10 +1725,10 @@ void drain_and_verify(world& w)
             bits &= bits - 1;
             for (uint8_t t = 0; t < op_type_count; t++)
             {
-                if (L.m_owners[s].by_type[t] == 0) continue;
+                if (in_loop::m_owners(L)[s].by_type[t] == 0) continue;
                 set_detail("owner slot %u still counts %u %s operation(s) at the end of the "
-                           "program", s, L.m_owners[s].by_type[t], io_op_name(t));
-                LOOP_FINDING("owner-bytype-leak", L.m_owners[s].by_type[t] == 0,
+                           "program", s, in_loop::m_owners(L)[s].by_type[t], io_op_name(t));
+                LOOP_FINDING("owner-bytype-leak", in_loop::m_owners(L)[s].by_type[t] == 0,
                              "an operation-kind counter did not come back to zero when "
                              "every submission had reported");
                 g_detail[0] = 0;
@@ -1712,12 +1736,12 @@ void drain_and_verify(world& w)
         }
     }
 
-    for (uint32_t t = 0; t < L.m_fd_table_size; t++)
+    for (uint32_t t = 0; t < in_loop::m_fd_table_size(L); t++)
     {
-        if (L.m_fd_armed[t] == 0 && L.m_fd_cancels[t] == 0) continue;
+        if (in_loop::m_fd_armed(L)[t] == 0 && in_loop::m_fd_cancels(L)[t] == 0) continue;
         set_detail("descriptor %u still counts %u submission(s) and %u cancel(s) at the end "
-                   "of the program", t, static_cast<unsigned>(L.m_fd_armed[t]),
-                   static_cast<unsigned>(L.m_fd_cancels[t]));
+                   "of the program", t, static_cast<unsigned>(in_loop::m_fd_armed(L)[t]),
+                   static_cast<unsigned>(in_loop::m_fd_cancels(L)[t]));
         LOOP_FINDING("fd-leak", false,
                      "a descriptor's count did not come back to zero when every submission "
                      "had reported — that number can never be closed or pooled again");
@@ -1725,11 +1749,11 @@ void drain_and_verify(world& w)
         break;
     }
 
-    for (uint32_t i = 0; i < event_loop::MAX_FIXED_FILES; i++)
+    for (uint32_t i = 0; i < in_loop::MAX_FIXED_FILES; i++)
     {
-        if (L.m_fixed_armed[i] == 0) continue;
+        if (in_loop::m_fixed_armed(L)[i] == 0) continue;
         set_detail("fixed-file index %u still counts %u submission(s) at the end of the "
-                   "program", i, static_cast<unsigned>(L.m_fixed_armed[i]));
+                   "program", i, static_cast<unsigned>(in_loop::m_fixed_armed(L)[i]));
         LOOP_FINDING("fixed-leak", false,
                      "a fixed-file index's count did not come back to zero when every "
                      "submission had reported — the slot can never be reallocated");
@@ -1760,15 +1784,15 @@ void check_unmatched(world& w, const uint8_t* data, size_t size, size_t off)
         cqe.res = 0;
         w.cqe_expect_dispatch = true;    // whatever it does, it must not be checked as stale
         w.draining = true;
-        L.dispatch_cqe(&cqe);
+        in_loop::dispatch_cqe(L, &cqe);
         w.draining = false;
     }
 
     for (uint32_t s = 0; s < OWNER_SLOTS; s++)
     {
-        if (L.m_owners[s].inflight == 0) continue;
+        if (in_loop::m_owners(L)[s].inflight == 0) continue;
         set_detail("owner slot %u reads %u in flight after only unmatched completions from "
-                   "an empty ledger", s, L.m_owners[s].inflight);
+                   "an empty ledger", s, in_loop::m_owners(L)[s].inflight);
         LOOP_FINDING("owner-inflight-wrapped", false,
                      "a completion that answered no submission was allowed to decrement an "
                      "owner's in-flight count from zero — it wraps to four billion and the "
@@ -1776,11 +1800,11 @@ void check_unmatched(world& w, const uint8_t* data, size_t size, size_t off)
         g_detail[0] = 0;
         break;
     }
-    for (uint32_t t = 0; t < L.m_fd_table_size; t++)
+    for (uint32_t t = 0; t < in_loop::m_fd_table_size(L); t++)
     {
-        if (L.m_fd_armed[t] == 0) continue;
+        if (in_loop::m_fd_armed(L)[t] == 0) continue;
         set_detail("descriptor %u reads %u submissions after only unmatched completions",
-                   t, static_cast<unsigned>(L.m_fd_armed[t]));
+                   t, static_cast<unsigned>(in_loop::m_fd_armed(L)[t]));
         LOOP_FINDING("fd-armed-wrapped", false,
                      "a completion that answered no submission was allowed to decrement a "
                      "descriptor's count from zero — the number is then held for ever");

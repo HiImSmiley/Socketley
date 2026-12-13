@@ -68,16 +68,15 @@
 #include "shared/runtime/runtime_instance.h"
 #include "shared/loop/write_queue.h"
 
-// Reaching inside the class, exactly as fuzz_cache_ops and fuzz_server_ops do
-// and for the same reason: the per-connection half of invariant 2 is about
-// the first slot's read_pending, write_pending and reconnect_pending, all
-// private, and the alternatives are a friend declaration or a test-only
-// accessor — both of which change socketley/ to suit a test.  Every header
-// client_instance.h needs is included above, so the macro is never in effect
-// over libstdc++ or over sol2.
-#define private public
 #include "runtime/client/client_instance.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<client_instance>
+{
+    static auto& m_slots(auto& o) { return o.m_slots; }
+};
+using in_client = test_access<client_instance>;
 
 namespace {
 
@@ -355,20 +354,20 @@ void check_instance(client_instance* rt)
     // directions matter: a descriptor kept past the drop is one nothing will
     // ever close, and a connection with no descriptor is one that will arm on
     // fd -1.
-    RT_CHECK(rt->m_slots.front()->connected || rt->m_slots.front()->fd < 0,
+    RT_CHECK(in_client::m_slots(*rt).front()->connected || in_client::m_slots(*rt).front()->fd < 0,
              "the client is not connected but still holds a descriptor — nothing will "
              "close it, and the next dial overwrites the field");
-    RT_CHECK(!rt->m_slots.front()->connected || rt->m_slots.front()->fd >= 0,
+    RT_CHECK(!in_client::m_slots(*rt).front()->connected || in_client::m_slots(*rt).front()->fd >= 0,
              "the client believes it is connected with no descriptor to be connected on");
 
     // Every request this runtime owns is stamped with the socket it was armed
     // for.  A pending flag with no generation behind it would mean a completion
     // that cannot be attributed to any socket at all.
-    if (rt->m_slots.front()->read_pending)
-        RT_CHECK(rt->m_slots.front()->read_req.generation != 0,
+    if (in_client::m_slots(*rt).front()->read_pending)
+        RT_CHECK(in_client::m_slots(*rt).front()->read_req.generation != 0,
                  "a read is armed on a request that was never stamped with a socket");
-    if (rt->m_slots.front()->write_pending)
-        RT_CHECK(rt->m_slots.front()->write_req.generation != 0,
+    if (in_client::m_slots(*rt).front()->write_pending)
+        RT_CHECK(in_client::m_slots(*rt).front()->write_req.generation != 0,
                  "a write is armed on a request that was never stamped with a socket");
 
     if (rt->get_state() != runtime_running)
@@ -388,17 +387,17 @@ void check_instance(client_instance* rt)
     // rather than dispatching them, so nothing lowers the flags until the next
     // setup() does.  That is the state this check would otherwise report on
     // every input, and it is why the check is anchored to `running`.
-    if (rt->m_slots.front()->read_pending || rt->m_slots.front()->write_pending || rt->m_slots.front()->reconnect_pending)
+    if (in_client::m_slots(*rt).front()->read_pending || in_client::m_slots(*rt).front()->write_pending || in_client::m_slots(*rt).front()->reconnect_pending)
     {
         const uint32_t owed = g_loop->owner_inflight(rt);
         if (owed == 0)
         {
             fuzzrt::set_detail("running, with owner_inflight() at zero: read_pending=%d "
                                "write_pending=%d reconnect_pending=%d fd=%d connected=%d",
-                               static_cast<int>(rt->m_slots.front()->read_pending),
-                               static_cast<int>(rt->m_slots.front()->write_pending),
-                               static_cast<int>(rt->m_slots.front()->reconnect_pending),
-                               rt->m_slots.front()->fd, static_cast<int>(rt->m_slots.front()->connected));
+                               static_cast<int>(in_client::m_slots(*rt).front()->read_pending),
+                               static_cast<int>(in_client::m_slots(*rt).front()->write_pending),
+                               static_cast<int>(in_client::m_slots(*rt).front()->reconnect_pending),
+                               in_client::m_slots(*rt).front()->fd, static_cast<int>(in_client::m_slots(*rt).front()->connected));
             RT_FINDING("pending-without-inflight", false,
                        "a running client has a request marked occupied although the ring owes "
                        "it nothing — the completion that would free it is never coming, so "
@@ -412,7 +411,7 @@ void check_instance(client_instance* rt)
     // will wake it.  There is no poll loop and no timer here — every step
     // happens inside a completion handler — so a connected client with nothing
     // in the ring is one nobody will ever come back to.
-    if (rt->m_slots.front()->connected && rt->m_slots.front()->fd >= 0 && !rt->m_slots.front()->closing
+    if (in_client::m_slots(*rt).front()->connected && in_client::m_slots(*rt).front()->fd >= 0 && !in_client::m_slots(*rt).front()->closing
         && rt->get_mode() != client_mode_out)
     {
         RT_FINDING("connected-but-unreachable", g_loop->owner_inflight(rt) > 0,
@@ -426,7 +425,7 @@ void check_after_drain(client_instance* rt)
 {
     if (!rt)
         return;
-    RT_FINDING("fd-held-after-drain", rt->m_slots.front()->fd < 0,
+    RT_FINDING("fd-held-after-drain", in_client::m_slots(*rt).front()->fd < 0,
                "the client still holds a socket after it stopped and drained");
 }
 

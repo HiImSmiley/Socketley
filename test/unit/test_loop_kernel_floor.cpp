@@ -24,12 +24,26 @@
 #include <vector>
 #include <liburing.h>
 
-// Reaching inside the loop by the same means as test_udp_recv_ladder: the
-// lever below is the submission queue itself, and it is private.
-#define private public
 #include "shared/loop/event_loop.h"
 #include "shared/loop/turn_clock.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<event_loop>
+{
+    static constexpr auto MAX_FIXED_FILES = event_loop::MAX_FIXED_FILES;
+    static auto& m_cpu_contended(auto& o) { return o.m_cpu_contended; }
+    static auto& m_fd_close_pending(auto& o) { return o.m_fd_close_pending; }
+    static auto& m_files_registered(auto& o) { return o.m_files_registered; }
+    static auto& m_recv_multishot_refused(auto& o) { return o.m_recv_multishot_refused; }
+    static auto& m_recv_multishot_supported(auto& o) { return o.m_recv_multishot_supported; }
+    static auto& m_ring(auto& o) { return o.m_ring; }
+    static auto& m_schedstat_fd(auto& o) { return o.m_schedstat_fd; }
+    static decltype(auto) probe_recv_multishot(auto&&... a) { return event_loop::probe_recv_multishot(static_cast<decltype(a)&&>(a)...); }
+    static decltype(auto) settle_window(auto& o, auto&&... a) { return o.settle_window(static_cast<decltype(a)&&>(a)...); }
+    static decltype(auto) spin_on_flag(auto& o, auto&&... a) { return o.spin_on_flag(static_cast<decltype(a)&&>(a)...); }
+};
+using in_loop = test_access<event_loop>;
 
 // ─── WHAT THIS EXISTS TO CATCH ──────────────────────────────────────────────
 //
@@ -120,7 +134,7 @@ struct reader : io_handler
 // The SQE most recently handed out, which is the one the caller just queued.
 struct io_uring_sqe* last_sqe(event_loop& loop)
 {
-    auto& sq = loop.m_ring.sq;
+    auto& sq = in_loop::m_ring(loop).sq;
     return &sq.sqes[(sq.sqe_tail - 1) & sq.ring_mask];
 }
 
@@ -175,11 +189,11 @@ TEST_CASE("the multishot probe answers what the running kernel does")
 {
     // Every kernel this is built and run on is 6.0 or newer, where the answer
     // has to be yes, and older ones have to say no.
-    CHECK(event_loop::probe_recv_multishot() == kernel_at_least(6, 0));
+    CHECK(in_loop::probe_recv_multishot() == kernel_at_least(6, 0));
 
     fixture f;
-    CHECK(f.loop.m_recv_multishot_supported == kernel_at_least(6, 0));
-    CHECK_FALSE(f.loop.m_recv_multishot_refused);
+    CHECK(in_loop::m_recv_multishot_supported(f.loop) == kernel_at_least(6, 0));
+    CHECK_FALSE(in_loop::m_recv_multishot_refused(f.loop));
 }
 
 TEST_CASE("the lever: an unknown receive flag is refused with -EINVAL and reaches the handler")
@@ -194,13 +208,13 @@ TEST_CASE("the lever: an unknown receive flag is refused with -EINVAL and reache
     CHECK(r.got[0].res == -EINVAL);
     CHECK((r.got[0].flags & IORING_CQE_F_MORE) == 0);
     // A single receive is not what the loop rescues, so multishot stays on.
-    CHECK_FALSE(f.loop.m_recv_multishot_refused);
+    CHECK_FALSE(in_loop::m_recv_multishot_refused(f.loop));
 }
 
 TEST_CASE("a refused multishot receive is re-armed as a single one and the connection reads on")
 {
     fixture f;
-    if (!f.loop.m_recv_multishot_supported)
+    if (!in_loop::m_recv_multishot_supported(f.loop))
         return;
 
     reader r(f.loop, f.sv[0]);
@@ -210,7 +224,7 @@ TEST_CASE("a refused multishot receive is re-armed as a single one and the conne
 
     // The refusal is not delivered: the loop arms a provided-buffer receive in
     // its place and turns multishot off for itself.
-    REQUIRE(pump_until(f.loop, [&] { return f.loop.m_recv_multishot_refused; }));
+    REQUIRE(pump_until(f.loop, [&] { return in_loop::m_recv_multishot_refused(f.loop); }));
     CHECK(r.got.empty());
     CHECK(r.req.type == op_read_provided);
     CHECK_FALSE(f.loop.recv_multishot_enabled());
@@ -246,7 +260,7 @@ TEST_CASE("a refused multishot receive is re-armed as a single one and the conne
 TEST_CASE("every multishot receive in flight when the refusal lands is rescued, not just the first")
 {
     fixture f;
-    if (!f.loop.m_recv_multishot_supported)
+    if (!in_loop::m_recv_multishot_supported(f.loop))
         return;
 
     int sv2[2] = { -1, -1 };
@@ -276,7 +290,7 @@ TEST_CASE("every multishot receive in flight when the refusal lands is rescued, 
 TEST_CASE("a refused multishot receive on a registered file is re-armed on the same index")
 {
     fixture f;
-    if (!f.loop.m_recv_multishot_supported || !f.loop.m_files_registered)
+    if (!in_loop::m_recv_multishot_supported(f.loop) || !in_loop::m_files_registered(f.loop))
         return;
 
     const int slot = f.loop.alloc_fixed_file_slot();
@@ -305,7 +319,7 @@ TEST_CASE("a refused multishot receive on a registered file is re-armed on the s
 TEST_CASE("a descriptor already being closed gets the refusal itself rather than a receive that holds it open")
 {
     fixture f;
-    if (!f.loop.m_recv_multishot_supported)
+    if (!in_loop::m_recv_multishot_supported(f.loop))
         return;
 
     reader r(f.loop, f.sv[0]);
@@ -321,7 +335,7 @@ TEST_CASE("a descriptor already being closed gets the refusal itself rather than
     REQUIRE(pump_until(f.loop, [&] { return !r.got.empty(); }));
     CHECK(r.got[0].res == -EINVAL);
     CHECK(f.loop.owner_inflight(&r) == 0);
-    CHECK(pump_until(f.loop, [&] { return f.loop.fd_inflight(fd) == 0 && f.loop.m_fd_close_pending == 0; }));
+    CHECK(pump_until(f.loop, [&] { return f.loop.fd_inflight(fd) == 0 && in_loop::m_fd_close_pending(f.loop) == 0; }));
 }
 
 // ─── RING SETUP TIERS ───────────────────────────────────────────────────────
@@ -396,7 +410,7 @@ TEST_CASE("work a peer queues is flagged in shared memory, and a spin on the fla
 {
     fixture f;
     REQUIRE((f.loop.ring_setup_flags() & IORING_SETUP_TASKRUN_FLAG) != 0);
-    const auto flagged = [&] { return (IO_URING_READ_ONCE(*f.loop.m_ring.sq.kflags) & IORING_SQ_TASKRUN) != 0; };
+    const auto flagged = [&] { return (IO_URING_READ_ONCE(*in_loop::m_ring(f.loop).sq.kflags) & IORING_SQ_TASKRUN) != 0; };
 
     reader r(f.loop, f.sv[0]);
     REQUIRE(r.arm());
@@ -416,7 +430,7 @@ TEST_CASE("work a peer queues is flagged in shared memory, and a spin on the fla
     struct io_uring_cqe* cqe = nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t end = 0;
-    const bool found = f.loop.spin_on_flag(socketley::turn_clock::read_ns(), 2'000'000'000ull, cqe, end);
+    const bool found = in_loop::spin_on_flag(f.loop, socketley::turn_clock::read_ns(), 2'000'000'000ull, cqe, end);
     const auto took = std::chrono::steady_clock::now() - t0;
     late.join();
     CHECK(found);
@@ -426,7 +440,7 @@ TEST_CASE("work a peer queues is flagged in shared memory, and a spin on the fla
     // With nothing coming the spin gives up at its budget.
     struct io_uring_cqe* none = nullptr;
     f.loop.poll_completions(0);
-    CHECK(!f.loop.spin_on_flag(socketley::turn_clock::read_ns(), 1'000'000ull, none, end));
+    CHECK(!in_loop::spin_on_flag(f.loop, socketley::turn_clock::read_ns(), 1'000'000ull, none, end));
     CHECK(none == nullptr);
 }
 
@@ -435,7 +449,7 @@ TEST_CASE("work a peer queues is flagged in shared memory, and a spin on the fla
 TEST_CASE("a core another thread wants is contended, and a core of its own is not")
 {
     fixture f;
-    if (f.loop.m_schedstat_fd < 0)
+    if (in_loop::m_schedstat_fd(f.loop) < 0)
     {
         MESSAGE("no /proc/thread-self/schedstat on this kernel; the loop spins as before");
         return;
@@ -461,22 +475,22 @@ TEST_CASE("a core another thread wants is contended, and a core of its own is no
             std::chrono::steady_clock::now().time_since_epoch()).count());
     };
 
-    f.loop.settle_window(now());
+    in_loop::settle_window(f.loop, now());
     std::atomic<bool> stop{false};
     std::thread rival([&] {
         if (pthread_setaffinity_np(pthread_self(), sizeof one, &one) != 0) {}
         while (!stop.load(std::memory_order_relaxed)) {}
     });
     busy();
-    f.loop.settle_window(now());
-    const bool shared = f.loop.m_cpu_contended;
+    in_loop::settle_window(f.loop, now());
+    const bool shared = in_loop::m_cpu_contended(f.loop);
     stop = true;
     rival.join();
     CHECK(shared);
 
     busy();
-    f.loop.settle_window(now());
-    CHECK(!f.loop.m_cpu_contended);
+    in_loop::settle_window(f.loop, now());
+    CHECK(!in_loop::m_cpu_contended(f.loop));
     REQUIRE(pthread_setaffinity_np(pthread_self(), sizeof allowed, &allowed) == 0);
 }
 
@@ -530,7 +544,7 @@ TEST_CASE("a loop started under a low descriptor limit counts every number the p
 {
     struct rlimit before{};
     REQUIRE(::getrlimit(RLIMIT_NOFILE, &before) == 0);
-    if (before.rlim_max != RLIM_INFINITY && before.rlim_max < 2 * event_loop::MAX_FIXED_FILES)
+    if (before.rlim_max != RLIM_INFINITY && before.rlim_max < 2 * in_loop::MAX_FIXED_FILES)
         return;
     struct rlimit low = before;
     low.rlim_cur = 1024;
@@ -553,7 +567,7 @@ TEST_CASE("a loop started under a low descriptor limit counts every number the p
         f.loop.close_fd(high);
         CHECK(pump_until(f.loop, [&] { return p.done; }));
         CHECK(p.res == -ECANCELED);
-        CHECK(pump_until(f.loop, [&] { return f.loop.fd_inflight(high) == 0 && f.loop.m_fd_close_pending == 0; }));
+        CHECK(pump_until(f.loop, [&] { return f.loop.fd_inflight(high) == 0 && in_loop::m_fd_close_pending(f.loop) == 0; }));
     }
 
     REQUIRE(::setrlimit(RLIMIT_NOFILE, &before) == 0);

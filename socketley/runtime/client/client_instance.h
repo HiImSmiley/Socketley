@@ -14,6 +14,7 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/net/direct_send.h"
+#include "../../shared/util/test_access.h"
 
 // Everything the ring can name for one connection, with a lifetime of its own
 // because a stop deregisters the owner and the flags saying a request is
@@ -109,6 +110,7 @@ enum client_mode : uint8_t
 
 class client_instance : public runtime_instance
 {
+    friend struct test_access<client_instance>;
 public:
     client_instance(std::string_view name);
     ~client_instance() override;

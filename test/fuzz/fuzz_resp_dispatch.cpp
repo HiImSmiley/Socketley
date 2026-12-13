@@ -34,11 +34,15 @@
 #include "shared/loop/write_queue.h"
 #include "runtime/cache/resp_command_table.h"
 
-// Reaching inside the class, as fuzz_server_ops does: process_resp() and the connection it reads are private, and
-// the alternative is a test-only accessor in socketley/. Every header cache_instance.h needs is included above.
-#define private public
 #include "runtime/cache/cache_instance.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<cache_instance>
+{
+    static decltype(auto) process_resp(auto& o, auto&&... a) { return o.process_resp(static_cast<decltype(a)&&>(a)...); }
+};
+using in_cache = test_access<cache_instance>;
 
 namespace
 {
@@ -198,7 +202,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     for (size_t at = 0; at < wire.size() && !conn->closing; at += cut)
     {
         conn->partial.append(wire, at, cut);
-        cache->process_resp(conn.get());
+        in_cache::process_resp(*cache, conn.get());
     }
 
     const std::string_view out = conn->response_buf;

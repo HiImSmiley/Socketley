@@ -69,13 +69,32 @@
 #include "runtime/mqtt/mqtt_broker.h"
 #include "runtime/mqtt/mqtt_routes.h"
 
-// Reaching inside the classes, as fuzz_server_ops does: parse_partial(), ws_frames() and the connections they read
-// are private.
-#define private public
 #include "runtime/server/server_instance.h"
 #include "runtime/mqtt/mqtt_instance.h"
 #include "runtime/mqtt/mqtt_run.h"
-#undef private
+
+// The private members these checks read, through the test_access<> friend the class names.
+template <>
+struct test_access<server_instance>
+{
+    static auto& m_loop(auto& o) { return o.m_loop; }
+    static decltype(auto) parse_partial(auto& o, auto&&... a) { return o.parse_partial(static_cast<decltype(a)&&>(a)...); }
+};
+using in_server = test_access<server_instance>;
+
+template <>
+struct test_access<socketley::mqtt::mqtt_run>
+{
+    static decltype(auto) close_conn(auto& o, auto&&... a) { return o.close_conn(static_cast<decltype(a)&&>(a)...); }
+    using conn = socketley::mqtt::mqtt_run::conn;
+    static auto& m_broker(auto& o) { return o.m_broker; }
+    static auto& m_close_soon(auto& o) { return o.m_close_soon; }
+    static auto& m_closing(auto& o) { return o.m_closing; }
+    static auto& m_conns(auto& o) { return o.m_conns; }
+    static auto& m_last_conn(auto& o) { return o.m_last_conn; }
+    static decltype(auto) plain_in(auto& o, auto&&... a) { return o.plain_in(static_cast<decltype(a)&&>(a)...); }
+};
+using in_mqtt_run = test_access<socketley::mqtt::mqtt_run>;
 
 namespace
 {
@@ -253,7 +272,7 @@ int server_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
         // A loop, so that a pong is admitted as in a running server (admit_send() asks for one); it is never
         // polled, and nothing reaches it. It is the loop setup() would set, which is what start() calls.
         s->set_event_loop(loop);
-        s->m_loop = loop;
+        in_server::m_loop(*s) = loop;
         s->set_on_client_message([](int, std::string_view m) { g_got->emplace_back(m); });
         return s;
     }();
@@ -350,7 +369,7 @@ int server_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
             conn->closing = true;
             break;
         }
-        rt->parse_partial(conn.get());
+        in_server::parse_partial(*rt, conn.get());
         if (!conn->closing)
             FUZZ_CHECK(conn->partial.size() <= cap + n, "an open connection holds more than its read buffer and a read");
     }
@@ -417,7 +436,7 @@ int mqtt_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
         // What start() builds and this needs, without the listeners, the files and the ticks: the broker alone.
         socketley::mqtt::broker_config cfg;
         cfg.max_packet = 1u << 20;
-        m->m_broker = std::make_unique<socketley::mqtt::broker>(cfg, *m, *m);
+        in_mqtt_run::m_broker(*m) = std::make_unique<socketley::mqtt::broker>(cfg, *m, *m);
         return m;
     }();
     static uint64_t next_id = 1;
@@ -501,20 +520,20 @@ int mqtt_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
             break;
     }
 
-    auto owned = std::make_unique<mqtt_run::conn>();
-    mqtt_run::conn& c = *owned;
+    auto owned = std::make_unique<in_mqtt_run::conn>();
+    in_mqtt_run::conn& c = *owned;
     c.id = next_id++;
     c.fd = -1;
     c.ws = true;
     // A write in flight, so what is queued stays queued and is read back below.
     c.wr_pending = true;
-    run->m_conns.emplace(c.id, std::move(owned));
+    in_mqtt_run::m_conns(*run).emplace(c.id, std::move(owned));
 
     bool overflowed = false;
     for (size_t at = 0; at < wire.size() && !c.dead; at += chunk)
     {
         const size_t n = std::min(chunk, wire.size() - at);
-        run->plain_in(c, wire.data() + at, n);
+        in_mqtt_run::plain_in(*run, c, wire.data() + at, n);
         if (c.dead)
         {
             // Dead before its frames ended it only past the bound on an unfinished frame.
@@ -608,10 +627,10 @@ int mqtt_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
     (void)head;
 
     // Gone, as a read's end would leave it, and nothing of it kept for the next input.
-    run->close_conn(c);
-    run->m_closing.clear();
-    run->m_close_soon.clear();
-    run->m_last_conn = nullptr;
+    in_mqtt_run::close_conn(*run, c);
+    in_mqtt_run::m_closing(*run).clear();
+    in_mqtt_run::m_close_soon(*run).clear();
+    in_mqtt_run::m_last_conn(*run) = nullptr;
     return 0;
 }
 
