@@ -405,6 +405,9 @@ std::string config_value(ext_ctx& c, const std::string& alias, const std::string
         for (const auto& [k, v] : config_defaults())
             if (k == name) fallback = v;
     if (name == "maxmemory") return std::to_string(c.ci.get_max_memory());
+    // Both bounds are --read-buffer, and the largest single value is half of it, as the parser holds them.
+    if (name == "client-query-buffer-limit") return std::to_string(c.ci.read_buffer_bytes());
+    if (name == "proto-max-bulk-len") return std::to_string(c.ci.read_bulk_limit());
     if (name == "maxmemory-policy")
     {
         if (auto it = x.config.find(name); it != x.config.end()) return it->second;
@@ -488,6 +491,9 @@ void cmd_config(ext_ctx& c)
                     if (!notify_bit(ch)) return fail("Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.");
             int64_t n = 0;
             if (name == "maxmemory" && !parse_memory(v, n)) return fail("argument must be a memory value");
+            if ((name == "proto-max-bulk-len" || name == "client-query-buffer-limit") &&
+                (!parse_memory(v, n) || n < 1024 * 1024))
+                return fail("argument must be between 1048576 and 9223372036854775807 inclusive");
             if ((name == "slowlog-log-slower-than" || name == "slowlog-max-len" || name == "latency-monitor-threshold" ||
                  name == "hll-sparse-max-bytes") && !pi64(v, n))
                 return fail("argument couldn't be parsed into an integer");
@@ -513,6 +519,10 @@ void cmd_config(ext_ctx& c)
             }
             else if (name == "maxmemory" && parse_memory(v, n))
                 c.ci.set_max_memory(static_cast<size_t>(n));
+            else if (name == "client-query-buffer-limit" && parse_memory(v, n))
+                c.ci.set_read_buffer(static_cast<size_t>(n));
+            else if (name == "proto-max-bulk-len" && parse_memory(v, n))
+                c.ci.set_read_buffer(static_cast<size_t>(n) > SIZE_MAX / 2 ? SIZE_MAX : static_cast<size_t>(n) * 2);
             else if (name == "maxmemory-policy")
             {
                 const std::string p = lower(v);
