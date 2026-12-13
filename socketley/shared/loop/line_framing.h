@@ -180,7 +180,7 @@ inline constexpr size_t k_long_line = 256;
     size_t    room  = ends.cap;
     size_t    lines = 0;
     size_t    start = 0;
-    const auto reserve = [&](size_t more) {
+    const auto reserve = [&](size_t more) __attribute__((always_inline)) {
         if (__builtin_expect(room - n < more, 0))
         {
             ends.size = n;
@@ -190,7 +190,7 @@ inline constexpr size_t k_long_line = 256;
         }
     };
     // A line is empty when it ends where it starts, or one past it on a '\r'.
-    const auto add = [&](size_t end) {
+    const auto add = [&](size_t end) __attribute__((always_inline)) {
         out[n++] = static_cast<uint32_t>(end);
         lines += end != start && !(end == start + 1 && data[start] == '\r');
         start = end + 1;
@@ -227,7 +227,7 @@ inline constexpr size_t k_long_line = 256;
         reserve(64);
         do
         {
-            add(i + static_cast<size_t>(__builtin_ctzll(hit)));
+            add(i + static_cast<size_t>(static_cast<unsigned>(__builtin_ctzll(hit))));
             hit &= hit - 1;
         } while (hit);
     }
@@ -240,7 +240,7 @@ inline constexpr size_t k_long_line = 256;
         reserve(16);
         do
         {
-            add(i + static_cast<size_t>(__builtin_ctz(hit)));
+            add(i + static_cast<size_t>(static_cast<unsigned>(__builtin_ctz(hit))));
             hit &= hit - 1;
         } while (hit);
     }
