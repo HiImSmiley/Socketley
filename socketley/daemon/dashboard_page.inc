@@ -25,7 +25,6 @@ constexpr std::string_view dashboard_page = R"HTML(<!doctype html>
 .tile svg.spark line.x{stroke:var(--fg);stroke-width:1;opacity:.45;vector-effect:non-scaling-stroke}
 .tile .tip{position:absolute;right:12px;top:12px;font-size:12px;background:rgba(0,0,0,.55);border:1px solid var(--line);border-radius:8px;padding:3px 9px;pointer-events:none;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tile .tip i{font-style:normal;color:var(--mut)}
-.tile .tip div{margin-top:2px}
 .nav .cnt{margin-left:auto;font-size:11px;font-weight:700;min-width:20px;text-align:center;padding:1px 7px;border-radius:999px;background:var(--warn);color:#1a1300}
 .nav .cnt.crit{background:var(--bad);color:#fff}
 .fbar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;min-width:110px;margin-top:4px}
@@ -558,11 +557,12 @@ function line(name, key, fmt, span, scale) {
   const vals = h.d[key].map(v => v === null ? null : v * (scale || 1));
   return { vals, from: h.d.from, step: h.d.step, fmt, span };
 }
-// `ln` with a second line, `key2`, drawn on its scale in the second accent; `tip` says both for the hover.
-function line2(ln, name, key2, tip) {
+// `ln` with a second line, `key2`, drawn on its scale in the second accent; `say` writes its value at the pointer
+// into the tile's `.two`, which names it in that accent.
+function line2(ln, name, key2, say) {
   const h = series[name];
   if (!ln || !h.d[key2] || !h.d[key2].some(v => v !== null)) return ln;
-  return Object.assign(ln, { vals2: h.d[key2], tip });
+  return Object.assign(ln, { vals2: h.d[key2], say });
 }
 function spark(ln) {
   const s = document.createElementNS(SVGNS, 'svg'); s.setAttribute('class', 'spark'); s.setAttribute('viewBox', '0 0 100 30'); s.setAttribute('preserveAspectRatio', 'none');
@@ -608,11 +608,12 @@ function tile(icon, k, v, s, ln) {
     if (at < 0) return;
     const L = document.createElementNS(SVGNS, 'line'); const px = (at / (n - 1) * 100).toFixed(2);
     L.setAttribute('class', 'x'); L.setAttribute('x1', px); L.setAttribute('x2', px); L.setAttribute('y1', 0); L.setAttribute('y2', 30); S.append(L);
-    T.append(el('div', { class: 'tip' }, ln.fmt(ln.vals[at]) + ' ', el('i', { text: hhmm(ln.from + (at + 0.5) * ln.step) }),
-      ln.vals2 && ln.vals2[at] != null ? el('div', {}, ...ln.tip(ln.vals[at], ln.vals2[at])) : null));
+    T.append(el('div', { class: 'tip' }, ln.fmt(ln.vals[at]) + ' ', el('i', { text: hhmm(ln.from + (at + 0.5) * ln.step) })));
+    if (two && ln.vals2) two.textContent = ln.vals2[at] != null ? ln.say(ln.vals2[at]) : now2;
   };
+  const two = T.querySelector('.two'), now2 = two ? two.textContent : '';
   T.onmousemove = e => { const r = S.getBoundingClientRect(); hover = { k, x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) }; show(hover.x); };
-  T.onmouseleave = () => { hover = null; T.querySelector('.tip')?.remove(); S.querySelector('line')?.remove(); };
+  T.onmouseleave = () => { hover = null; T.querySelector('.tip')?.remove(); S.querySelector('line')?.remove(); if (two) two.textContent = now2; };
   if (hover && hover.k === k) show(hover.x);
   return T;
 }
@@ -646,8 +647,8 @@ function overview() {
       tile('upload', 'Out', rate(cur.bout), human(over.bytes_out) + ' since start', line('', 'out', rate)),
       tile('cpu', 'CPU', pct(cur.cpu), cpus + ' CPUs · ' + over.processes + ' processes', line('', 'cpu', pct, false, 1 / cpus)),
       tile('gauge', 'Memory', human(over.memory_bytes), over.daemon_memory_bytes === undefined ? 'held, daemon and workers'
-        : el('span', {}, 'held, ', el('span', { class: 'two', text: 'daemon ' + human(over.daemon_memory_bytes) }), ' and workers ' + human(Math.max(0, over.memory_bytes - over.daemon_memory_bytes))),
-        line2(line('', 'rss', exact, true), '', 'dmem', (all, d) => [el('span', { class: 'two', text: 'daemon ' + human(d) }), el('i', { text: ' · workers ' + human(Math.max(0, all - d)) })]))));
+        : el('span', {}, 'held, ', el('span', { class: 'two', text: 'daemon ' + human(over.daemon_memory_bytes) })),
+        line2(line('', 'rss', exact, true), '', 'dmem', d => 'daemon ' + exact(d)))));
   C.append(el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico('server')), el('span', { text: 'Runtimes' }), el('span', { class: 'n', text: String(rts.length) }))), table(rts));
 }
 function runtimes() {
