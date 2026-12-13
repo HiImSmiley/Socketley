@@ -3,7 +3,12 @@
 // agree and a client can compute it without asking.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
+#include <type_traits>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "../../cli/command_hashing.h"
 
@@ -66,11 +71,18 @@ inline constexpr uint16_t cache_crc16_update(uint16_t crc, std::string_view s)
         crc = static_cast<uint16_t>(t[7][b(0) ^ (crc >> 8)] ^ t[6][b(1) ^ (crc & 0xFFu)] ^ t[5][b(2)] ^
                                     t[4][b(3)] ^ t[3][b(4)] ^ t[2][b(5)] ^ t[1][b(6)] ^ t[0][b(7)]);
     }
-    for (; i < n; ++i)
-        crc = static_cast<uint16_t>(
-            static_cast<uint16_t>(crc << 8)
-            ^ cache_crc16_tab.v[((crc >> 8) ^ static_cast<uint8_t>(s[i])) & 0xFFu]);
-    return crc;
+    // The last r bytes in one step of the same form, whose loads do not wait on each other as a byte at a time does.
+    const size_t r = n - i;
+    if (r == 1)
+        return static_cast<uint16_t>(static_cast<uint16_t>(crc << 8)
+                                     ^ cache_crc16_tab.v[((crc >> 8) ^ static_cast<uint8_t>(s[i])) & 0xFFu]);
+    if (r == 0)
+        return crc;
+    uint16_t x = static_cast<uint16_t>(t[r - 1][static_cast<uint8_t>(s[i]) ^ (crc >> 8)]
+                                       ^ t[r - 2][static_cast<uint8_t>(s[i + 1]) ^ (crc & 0xFFu)]);
+    for (size_t j = 2; j < r; ++j)
+        x = static_cast<uint16_t>(x ^ t[r - 1 - j][static_cast<uint8_t>(s[i + j])]);
+    return x;
 }
 
 inline constexpr uint16_t cache_crc16(std::string_view s)
@@ -84,12 +96,66 @@ inline constexpr uint32_t cache_slot_count = 16384;
 
 // The whole key unless it carries a non-empty `{...}`: first `{`, first `}`
 // after it, Redis's rule to the letter.
+#if defined(__SSE2__)
+// Sixteen bytes a compare; the short rest is read as sixteen within its page and masked to the key, as memchr does.
+__attribute__((no_sanitize("address"))) inline size_t cache_find_byte_sse(const char* s, size_t n, char c, size_t from)
+{
+    const __m128i pat = _mm_set1_epi8(c);
+    for (; from + 16 <= n; from += 16)
+        if (const unsigned m = static_cast<unsigned>(
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + from)), pat))))
+            return from + static_cast<size_t>(__builtin_ctz(m));
+    if (from == n)
+        return std::string_view::npos;
+    if ((reinterpret_cast<uintptr_t>(s + from) & 4095u) <= 4096u - 16u)
+    {
+        const unsigned m = static_cast<unsigned>(
+                               _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + from)), pat)))
+                           & ((1u << (n - from)) - 1u);
+        return m ? from + static_cast<size_t>(__builtin_ctz(m)) : std::string_view::npos;
+    }
+    for (; from < n; ++from)
+        if (s[from] == c)
+            return from;
+    return std::string_view::npos;
+}
+#endif
+
+// A byte's first place from `from` on, without memchr's call, which costs more than a key's whole scan.
+constexpr size_t cache_find_byte(std::string_view s, char c, size_t from)
+{
+    const size_t n = s.size();
+    if (!std::is_constant_evaluated())
+    {
+        if (n - from > 64)
+            return s.find(c, from);
+#if defined(__SSE2__)
+        return cache_find_byte_sse(s.data(), n, c, from);
+#else
+        constexpr uint64_t ones = 0x0101010101010101ull;
+        const uint64_t pat = ones * static_cast<uint8_t>(c);
+        for (; from + 8 <= n; from += 8)
+        {
+            uint64_t w = 0;
+            std::memcpy(&w, s.data() + from, 8);
+            const uint64_t x = w ^ pat;
+            if (const uint64_t m = (x - ones) & ~x & (ones << 7))
+                return from + static_cast<size_t>(__builtin_ctzll(m) >> 3);
+        }
+#endif
+    }
+    for (; from < n; ++from)
+        if (s[from] == c)
+            return from;
+    return std::string_view::npos;
+}
+
 constexpr std::string_view cache_hash_tag(std::string_view key)
 {
-    const size_t open = key.find('{');
+    const size_t open = cache_find_byte(key, '{', 0);
     if (open == std::string_view::npos)
         return key;
-    const size_t close = key.find('}', open + 1);
+    const size_t close = cache_find_byte(key, '}', open + 1);
     if (close == std::string_view::npos || close == open + 1)
         return key;
     return key.substr(open + 1, close - open - 1);

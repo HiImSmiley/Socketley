@@ -3,6 +3,8 @@
 #include "../../socketley/shared/ipc/cache_shard_map.h"
 
 #include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <set>
 #include <string>
 #include <vector>
@@ -66,6 +68,40 @@ TEST_CASE("hash tags follow Redis's rule, including its corner cases")
     CHECK(cache_hash_tag("{a}b") == std::string_view("a"));
     CHECK(cache_hash_tag("ab")   == std::string_view("ab"));
     CHECK(cache_hash_tag("{}ab") == std::string_view("{}ab"));
+}
+
+TEST_CASE("a hash tag is found alike in a short key, which is scanned in place, and a long one, which is not")
+{
+    const std::string pad(40, 'x');
+    CHECK(cache_hash_tag(pad + "{tag}") == "tag");
+    CHECK(cache_hash_tag("{tag}" + pad) == "tag");
+    CHECK(cache_hash_tag(pad + "{" + pad + "}") == pad);
+    CHECK(cache_hash_tag(pad + "{}x") == pad + "{}x");
+    CHECK(cache_hash_tag(pad + "{" + pad) == pad + "{" + pad);
+    CHECK(cache_slot_of(pad + "{user1000}") == cache_slot_of("{user1000}"));
+    // And at compile time, where the scan is the only way.
+    static_assert(cache_slot_of("{user1000}.following") == cache_slot_of("{user1000}.followers"));
+    static_assert(cache_slot_of("123456789") == (0x31C3 & 16383));
+}
+
+TEST_CASE("a key that ends where its page ends is searched without reading the page after it")
+{
+    const long pg = ::sysconf(_SC_PAGESIZE);
+    char* m = static_cast<char*>(::mmap(nullptr, static_cast<size_t>(pg) * 2, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(m != MAP_FAILED);
+    REQUIRE(::mprotect(m + pg, static_cast<size_t>(pg), PROT_NONE) == 0);
+    const std::string keys[] = {"a", "ab{c}", "{x}yz", "myset", "key:000000123456", "0123456789{tag}xy", "{}{a}"};
+    for (const std::string& k : keys)
+        for (size_t back = 0; back < 20; ++back)
+        {
+            char* at = m + pg - k.size() - back;
+            std::memcpy(at, k.data(), k.size());
+            const std::string_view v(at, k.size());
+            CHECK(cache_slot_of(v) == cache_slot_of(std::string_view(k)));
+            CHECK(cache_hash_tag(v) == cache_hash_tag(std::string_view(k)));
+        }
+    ::munmap(m, static_cast<size_t>(pg) * 2);
 }
 
 TEST_CASE("bytes above 0x7f are hashed as unsigned")

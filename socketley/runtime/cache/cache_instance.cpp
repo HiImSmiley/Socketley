@@ -11172,12 +11172,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             parsed.reserve(queued.size() * 4);
             std::vector<int> counts;
             counts.reserve(queued.size());
+            // On the heap: as a local it gave every command this function runs a 17 KB frame and its stack probes.
+            std::vector<std::string_view> qargs(QUEUED_MAX_ARGS);
             for (const auto& q : queued)
             {
-                std::string_view qargs[QUEUED_MAX_ARGS];
                 int              qargc = 0;
                 size_t           qconsumed = 0;
-                if (resp::parse_message_views(q, qargs, QUEUED_MAX_ARGS, qargc,
+                if (resp::parse_message_views(q, qargs.data(), QUEUED_MAX_ARGS, qargc,
                                               qconsumed, read_bulk_limit()) != resp::parse_result::ok
                     || qargc <= 0)
                 {
@@ -11186,7 +11187,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                     return;
                 }
                 counts.push_back(qargc);
-                parsed.insert(parsed.end(), qargs, qargs + qargc);
+                parsed.insert(parsed.end(), qargs.begin(), qargs.begin() + qargc);
             }
 
             // The replies are produced into the connection's own buffer, taken
