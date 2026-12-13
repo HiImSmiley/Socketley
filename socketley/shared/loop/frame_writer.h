@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <cstring>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "backlog_gate.h"
@@ -46,7 +48,8 @@ public:
     {
         if (!m_loop)
             return;
-        if (m_send_armed)
+        // A descriptor still waiting for its send would reach the far end after its frame, and with the wrong one.
+        if (m_send_armed || m_fd_next >= 0)
             m_dead = true;
         else if (m_wire_off < m_wire.size())
             m_out.insert(m_off, m_wire, m_wire_off, std::string::npos);
@@ -75,6 +78,10 @@ public:
 
         if (res > 0)
         {
+            // The descriptor went with the send's first byte, however few of them the socket took.
+            if (m_fd_in_send)
+                m_fd_next = -1;
+            m_fd_in_send = false;
             m_wire_off += static_cast<size_t>(res);
             flush();                 // the rest of it, or the next batch
             return;
@@ -88,8 +95,21 @@ public:
 
         // Everything else, including a zero-length send of a non-empty buffer,
         // is the peer being gone.
+        m_fd_in_send = false;
         m_dead = true;
     }
+
+    // A descriptor for the frame just queued, sent with the next send of this writer: that send starts at or before
+    // the frame, so the far end, which queues descriptors as they come and hands each frame the oldest, has it by the
+    // time the frame is whole.  One at a time, as the far end reads them; false while one still waits.
+    bool attach_fd(int fd)
+    {
+        if (!m_loop || m_fd_next >= 0 || fd < 0)
+            return false;
+        m_fd_next = fd;
+        return true;
+    }
+    bool fd_waiting() const { return m_fd_next >= 0; }
 
     bool write(std::string_view framed, size_t cap = UNOWED)
     {
@@ -214,7 +234,24 @@ private:
         const uint32_t len  = static_cast<uint32_t>(std::min(left, MAX_SEND));
 
         m_send_req = { m_owner, nullptr, m_fd, len, op_write };
-        if (!m_loop->submit_write(m_fd, m_wire.data() + m_wire_off, len, &m_send_req))
+        if (m_fd_next >= 0)
+        {
+            m_iov = { m_wire.data() + m_wire_off, len };
+            m_msg = {};
+            m_msg.msg_iov        = &m_iov;
+            m_msg.msg_iovlen     = 1;
+            m_msg.msg_control    = m_ctl;
+            m_msg.msg_controllen = sizeof m_ctl;
+            struct cmsghdr* c = CMSG_FIRSTHDR(&m_msg);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type  = SCM_RIGHTS;
+            c->cmsg_len   = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(c), &m_fd_next, sizeof(int));
+            if (!m_loop->submit_sendmsg(m_fd, &m_msg, &m_send_req))
+                return;
+            m_fd_in_send = true;
+        }
+        else if (!m_loop->submit_write(m_fd, m_wire.data() + m_wire_off, len, &m_send_req))
             return;   // the submission queue had nothing to give; needs_retry()
 
         m_send_armed = true;
@@ -260,4 +297,11 @@ private:
     // What a submitted send is reading from, never touched while m_send_armed.
     std::string m_wire;
     size_t      m_wire_off{0};
+
+    // The descriptor the next send carries, and whether the one in flight carries it; the message it is read from.
+    int           m_fd_next{-1};
+    bool          m_fd_in_send{false};
+    struct iovec  m_iov{};
+    struct msghdr m_msg{};
+    alignas(struct cmsghdr) char m_ctl[CMSG_SPACE(sizeof(int))]{};
 };

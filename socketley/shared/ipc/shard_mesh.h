@@ -222,20 +222,25 @@ public:
 
     enum class fd_send : uint8_t { sent, busy, gone };
 
-    // One frame and one descriptor in a single sendmsg, made only while the writer owes nothing, since the frame
-    // must not land inside one the writer has half sent; what the socket does not take goes to the writer, which
-    // has nothing ahead of it.
+    // One frame and one descriptor in a single sendmsg while the writer owes nothing, since the frame must not land
+    // inside one the writer has half sent; what the socket does not take goes to the writer, which has nothing ahead
+    // of it.  Behind a busy writer the frame is queued and the descriptor rides on the writer's next send.
     fd_send send_with_fd(worker_proto::frame_type type, std::string_view payload, int fd)
     {
         if (!alive() || fd < 0)
             return fd_send::gone;
-        if (m_writer.pending() != 0 || m_writer.send_in_flight())
-            return fd_send::busy;
 
         std::string frame;
         frame.reserve(worker_proto::header_size + payload.size());
         append_header(frame, type, payload.size());
         frame.append(payload);
+
+        if (m_writer.pending() != 0 || m_writer.send_in_flight())
+        {
+            if (!m_writer.on_ring() || m_writer.fd_waiting() || !m_writer.write(frame, BACKLOG))
+                return fd_send::busy;
+            return m_writer.attach_fd(fd) ? fd_send::sent : fd_send::gone;
+        }
 
         struct iovec iov{ frame.data(), frame.size() };
         alignas(struct cmsghdr) char ctl[CMSG_SPACE(sizeof(int))]{};
