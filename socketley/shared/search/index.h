@@ -340,6 +340,10 @@ struct staged_batch
     uint64_t indexed{0}, deleted{0};
     bool rebuild{false};      // a whole new set of segments (a clear, or settings that cut text differently)
     std::string error_code, error;   // the batch fails as a whole when set
+    // The view and segment numbers it was staged against, which build() reads instead of the index's, as a merge on a
+    // lane of its own may change those meanwhile.
+    std::shared_ptr<const view> at;
+    std::vector<uint64_t> seg_ids;
 };
 
 struct built_batch
@@ -430,6 +434,18 @@ public:
     // `write_manifest` false the manifest left to the owner (a merge on a lane of its own), with `whole` every disk
     // segment merged into one wherever that drops a deleted document's bytes or a segment.
     std::optional<built_batch> plan_merge(bool write_manifest = true, bool whole = false) const;
+    // What a merge reads of the index, taken where the index changes (the loop), so plan_merge_of() can run on a lane
+    // of its own while batches go on: it holds nothing of the index that the index's end would take away.
+    struct merge_base
+    {
+        std::shared_ptr<const view> v;
+        std::vector<uint64_t> ids, ram;
+        options opts;
+        std::shared_ptr<std::atomic<uint64_t>> next_seg;
+    };
+    merge_base merge_base_now() const { return {m_view, m_seg_ids, m_ram_ids, m_opts, m_next_seg}; }
+    // plan_merge() of `base`, no manifest made or written: its owner writes the current one once it is published.
+    static std::optional<built_batch> plan_merge_of(const merge_base& base, bool whole = false);
     // The manifest of the view as it is, and that text written as the manifest (blocking).
     std::string current_manifest() const;
     bool store_manifest(const std::string& text, std::string& why) const;
@@ -461,7 +477,7 @@ private:
     std::shared_ptr<const view> m_view;
     std::vector<uint64_t> m_seg_ids;
     // Taken by each segment built, merged or flushed on the lane, never twice, whatever the loop publishes meanwhile.
-    mutable std::atomic<uint64_t> m_next_seg{1};
+    std::shared_ptr<std::atomic<uint64_t>> m_next_seg{std::make_shared<std::atomic<uint64_t>>(1)};
     std::unordered_map<std::string, ordinal> m_keys;   // primary key -> ordinal of the live document
     std::shared_ptr<live_slot> m_live{std::make_shared<live_slot>()};
     // The live fields brought along by a published batch: a live field is its source's, so a document written again

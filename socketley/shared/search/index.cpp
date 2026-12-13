@@ -838,9 +838,12 @@ std::string lower_ascii(std::string s)
 
 }   // namespace
 
-bool index::attach_docs(segment& seg, uint64_t id, std::string& why) const
+namespace
 {
-    seg.stored = doc_file::open(m_opts.dir + "/" + seg_name(id) + ".d", std::move(seg.doc_index), why);
+
+bool attach_docs_in(const index::options& o, segment& seg, uint64_t id, std::string& why)
+{
+    seg.stored = doc_file::open(o.dir + "/" + seg_name(id) + ".d", std::move(seg.doc_index), why);
     seg.doc_index = doc_table{};
     if (!seg.stored)
         return false;
@@ -848,12 +851,23 @@ bool index::attach_docs(segment& seg, uint64_t id, std::string& why) const
     return true;
 }
 
+bool write_file_in(const index::options& o, const std::string& name, std::string_view data, std::string& why)
+{
+    if (o.dir.empty())
+        return true;
+    return replace_file(o.dir + "/" + name, data, o.sync ? durability::data_and_dir : durability::none, &why);
+}
+
+}   // namespace
+
+bool index::attach_docs(segment& seg, uint64_t id, std::string& why) const
+{
+    return attach_docs_in(m_opts, seg, id, why);
+}
+
 bool index::write_file(const std::string& name, std::string_view data, std::string& why) const
 {
-    if (m_opts.dir.empty())
-        return true;
-    return replace_file(m_opts.dir + "/" + name, data, m_opts.sync ? durability::data_and_dir : durability::none,
-                        &why);
+    return write_file_in(m_opts, name, data, why);
 }
 
 std::vector<uint64_t> index::disk_ids(const std::vector<uint64_t>& ids) const
@@ -1208,8 +1222,8 @@ bool index::load(std::string& why)
             return false;
         }
         seg->index_keys();
-        if (m_next_seg.load() < id + 1)
-            m_next_seg.store(id + 1);
+        if (m_next_seg->load() < id + 1)
+            m_next_seg->store(id + 1);
         list.push_back(std::move(seg));
         ids.push_back(id);
     }
@@ -1334,6 +1348,8 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
 {
     const view& v = *m_view;
     staged_batch out;
+    out.at = m_view;
+    out.seg_ids = m_seg_ids;
     out.fields = *v.fields;
     out.settings = settings ? settings : v.settings;
     out.settings_text = settings_text ? *settings_text : v.settings_text;
@@ -1550,11 +1566,11 @@ built_batch index::build(staged_batch& staged, bool ram, socketley::parallel_bat
 {
     built_batch b;
     b.ram = ram && !m_opts.dir.empty() && !staged.rebuild;
-    const auto cutter = !staged.rebuild && staged.settings == m_view->settings
-                            ? m_view->cutter
+    const auto held = staged.at ? staged.at : m_view;
+    const auto cutter = !staged.rebuild && staged.settings == held->settings
+                            ? held->cutter
                             : std::make_shared<text_cutter>(staged.settings->text());
     // The words the index holds already, by documents, which decompounding weighs its splits by.
-    const auto held = m_view;
     const std::function<uint64_t(std::string_view)> vocabulary = [held](std::string_view w) -> uint64_t {
         uint64_t n = 0;
         for (const auto& seg : held->segs)
@@ -1572,8 +1588,8 @@ built_batch index::build(staged_batch& staged, bool ram, socketley::parallel_bat
                              *cutter, &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()),
                              lanes);
     seg->index_keys();
-    b.seg_id = m_next_seg.fetch_add(1);
-    std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;
+    b.seg_id = m_next_seg->fetch_add(1);
+    std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : staged.at ? staged.seg_ids : m_seg_ids;
     if (!seg->ordinals.empty() || !seg->tombstones.empty())
         ids.push_back(b.seg_id);
     b.manifest = manifest_text(ids, staged.fields, staged.settings_text, staged.primary_key);
@@ -1651,24 +1667,24 @@ bool index::store_manifest(const std::string& text, std::string& why) const
     return write_file("MANIFEST", text, why);
 }
 
-std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) const
+std::optional<built_batch> index::plan_merge_of(const merge_base& base, bool whole)
 {
     // A merge reads its segments whole once: none of it is kept in the cache searches read through.
     const cache_budget keep_none(0);
-    const view& v = *m_view;
+    const view& v = *base.v;
     size_t best = 0, best_docs = SIZE_MAX, width = 0;
     if (whole)
     {
         // Every disk segment from the first up to a RAM one, worth it where two or more go or a deletion is dropped.
         bool deletions = false;
         for (; width < v.segs.size() &&
-               std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[width]) == m_ram_ids.end();
+               std::find(base.ram.begin(), base.ram.end(), base.ids[width]) == base.ram.end();
              ++width)
             deletions = deletions || !v.deleted[width]->empty();
         if (width > 1 || (width == 1 && deletions))
             best_docs = 0;
     }
-    else if (v.segs.size() <= m_opts.max_segments)
+    else if (v.segs.size() <= base.opts.max_segments)
         return std::nullopt;
     // A tiered choice: the run of neighbouring disk segments of like size (the largest at most four times the
     // smallest) that costs least per segment taken away, up to ten at once; past twice the bound, or where no run of
@@ -1682,7 +1698,7 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
             for (size_t w = 1; w <= 10 && i + w <= v.segs.size(); ++w)
             {
                 const size_t k = i + w - 1;
-                if (std::find(m_ram_ids.begin(), m_ram_ids.end(), m_seg_ids[k]) != m_ram_ids.end())
+                if (std::find(base.ram.begin(), base.ram.end(), base.ids[k]) != base.ram.end())
                     break;
                 const size_t sz = std::max<size_t>(v.segs[k]->size(), 1);
                 n += sz;
@@ -1702,7 +1718,7 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
         }
     };
     if (!whole)
-        choose(v.segs.size() > 2 * m_opts.max_segments);
+        choose(v.segs.size() > 2 * base.opts.max_segments);
     if (!whole && best_docs == SIZE_MAX)
         choose(true);
     if (best_docs == SIZE_MAX)
@@ -1713,38 +1729,38 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
     for (size_t k = best; k < best + width; ++k)
         gone.push_back(*v.deleted[k]);
     built_batch b;
-    b.seg_id = m_next_seg.fetch_add(1);
+    b.seg_id = base.next_seg->fetch_add(1);
     // On disk, the merged documents go straight into their file, never all held at once.
     replaced_writer docs_file;
     std::optional<doc_writer> sink;
-    if (!m_opts.dir.empty())
+    if (!base.opts.dir.empty())
     {
-        if (!docs_file.open(m_opts.dir + "/" + seg_name(b.seg_id) + ".d"))
+        if (!docs_file.open(base.opts.dir + "/" + seg_name(b.seg_id) + ".d"))
         {
             b.ok = false;
-            b.error = "the documents of a merged segment cannot be written in " + m_opts.dir;
+            b.error = "the documents of a merged segment cannot be written in " + base.opts.dir;
             return b;
         }
         sink.emplace([&docs_file](std::string_view block) { return docs_file.write(block); });
     }
     // On disk, the postings too go out as they are made, so the merge holds no segment whole (W1b: a merge into one
     // segment of a 5.5 GB index peaked at 13.8 GB when it held them).
-    const std::string spill = m_opts.dir.empty() ? std::string() : m_opts.dir + "/" + seg_name(b.seg_id) + ".spill";
+    const std::string spill = base.opts.dir.empty() ? std::string() : base.opts.dir + "/" + seg_name(b.seg_id) + ".spill";
     auto merged = merge_segments(parts, gone, best > 0, sink ? &*sink : nullptr, spill);
     if (!merged)
     {
         b.ok = false;
-        b.error = "the postings of a merged segment could not be written beside it in " + m_opts.dir;
+        b.error = "the postings of a merged segment could not be written beside it in " + base.opts.dir;
         return b;
     }
     if (sink)
     {
         const bool written = sink->finish();
         merged->doc_index = sink->take();
-        if (!written || !docs_file.commit(m_opts.sync ? durability::data_and_dir : durability::none))
+        if (!written || !docs_file.commit(base.opts.sync ? durability::data_and_dir : durability::none))
         {
             b.ok = false;
-            b.error = "the documents of a merged segment could not be written in " + m_opts.dir;
+            b.error = "the documents of a merged segment could not be written in " + base.opts.dir;
             return b;
         }
     }
@@ -1754,35 +1770,45 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
         b.merged.push_back(k);
         b.sources.push_back(v.segs[k]);
     }
-    std::vector<uint64_t> ids;
-    for (size_t k = 0; k < m_seg_ids.size(); ++k)
-    {
-        if (k == best)
-            ids.push_back(b.seg_id);
-        if (k < best || k >= best + width)
-            ids.push_back(m_seg_ids[k]);
-    }
-    b.manifest = manifest_text(ids, *v.fields, v.settings_text, v.primary_key);
-    if (!m_opts.dir.empty())
+    if (!base.opts.dir.empty())
     {
         // The segment file written part by part, its spilled postings copied, never the whole file held.
         replaced_writer seg_file_out;
-        const bool streamed = seg_file_out.open(m_opts.dir + "/" + seg_name(b.seg_id)) &&
+        const bool streamed = seg_file_out.open(base.opts.dir + "/" + seg_name(b.seg_id)) &&
                               merged->write_to([&seg_file_out](std::string_view part) { return seg_file_out.write(part); }) &&
-                              seg_file_out.commit(m_opts.sync ? durability::data_and_dir : durability::none);
+                              seg_file_out.commit(base.opts.sync ? durability::data_and_dir : durability::none);
         if (!streamed)
-            b.error = "the merged segment could not be written in " + m_opts.dir;
-        if (!streamed || !write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
-            (write_manifest && !write_file("MANIFEST", b.manifest, b.error)) ||
-            !merged->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
+            b.error = "the merged segment could not be written in " + base.opts.dir;
+        if (!streamed || !write_vectors_file(base.opts.dir, b.seg_id, *merged, base.opts.sync, b.error) ||
+            !merged->page_out(base.opts.dir + "/" + seg_name(b.seg_id), b.error))
             b.ok = false;
-        else if (!merged->doc_index.empty() && !attach_docs(*merged, b.seg_id, b.error))
+        else if (!merged->doc_index.empty() && !attach_docs_in(base.opts, *merged, b.seg_id, b.error))
             b.ok = false;
     }
     // The short starts' summaries made here, off the searches, as the merged segment is not published yet.
     if (b.ok)
         merged->warm_prefixes();
     b.seg = std::move(merged);
+    return b;
+}
+
+std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) const
+{
+    auto b = plan_merge_of(merge_base_now(), whole);
+    if (!b || !b->ok)
+        return b;
+    // The manifest with the merged segment in place of its sources.
+    std::vector<uint64_t> ids;
+    for (size_t k = 0; k < m_seg_ids.size(); ++k)
+    {
+        if (k == b->merged.front())
+            ids.push_back(b->seg_id);
+        if (k < b->merged.front() || k > b->merged.back())
+            ids.push_back(m_seg_ids[k]);
+    }
+    b->manifest = manifest_text(ids, *m_view->fields, m_view->settings_text, m_view->primary_key);
+    if (write_manifest && !write_file("MANIFEST", b->manifest, b->error))
+        b->ok = false;
     return b;
 }
 
@@ -1824,7 +1850,7 @@ std::optional<built_batch> index::flush(uint64_t journal_from) const
     for (size_t k = first; k < v.segs.size(); ++k)
         gone.push_back(*v.deleted[k]);
     built_batch b;
-    b.seg_id = m_next_seg.fetch_add(1);
+    b.seg_id = m_next_seg->fetch_add(1);
     replaced_writer docs_file;
     if (!docs_file.open(m_opts.dir + "/" + seg_name(b.seg_id) + ".d"))
     {

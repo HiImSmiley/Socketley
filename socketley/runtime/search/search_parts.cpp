@@ -101,23 +101,73 @@ void search_run::apply_part(const std::string& uid, uint32_t k, std::vector<writ
         }
         lib->publish(*staged, *built);
         const uint64_t deleted = staged->deleted;
-        // Too many segments: the smallest neighbours merged before the share is answered.
-        m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); },
-                      [this, uid, k, lib, merge, dir, deleted, done]() mutable {
-            api_index* now = find_index(uid);
-            if (now && k < now->parts.size() && now->parts[k].get() == lib)
-            {
-                if (*merge && (*merge)->ok && lib->publish_merge(**merge))
+        // Far past the bound, the merge lane has fallen behind: the smallest neighbours merged here, before the share is
+        // answered, as the segments would otherwise pile up under a steady stream of writes.
+        if (lib->current()->segs.size() > 3 * lib->opts().max_segments)
+        {
+            m_lane.submit(0, [lib, merge] { *merge = lib->plan_merge(); },
+                          [this, uid, k, lib, merge, dir, deleted, done]() mutable {
+                api_index* now = find_index(uid);
+                if (now && k < now->parts.size() && now->parts[k].get() == lib)
                 {
-                    ++m_fig.merges;
-                    const std::string seg = dir + "/seg-" + std::to_string((*merge)->seg_id);
-                    for (const std::string& f : {seg, seg + ".d"})
-                        if (struct stat st{}; ::stat(f.c_str(), &st) == 0)
-                            m_fig.merge_bytes += static_cast<uint64_t>(st.st_size);
+                    if (*merge && (*merge)->ok && lib->publish_merge(**merge))
+                        count_merge(dir, (*merge)->seg_id);
+                    lib->collect();
                 }
-                lib->collect();
-            }
-            done({}, {}, deleted);
+                done({}, {}, deleted);
+            });
+            return;
+        }
+        // A merge published while the batch was built left the manifest the build wrote without the merged segment:
+        // written again behind it before the share is answered.
+        if (std::string now = lib->current_manifest(); now != built->manifest)
+        {
+            m_lane.submit(0, [path = dir + "/MANIFEST", now = std::move(now), sync = lib->opts().sync] {
+                if (!replace_file(path, now, sync ? durability::data_and_dir : durability::none)) {}
+            }, [this, uid, k, lib, deleted, done]() {
+                merge_later(uid, k, lib);
+                done({}, {}, deleted);
+            });
+            return;
+        }
+        merge_later(uid, k, lib);
+        done({}, {}, deleted);
+    });
+}
+
+void search_run::count_merge(const std::string& dir, uint64_t seg_id)
+{
+    ++m_fig.merges;
+    const std::string seg = dir + "/seg-" + std::to_string(seg_id);
+    for (const std::string& f : {seg, seg + ".d"})
+        if (struct stat st{}; ::stat(f.c_str(), &st) == 0)
+            m_fig.merge_bytes += static_cast<uint64_t>(st.st_size);
+}
+
+void search_run::merge_later(const std::string& uid, uint32_t k, index* lib)
+{
+    if (lib->current()->segs.size() <= lib->opts().max_segments || !m_merging.insert(lib).second)
+        return;
+    auto base = std::make_shared<index::merge_base>(lib->merge_base_now());
+    auto merge = std::make_shared<std::optional<built_batch>>();
+    m_merge_lane.submit(0, [base, merge] { *merge = index::plan_merge_of(*base); }, [this, uid, k, lib, base, merge]() {
+        m_merging.erase(lib);
+        api_index* now = find_index(uid);
+        // An index gone or made anew meanwhile keeps the files the merge wrote: they are no segment its manifest names.
+        if (!*merge || !(*merge)->ok || !now || k >= now->parts.size() || now->parts[k].get() != lib ||
+            !lib->publish_merge(**merge))
+            return;
+        count_merge(base->opts.dir, (*merge)->seg_id);
+        // The manifest naming the merged segment, behind every write handed to the lane before it; the sources' files
+        // are let go only once no manifest names them, and the next merge where more are due.
+        m_lane.submit(0, [path = base->opts.dir + "/MANIFEST", text = lib->current_manifest(), sync = base->opts.sync] {
+            if (!replace_file(path, text, sync ? durability::data_and_dir : durability::none)) {}
+        }, [this, uid, k, lib]() {
+            api_index* again = find_index(uid);
+            if (!again || k >= again->parts.size() || again->parts[k].get() != lib)
+                return;
+            lib->collect();
+            merge_later(uid, k, lib);
         });
     });
 }

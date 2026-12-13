@@ -696,6 +696,9 @@ bool search_run::start(std::string& why)
     m_lane.name("search-write");
     if (!m_lane.attach(m_io))
         m_lane.stop();
+    m_merge_lane.name("search-merge");
+    if (!m_merge_lane.attach(m_io))
+        m_merge_lane.stop();
     load_es_meta();
     load_ts_meta();
     setup_archive();
@@ -753,6 +756,8 @@ void search_run::stop()
     if (m_bucket)
         m_bucket->stop();
     // The task lines and index writes already answered for are written before the lane goes, not dropped with it.
+    // A merge not yet published is dropped: its files are no segment a manifest names.
+    m_merge_lane.retire(m_loop);
     m_lane.stop_after_work();
     m_lane.retire(m_loop);
     m_log_lane.stop_after_work();

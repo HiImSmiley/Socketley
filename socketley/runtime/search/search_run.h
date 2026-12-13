@@ -1101,6 +1101,11 @@ private:
     void apply_part(const std::string& uid, uint32_t k, std::vector<write_op> ops, std::optional<std::string> pk,
                     bool force_pk, std::shared_ptr<const index_settings> settings,
                     std::optional<std::string> settings_text, applied_fn done);
+    // Partition `k`'s smallest neighbours merged on the merge lane where it holds more segments than its bound, the
+    // manifest written behind it on the lane and the next merge after, one at a time a partition.
+    void merge_later(const std::string& uid, uint32_t k, index* lib);
+    // A merge counted in the stats, with the bytes it wrote.
+    void count_merge(const std::string& dir, uint64_t seg_id);
     // The same for several partitions, one after the other.
     void apply_parts(const std::string& uid, std::vector<uint32_t> ks, std::vector<std::vector<write_op>> ops,
                      std::optional<std::string> pk, bool force_pk, std::shared_ptr<const index_settings> settings,
@@ -1153,6 +1158,9 @@ private:
     std::unique_ptr<socketley::parallel_batch> m_cut_lanes;
     // The lane that writes: segments, manifests, the task log; one thread, so writes stay in order.
     socketley::hash_pool m_lane{1};
+    // The merges of partitions written without a journal, beside the lane, so a share's answer never waits for one.
+    socketley::hash_pool m_merge_lane{1};
+    std::unordered_set<const index*> m_merging;
     // The lane of tasks.log and of what is written behind its lines (a replica's place, a node's place in the log): one
     // thread of its own, so a line and the answer that waits for it never stand behind a segment being built.
     socketley::hash_pool m_log_lane{1};
