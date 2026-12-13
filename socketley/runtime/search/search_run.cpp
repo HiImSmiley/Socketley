@@ -1092,13 +1092,18 @@ void search_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
 
 std::string search_run::stats() const
 {
-    uint64_t docs = 0;
+    uint64_t docs = 0, written = 0;
     for (const auto& [uid, ix] : m_indexes)
+    {
         docs += ix->documents();
+        for (size_t k = 0; k < ix->writes.size(); ++k)
+            written += ix->writes[k];
+    }
     size_t pending = 0;
     for (size_t at = open_from(); at < m_tasks.size(); ++at)
         pending += m_tasks[at]->status == "enqueued" || m_tasks[at]->status == "processing";
     std::string out = "indexes:" + std::to_string(m_indexes.size()) + "\ndocuments:" + std::to_string(docs) +
+                      "\npartitions_written:" + std::to_string(written) +
                       "\ntasks_pending:" + std::to_string(pending) +
                       "\nsearches:" + std::to_string(m_owner.m_stat_searches) +
                       "\nwrites:" + std::to_string(m_owner.m_stat_writes) +

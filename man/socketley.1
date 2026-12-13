@@ -27973,13 +27973,18 @@ the answer carries the header
 .PP
 With
 .BI "\-\-shards " n
-each index made from then on is kept in
-.I n
-partitions (or as many as its
+each index made from then on is kept in one partition, or in as many as its
 .B \-\-schema
 line's
-.BR partitions= ,
-1 to 64), a document in the one its primary key hashes to. Shard
+.B partitions=
+(1 to 64), a document in the one its primary key hashes to. A search walks
+each partition's words, which are nearly as many as the whole index's, so four
+partitions answer it with about four times the work of one: split only an index
+that takes more writes than one shard indexes, with
+.B partitions=
+or
+.BR "search repartition" .
+Shard
 .I i
 writes the partitions
 .I k
@@ -27989,17 +27994,17 @@ mod
 .I n
 =
 .IR i ,
-and reads the others as their shards write them, so each shard answers a
-search, a multi\-search and a facet search over every partition itself, the
-hits merged as a federated search merges them. Shard 0 keeps the tasks, the
-keys and the list of indexes: every other request a shard takes is handed to
-shard 0, which runs each task over all the partitions and answers it once
-every shard reads what it did. Each shard holds every partition in memory.
+and reads the others as their shards write them, so it answers a
+search, a multi\-search, a facet search and a document read over every partition
+itself, the hits merged as a federated search merges them. Shard 0 keeps the
+tasks, the keys and the list of indexes: every other request a shard takes is
+handed to shard 0, which runs each task over all the partitions and answers it
+once every shard reads what it did. Each shard holds every partition in memory.
 .B \-\-shards
 changes only while the runtime is stopped, and moves no document: the
 partitions are shared out again at the next start. An index made before keeps
-its partitions; swapping or renaming an index kept in more than one partition
-is refused for now.
+its partitions; swapping or renaming an index is refused for now while the
+runtime has more than one shard.
 .PP
 The script of
 .B \-\-lua

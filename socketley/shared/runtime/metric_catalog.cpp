@@ -820,6 +820,7 @@ constexpr family search_no_hits{"socketley_search_queries_no_hits_total", kind::
 constexpr field search_fields[] = {
     gauge("indexes", "socketley_search_indexes", "Indexes a search runtime holds.", merge::first),
     unnamed("documents", merge::first),
+    unnamed("partitions_written", merge::sum),
     field{"documents_", search_documents, "index", {}, merge::first, true},
     field{"segments_", search_segments, "index", {}, merge::first, true},
     field{"disk_bytes_", search_disk, "index", {}, merge::first, true},

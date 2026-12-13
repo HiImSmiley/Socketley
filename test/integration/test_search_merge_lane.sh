@@ -68,8 +68,9 @@ same "a search counts every document" "$(count)" "16000"
 daemon_restart
 wait_health "$P"
 same "and after a restart too" "$(count)" "16000"
-left=$(ls "$T/two/indexes/m"/p*/ 2>/dev/null | grep -c '^seg-[0-9]*$')
-named=$(python3 -c 'import sys,json; print(sum(len(json.load(open(f))["segments"]) for f in sys.argv[1:]))' "$T/two/indexes/m"/p*/MANIFEST)
+# One partition is the index's directory itself, several are p0, p1...
+left=$(find "$T/two/indexes/m" -name 'seg-*' | grep -c '/seg-[0-9]*$')
+named=$(python3 -c 'import sys,json; print(sum(len(json.load(open(f))["segments"]) for f in sys.argv[1:]))' $(find "$T/two/indexes/m" -name MANIFEST))
 same "no segment file is left that no manifest names" "$left" "$named"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

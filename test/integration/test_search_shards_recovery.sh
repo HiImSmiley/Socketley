@@ -30,7 +30,8 @@ trap daemon_stop EXIT
 echo "=== Integration: a --shards runtime's acknowledged writes survive kill -9 of any shard ==="
 daemon_start "$BIN"
 search_keys "$T/keys"
-"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --shards 3 -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
+printf 'r private partitions=3\n' > "$T/schema"
+"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --schema "$T/schema" --shards 3 -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 # The shard workers listening on the port (each its own listener), the daemon aside.
 shard_pids() { ss -ltnpH "sport = :$P" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | sort -u; }
 whole() { [ "$(shard_pids | wc -l)" -eq 3 ] && curl -s -o /dev/null "http://127.0.0.1:$P/health"; }

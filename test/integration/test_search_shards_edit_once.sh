@@ -31,7 +31,8 @@ trap daemon_stop EXIT
 echo "=== Integration: an edition of an index in partitions is done once ==="
 daemon_start "$BIN"
 search_keys "$T/keys"
-"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --shards 2 --fsync always -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
+printf 'n private partitions=2\nm private partitions=2\n' > "$T/schema"
+"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --schema "$T/schema" --shards 2 --fsync always -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_health "$P"
 workers() { ss -ltnpH "sport = :$P" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | sort -u; }
 killed() {

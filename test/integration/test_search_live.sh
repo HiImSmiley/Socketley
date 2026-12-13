@@ -100,7 +100,8 @@ same "and a value that is no string, boolean or null" \
 
 # Two shards, each answering searches from its own copies of the partitions: a change reaches both, through shard 0
 # as every write does, whichever shard took it.
-"$BIN" create search s2 -p "$P2" --keys "$T/keys" --dir "$T/s2" --schema "$T/schema" --shards 2 -s >/dev/null 2>&1 \
+printf 'people private pk=id search=name live=online partitions=2\n' > "$T/schema2"
+"$BIN" create search s2 -p "$P2" --keys "$T/keys" --dir "$T/s2" --schema "$T/schema2" --shards 2 -s >/dev/null 2>&1 \
     || bad "create search s2" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_health "$P2"
 wait_task "$P2" "$(api "$P2" POST /indexes/people/documents --data-binary @"$T/docs.json" | task_of)" >/dev/null

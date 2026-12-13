@@ -70,7 +70,8 @@ for k in 0 1 2; do
     pc_make "p$k" "$T/base/s/indexes/r/p$k" || { bad "device p$k" "dm-flakey"; exit 1; }
 done
 daemon_start "$BIN"
-"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/base/s" --shards 3 --fsync always -s >/dev/null 2>&1 ||
+printf 'r private partitions=3\n' > "$T/schema"
+"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/base/s" --schema "$T/schema" --shards 3 --fsync always -s >/dev/null 2>&1 ||
     bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do whole && break; sleep 0.1; done
 same "three shard workers listen" "$(shard_pids | wc -l | tr -d ' ')" "3"

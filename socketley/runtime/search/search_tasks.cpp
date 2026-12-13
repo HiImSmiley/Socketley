@@ -39,10 +39,11 @@ api_index* search_run::make_index(const std::string& uid, std::optional<std::str
         why = "the index `" + uid + "` did not open at start; its files are kept until it does";
         return nullptr;
     }
-    // One partition a shard, each written by its own; the shards that write the others make theirs with the task.
+    // One partition, which every shard searches and shard 0 writes, since each partition walks a dictionary nearly the
+    // whole index's size; a schema's partitions= or search-repartition splits a large one over the shards.
     auto a = std::make_unique<api_index>();
     a->uid = uid;
-    a->partitions = m_nshards;
+    a->partitions = 1;
     if (const schema_line* d = declared(uid); d && d->partitions)
         a->partitions = d->partitions;
     if (!open_parts(*a, pk, true, why) || !a->current() || !attach_journal(*a, why))
