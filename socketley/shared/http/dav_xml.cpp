@@ -67,7 +67,9 @@ char* two(char* p, unsigned v)
 
 char* put(char* p, std::string_view s)
 {
-    std::memcpy(p, s.data(), s.size());
+    // An empty view may hold no pointer at all, and memcpy from null is undefined even for no bytes.
+    if (!s.empty())
+        std::memcpy(p, s.data(), s.size());
     return p + s.size();
 }
 

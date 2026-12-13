@@ -317,7 +317,14 @@ void journal_case(std::string_view in)
         std::string out;
         switch (r.type)
         {
-            case record_type::put:  encode_put_record(out, r.key, r.meta); break;
+            // A segment put decodes as a put with its offset set, so a put with an offset encodes as one again.
+            case record_type::put:
+            case record_type::sput:
+                if (r.seg_off >= 0)
+                    encode_seg_put_record(out, r.key, r.meta, r.seg_off);
+                else
+                    encode_put_record(out, r.key, r.meta);
+                break;
             case record_type::vput: encode_version_record(out, r.key, r.meta); break;
             case record_type::del:  encode_delete_record(out, r.key, r.mtime_ms); break;
             case record_type::vdel: encode_version_drop_record(out, r.key, r.version_id); break;

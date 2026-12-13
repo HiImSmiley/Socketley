@@ -1045,8 +1045,8 @@ TEST_CASE("validator: of a set's signatures the first eight are looked at")
         for (int i = 0; i < junk; ++i)
         {
             std::string s = sigs[0];
-            s[16] = static_cast<char>(s[16] ^ 0x55);
-            s[17] = static_cast<char>(i);
+            const char tag[2] = {static_cast<char>(sigs[0].at(16) ^ 0x55), static_cast<char>(i)};
+            s.replace(16, 2, tag, 2);
             out.push_back(s);
         }
         out.push_back(sigs[0]);
