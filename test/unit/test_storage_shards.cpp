@@ -111,12 +111,15 @@ struct cluster : shard_transport
     uint64_t                             calls{0};
     // Whether each shard tells the others it started, after which its drops go only to the siblings that asked.
     bool                                 announce{true};
+    // The largest body a store keeps as a record of its bucket's segment log; 0 keeps every body a file.
+    uint64_t                             seg_max{store_options{}.seg_max};
     // Requests the transport keeps back, delivered in order once `release` is called, for the cases that race one.
     std::function<bool(const task&)>     hold_back;
     std::deque<task>                     held_back;
 
-    cluster(std::string d, uint32_t shards, uint64_t max_bytes = 0, bool announce_starts = true)
-        : dir(std::move(d)), announce(announce_starts)
+    cluster(std::string d, uint32_t shards, uint64_t max_bytes = 0, bool announce_starts = true,
+            uint64_t seg_max_bytes = store_options{}.seg_max)
+        : dir(std::move(d)), announce(announce_starts), seg_max(seg_max_bytes)
     {
         start(shards, max_bytes);
     }
@@ -136,6 +139,7 @@ struct cluster : shard_transport
             o.shard     = i;
             o.nshards   = n;
             o.max_bytes = max_bytes;
+            o.seg_max   = seg_max;
             mb->store = std::make_unique<object_store>(mb->loop, *mb->io, o);
             std::string err;
             const bool ok = mb->store->open(err, &mb->report);
@@ -239,6 +243,14 @@ struct cluster : shard_transport
         }
     }
 
+    // The end of each shard's turn, where the runtime writes and syncs what the turn appended to a segment log
+    // (storage_run::on_turn): a small body's record is answered only after it.
+    void end_turns()
+    {
+        for (auto& mb : m)
+            mb->store->on_loop_turn();
+    }
+
     // Until `done`, or `budget_ms` of the clock: the budget was a count of turns, each a millisecond's wait on shard
     // 0's ring alone, which a busy machine ran through in well under its 10 s while a sync was still on the disk.
     bool until(const std::function<bool()>& done, int budget_ms = 60000)
@@ -249,8 +261,12 @@ struct cluster : shard_transport
             pump();
             for (auto& mb : m)
                 mb->loop.poll_completions(0);
+            end_turns();
             if (!done())
+            {
                 m[0]->loop.poll_completions(1);
+                end_turns();
+            }
         }
         return done();
     }
@@ -262,6 +278,7 @@ struct cluster : shard_transport
             pump();
             for (auto& mb : m)
                 mb->loop.poll_completions(0);
+            end_turns();
         }
     }
 
@@ -902,34 +919,40 @@ TEST_CASE("a change is dropped only on the siblings that read from its slot, and
     CHECK(c.m[a]->node->counters().hot_holds_out == before + 1);
 }
 
-TEST_CASE("a change made while a drop of the key is on its way is answered only after that sibling has dropped it")
+// The two homes a small plain body has on its owner: a file taken from the bucket's pool, or a record of the bucket's
+// segment log. A change is answered only after every sibling that read the key has dropped it, whichever it took. (A
+// body past the log's largest is past what a sibling keeps a copy of too, hot_max_object, so no drop waits for it.)
+static void drop_on_its_way(uint64_t seg_max, size_t size, bool record)
 {
     tmpdir d;
-    cluster c(d.path, 4);
+    cluster c(d.path, 4, 0, true, seg_max);
     REQUIRE(c.make_bucket(0, "bkt") == st::ok);
     const std::string key = "k";
     const uint32_t owner = object_owner("bkt", key, 4);
     const uint32_t reader = (owner + 1) % 4;
-    // A put that takes a file from the pool answers before its syncs, so the next put of the key starts before its
-    // drops are answered; the first puts make the pool.
+    // The first puts make the pool; a put from it answers before its syncs, so the next put of the key starts before
+    // its drops are answered. A record is answered at its log's sync, which the end of the turn begins.
     for (unsigned i = 0; i < 3; ++i)
     {
         bool filled = false;
-        auto fill = c.begin(owner, "bkt", key, pattern(3000, 1), false, [&](put_result) { filled = true; }, {}, true);
+        auto fill = c.begin(owner, "bkt", key, pattern(size, 1), false, [&](put_result) { filled = true; }, {}, true);
         REQUIRE(c.until([&] { return filled; }));
         c.settle();
     }
     REQUIRE(c.warm(reader, "bkt", key));
+    const store_totals was = c.m[owner]->store->totals();
+    if (!record)
+        REQUIRE(was.pool_ready > 0);
 
-    // The reader's drops are kept back while two puts from the pool land on the owner, one behind the other.
+    // The reader's drops are kept back while two puts land on the owner, one behind the other.
     c.hold_back = [&](const cluster::task& t)
     {
         wire::op o{};
         return t.peer == reader && wire::request_op(t.payload, o) && o == wire::op::hot_drop;
     };
     bool one = false, two = false;
-    auto p1 = c.begin(owner, "bkt", key, pattern(3000, 2), false, [&](put_result r) { CHECK(r.status == st::ok); one = true; }, {}, true);
-    auto p2 = c.begin(owner, "bkt", key, pattern(3000, 3), false, [&](put_result r) { CHECK(r.status == st::ok); two = true; }, {}, true);
+    auto p1 = c.begin(owner, "bkt", key, pattern(size, 2), false, [&](put_result r) { CHECK(r.status == st::ok); one = true; }, {}, true);
+    auto p2 = c.begin(owner, "bkt", key, pattern(size, 3), false, [&](put_result r) { CHECK(r.status == st::ok); two = true; }, {}, true);
     c.until([&] { return one || two; }, 500);
     // Neither may be answered while the reader still answers the version both replaced.
     CHECK_FALSE(one);
@@ -939,6 +962,22 @@ TEST_CASE("a change made while a drop of the key is on its way is answered only 
     c.release();
     REQUIRE(c.until([&] { return one && two; }));
     CHECK_FALSE(c.held(reader, "bkt", key));
+    // Each took the home the case is about.
+    CHECK(c.m[owner]->store->totals().seg_puts - was.seg_puts == (record ? 2u : 0u));
+    // The reader answers the version its owner kept, one of the two: neither was answered before the other began.
+    std::string body, at_owner;
+    REQUIRE(c.get(owner, "bkt", key, at_owner) == st::ok);
+    REQUIRE(c.get(reader, "bkt", key, body) == st::ok);
+    CHECK((at_owner == pattern(size, 2) || at_owner == pattern(size, 3)));
+    CHECK(body == at_owner);
+}
+
+TEST_CASE("a change made while a drop of the key is on its way is answered only after that sibling has dropped it")
+{
+    // A store that keeps every body a file (SOCKETLEY_STORAGE_SEG_MAX=0): the put takes one from the pool.
+    SUBCASE("a small body's file from the pool") { drop_on_its_way(0, 3000, false); }
+    // A small plain body, a record of its bucket's segment log.
+    SUBCASE("a small body's record in the segment log") { drop_on_its_way(store_options{}.seg_max, 3000, true); }
 }
 
 TEST_CASE("until its siblings have answered its start, an owner drops a change on every one of them")
@@ -1547,14 +1586,25 @@ TEST_CASE("the wire forms round-trip and refuse what is not theirs")
     }
     CHECK_FALSE(wire::request_op("*1\r\n$4\r\nPING\r\n", o));
     CHECK_FALSE(wire::request_op("", o));
-    std::string flipped = enc;
-    // A byte of the record, which ends before the cause and the origin: four strings and three flags, and a rename's
-    // old key, empty.
-    const size_t tail = 1 + 16 + 3 + 4 + req.who.principal.size() + req.who.source_ip.size() +
-                        req.who.source_version.size() + req.who.stamp.size();
-    flipped[flipped.size() - tail - 5] ^= 0x10;
-    commit_request junk;
-    CHECK_FALSE(wire::decode_commit(flipped, junk));
+    // A flipped byte anywhere in the record or its length, which its checksum and its length catch. The record is
+    // found by its own bytes, so what the commit carries after it (the origin, a rename's old key, a segment record's
+    // image) moves nothing here.
+    {
+        std::string rec;
+        encode_put_record(rec, req.key, req.meta);
+        const size_t at = enc.find(rec);
+        REQUIRE(at != std::string::npos);
+        REQUIRE(at >= 4);
+        CHECK(enc.find(rec, at + 1) == std::string::npos);
+        for (size_t i = at - 4; i < at + rec.size(); ++i)
+        {
+            std::string flipped = enc;
+            flipped[i] ^= 0x10;
+            commit_request junk;
+            INFO("byte " << i - at << " of the record");
+            CHECK_FALSE(wire::decode_commit(flipped, junk));
+        }
+    }
 
     list_query q;
     q.prefix = "p/";
