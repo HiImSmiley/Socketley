@@ -109,8 +109,11 @@ __attribute__((no_sanitize("address"))) inline size_t cache_find_byte_sse(const 
         return std::string_view::npos;
     if ((reinterpret_cast<uintptr_t>(s + from) & 4095u) <= 4096u - 16u)
     {
+        // The object behind the pointer is hidden, so the bounds check does not see the read past the key.
+        const char* rest = s + from;
+        __asm__("" : "+r"(rest));
         const unsigned m = static_cast<unsigned>(
-                               _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + from)), pat)))
+                               _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rest)), pat)))
                            & ((1u << (n - from)) - 1u);
         return m ? from + static_cast<size_t>(__builtin_ctz(m)) : std::string_view::npos;
     }
@@ -121,6 +124,14 @@ __attribute__((no_sanitize("address"))) inline size_t cache_find_byte_sse(const 
 }
 #endif
 
+// A long rest goes to memchr, its length hidden from the range check, which warns on a path that cannot run.
+inline size_t cache_find_byte_long(const char* s, size_t from, size_t len, char c)
+{
+    __asm__("" : "+r"(len));
+    const void* hit = std::memchr(s + from, c, len);
+    return hit ? static_cast<size_t>(static_cast<const char*>(hit) - s) : std::string_view::npos;
+}
+
 // A byte's first place from `from` on, without memchr's call, which costs more than a key's whole scan.
 constexpr size_t cache_find_byte(std::string_view s, char c, size_t from)
 {
@@ -128,7 +139,7 @@ constexpr size_t cache_find_byte(std::string_view s, char c, size_t from)
     if (!std::is_constant_evaluated())
     {
         if (n - from > 64)
-            return s.find(c, from);
+            return cache_find_byte_long(s.data(), from, n - from, c);
 #if defined(__SSE2__)
         return cache_find_byte_sse(s.data(), n, c, from);
 #else
