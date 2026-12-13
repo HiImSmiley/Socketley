@@ -689,6 +689,13 @@ ext_ctx::server_facts ext_ctx::server() const
 
 void ext_ctx::ttl_marked() { ci.mark_ttl_keys(); }
 
+void ext_ctx::core(const std::vector<std::string_view>& args)
+{
+    std::vector<std::string_view> v(args);
+    // The core writes RESP2; under RESP3 a sibling's answer is converted where the client's is.
+    ci.process_resp_command_local(conn, v.data(), static_cast<int>(v.size()), fnv1a_lower(v[0]));
+}
+
 // ─── MONITOR, SLOWLOG, LATENCY ──────────────────────────────────────────────
 
 void cache_instance::ext_hooks_update()

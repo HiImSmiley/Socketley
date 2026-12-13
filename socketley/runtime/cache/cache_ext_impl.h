@@ -64,6 +64,8 @@ struct ext_ctx
     server_facts server() const;
     // A key was given a deadline: the expiry sweep starts looking.
     void ttl_marked();
+    // A core command run in this one's place, as the client's: its reply, replication and side effects are its own.
+    void core(const std::vector<std::string_view>& args);
 };
 
 struct ext_cmd

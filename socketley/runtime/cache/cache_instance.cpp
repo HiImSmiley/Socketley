@@ -3181,16 +3181,8 @@ static bool parse_double_sv(std::string_view sv, double& out)
 // one, and only a fractional score pays for a decimal point.
 static void append_score_bare(std::string& rb, double sc)
 {
-    if (sc < 9.2e18 && sc > -9.2e18
-        && sc == static_cast<double>(static_cast<int64_t>(sc)))
-    {
-        rb.append(std::to_string(static_cast<int64_t>(sc)));
-        return;
-    }
-    char buf[40];
-    const int n = std::snprintf(buf, sizeof(buf), "%.17g", sc);
-    if (n > 0)
-        rb.append(buf, static_cast<size_t>(n));
+    // Redis 8's spelling: shortest round-trip digits, an integral score as its integer.
+    ext_double_text(rb, sc);
 }
 
 // Redis's own wording, because a client matches the first word of an error
