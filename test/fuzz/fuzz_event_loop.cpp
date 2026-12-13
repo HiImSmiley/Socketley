@@ -162,7 +162,16 @@
 
 // Everything event_loop.h needs, included before the macro below so that it is
 // never in effect over libstdc++, liburing or the kernel headers.
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 #include <liburing.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
