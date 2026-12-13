@@ -307,3 +307,16 @@ TEST_CASE("a shard sheds by its load against its siblings', not against a fixed 
     CHECK_FALSE(shed_to(1000, unknown));
     CHECK(refuse_move(unknown, 0));
 }
+
+TEST_CASE("a shard refuses a move below the bar it sheds at, so a connection it shed does not come straight back")
+{
+    using namespace cache_handoff;
+    // An owner that shed down to 1.4 times its siblings sheds no more and takes nothing back.
+    const uint32_t sibs[] = {560, 560, 560};
+    CHECK_FALSE(hot(800, sibs, 3));
+    CHECK(refuse_move(800, 560));
+    // Taken back only once it is no busier than a quarter above the mover, or below the bar altogether.
+    CHECK_FALSE(refuse_move(690, 560));
+    CHECK_FALSE(refuse_move(590, 300));
+    CHECK(refuse_move(600, 300));
+}

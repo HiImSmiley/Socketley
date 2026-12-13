@@ -12,6 +12,10 @@ inline constexpr uint32_t hot_from  = 700;
 inline constexpr uint32_t hot_halves = 3;
 // A hot shard sheds only to a sibling at least this much less busy.
 inline constexpr uint32_t shed_gap = 300;
+// A move into a shard is refused from this load on, when it is also take_quarters/4 times the mover's: below the bar
+// it sheds at, so what it shed does not come straight back.
+inline constexpr uint32_t take_from = 600;
+inline constexpr uint32_t take_quarters = 5;
 
 constexpr bool hot(uint32_t self, const uint32_t* sib, uint32_t n)
 {
@@ -30,9 +34,9 @@ constexpr bool hot(uint32_t self, const uint32_t* sib, uint32_t n)
 
 constexpr bool shed_to(uint32_t self, uint32_t sib) { return sib != unknown && sib + shed_gap <= self; }
 
-// A move into `there` from a shard at `here`: refused when there is hot against here, or cannot be judged.
+// A move into `there` from a shard at `here`: refused when there is nearly hot against here, or cannot be judged.
 constexpr bool refuse_move(uint32_t there, uint32_t here)
 {
-    return there == unknown || (there >= hot_from && 2ull * there >= hot_halves * static_cast<uint64_t>(here));
+    return there == unknown || (there >= take_from && 4ull * there >= take_quarters * static_cast<uint64_t>(here));
 }
 }   // namespace cache_handoff
