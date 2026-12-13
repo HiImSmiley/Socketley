@@ -1549,6 +1549,7 @@ inline int event_loop::enter(unsigned min_complete, unsigned flags, struct __ker
     }
     const unsigned to_submit = tail - IO_URING_READ_ONCE(*sq.khead);
     m_pending_submissions = 0;
+    ++m_entries;
     if (!ts)
         return io_uring_enter2(static_cast<unsigned>(m_enter_fd), to_submit, min_complete, flags | m_enter_flags,
                                nullptr, 0);
