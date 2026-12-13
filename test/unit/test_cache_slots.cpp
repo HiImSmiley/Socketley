@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "../../socketley/shared/ipc/cache_shard_map.h"
+#include "../../socketley/runtime/cache/handoff_load.h"
 
 #include <cstring>
 #include <sys/mman.h>
@@ -278,4 +279,31 @@ TEST_CASE("the split is not so lopsided that a shard is starved")
         for (uint32_t s = 0; s < n; ++s)
             CHECK(count[s] > fair / 2);
     }
+}
+
+// The handoff's load rule: an owner a client keeps below a fixed mark still sheds when its siblings idle beside it,
+// and shards that are all busy alike keep their connections.
+TEST_CASE("a shard sheds by its load against its siblings', not against a fixed mark")
+{
+    using namespace cache_handoff;
+    const uint32_t idle_sibs[] = {300, 310, 290};
+    CHECK(hot(850, idle_sibs, 3));
+    CHECK(shed_to(850, 300));
+    CHECK(refuse_move(850, 300));
+
+    const uint32_t busy_sibs[] = {900, 880, 920};
+    CHECK_FALSE(hot(950, busy_sibs, 3));
+    CHECK_FALSE(refuse_move(950, 900));
+
+    const uint32_t mid_sibs[] = {500, 520, 480};
+    CHECK_FALSE(hot(650, mid_sibs, 3));
+    CHECK_FALSE(hot(700, mid_sibs, 3));
+    CHECK(hot(760, mid_sibs, 3));
+
+    // Siblings it cannot judge count for nothing; with none to judge it is never hot, and no move goes to one.
+    const uint32_t unknown_sibs[] = {unknown, unknown, 200};
+    CHECK(hot(800, unknown_sibs, 3));
+    CHECK_FALSE(hot(1000, unknown_sibs, 2));
+    CHECK_FALSE(shed_to(1000, unknown));
+    CHECK(refuse_move(unknown, 0));
 }

@@ -29,6 +29,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/request_call.h"
 #include "cache_store.h"
+#include "handoff_load.h"
 #include "cache_script.h"
 #include "../../shared/persist/mutation_journal.h"
 #include "../../shared/util/trace.h"
@@ -701,15 +702,7 @@ private:
     static constexpr uint64_t HO_LOAD_STALE_MS = 100;
     // One silent this long has had no turn at all, and is idle.
     static constexpr uint64_t HO_LOAD_IDLE_MS  = 1000;
-    // What sibling_load() answers for a sibling it cannot judge, above every threshold.
-    static constexpr uint32_t HO_LOAD_UNKNOWN  = 0xffff;
-    // A move is refused into a shard at least this busy and this much busier than the one it leaves.
-    static constexpr uint32_t HO_LOAD_BUSY     = 900;
-    static constexpr uint32_t HO_LOAD_GAP      = 100;
-    // A shard at least this busy sheds to siblings at least this much less busy.
-    static constexpr uint32_t HO_SHED_FROM     = 900;
-    static constexpr uint32_t HO_SHED_GAP      = 300;
-    // Ticks in a row a shard must stay that busy before it sheds, so a burst that passes moves nobody.
+    // Ticks in a row a shard must stay hot (handoff_load.h) before it sheds, so a burst that passes moves nobody.
     static constexpr uint8_t  HO_SHED_TICKS    = 3;
     // Connections a busy shard gives away per tick, so the loads the next tick reads have followed the ones before.
     static constexpr uint8_t  HO_SHEDS_PER_TICK = 32;

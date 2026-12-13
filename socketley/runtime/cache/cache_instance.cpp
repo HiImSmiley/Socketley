@@ -15548,8 +15548,7 @@ void cache_instance::try_handoff(client_connection* conn, int fd)
         const uint64_t now = socketley::turn_clock::now_ns();
         if (now < conn->ho_not_before_ns)
             return;
-        const uint32_t there = sibling_load(conn->ho_target);
-        if (there >= HO_LOAD_BUSY && there > m_load + HO_LOAD_GAP)
+        if (cache_handoff::refuse_move(sibling_load(conn->ho_target), m_load))
         {
             conn->ho_want = false;
             conn->ho_not_before_ns = now + HO_RECHECK_NS;
@@ -15557,7 +15556,7 @@ void cache_instance::try_handoff(client_connection* conn, int fd)
             return;
         }
     }
-    else if (m_load < HO_SHED_FROM || sibling_load(conn->ho_target) + HO_SHED_GAP > m_load)
+    else if (m_shed_n == 0 || !cache_handoff::shed_to(m_load, sibling_load(conn->ho_target)))
     {
         // The shard it was to relieve caught up, or the sibling it was to go to filled, since the wish.
         conn->ho_want = false;
@@ -15678,7 +15677,12 @@ void cache_instance::load_tick()
 
     m_shed_left  = 0;
     m_shed_n     = 0;
-    if (m_load < HO_SHED_FROM)
+    std::array<uint32_t, max_shards> sib{};
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < m_shard_n && i < max_shards; ++i)
+        if (i != m_shard_i)
+            sib[n++] = sibling_load(i);
+    if (!cache_handoff::hot(m_load, sib.data(), n))
     {
         m_hot_ticks = 0;
         return;
@@ -15688,7 +15692,7 @@ void cache_instance::load_tick()
     if (m_hot_ticks < HO_SHED_TICKS)
         return;
     for (uint32_t i = 0; i < m_shard_n && i < max_shards; ++i)
-        if (i != m_shard_i && sibling_load(i) + HO_SHED_GAP <= m_load)
+        if (i != m_shard_i && cache_handoff::shed_to(m_load, sibling_load(i)))
             m_shed_to[m_shed_n++] = static_cast<uint8_t>(i);
     if (m_shed_n != 0)
         m_shed_left = HO_SHEDS_PER_TICK;
@@ -15703,7 +15707,7 @@ uint32_t cache_instance::sibling_load(uint32_t i) const
     if (w == 0 || now_ms > (w >> 16) + HO_LOAD_IDLE_MS)
         return 0;
     if (now_ms > (w >> 16) + HO_LOAD_STALE_MS)
-        return HO_LOAD_UNKNOWN;
+        return cache_handoff::unknown;
     return static_cast<uint32_t>(w & 0xffff);
 }
 
