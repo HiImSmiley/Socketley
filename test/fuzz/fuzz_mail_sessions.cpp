@@ -592,7 +592,7 @@ bool imap_store::parse_later(const std::string&, const std::shared_ptr<const std
 
 void imap_store::refresh(const std::string&) {}
 
-size_t imap_store::set_flags(const std::string&, const std::shared_ptr<imap_folder>& f, const std::vector<uint32_t>& uids,
+size_t imap_store::set_flags(const std::string&, std::shared_ptr<imap_folder> f, const std::vector<uint32_t>& uids,
                              const std::function<uint8_t(uint8_t)>& change, const keyword_change& words)
 {
     size_t changed = 0;
@@ -614,7 +614,7 @@ size_t imap_store::set_flags(const std::string&, const std::shared_ptr<imap_fold
     return changed;
 }
 
-void imap_store::expunge(const std::string&, const std::shared_ptr<imap_folder>& f, const std::vector<uint32_t>& only,
+void imap_store::expunge(const std::string&, std::shared_ptr<imap_folder> f, const std::vector<uint32_t>& only,
                          bool any, std::function<void(std::vector<uint32_t> gone)> done)
 {
     answer([f, only, any, done = std::move(done)] {
@@ -635,7 +635,7 @@ void imap_store::expunge(const std::string&, const std::shared_ptr<imap_folder>&
     });
 }
 
-uint32_t imap_store::add_message(const std::string&, const std::shared_ptr<imap_folder>& f, const std::string& key,
+uint32_t imap_store::add_message(const std::string&, std::shared_ptr<imap_folder> f, const std::string& key,
                                  uint64_t size, int64_t date_ms, uint8_t flags, const std::vector<std::string>& keywords,
                                  uint64_t thread)
 {
@@ -655,7 +655,7 @@ uint32_t imap_store::add_message(const std::string&, const std::shared_ptr<imap_
     return f->msgs.back().uid;
 }
 
-void imap_store::copy(const std::string& name, const std::shared_ptr<imap_folder>& from, const std::vector<uint32_t>& uids,
+void imap_store::copy(const std::string& name, std::shared_ptr<imap_folder> from, const std::vector<uint32_t>& uids,
                       const std::string& to, bool, std::function<void(bool, uint32_t uidvalidity, std::vector<uint32_t>)> done)
 {
     answer([this, name, from, uids, to, done = std::move(done)] {

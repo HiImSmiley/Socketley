@@ -1580,7 +1580,7 @@ void imap_store::compact(const std::string& name, user_state& u)
         });
 }
 
-size_t imap_store::set_flags(const std::string& name, const std::shared_ptr<imap_folder>& f,
+size_t imap_store::set_flags(const std::string& name, std::shared_ptr<imap_folder> f,
                              const std::vector<uint32_t>& uids, const std::function<uint8_t(uint8_t)>& change,
                              const keyword_change& words)
 {
@@ -2304,7 +2304,7 @@ void imap_store::open(const std::string& name, const std::string& folder,
     sync(name, f, {}, {});
 }
 
-void imap_store::sync(const std::string& name, const std::shared_ptr<imap_folder>& f, std::string after,
+void imap_store::sync(const std::string& name, std::shared_ptr<imap_folder> f, std::string after,
                       std::vector<std::pair<std::string, std::pair<uint64_t, int64_t>>> seen)
 {
     mailboxes* boxes = m_run.boxes();
@@ -2791,7 +2791,7 @@ void imap_store::put_made(std::string key, std::string data, std::function<void(
                });
 }
 
-uint32_t imap_store::add_message(const std::string& name, const std::shared_ptr<imap_folder>& f, const std::string& key,
+uint32_t imap_store::add_message(const std::string& name, std::shared_ptr<imap_folder> f, const std::string& key,
                                  uint64_t size, int64_t date_ms, uint8_t flags, const std::vector<std::string>& keywords,
                                  uint64_t thread)
 {
@@ -2799,7 +2799,7 @@ uint32_t imap_store::add_message(const std::string& name, const std::shared_ptr<
     return uids.empty() ? 0 : uids.front();
 }
 
-std::vector<uint32_t> imap_store::add_messages(const std::string& name, const std::shared_ptr<imap_folder>& f,
+std::vector<uint32_t> imap_store::add_messages(const std::string& name, std::shared_ptr<imap_folder> f,
                                                const std::vector<imap_message>& ms)
 {
     std::vector<uint32_t> uids;
@@ -2850,7 +2850,7 @@ std::vector<uint32_t> imap_store::add_messages(const std::string& name, const st
     return uids;
 }
 
-void imap_store::expunge(const std::string& name, const std::shared_ptr<imap_folder>& f,
+void imap_store::expunge(const std::string& name, std::shared_ptr<imap_folder> f,
                          const std::vector<uint32_t>& only, bool any, std::function<void(std::vector<uint32_t>)> done)
 {
     refresh(name);
@@ -2897,7 +2897,7 @@ void imap_store::expunge(const std::string& name, const std::shared_ptr<imap_fol
         });
 }
 
-void imap_store::copy(const std::string& name, const std::shared_ptr<imap_folder>& from,
+void imap_store::copy(const std::string& name, std::shared_ptr<imap_folder> from,
                       const std::vector<uint32_t>& uids, const std::string& to, bool counts,
                       std::function<void(bool, uint32_t, std::vector<uint32_t>)> done)
 {
@@ -3300,7 +3300,7 @@ void imap_store::rename(const std::string& name, const std::string& from, const 
     (*step)(0);
 }
 
-void imap_store::empty_out(const std::string& name, const std::shared_ptr<imap_folder>& f, const std::string& fname,
+void imap_store::empty_out(const std::string& name, std::shared_ptr<imap_folder> f, const std::string& fname,
                            const std::string& to, int passes, std::function<void(bool)> done)
 {
     refresh(name);

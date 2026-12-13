@@ -247,17 +247,19 @@ public:
 
     // What other shards changed in `user`'s index read in; a stat where they changed nothing.
     void refresh(const std::string& user);
+    // A folder is taken by value wherever the journal is read, since a reload frees the map node a reference points
+    // into: SMTP on four shards read a folder through one and died on shard 0.
     // The flags of `uids` in `f` made what `change` makes of each, logged; those it changes get the next modseq, and
     // how many it changed is answered.
-    size_t set_flags(const std::string& user, const std::shared_ptr<imap_folder>& f, const std::vector<uint32_t>& uids,
+    size_t set_flags(const std::string& user, std::shared_ptr<imap_folder> f, const std::vector<uint32_t>& uids,
                    const std::function<uint8_t(uint8_t)>& change, const keyword_change& words = {});
     // Those with \Deleted among `only`, or of the folder where it is empty, removed from the bucket and the folder;
     // with `any` whatever their flags, since a flag set in memory alone is lost to what another shard logs.
-    void expunge(const std::string& user, const std::shared_ptr<imap_folder>& f, const std::vector<uint32_t>& only,
+    void expunge(const std::string& user, std::shared_ptr<imap_folder> f, const std::vector<uint32_t>& only,
                  bool any, std::function<void(std::vector<uint32_t> gone)> done);
     // Copies into another folder, answering the new UIDs in the order of `uids`, the room they take held against the
     // quota where `counts` (a MOVE gives it back); a target that does not exist answers a UIDVALIDITY of 0.
-    void copy(const std::string& user, const std::shared_ptr<imap_folder>& from, const std::vector<uint32_t>& uids,
+    void copy(const std::string& user, std::shared_ptr<imap_folder> from, const std::vector<uint32_t>& uids,
               const std::string& to, bool counts,
               std::function<void(bool, uint32_t uidvalidity, std::vector<uint32_t>)> done);
     // A message a delivery put into the bucket, given its UID now, so IDLE and every shard know of it at once and
@@ -430,13 +432,13 @@ private:
     bool claim_fold(const user_state& u);
     // A message put into `f`, given the next UID under the lock and logged.
     // 0 where the folder went meanwhile, or the journal took no line.
-    uint32_t add_message(const std::string& name, const std::shared_ptr<imap_folder>& f, const std::string& key,
+    uint32_t add_message(const std::string& name, std::shared_ptr<imap_folder> f, const std::string& key,
                          uint64_t size, int64_t date_ms, uint8_t flags, const std::vector<std::string>& keywords = {},
                          uint64_t thread = 0);
     // Messages put into `f` together, their UIDs in order under one lock and one write; empty where the folder went.
-    std::vector<uint32_t> add_messages(const std::string& name, const std::shared_ptr<imap_folder>& f,
+    std::vector<uint32_t> add_messages(const std::string& name, std::shared_ptr<imap_folder> f,
                                        const std::vector<imap_message>& ms);
-    void sync(const std::string& user, const std::shared_ptr<imap_folder>& f, std::string after,
+    void sync(const std::string& user, std::shared_ptr<imap_folder> f, std::string after,
               std::vector<std::pair<std::string, std::pair<uint64_t, int64_t>>> seen);
     void put_object(std::string key, std::string data, std::function<void(bool)> done);
     void put_made(std::string key, std::string data, std::function<void(bool)> done, bool fresh = false,
@@ -448,7 +450,7 @@ private:
     void delete_object(const std::string& key, std::function<void(bool)> done);
     // `f` emptied, its messages copied to `to` first where it names a folder, and its D logged; again for what came in
     // meanwhile, `passes` times at most.
-    void empty_out(const std::string& name, const std::shared_ptr<imap_folder>& f, const std::string& fname,
+    void empty_out(const std::string& name, std::shared_ptr<imap_folder> f, const std::string& fname,
                    const std::string& to, int passes, std::function<void(bool)> done);
     std::string path_of(const std::string& user) const;
     void catch_up(user_state& u);
