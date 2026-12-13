@@ -342,6 +342,7 @@ select.inp.sm{line-height:30px}
 .ovbar .tt .chips{display:flex;gap:6px;margin-top:4px;flex-wrap:wrap}
 .ovbar .ib{color:#fff}
 .theater video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.theater canvas.step{position:absolute;inset:0;width:100%;height:100%;background:#000}
 .theater video::cue{color:#fff;background:rgba(0,0,0,.55);font-family:Inter,system-ui,sans-serif;line-height:1.35;text-shadow:0 1px 3px rgba(0,0,0,.8)}
 .theater.idle{cursor:none}
 .theater.idle .ovbar,.theater.idle .ctl{opacity:0;pointer-events:none}
@@ -2791,6 +2792,299 @@ async function addSidecars(v, film) {
   return n;
 }
 
+// The frames before a point of a film, decoded here from its file (MP4 not fragmented, WebM with cues), as a held ','
+// needs them all, newest first, and a seek per frame decodes from the keyframe before it each time.
+class FrameBack {
+  constructor(url) { this.url = url; this.buf = null; this.bufAt = 0; this.decs = new Set(); this.rot = 0; }
+  static async open(url) {
+    if (!window.VideoDecoder || !window.EncodedVideoChunk) return null;
+    const f = new FrameBack(url);
+    try {
+      const h = await f.bytes(0, 65536);
+      const ok = h[0] === 0x1a && h[1] === 0x45 && h[2] === 0xdf && h[3] === 0xa3 ? await f.webm(h) : await f.mp4(h);
+      if (!ok || !f.codec) return null;
+      const c = { codec: f.codec, codedWidth: f.w, codedHeight: f.h };
+      if (f.desc) c.description = f.desc;
+      if (!(await VideoDecoder.isConfigSupported(c)).supported) return null;
+      f.config = c;
+      return f;
+    } catch (e) { return null; }
+  }
+  async bytes(a, b) {
+    if (this.buf && a >= this.bufAt && b <= this.bufAt + this.buf.length) return this.buf.subarray(a - this.bufAt, b - this.bufAt);
+    const r = await fetch(this.url, { headers: { Range: 'bytes=' + a + '-' + (b - 1) } });
+    // A whole film sent for a range is not read.
+    if (r.status !== 206) { if (r.body) r.body.cancel().catch(() => {}); throw new Error('range ' + r.status); }
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  // A stretch of the file is kept, since the steps before the next ones are mostly in it too.
+  async keep(a, b) { if (!(this.buf && a >= this.bufAt && b <= this.bufAt + this.buf.length)) { this.buf = null; this.buf = await this.bytes(a, b); this.bufAt = a; } }
+  // The time of the frame shown at t.
+  shown(t) {
+    if (!this.ord) return t;
+    const q = this.before(t + 2e-4);
+    return q < 0 ? t : this.pts[this.ord[q]];
+  }
+  // MP4: the index in presentation order of the last frame before t, or -1.
+  before(t) {
+    let lo = 0, hi = this.n - 1, r = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (this.pts[this.ord[m]] < t - 1e-4) { r = m; lo = m + 1; } else hi = m - 1; }
+    return r;
+  }
+  // Up to count frames before t: once they are found, the time of the oldest, and two promises, of their decoding
+  // and of their bitmaps of the given size, newest first; null for none. stop() ends it early.
+  async window(t, count, size, stop) {
+    let s, want;
+    if (this.ord) {
+      const q1 = this.before(t);
+      if (q1 < 0) return null;
+      s = this; want = this.ord.slice(Math.max(0, q1 - count + 1), q1 + 1);
+    } else {
+      s = await this.blocks(t);
+      if (!s) return null;
+      want = []; for (let i = 0; i < s.n; i++) if (s.pts[i] < t - 1e-4) want.push(i);
+      want = want.slice(-count);
+    }
+    if (!want.length || stop()) return null;
+    let dmin = Infinity, dmax = -1, edge = Infinity;
+    const keep = new Map();
+    for (const d of want) { dmin = Math.min(dmin, d); dmax = Math.max(dmax, d); edge = Math.min(edge, s.pts[d]); keep.set(Math.round(s.pts[d] * 1e6), d); }
+    let k = dmin; while (k > 0 && !s.key[k]) k--;
+    // A frame shown before its keyframe (an open GOP's leading one) is decoded from the keyframe before that.
+    if (k > 0 && want.some(d => s.pts[d] < s.pts[k])) { k--; while (k > 0 && !s.key[k]) k--; }
+    let a = Infinity, b = 0;
+    for (let i = k; i <= dmax; i++) { a = Math.min(a, s.off[i]); b = Math.max(b, s.off[i] + s.size[i]); }
+    await this.keep(a, b);
+    if (stop()) return null;
+    const t0 = performance.now(), shots = [];
+    let first = 0;
+    const dec = new VideoDecoder({
+      output: fr => { const d = keep.get(fr.timestamp); if (d === undefined || stop()) { fr.close(); return; } first = first || performance.now(); shots.push(createImageBitmap(fr, size).then(bmp => ({ t: s.pts[d], bmp }), () => null).finally(() => fr.close())); },
+      error: () => {},
+    });
+    this.decs.add(dec);
+    const decoded = (async () => {
+      try {
+        dec.configure(this.config);
+        // All of it queued at once, which lets a decoder work on several frames together; cancel() drops the rest.
+        for (let i = k; i <= dmax; i++) {
+          const o = s.off[i] - this.bufAt;
+          dec.decode(new EncodedVideoChunk({ type: s.key[i] ? 'key' : 'delta', timestamp: Math.round(s.pts[i] * 1e6), data: this.buf.subarray(o, o + s.size[i]) }));
+        }
+        await dec.flush();
+      } catch (e) {} finally { if (dec.state !== 'closed') dec.close(); this.decs.delete(dec); }
+    })();
+    const got = decoded.then(async () => {
+      const g = (await Promise.all(shots)).filter(Boolean).sort((x, y) => y.t - x.t);
+      if (stop()) { for (const x of g) x.bmp.close(); return []; }
+      // What the stretch cost: the decoding up to its first frame, and then each of its frames.
+      const now = performance.now();
+      g.lead = (first || now) - t0; g.each = g.length ? (now - (first || now)) / g.length : 0;
+      return g;
+    });
+    return { edge, decoded, got };
+  }
+  cancel() { for (const d of this.decs) if (d.state !== 'closed') d.close(); this.decs.clear(); }
+  // The codec string a decoder takes, from the configuration box a file keeps for it (avcC, hvcC, vpcC, av1C).
+  codecOf(kind, c) {
+    const hex = x => x.toString(16).padStart(2, '0'), two = x => String(x).padStart(2, '0');
+    if (kind === 'avc1' || kind === 'avc3') { this.desc = c; return kind + '.' + hex(c[1]) + hex(c[2]) + hex(c[3]); }
+    if (kind === 'hvc1' || kind === 'hev1') {
+      this.desc = c;
+      let comp = ((c[2] << 24) | (c[3] << 16) | (c[4] << 8) | c[5]) >>> 0, rev = 0;
+      for (let i = 0; i < 32; i++) { rev = ((rev << 1) | (comp & 1)) >>> 0; comp >>>= 1; }
+      const cons = [...c.subarray(6, 12)]; while (cons.length && !cons[cons.length - 1]) cons.pop();
+      return [kind, ['', 'A', 'B', 'C'][c[1] >> 6] + (c[1] & 31), rev.toString(16), ((c[1] >> 5) & 1 ? 'H' : 'L') + c[12], ...cons.map(x => x.toString(16).toUpperCase())].join('.');
+    }
+    if (kind === 'vp09') return c ? 'vp09.' + two(c[4]) + '.' + two(c[5]) + '.' + two(c[6] >> 4) : 'vp09.00.10.08';
+    if (kind === 'av01') { if (c && c.length >= 4) { this.desc = c; return 'av01.' + (c[1] >> 5) + '.' + two(c[1] & 31) + (c[2] & 0x80 ? 'H' : 'M') + '.' + (c[2] & 0x40 ? (c[2] & 0x20 ? '12' : '10') : '08'); } return 'av01.0.08M.08'; }
+    if (kind === 'vp8') return 'vp8';
+    return null;
+  }
+  // ISO BMFF: the top-level boxes walked to the movie box, and its first video track's sample tables read.
+  async mp4(h) {
+    let off = 0, moov = null;
+    for (let i = 0; i < 4096 && !moov; i++) {
+      const b = off + 16 <= h.length ? h.subarray(off, off + 16) : await this.bytes(off, off + 16);
+      if (b.length < 8) return false;
+      const dv = new DataView(b.buffer, b.byteOffset, b.length);
+      let s = dv.getUint32(0), hl = 8;
+      const t = String.fromCharCode(b[4], b[5], b[6], b[7]);
+      if (s === 1) { s = Number(dv.getBigUint64(8)); hl = 16; }
+      if (t === 'moof' || s < hl) return false;
+      if (t === 'moov') moov = await this.bytes(off + hl, off + s);
+      off += s;
+    }
+    if (!moov) return false;
+    const d = new DataView(moov.buffer, moov.byteOffset, moov.length), u8 = moov;
+    const kids = (a, b) => { const o = []; while (a + 8 <= b) { let s = d.getUint32(a), hl = 8; if (s === 1) { s = Number(d.getBigUint64(a + 8)); hl = 16; } else if (s === 0) s = b - a; if (s < hl || a + s > b) break; o.push({ t: String.fromCharCode(u8[a + 4], u8[a + 5], u8[a + 6], u8[a + 7]), a: a + hl, b: a + s }); a += s; } return o; };
+    const one = (x, t) => x && kids(x.a, x.b).find(y => y.t === t);
+    const mvhd = one({ a: 0, b: moov.length }, 'mvhd');
+    const mts = mvhd ? d.getUint32(mvhd.a + (u8[mvhd.a] === 1 ? 20 : 12)) : 1;
+    for (const tk of kids(0, moov.length).filter(x => x.t === 'trak')) {
+      const mdia = one(tk, 'mdia'), hdlr = one(mdia, 'hdlr');
+      if (!hdlr || String.fromCharCode(...u8.subarray(hdlr.a + 8, hdlr.a + 12)) !== 'vide') continue;
+      const mdhd = one(mdia, 'mdhd'), ts = d.getUint32(mdhd.a + (u8[mdhd.a] === 1 ? 20 : 12));
+      // The track's turn, from its matrix, which the film applies and a decoded frame does not.
+      const tkhd = one(tk, 'tkhd');
+      if (tkhd) { const m = tkhd.a + (u8[tkhd.a] === 1 ? 52 : 40); this.rot = (Math.round(Math.atan2(d.getInt32(m + 4), d.getInt32(m)) * 2 / Math.PI) * 90 + 360) % 360; }
+      // The first edit that shows the film says where its time starts, and empty ones before it delay it.
+      let shift = 0, delay = 0;
+      const elst = one(one(tk, 'edts'), 'elst');
+      if (elst) {
+        const v1 = u8[elst.a] === 1, n = d.getUint32(elst.a + 4);
+        for (let i = 0, p = elst.a + 8; i < n; i++, p += v1 ? 20 : 12) {
+          const dur = v1 ? Number(d.getBigUint64(p)) : d.getUint32(p), mt = v1 ? Number(d.getBigInt64(p + 8)) : d.getInt32(p + 4);
+          if (mt === -1) { delay += dur / mts; continue; }
+          shift = mt; break;
+        }
+      }
+      const stbl = one(one(mdia, 'minf'), 'stbl'), box = t => one(stbl, t);
+      const stsd = box('stsd'), e = stsd && kids(stsd.a + 8, stsd.b)[0];
+      if (!e) return false;
+      this.w = d.getUint16(e.a + 24); this.h = d.getUint16(e.a + 26);
+      const cfg = kids(e.a + 78, e.b), cb = t => { const x = cfg.find(y => y.t === t); return x ? u8.slice(x.a, x.b) : null; };
+      const want = { avc1: 'avcC', avc3: 'avcC', hvc1: 'hvcC', hev1: 'hvcC', vp09: 'vpcC', av01: 'av1C' }[e.t];
+      if (!want || !cb(want)) return false;
+      this.codec = this.codecOf(e.t, cb(want));
+      // The sample tables: sizes, chunks and their offsets, times, composition offsets and the keyframes.
+      const stsz = box('stsz'), stco = box('stco') || box('co64'), stsc = box('stsc'), stts = box('stts');
+      if (!stsz || !stco || !stsc || !stts) return false;
+      const n = d.getUint32(stsz.a + 8), fixed = d.getUint32(stsz.a + 4);
+      const size = new Uint32Array(n), off = new Float64Array(n), dts = new Float64Array(n), pts = new Float64Array(n), key = new Uint8Array(n);
+      for (let i = 0; i < n; i++) size[i] = fixed || d.getUint32(stsz.a + 12 + 4 * i);
+      const nc = d.getUint32(stco.a + 4), big = stco.t === 'co64';
+      const chunk = j => big ? Number(d.getBigUint64(stco.a + 8 + 8 * j)) : d.getUint32(stco.a + 8 + 4 * j);
+      const ne = d.getUint32(stsc.a + 4);
+      for (let k = 0, s = 0; k < ne && s < n; k++) {
+        const p = stsc.a + 8 + 12 * k, first = d.getUint32(p) - 1, per = d.getUint32(p + 4);
+        const last = k + 1 < ne ? d.getUint32(p + 12) - 1 : nc;
+        for (let j = first; j < last && s < n; j++) { let o = chunk(j); for (let m = 0; m < per && s < n; m++, s++) { off[s] = o; o += size[s]; } }
+      }
+      for (let k = 0, s = 0, t = 0, m2 = d.getUint32(stts.a + 4); k < m2; k++) { const c = d.getUint32(stts.a + 8 + 8 * k), dl = d.getUint32(stts.a + 12 + 8 * k); for (let m = 0; m < c && s < n; m++, s++) { dts[s] = t; t += dl; } }
+      const ctts = box('ctts');
+      if (ctts) { const v1 = u8[ctts.a] === 1; for (let k = 0, s = 0, m2 = d.getUint32(ctts.a + 4); k < m2; k++) { const c = d.getUint32(ctts.a + 8 + 8 * k), o = v1 ? d.getInt32(ctts.a + 12 + 8 * k) : d.getUint32(ctts.a + 12 + 8 * k); for (let m = 0; m < c && s < n; m++, s++) dts[s] += o; } }
+      for (let i = 0; i < n; i++) pts[i] = (dts[i] - shift) / ts + delay;
+      const stss = box('stss');
+      if (stss) for (let k = 0, m2 = d.getUint32(stss.a + 4); k < m2; k++) { const s = d.getUint32(stss.a + 8 + 4 * k) - 1; if (s < n) key[s] = 1; }
+      else key.fill(1);
+      if (!n || !key[0]) return false;
+      Object.assign(this, { n, size, off, pts, key });
+      this.ord = Array.from({ length: n }, (_, i) => i).sort((x, y) => pts[x] - pts[y]);
+      return true;
+    }
+    return false;
+  }
+  // EBML: an element's id and size at p of u, the size -1 where it is unknown.
+  static el(u, p) {
+    if (p >= u.length) return null;
+    let l = 1; while (l <= 4 && !(u[p] & (0x80 >> (l - 1)))) l++;
+    if (l > 4 || p + l >= u.length) return null;
+    let id = 0; for (let i = 0; i < l; i++) id = id * 256 + u[p + i];
+    const q = p + l;
+    let m = 1; while (m <= 8 && !(u[q] & (0x80 >> (m - 1)))) m++;
+    if (m > 8 || q + m > u.length) return null;
+    let v = u[q] & (0xff >> m), all = v === (0xff >> m);
+    for (let i = 1; i < m; i++) { v = v * 256 + u[q + i]; all = all && u[q + i] === 0xff; }
+    return { id, a: q + m, size: all ? -1 : v };
+  }
+  static uint(u, a, n) { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + u[a + i]; return v; }
+  // WebM: the segment's info, its first video track and its cues, read up to the first cluster.
+  async webm(h) {
+    const E = FrameBack.el, U = FrameBack.uint;
+    const kids = (u, a, b, fn) => { while (a < b) { const e = E(u, a); if (!e || e.size < 0 || e.a + e.size > b) return; fn(e, u); a = e.a + e.size; } };
+    const head = await this.bytes(0, 64);
+    const ebml = E(head, 0);
+    if (!ebml || ebml.id !== 0x1a45dfa3) return false;
+    const segAt = ebml.a + ebml.size;
+    const sh = await this.bytes(segAt, segAt + 16), seg = E(sh, 0);
+    if (!seg || seg.id !== 0x18538067) return false;
+    const start = segAt + seg.a, end = seg.size < 0 ? -1 : start + seg.size;
+    let scale = 1e6, num = -1, cuesAt = -1, cues = null;
+    const elementAt = async p => { const b = await this.bytes(p, p + 16); const e = E(b, 0); return e && { id: e.id, a: p + e.a, size: e.size }; };
+    for (let p = start, i = 0; i < 64 && (end < 0 || p < end); i++) {
+      const e = await elementAt(p);
+      if (!e || e.id === 0x1f43b675 || e.size < 0) break;
+      if (e.id === 0x1549a966 || e.id === 0x1654ae6b || e.id === 0x114d9b74 || e.id === 0x1c53bb6b) {
+        const u = await this.bytes(e.a, e.a + e.size);
+        if (e.id === 0x1549a966) kids(u, 0, u.length, (x, w) => { if (x.id === 0x2ad7b1) scale = U(w, x.a, x.size); });
+        if (e.id === 0x1c53bb6b) cues = u;
+        if (e.id === 0x114d9b74) kids(u, 0, u.length, (s, w) => { if (s.id !== 0x4dbb) return; let sid = 0, pos = -1; kids(w, s.a, s.a + s.size, (y, z) => { if (y.id === 0x53ab) sid = U(z, y.a, y.size); if (y.id === 0x53ac) pos = U(z, y.a, y.size); }); if (sid === 0x1c53bb6b && pos >= 0) cuesAt = start + pos; });
+        if (e.id === 0x1654ae6b) kids(u, 0, u.length, (te, w) => {
+          if (te.id !== 0xae || num >= 0) return;
+          let n = -1, type = 0, cid = '', priv = null, pw = 0, ph = 0;
+          kids(w, te.a, te.a + te.size, (y, z) => {
+            if (y.id === 0xd7) n = U(z, y.a, y.size); else if (y.id === 0x83) type = U(z, y.a, y.size);
+            else if (y.id === 0x86) cid = String.fromCharCode(...z.subarray(y.a, y.a + y.size)).replace(/\0+$/, '');
+            else if (y.id === 0x63a2) priv = z.slice(y.a, y.a + y.size);
+            else if (y.id === 0xe0) kids(z, y.a, y.a + y.size, (q, r) => { if (q.id === 0xb0) pw = U(r, q.a, q.size); if (q.id === 0xba) ph = U(r, q.a, q.size); });
+          });
+          if (type !== 1) return;
+          const kind = { V_VP9: 'vp09', V_VP8: 'vp8', V_AV1: 'av01', 'V_MPEG4/ISO/AVC': 'avc1', 'V_MPEGH/ISO/HEVC': 'hvc1' }[cid];
+          if (!kind || ((kind === 'avc1' || kind === 'hvc1') && !priv)) return;
+          num = n; this.w = pw; this.h = ph; this.codec = this.codecOf(kind, kind === 'vp09' ? null : priv);
+        });
+      }
+      if (e.size < 0) break;
+      p = e.a + e.size;
+    }
+    if (num < 0) return false;
+    if (!cues && cuesAt >= 0) { const e = await elementAt(cuesAt); if (e && e.id === 0x1c53bb6b && e.size > 0) cues = await this.bytes(e.a, e.a + e.size); }
+    if (!cues) return false;
+    const pts = [];
+    kids(cues, 0, cues.length, (cp, w) => {
+      if (cp.id !== 0xbb) return;
+      let t = -1;
+      kids(w, cp.a, cp.a + cp.size, (y, z) => {
+        if (y.id === 0xb3) t = U(z, y.a, y.size);
+        else if (y.id === 0xb7) { let tr = -1, pos = -1; kids(z, y.a, y.a + y.size, (q, r) => { if (q.id === 0xf7) tr = U(r, q.a, q.size); if (q.id === 0xf1) pos = U(r, q.a, q.size); }); if (tr === num && pos >= 0 && t >= 0) pts.push({ t: t * scale / 1e9, off: start + pos }); }
+      });
+    });
+    if (!pts.length) return false;
+    this.cues = pts.sort((x, y) => x.t - y.t); this.track = num; this.scale = scale; this.end = end;
+    return true;
+  }
+  // WebM: the blocks of the video track from the cue before t to the end of the cluster of the cue at or after it.
+  async blocks(t) {
+    const E = FrameBack.el, U = FrameBack.uint, c = this.cues;
+    let i = -1; for (let j = 0; j < c.length; j++) if (c[j].t < t - 1e-4) i = j;
+    if (i < 0) return null;
+    let b = this.end;
+    for (let j = i + 1; j < c.length; j++) if (c[j].t >= t - 1e-4) { const h = await this.bytes(c[j].off, c[j].off + 16), e = E(h, 0); b = e && e.size >= 0 ? c[j].off + e.a + e.size : -1; break; }
+    if (b < 0) return null;
+    await this.keep(c[i].off, b);
+    const u = this.buf, base = this.bufAt;
+    const s = { off: [], size: [], pts: [], key: [] };
+    const block = (a, n, simple, ref) => {
+      // A block's track number is an EBML size; then its time against the cluster's, and its flags.
+      let l = 1; while (l <= 8 && !(u[a] & (0x80 >> (l - 1)))) l++;
+      const tr = U(u, a, l) - (0x80 >> (l - 1)) * Math.pow(256, l - 1);
+      if (tr !== this.track) return;
+      const rel = ((u[a + l] << 8 | u[a + l + 1]) << 16) >> 16, fl = u[a + l + 2];
+      if (fl & 0x06) return;
+      s.off.push(base + a + l + 3); s.size.push(n - l - 3); s.pts.push((ct + rel) * this.scale / 1e9);
+      s.key.push(simple ? (fl & 0x80 ? 1 : 0) : (ref ? 0 : 1));
+    };
+    let ct = 0;
+    for (let p = 0; p < u.length;) {
+      const cl = E(u, p);
+      if (!cl || cl.id !== 0x1f43b675 || cl.size < 0) break;
+      const end = Math.min(u.length, cl.a + cl.size);
+      for (let q = cl.a; q < end;) {
+        const x = E(u, q);
+        if (!x || x.size < 0) break;
+        if (x.id === 0xe7) ct = U(u, x.a, x.size);
+        else if (x.id === 0xa3) block(x.a, x.size, true, false);
+        else if (x.id === 0xa0) { let bl = null, ref = false; for (let r = x.a; r < x.a + x.size;) { const y = E(u, r); if (!y || y.size < 0) break; if (y.id === 0xa1) bl = y; if (y.id === 0xfb) ref = true; r = y.a + y.size; } if (bl) block(bl.a, bl.size, false, ref); }
+        q = x.a + x.size;
+      }
+      p = cl.a + cl.size;
+    }
+    s.n = s.off.length;
+    return s.n ? s : null;
+  }
+}
+
 async function playVideo(it, list) {
   closeAudio();
   const L = overlay('theater');
@@ -2799,12 +3093,16 @@ async function playVideo(it, list) {
   const v = el('video', { playsinline: '', preload: 'auto' });
   const spin = el('div', { class: 'spin' });
   const chips = el('div', { class: 'chips' });
-  O.append(v, spin, topbar(L, it, chips));
+  // What a held ',' shows: the frames before, decoded here and drawn newest first.
+  const cv = el('canvas', { class: 'step', hidden: '' });
+  O.append(v, cv, spin, topbar(L, it, chips));
   let player = null, meta = null, base = '', master = '', choice = 'orig', direct = false, copyOK = false, streams = false, native = false, audio = 0;
+  // The frame steps pressed and not yet sought, the steps on and back under way, and the last frame presented.
+  let pend = 0, fw = null, bk = null, lastPts = -1, fb = null;
   const MS = MsePlayer.source();
   const vol = +store.get('skl-vol', '1'); v.volume = isFinite(vol) ? vol : 1; v.muted = store.get('skl-muted', '0') === '1';
   // Controls
-  const sk = seekBar(t => { v.currentTime = t; });
+  const sk = seekBar(t => { fwEnd(); backEnd(); v.currentTime = t; });
   const ppB = ibtn('play', 'Play (k)', () => toggle(), 'pp');
   const volB = ibtn('vol', 'Mute (m)', () => { v.muted = !v.muted; });
   const volR = el('input', { type: 'range', min: '0', max: '1', step: '0.02', value: String(v.volume), 'aria-label': 'Volume' });
@@ -2886,23 +3184,25 @@ async function playVideo(it, list) {
   v.addEventListener('dblclick', fullscreen);
   // State painting.
   const paint = () => {
-    sk.update(v.currentTime, v.duration, bufferedAt(v));
-    tm.textContent = clock(v.currentTime) + ' / ' + clock(v.duration);
+    const t = at();
+    sk.update(t, v.duration, bufferedAt(v));
+    tm.textContent = clock(t) + ' / ' + clock(v.duration);
   };
   v.addEventListener('timeupdate', paint); v.addEventListener('progress', paint); v.addEventListener('durationchange', paint);
   // Cues end at 84% of the picture's height, clear of the controls, unless a file places them itself.
   v.textTracks.addEventListener('addtrack', e => e.track.addEventListener('cuechange', () => { for (const c of e.track.activeCues || []) if (c.line === 'auto') { c.snapToLines = false; c.line = 84; c.lineAlign = 'end'; } }));
   v.addEventListener('timeupdate', () => { const c = intro(); skipB.hidden = !c; if (c) skipB.textContent = 'Skip ' + c.title.trim().toLowerCase(); });
-  v.addEventListener('play', () => { ppB.firstChild.innerHTML = P.pause; wake(); });
-  v.addEventListener('pause', () => { ppB.firstChild.innerHTML = P.play; O.classList.remove('idle'); savePosition(it, v.currentTime, v.duration, true); });
-  v.addEventListener('waiting', () => spin.hidden = false);
+  // A step on plays and pauses the film, which is neither the user's play nor their pause.
+  v.addEventListener('play', () => { if (fw) return; backEnd(); ppB.firstChild.innerHTML = P.pause; wake(); });
+  v.addEventListener('pause', () => { if (fw) return; ppB.firstChild.innerHTML = P.play; O.classList.remove('idle'); savePosition(it, v.currentTime, v.duration, true); });
+  v.addEventListener('waiting', () => { if (!fw) spin.hidden = false; });
   for (const ev of ['playing', 'canplay', 'seeked', 'pause']) v.addEventListener(ev, () => { if (ev !== 'pause' || v.readyState >= 3) spin.hidden = true; });
-  v.addEventListener('volumechange', () => { volB.firstChild.innerHTML = v.muted || !v.volume ? P.mute : P.vol; volR.value = String(v.muted ? 0 : v.volume); store.set('skl-vol', String(v.volume)); store.set('skl-muted', v.muted ? '1' : '0'); });
+  v.addEventListener('volumechange', () => { if (fw) return; volB.firstChild.innerHTML = v.muted || !v.volume ? P.mute : P.vol; volR.value = String(v.muted ? 0 : v.volume); store.set('skl-vol', String(v.volume)); store.set('skl-muted', v.muted ? '1' : '0'); });
   v.dispatchEvent(new Event('volumechange'));
   document.addEventListener('fullscreenchange', onfs);
   function onfs() { fsB.firstChild.innerHTML = document.fullscreenElement ? P.fsx : P.fs; }
-  let saveT = setInterval(() => { if (!v.paused) savePosition(it, v.currentTime, v.duration); }, 5000);
-  v.addEventListener('ended', () => { savePosition(it, v.duration, v.duration, true); if (nextIt && autoplay) upNext(); });
+  let saveT = setInterval(() => { if (!v.paused && !fw) savePosition(it, v.currentTime, v.duration); }, 5000);
+  v.addEventListener('ended', () => { if (fw) return fwEnd(); savePosition(it, v.duration, v.duration, true); if (nextIt && autoplay) upNext(); });
   // Going back into the film, or playing it again, is staying with it: the next one is not started.
   v.addEventListener('seeking', () => { if (v.currentTime < (v.duration || 0) - 0.5) cancelNext(); });
   v.addEventListener('play', cancelNext);
@@ -2919,9 +3219,186 @@ async function playVideo(it, list) {
     upT = setInterval(() => { n--; b.lastChild.textContent = 'Play now (' + n + ')'; if (n <= 0) playNext(); }, 1000);
   }
   function playNext() { clearInterval(upT); L.close(); playVideo(nextIt, list); }
+  // Frame steps: a seek decodes from the keyframe before its time, so a step on plays the film for one frame and a
+  // step back draws a frame decoded here, and held they go on at the film's own pace, up to 30 frames a second.
+  const fps = () => meta && meta.fps > 0 ? meta.fps : 25;
+  const hz = () => Math.min(30, fps());
+  const nudge = () => Math.min(1e-3, 0.25 / fps());
+  if (v.requestVideoFrameCallback) { const track = (n, md) => { lastPts = md.mediaTime; if (fw) fwFrame(md.mediaTime); v.requestVideoFrameCallback(track); }; v.requestVideoFrameCallback(track); }
+  function at() { return bk && bk.drawn && !cv.hidden ? bk.shown : v.currentTime; }
+  // Where a step needs a seek (no frame callbacks, or a stream to step back in), one is out at a time and the steps
+  // pressed meanwhile are summed into the next.
+  function stepGo() {
+    if (v.seeking || !pend) return;
+    const t = Math.max(0, Math.min(v.duration || 0, v.currentTime + pend / fps()));
+    pend = 0;
+    if (t !== v.currentTime) v.currentTime = t;
+  }
+  v.addEventListener('seeked', () => {
+    if (pend) stepGo();
+    else if (fw) fwGo();
+    else if (bk && bk.seeks && bk.hold) { pend = -1; stepGo(); }
+    else if (bk && !bk.hold && !bk.want && Math.abs(v.currentTime - bk.synced) < 1e-4) cv.hidden = true;
+  });
+  // The time of the frame shown: the last one presented, where it is the one at the current time or, presented up to
+  // a frame ahead of the clock as playing frames are, the one just after it.
+  function shownAt() { const t = v.currentTime, d = lastPts - t; return !v.seeking && lastPts >= 0 && d < 1 / fps() && -d < 1 / fps() ? lastPts : t; }
+  // On: the film played, muted, until the frame a time to of as many frames on is presented, or while the key is held.
+  function fwStep(held) {
+    backEnd();
+    if (!v.requestVideoFrameCallback && !held) { v.pause(); pend += 1; stepGo(); return; }
+    if (!fw) fw = { to: v.seeking ? v.currentTime : shownAt(), hold: false, muted: v.muted, rate: v.playbackRate };
+    if (held) fw.hold = true; else fw.to = Math.min(fw.to + 1 / fps(), v.duration || Infinity);
+    fwGo();
+  }
+  function fwGo() {
+    if (!fw || v.seeking) return;
+    if (v.duration && v.currentTime >= v.duration - 0.5 / fps()) return fwEnd();
+    v.muted = true;
+    v.playbackRate = fw.hold ? hz() / fps() : 1;
+    if (v.paused) v.play().catch(fwEnd);
+  }
+  // A frame whose time is within one frame below to is the one to stop on.
+  function fwFrame(t) { if (!v.paused && !fw.hold && t > fw.to - 0.9 / fps()) fwEnd(); }
+  // Ended early, or past the frame, the film is sought to it, so no step is lost or added.
+  function fwEnd() {
+    const s = fw;
+    if (!s) return;
+    fw = null;
+    v.pause(); v.playbackRate = s.rate; v.muted = s.muted;
+    if (!s.hold && Math.abs(shownAt() - s.to) > 0.5 / fps()) v.currentTime = s.to + nudge();
+  }
+  // Back: the frames before are decoded a stretch at a time (FrameBack) and drawn on the canvas newest first, one a
+  // press or hz a second while held, the film itself sought to the frame shown once the steps stop, and the stretch
+  // begun on the first press, so a hold finds it under way, and kept a while for the presses after.
+  function backStep(held) {
+    fwEnd();
+    v.pause();
+    if (!bk) backStart();
+    const b = bk;
+    clearTimeout(b.idle); b.idle = setTimeout(backEnd, 10000);
+    if (b.seeks) { if (held) { if (!b.hold) { b.hold = true; pend = -1; stepGo(); } } else { pend -= 1; stepGo(); } return; }
+    if (held) { if (!b.hold) { b.hold = true; b.next = 0; } } else b.want++;
+    if (b.wake) { const w = b.wake; b.wake = null; w(); }
+  }
+  function backLetGo() {
+    const b = bk;
+    if (!b) return;
+    b.hold = false;
+    if (!b.want) backSync();
+  }
+  function backSync() {
+    const b = bk;
+    if (!b || !b.drawn || cv.hidden) return;
+    b.synced = b.shown + nudge();
+    if (Math.abs(v.currentTime - b.synced) > 1e-4) v.currentTime = b.synced; else if (!v.seeking) cv.hidden = true;
+  }
+  // Without the file's frames at hand (a stream, a format or codec not read here) it steps back seek by seek.
+  function backSeeks(b) {
+    if (b.done) return;
+    b.seeks = true;
+    pend -= b.want; b.want = 0;
+    if (b.hold) pend = Math.min(pend, -1);
+    stepGo();
+  }
+  function backEnd() {
+    const b = bk;
+    if (!b) return;
+    bk = null;
+    b.done = true;
+    cancelAnimationFrame(b.raf); clearTimeout(b.idle);
+    if (b.stop) b.stop();
+    if (b.wake) b.wake();
+    if (b.f) b.f.buf = null;
+    for (const x of b.q) x.bmp.close();
+    b.q.length = 0;
+    if (cv.hidden && !b.want) return;
+    const t = Math.max(0, b.shown - b.want / fps()) + nudge();
+    if (Math.abs(v.currentTime - t) > 1e-4) v.currentTime = t;
+    if (cv.hidden) return;
+    if (v.seeking) v.addEventListener('seeked', () => { if (!bk) cv.hidden = true; }, { once: true }); else cv.hidden = true;
+  }
+  async function backStart() {
+    const b = bk = { want: 0, hold: false, q: [], drawn: false, done: false, raf: 0, idle: 0, next: 0, dues: [], wake: null, stop: null, seeks: false, synced: -1, shown: v.currentTime };
+    if (player || !v.videoWidth || !window.createImageBitmap) return backSeeks(b);
+    if (!fb) fb = FrameBack.open(base);
+    const f = await fb;
+    if (b.done) return;
+    if (!f) return backSeeks(b);
+    b.f = f;
+    // The frames are kept at most 800 wide, turned as the film is, and drawn to fit the canvas as the film fits.
+    const turn = f.rot % 180 ? 1 : 0, vw = v.videoWidth, vh = v.videoHeight;
+    const k = Math.min(1, 800 / Math.max(vw, vh));
+    const size = { resizeWidth: Math.max(1, Math.round((turn ? vh : vw) * k)), resizeHeight: Math.max(1, Math.round((turn ? vw : vh) * k)), resizeQuality: 'low' };
+    // About 64 MB of bitmaps held, and as much again being made.
+    const most = Math.max(8, Math.min(48, Math.floor(64e6 / (size.resizeWidth * size.resizeHeight * 4))));
+    const g = cv.getContext('2d');
+    const draw = bmp => {
+      const r = v.getBoundingClientRect(), dpr = devicePixelRatio || 1, w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+      if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+      const sc = Math.min(w / vw, h / vh), dw = (turn ? vh : vw) * sc, dh = (turn ? vw : vh) * sc;
+      g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+      g.translate(w / 2, h / 2); g.rotate(f.rot * Math.PI / 180); g.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+    };
+    b.shown = f.shown(shownAt());
+    // What a stretch costs, from the last one: the decoding up to its first frame, and then each of its frames.
+    let lead = 0, each = 0, ahead = 0, chain = Promise.resolve();
+    b.dues = [];
+    // A press draws the next frame as soon as there is one; a hold draws hz a second, or spreads what there is over
+    // the time until the next stretch is due, so a slow stretch slows the steps rather than stopping them.
+    const tick = now => {
+      if (b.done) return;
+      if (b.q.length && (b.want > 0 || (b.hold && now >= b.next))) {
+        const x = b.q.shift();
+        draw(x.bmp); x.bmp.close();
+        cv.hidden = false;
+        b.shown = x.t; b.drawn = true; paint();
+        if (b.want > 0) b.want--;
+        const d = b.dues[0], due = d && lead ? d.at + lead + d.n * each : 0;
+        const iv = Math.max(1000 / hz(), (due - now) / (b.q.length + 1));
+        b.next = b.next + iv > now ? b.next + iv : now + iv;
+        if (b.wake) { const w = b.wake; b.wake = null; w(); }
+        if (!b.hold && !b.want) backSync();
+      }
+      b.raf = requestAnimationFrame(tick);
+    };
+    b.raf = requestAnimationFrame(tick);
+    b.stop = () => f.cancel();
+    const stop = () => b.done;
+    // A few frames are kept ready for presses, and more while held, in stretches that grow from 8, as a stretch's
+    // newest frame is there only once all of it is; the next stretch is decoded while this one's bitmaps are made.
+    for (let edge = b.shown, n = 8; !b.done && edge > 0.5 / fps(); n = b.hold ? Math.min(most, n * 2) : 8) {
+      while (!b.done && b.q.length + ahead >= (b.hold ? 2 * most : 8)) await new Promise(w => b.wake = w);
+      if (b.done) break;
+      const w = await f.window(edge, n, size, stop);
+      if (b.done) break;
+      // Nothing before a point past the start is a file not read right: from the frame shown on it goes seek by seek.
+      if (!w) {
+        await chain;
+        while (b.q.length && !b.done) await new Promise(r => b.wake = r);
+        if (b.done) return;
+        cancelAnimationFrame(b.raf);
+        if (b.drawn) { v.currentTime = b.shown + nudge(); cv.hidden = true; }
+        return backSeeks(b);
+      }
+      ahead += n;
+      b.dues.push({ at: performance.now(), n });
+      chain = chain.then(() => w.got).then(got => {
+        ahead -= n; b.dues.shift();
+        if (b.done) { for (const x of got) x.bmp.close(); return; }
+        b.q.push(...got);
+        if (got.length) { lead = got.lead; each = got.each; }
+      });
+      await w.decoded;
+      edge = w.edge;
+    }
+  }
+  const keyup = e => { if (e.key === '.' && fw && fw.hold) fwEnd(); else if (e.key === ',') backLetGo(); };
+  const letGo = () => { if (fw && fw.hold) fwEnd(); backLetGo(); };
   const keys = e => {
     if (layers[layers.length - 1] !== L || /INPUT|TEXTAREA/.test(document.activeElement.tagName) && document.activeElement !== volR) return;
     const k = e.key.toLowerCase();
+    if (k !== ',' && k !== '.') { fwEnd(); backEnd(); }
     if (k === ' ' || k === 'k') { e.preventDefault(); toggle(); }
     else if (k === 'arrowright' || k === 'l') { e.preventDefault(); v.currentTime = Math.min(v.duration || 1e9, v.currentTime + (k === 'l' ? 10 : 5)); osd('+' + (k === 'l' ? 10 : 5) + ' s'); }
     else if (k === 'arrowleft' || k === 'j') { e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - (k === 'j' ? 10 : 5)); osd('−' + (k === 'j' ? 10 : 5) + ' s'); }
@@ -2932,18 +3409,26 @@ async function playVideo(it, list) {
     else if (k === 'c' && !ccB.hidden) { const t = [...v.textTracks]; const on = t.findIndex(x => x.mode === 'showing'); t.forEach((x, j) => x.mode = j === (on + 1 === t.length ? -1 : on + 1) ? 'showing' : 'disabled'); const s = t.find(x => x.mode === 'showing'); osd(s ? 'Subtitles: ' + (s.label || s.language) : 'Subtitles off'); }
     else if (k === 'n' && nextIt) playNext();
     else if (k === 'a' && nextIt) setAutoplay(!autoplay);
-    // A frame on or back, paused, as editors step.
-    else if (k === ',' || k === '.') { e.preventDefault(); v.pause(); const f = 1 / (meta && meta.fps > 0 ? meta.fps : 25); v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + (k === '.' ? f : -f))); osd(k === '.' ? 'Next frame' : 'Previous frame'); }
+    // A frame on or back, paused, as editors step; held, frame after frame.
+    else if (k === ',' || k === '.') {
+      e.preventDefault();
+      if (k === '.') fwStep(e.repeat); else backStep(e.repeat);
+      osd(k === '.' ? 'Next frame' : 'Previous frame');
+    }
     else if (/^[0-9]$/.test(k) && v.duration) v.currentTime = v.duration * (+k) / 10;
     wake();
   };
   document.addEventListener('keydown', keys);
+  document.addEventListener('keyup', keyup);
+  window.addEventListener('blur', letGo);
   L.esc = () => { if (pm) closeMenu(); else if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); else L.close(); };
   L.onclose = () => {
+    fwEnd(); backEnd();
     watchingEnd();
     savePosition(it, v.currentTime, v.duration, true);
     clearInterval(saveT); clearInterval(upT); clearTimeout(idleT);
-    document.removeEventListener('keydown', keys); document.removeEventListener('fullscreenchange', onfs);
+    document.removeEventListener('keydown', keys); document.removeEventListener('keyup', keyup); window.removeEventListener('blur', letGo);
+    document.removeEventListener('fullscreenchange', onfs);
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     for (const t of v.querySelectorAll('track')) URL.revokeObjectURL(t.src);
     if (player) player.stop(); else { v.pause(); v.removeAttribute('src'); v.load(); }
