@@ -1,0 +1,150 @@
+#pragma once
+// What every family of Redis 8's newer commands is written against: the context of one command (its arguments, its
+// reply, the store, and the doors to the followers, the notifications and the blocked readers), the table a family
+// lists its commands in, and the small parsers they all use.  cache_ext.cpp dispatches to the families.
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "cache_ext.h"
+
+class cache_instance;
+class cache_store;
+struct client_connection;
+struct ext_state;
+
+struct ext_ctx
+{
+    cache_instance&    ci;
+    client_connection* conn;
+    std::string_view*  a;
+    int                n;
+    uint32_t           h;
+    rw                 out;
+    cache_store&       st;
+
+    // A write on a read-only cache (a follower) is answered here, true when it was.
+    bool readonly_refused();
+    // The command as it came, to the followers and the journal, binary-safe; keyed by a[1] unless `key` names one.
+    void repl();
+    void repl_key(std::string_view key);
+    // Another command in its place (an effect where the command's own outcome depends on chance or the clock).
+    void repl_as(std::string_view key, std::initializer_list<std::string_view> args);
+    void repl_as(std::string_view key, const std::vector<std::string_view>& args);
+    // A keyspace notification of class `cls` (Redis's letters: g $ l s h z x e t m n d and the module ones).
+    void notify(char cls, std::string_view event, std::string_view key);
+    // A list or sorted set at `key` got elements, for the clients blocked on it.
+    void ready(std::string_view key);
+    // A key written that the command table does not name (FT, WATCH and tracking learn of it).
+    void touched(std::string_view key);
+    bool applying() const;
+    bool in_script() const;
+    bool in_multi() const;
+    int64_t now_ms() const;      // wall clock, ms
+    ext_state& xs();
+};
+
+struct ext_cmd
+{
+    std::string_view name;   // lower case
+    void (*fn)(ext_ctx&);
+    uint8_t flags;
+};
+enum : uint8_t
+{
+    xf_write = 1,    // changes data: refused on a follower
+    xf_admin = 2,    // a server command, not a data command
+    xf_block = 4     // may block
+};
+
+// Each family's commands, in its own file.
+struct ext_family
+{
+    const ext_cmd* cmds;
+    size_t         n;
+};
+ext_family ext_family_bits();
+ext_family ext_family_geo();
+ext_family ext_family_core();
+ext_family ext_family_server();
+ext_family ext_family_json();
+ext_family ext_family_prob();
+ext_family ext_family_ts();
+ext_family ext_family_vset();
+ext_family ext_family_array();
+
+// Each family's deserializer, for the kinds it owns.
+std::unique_ptr<ext_object> ext_load_json(std::string_view blob);
+std::unique_ptr<ext_object> ext_load_ts(std::string_view blob);
+std::unique_ptr<ext_object> ext_load_prob(ext_kind k, std::string_view blob);
+std::unique_ptr<ext_object> ext_load_vset(std::string_view blob);
+std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
+
+// ─── small parsers ─────────────────────────────────────────────────────────
+
+inline bool ieq(std::string_view a, std::string_view lower)
+{
+    if (a.size() != lower.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        char c = a[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        if (c != lower[i]) return false;
+    }
+    return true;
+}
+
+// A whole decimal int64, as Redis's string2ll reads it (no spaces, no '+', no leading zeros but "0").
+inline bool pi64(std::string_view s, int64_t& v)
+{
+    if (s.empty() || s.size() > 20) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (s[0] == '-') { neg = true; i = 1; if (s.size() == 1) return false; }
+    if (s[i] == '0' && s.size() > i + 1) return false;
+    unsigned __int128 acc = 0;
+    for (; i < s.size(); ++i)
+    {
+        if (s[i] < '0' || s[i] > '9') return false;
+        acc = acc * 10 + static_cast<unsigned>(s[i] - '0');
+        if (acc > static_cast<unsigned __int128>(INT64_MAX) + 1) return false;
+    }
+    if (!neg && acc > static_cast<unsigned __int128>(INT64_MAX)) return false;
+    v = neg ? static_cast<int64_t>(-static_cast<__int128>(acc)) : static_cast<int64_t>(acc);
+    return true;
+}
+
+// A double as Redis's strtold-based readers take one: inf, -inf, +inf, exponent forms; nan and spaces refused.
+inline bool pf64(std::string_view s, double& v)
+{
+    if (s.empty() || s.size() > 256) return false;
+    if (ieq(s, "inf") || ieq(s, "+inf") || ieq(s, "infinity") || ieq(s, "+infinity")) { v = HUGE_VAL; return true; }
+    if (ieq(s, "-inf") || ieq(s, "-infinity")) { v = -HUGE_VAL; return true; }
+    if (std::isspace(static_cast<unsigned char>(s.front())) || std::isspace(static_cast<unsigned char>(s.back())))
+        return false;
+    char buf[260];
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = 0;
+    char* end = nullptr;
+    errno = 0;
+    const double d = std::strtod(buf, &end);
+    if (end != buf + s.size() || std::isnan(d)) return false;
+    if (errno == ERANGE && std::isinf(d)) return false;
+    v = d;
+    return true;
+}
+
+inline std::string lower(std::string_view s)
+{
+    std::string o(s);
+    for (char& c : o) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    return o;
+}

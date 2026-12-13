@@ -8952,6 +8952,10 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
         case fnv1a("xapply"):
             stream_text(conn, cmd, args);
             break;
+        // A write of Redis 8's newer families, as the leader ran it: cache_ext.cpp.
+        case fnv1a("rapply"):
+            ext_apply_record(conn, args, rb);
+            break;
         // A leader's FT.* write, its arguments as <length>:<bytes>: a record of the primary's stream, never a verb a
         // client types.
         case fnv1a("ftapply"):
@@ -10414,6 +10418,9 @@ int cache_instance::resp_first_foreign_key(uint32_t h, std::string_view* args, i
 // HELLO 3, command by command): null for a reply whose only change is its nulls.
 static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* args, int argc)
 {
+    // The newer commands write RESP3 themselves.
+    if (cache_instance::ext_owns(h))
+        return nullptr;
     static const auto set = resp3::parse("s"), map = resp3::parse("m"), dbl = resp3::parse("d"),
                       pairs = resp3::parse("p"), popped = resp3::parse("[.,d]"), keyed = resp3::parse("k"),
                       maps = resp3::parse("a(m)"), full = resp3::parse("{groups:a({consumers:a(m)})}"),
@@ -11299,6 +11306,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // And whoever tracks a key it may write is told once it has answered; one empty() test while nobody tracks.
     if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
         tracking_note_write(cmd_hash, args, argc);
+
+    // Redis 8's newer commands, and the older ones answered there whole (COMMAND, CONFIG...): cache_ext.cpp.
+    if (SOCKETLEY_UNLIKELY(ext_owns(cmd_hash)))
+    {
+        ext_command(conn, cmd_hash, args, argc);
+        return;
+    }
 
     switch (cmd_hash)
     {
@@ -13864,6 +13878,16 @@ void cache_instance::note_write_watched(uint32_t h, std::string_view* args, int 
         return;
     if (cache_is_read_only(h))
         return;
+    // The newer commands name their keys by Redis's key specs, and a read among them changes nothing.
+    if (ext_owns(h))
+    {
+        if (!ext_writes(h)) return;
+        std::vector<std::string_view> keys;
+        cache_spec_keys(args, argc, keys, false);
+        for (const std::string_view k : keys)
+            if (auto it = m_watchers.find(k); it != m_watchers.end()) watchers_dirty(it->second);
+        return;
+    }
 
     // A single-key write names its key, which is the case worth being exact
     // about: two clients on two different keys must not abort each other.

@@ -29,6 +29,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/request_call.h"
 #include "cache_store.h"
+#include "cache_ext_state.h"
 #include "handoff_load.h"
 #include "cache_script.h"
 #include "../../shared/persist/mutation_journal.h"
@@ -1280,6 +1281,23 @@ private:
     std::string m_stream_scratch;
 
     friend struct stream_commands;
+    // ─── Redis 8's newer families (cache_ext.cpp and its families) ──────────
+    friend struct ext_ctx;
+public:
+    // A command of the ext table, answered by protocol into the connection's buffer.
+    static bool ext_owns(uint32_t h);
+    static bool ext_writes(uint32_t h);
+private:
+    std::unique_ptr<ext_state> m_xs;
+    ext_state& xs();
+    void ext_command(client_connection* conn, uint32_t h, std::string_view* args, int argc);
+    // A follower's or the journal's "rapply" record run again.
+    void ext_apply_record(client_connection* conn, std::string_view args, std::string& rb);
+    void keyspace_notify(uint32_t cls, std::string_view event, std::string_view key);
+    // A list or sorted set at `key` got elements: its blocked clients are served.
+    void key_ready(std::string_view key);
+    // Set while a sibling shard runs a command a RESP3 client sent: the families answer RESP3.
+    bool m_reply_r3{false};
     // Every stream command, answered in RESP into `rb` whichever protocol asked.
     void stream_command(client_connection* conn, uint32_t h, std::string_view* args, int argc,
                         std::string& rb);

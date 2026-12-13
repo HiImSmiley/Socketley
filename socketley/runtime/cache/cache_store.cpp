@@ -284,6 +284,7 @@ bool cache_store::has_type_conflict_for_string(std::string_view key) const
     if (__builtin_expect(!m_hashes.empty() && m_hashes.count(key), 0)) return true;
     if (__builtin_expect(!m_zsets.empty() && m_zsets.count(key), 0)) return true;
     if (__builtin_expect(!m_streams.empty() && m_streams.count(key), 0)) return true;
+    if (__builtin_expect(!m_ext.empty() && m_ext.count(key), 0)) return true;
     return false;
 }
 
@@ -294,6 +295,7 @@ bool cache_store::has_type_conflict_for_list(std::string_view key) const
     if (!m_hashes.empty() && m_hashes.count(key)) return true;
     if (!m_zsets.empty() && m_zsets.count(key)) return true;
     if (!m_streams.empty() && m_streams.count(key)) return true;
+    if (!m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -304,6 +306,7 @@ bool cache_store::has_type_conflict_for_set(std::string_view key) const
     if (!m_hashes.empty() && m_hashes.count(key)) return true;
     if (!m_zsets.empty() && m_zsets.count(key)) return true;
     if (!m_streams.empty() && m_streams.count(key)) return true;
+    if (!m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -314,6 +317,7 @@ bool cache_store::has_type_conflict_for_hash(std::string_view key) const
     if (!m_sets.empty() && m_sets.count(key)) return true;
     if (!m_zsets.empty() && m_zsets.count(key)) return true;
     if (!m_streams.empty() && m_streams.count(key)) return true;
+    if (!m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -326,6 +330,7 @@ bool cache_store::has_type_conflict_for_zset(std::string_view key) const
     if (!m_sets.empty()   && m_sets.count(key))   return true;
     if (!m_hashes.empty() && m_hashes.count(key)) return true;
     if (!m_streams.empty() && m_streams.count(key)) return true;
+    if (!m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -906,6 +911,7 @@ size_t cache_store::value_cost(std::string_view key) const
     if (auto it = m_hashes.find(key); it != m_hashes.end()) return value(it, hash_field_overhead);
     if (auto it = m_zsets.find(key);  it != m_zsets.end())  return value(it, zset_member_overhead);
     if (auto it = m_streams.find(key); it != m_streams.end()) return value(it, 0);
+    if (auto it = m_ext.find(key); it != m_ext.end()) return entry_cost(it->first, it->second) - stored_string(it->first);
     return 0;
 }
 
@@ -947,7 +953,8 @@ int cache_store::rename_key(std::string_view src, std::string_view dst, bool nx)
      && !move_one(m_sets,   &m_set_elems,    src, dst, false)
      && !move_one(m_hashes, &m_hash_fields,  src, dst, false)
      && !move_one(m_zsets,  &m_zset_members, src, dst, false)
-     && !move_one(m_streams, nullptr,        src, dst, false))
+     && !move_one(m_streams, nullptr,        src, dst, false)
+     && !move_one(m_ext,     nullptr,        src, dst, false))
         return -2;
 
     // The deadline travels with the key, which is what Redis does: renaming is
@@ -1003,7 +1010,8 @@ int cache_store::copy_key(std::string_view src, std::string_view dst, bool repla
           && !move_one(m_lists,  &m_list_elems,   src, dst, true)
           && !move_one(m_sets,   &m_set_elems,    src, dst, true)
           && !move_one(m_hashes, &m_hash_fields,  src, dst, true)
-          && !move_one(m_zsets,  &m_zset_members, src, dst, true))
+          && !move_one(m_zsets,  &m_zset_members, src, dst, true)
+          && !move_one(m_ext,    nullptr,         src, dst, true))
         return -2;
     // The deadline is copied too.  This first read "COPY copies the value, not
     // the deadline", which sounded right and is not what redis-server does --
@@ -1026,7 +1034,7 @@ std::string_view cache_store::random_key() const
 {
     // A type by its share of the keys, then a slot at random in its table, as Redis answers RANDOMKEY.
     const size_t total = m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size() +
-                         m_streams.size();
+                         m_streams.size() + m_ext.size();
     if (total == 0)
         return {};
     size_t r = static_cast<size_t>(sample_rng()() % total);
@@ -1049,6 +1057,7 @@ std::string_view cache_store::random_key() const
     pick(m_hashes);
     pick(m_zsets);
     pick(m_streams);
+    pick(m_ext);
     return out;
 }
 
@@ -1310,6 +1319,7 @@ void cache_store::settle_tables_now()
     m_hashes.shrink_if_sparse();
     m_zsets.shrink_if_sparse();
     m_streams.shrink_if_sparse();
+    m_ext.shrink_if_sparse();
     m_expiry.shrink_if_sparse();
 }
 
@@ -1703,7 +1713,8 @@ uint64_t cache_store::scan(uint64_t cursor, std::string_view pattern,
                               : idx == 2 ? scan_shape(m_sets)
                               : idx == 3 ? scan_shape(m_hashes)
                               : idx == 4 ? scan_shape(m_zsets)
-                                         : scan_shape(m_streams));
+                              : idx == 5 ? scan_shape(m_streams)
+                                         : scan_shape(m_ext));
             start = (in_buckets == (now & 0x7FFFFF)) ? in_bucket : 0;
         }
 
@@ -1715,7 +1726,20 @@ uint64_t cache_store::scan(uint64_t cursor, std::string_view pattern,
             case 2:  next = walk(m_sets,   2, start); break;
             case 3:  next = walk(m_hashes, 3, start); break;
             case 4:  next = walk(m_zsets,  4, start); break;
-            default: next = walk(m_streams, 5, start); break;
+            case 5:  next = walk(m_streams, 5, start); break;
+            default:
+                if (filter.ext_kind == 0)
+                    next = walk(m_ext, 6, start);
+                else
+                    next = walk_buckets(m_ext, 6, start,
+                        [&](const auto& e) {
+                            ++examined;
+                            if (e.second.p && static_cast<uint8_t>(e.second.p->kind()) == filter.ext_kind &&
+                                match(e.first) && live(e.first))
+                                out.push_back(e.first);
+                        },
+                        [&](size_t) { return out.size() >= count || examined >= examine_cap; });
+                break;
         }
         if (next != 0)
             return next;
@@ -2555,6 +2579,7 @@ bool cache_store::holds_other_type(std::string_view key, char expect) const
     if (expect != 'h' && !m_hashes.empty() && m_hashes.count(key)) return true;
     if (expect != 'z' && !m_zsets.empty()  && m_zsets.count(key))  return true;
     if (expect != 'x' && !m_streams.empty() && m_streams.count(key)) return true;
+    if (expect != 'e' && !m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -2576,6 +2601,7 @@ int cache_store::scan_map_of_type(std::string_view name)
     if (eq(name, "hash"))   return 3;
     if (eq(name, "zset"))   return 4;
     if (eq(name, "stream")) return 5;
+    if (const uint8_t k = ext_kind_of_name(name)) return 6 | (k << 8);
     return -1;
 }
 
@@ -2587,6 +2613,8 @@ std::string_view cache_store::type(std::string_view key) const
     if (!m_hashes.empty() && m_hashes.count(key)) return "hash";
     if (!m_zsets.empty()  && m_zsets.count(key))  return "zset";
     if (!m_streams.empty() && m_streams.count(key)) return "stream";
+    if (!m_ext.empty())
+        if (auto it = m_ext.find(key); it != m_ext.end() && it->second.p) return ext_type_name(it->second.p->kind());
     return "none";
 }
 
@@ -2615,6 +2643,8 @@ void cache_store::keys(std::string_view pattern, std::vector<std::string_view>& 
     for (const auto& [key, _] : m_hashes)
         if (match(key)) out.push_back(key);
     for (const auto& [key, _] : m_streams)
+        if (match(key)) out.push_back(key);
+    for (const auto& [key, _] : m_ext)
         if (match(key)) out.push_back(key);
 }
 
@@ -2772,6 +2802,12 @@ bool cache_store::drop_value(std::string_view key)
         m_streams.erase(it);
         return true;
     }
+    if (auto it = m_ext.find(key); it != m_ext.end())
+    {
+        track_sub(entry_cost(it->first, it->second));
+        m_ext.erase(it);
+        return true;
+    }
     return false;
 }
 
@@ -2794,6 +2830,7 @@ uint32_t cache_store::size_of_type(int map) const
         case 3:  return static_cast<uint32_t>(m_hashes.size());
         case 4:  return static_cast<uint32_t>(m_zsets.size());
         case 5:  return static_cast<uint32_t>(m_streams.size());
+        case 6:  return static_cast<uint32_t>(m_ext.size());
         default: return 0;          // a name no type has holds no keys
     }
 }
@@ -2801,7 +2838,7 @@ uint32_t cache_store::size_of_type(int map) const
 uint32_t cache_store::size() const
 {
     return static_cast<uint32_t>(m_data.size() + m_lists.size() + m_sets.size()
-                              + m_hashes.size() + m_zsets.size() + m_streams.size());
+                              + m_hashes.size() + m_zsets.size() + m_streams.size() + m_ext.size());
 }
 
 bool cache_store::exists(std::string_view key) const
@@ -2813,6 +2850,7 @@ bool cache_store::exists(std::string_view key) const
     if (!m_hashes.empty() && m_hashes.count(key)) return true;
     if (!m_zsets.empty() && m_zsets.count(key)) return true;
     if (!m_streams.empty() && m_streams.count(key)) return true;
+    if (!m_ext.empty() && m_ext.count(key)) return true;
     return false;
 }
 
@@ -2987,6 +3025,21 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         }
     }
 
+    // The module types, each as the RESTORE of its DUMP payload, which a follower runs as a client's.
+    for (const auto& [key, v] : m_ext)
+    {
+        if (theirs(key))
+            continue;
+        std::string payload;
+        dump_value(v, payload);
+        const std::string_view a[] = { "RESTORE", key, "0", payload, "REPLACE" };
+        cmd.append("rapply ");
+        cmd.append(key);
+        cmd.push_back(' ');
+        stream_args_encode(cmd, a, 5);
+        emit();
+    }
+
     // ─── TTLs, in milliseconds ──────────────────────────────────────────────
     // pexpire rather than expire, because the cast truncated a key with 500 ms
     // left to `expire key 0`, which the `> 0` test then dropped and the key
@@ -3029,7 +3082,7 @@ static int64_t expiry_left_ms(uint8_t flag, int64_t v, int64_t wall_now_ms)
 // Append-only: an older build reads a dump it does not know the types in,
 // which is why a new one goes on the end and never in the middle.
 enum : uint8_t { TYPE_STRING = 0, TYPE_LIST = 1, TYPE_SET = 2, TYPE_HASH = 3,
-                 TYPE_ZSET = 4, TYPE_STREAM = 5 };
+                 TYPE_ZSET = 4, TYPE_STREAM = 5, TYPE_EXT = 6 };
 
 void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
                               uint32_t shard_count)
@@ -3087,6 +3140,13 @@ void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
         {
             carry_expiry(it->first);
             adopt_loaded_stream(std::string(it->first), std::move(it->second));
+        }
+
+    for (auto it = other.m_ext.begin(); it != other.m_ext.end(); ++it)
+        if (mine(it->first))
+        {
+            carry_expiry(it->first);
+            adopt_loaded_ext(std::string(it->first), std::move(it->second));
         }
 }
 
@@ -3150,6 +3210,15 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
         stream_blobs.emplace_back();
         st.serialize(stream_blobs.back());
         total_size += entry_overhead(key) + 8 + stream_blobs.back().size();
+    }
+    // The module types the same way, the kind as the blob's first byte.
+    std::vector<std::string> ext_blobs;
+    ext_blobs.reserve(m_ext.size());
+    for (const auto& [key, v] : m_ext)
+    {
+        ext_blobs.emplace_back(1, static_cast<char>(v.p->kind()));
+        v.p->serialize(ext_blobs.back());
+        total_size += entry_overhead(key) + 8 + ext_blobs.back().size();
     }
 
     // Phase 2: mmap temp file and serialize directly into mapped region
@@ -3281,6 +3350,15 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
         emit(blob.data(), blob.size());
         emit_expiry(key);
     }
+    blob_i = 0;
+    for (const auto& [key, v] : m_ext)
+    {
+        const std::string& blob = ext_blobs[blob_i++];
+        emit_key(TYPE_EXT, key);
+        emit_i64(static_cast<int64_t>(blob.size()));
+        emit(blob.data(), blob.size());
+        emit_expiry(key);
+    }
 
     // A dump the disk could not take is no dump, and the one before it stays in place.
     const bool synced = msync(map, total_size, MS_SYNC) == 0;
@@ -3380,7 +3458,7 @@ bool cache_store::load(std::string_view path, size_t offset)
 void cache_store::flush_all()
 {
     const size_t held = m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size() +
-                        m_streams.size() + m_list_elems + m_set_elems + m_hash_fields + m_zset_members;
+                        m_streams.size() + m_ext.size() + m_list_elems + m_set_elems + m_hash_fields + m_zset_members;
     if (held >= retire_floor)
     {
         // Moved out whole, so the clears below find empty tables and bump their epochs as before.
@@ -3389,10 +3467,11 @@ void cache_store::flush_all()
             retired(cache_store& s)
                 : data(std::move(s.m_data)), lists(std::move(s.m_lists)), sets(std::move(s.m_sets)),
                   hashes(std::move(s.m_hashes)), zsets(std::move(s.m_zsets)), streams(std::move(s.m_streams)),
+                  ext(std::move(s.m_ext)),
                   expiry(std::move(s.m_expiry)), lru(std::move(s.m_lru))
             {
             }
-            string_map data; list_map lists; set_map sets; hash_map hashes; zset_map zsets; stream_map streams;
+            string_map data; list_map lists; set_map sets; hash_map hashes; zset_map zsets; stream_map streams; ext_map ext;
             expiry_map expiry; socketley::util::lru_index<char> lru;
         };
         std::unique_ptr<garbage> r = std::make_unique<retired>(*this);
@@ -3406,6 +3485,7 @@ void cache_store::flush_all()
     m_hashes.clear();
     m_zsets.clear();
     m_streams.clear();
+    m_ext.clear();
     m_list_elems   = 0;
     m_set_elems    = 0;
     m_hash_fields  = 0;
@@ -3609,6 +3689,18 @@ bool cache_store::load_v2(const char* data, size_t size, uint32_t owner_index, u
                     adopt_loaded_stream(std::move(key), std::move(st));
                 break;
             }
+            case TYPE_EXT:
+            {
+                int64_t len = 0;
+                if (!read_i64(len) || len < 1 || remaining() < static_cast<size_t>(len)) return false;
+                auto v = ext_deserialize(static_cast<ext_kind>(*p), std::string_view(p + 1, static_cast<size_t>(len) - 1));
+                if (!v) return false;
+                p += len;
+                if (!read_expiry(key, expired)) return false;
+                if (!expired)
+                    adopt_loaded_ext(std::move(key), ext_value(std::move(v)));
+                break;
+            }
             default:
                 return false;
         }
@@ -3781,6 +3873,21 @@ bool cache_store::load_v2_stream(std::ifstream& file)
                     adopt_loaded_stream(std::move(key), std::move(st));
                 break;
             }
+            case TYPE_EXT:
+            {
+                int64_t len = 0;
+                file.read(reinterpret_cast<char*>(&len), sizeof(len));
+                if (!file || len < 1 || !stream_fits(file, file_end, static_cast<uint64_t>(len))) return false;
+                std::string blob(static_cast<size_t>(len), '\0');
+                file.read(blob.data(), len);
+                if (!file) return false;
+                auto v = ext_deserialize(static_cast<ext_kind>(blob[0]), std::string_view(blob).substr(1));
+                if (!v) return false;
+                if (!read_expiry(key, expired)) return false;
+                if (!expired)
+                    adopt_loaded_ext(std::move(key), ext_value(std::move(v)));
+                break;
+            }
             default:
                 return false;
         }
@@ -3883,6 +3990,13 @@ void cache_store::adopt_loaded_zset(std::string&& key, zset_inner&& members)
     touch_lru(it->first);
 }
 
+void cache_store::adopt_loaded_ext(std::string&& key, ext_value&& v)
+{
+    auto it = m_ext.insert_or_assign(std::move(key), std::move(v)).first;
+    track_add(entry_cost(it->first, it->second));
+    touch_lru(it->first);
+}
+
 void cache_store::adopt_loaded_stream(std::string&& key, stream_inner&& s)
 {
     auto it = m_streams.insert_or_assign(std::move(key), std::move(s)).first;
@@ -3901,6 +4015,7 @@ void cache_store::rebuild_lru()
     // one in the LRU.
     for (const auto& e : m_zsets)  touch_lru(e.first);
     for (const auto& e : m_streams) touch_lru(e.first);
+    for (const auto& e : m_ext) touch_lru(e.first);
 }
 
 void cache_store::drop_lru(std::string_view key)
@@ -4038,6 +4153,11 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         {
             track_sub(entry_cost(it->first, it->second));
             m_streams.erase(it);
+        }
+        else if (auto it = m_ext.find(victim); it != m_ext.end())
+        {
+            track_sub(entry_cost(it->first, it->second));
+            m_ext.erase(it);
         }
     }
 

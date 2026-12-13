@@ -27,19 +27,6 @@ namespace
 // tracking-table-max-keys default).
 constexpr size_t tracking_max_keys = 1'000'000;
 
-const resp_command_info* command_info(uint32_t h)
-{
-    static const auto table = [] {
-        std::vector<std::pair<uint32_t, const resp_command_info*>> t;
-        for (const auto& c : resp_command_table) t.emplace_back(fnv1a(c.name), &c);
-        std::sort(t.begin(), t.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        return t;
-    }();
-    const auto it = std::lower_bound(table.begin(), table.end(), h,
-                                     [](const auto& e, uint32_t v) { return e.first < v; });
-    return it != table.end() && it->first == h ? it->second : nullptr;
-}
-
 void put_invalidate(std::string& out, bool push, const std::string* key)
 {
     if (push) out.append(">2\r\n$10\r\ninvalidate\r\n", 21);
@@ -85,10 +72,9 @@ void cache_instance::command_keys(uint32_t h, const std::string_view* args, int 
             }
         return;
     }
-    const resp_command_info* c = command_info(h);
-    if (!c || c->first_key <= 0 || c->step <= 0) return;
-    const int last = c->last_key < 0 ? argc + c->last_key : c->last_key;
-    for (int i = c->first_key; i <= last && i < argc; i += c->step) out.push_back(args[i]);
+    // Every other command by Redis's key specs, which name the keys of the movable ones too (ZUNIONSTORE's numkeys,
+    // SORT's STORE, GEORADIUS's STORE...).
+    cache_spec_keys(args, argc, out, false);
 }
 
 void cache_instance::client_tracking(client_connection* conn, std::string_view* args, int argc, std::string& rb)

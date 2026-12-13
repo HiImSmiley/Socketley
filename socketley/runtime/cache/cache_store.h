@@ -18,6 +18,7 @@
 #include "key_table.h"
 #include "zskiplist.h"
 #include "stream_log.h"
+#include "cache_ext.h"
 #include "../../shared/util/heap_cost.h"
 
 #include "../../shared/util/lru_index.h"
@@ -109,6 +110,7 @@ static_assert(sizeof(zset_inner) == 24);
 using zset_map = key_table<zset_inner>;
 using stream_inner = stream_log;
 using stream_map = key_table<stream_inner>;
+using ext_map = key_table<ext_value>;
 using expiry_map = key_table<std::chrono::steady_clock::time_point>;
 using channel_map = std::unordered_map<std::string, std::unordered_set<int>, string_hash, string_equal>;
 
@@ -322,7 +324,7 @@ public:
     // The cursor packs [map index : 8][bucket count : 24][bucket index : 32],
     // and the top six bits are free for a shard tag only while the map index
     // fits in the two below them.
-    static constexpr uint8_t scan_last_map = 5;   // m_data, m_lists, m_sets, m_hashes, m_zsets, m_streams
+    static constexpr uint8_t scan_last_map = 6;   // m_data, m_lists, m_sets, m_hashes, m_zsets, m_streams, m_ext
     // `value_pattern` is a pointer and not an empty string_view because absent
     // and empty are different requests, the same distinction MATCH "" makes.
     // What one scan call was asked for, beside the cursor and the page size.
@@ -362,6 +364,8 @@ public:
         // name no type has never reaches this -- the caller answers an empty
         // page for that rather than asking for a walk of nothing.
         int  type_map = -1;
+        // Within the module types' map, the one kind asked for (0 any).
+        uint8_t ext_kind = 0;
         // Put the value after each key, interleaved the way hscan returns field
         // and value.  Restricts to strings unless a field says otherwise, for
         // the reason a value predicate does: nothing else holds one value.
@@ -566,6 +570,71 @@ public:
     // Room for the stream at `key` to grow by `growth`, which eviction may not take it for.
     bool stream_admit(std::string_view key, size_t growth) { return check_memory(growth, key); }
 
+    // --- The module types (cache_ext.h): one table for all of them ---
+    // The value at `key` when it is of kind `k`; null when there is none, with `wrong` set when the key holds another
+    // type.
+    ext_object* ext_find(std::string_view key, ext_kind k, bool& wrong);
+    const ext_object* ext_get(std::string_view key, ext_kind k, bool& wrong) const;
+    // A new value at a key that holds nothing; null when the memory limit refuses it.
+    ext_object* ext_make(std::string_view key, std::unique_ptr<ext_object> v);
+    // `f(obj)` run on a value with its heap counted again after, as stream_change does.
+    template <class F>
+    decltype(auto) ext_change(std::string_view key, ext_object& o, F&& f)
+    {
+        struct settle
+        {
+            cache_store& st; ext_object& o; std::string_view key; size_t before;
+            ~settle() { st.reshape(before, o.heap_bytes()); st.touch_lru(key); }
+        } guard{ *this, o, key, o.heap_bytes() };
+        return f(o);
+    }
+    bool ext_admit(std::string_view key, size_t growth) { return check_memory(growth, key); }
+    // Whether `key` holds a value of any kind but the store's own six, and which.
+    const ext_object* ext_any(std::string_view key) const;
+    // A string value edited in place: made (empty) when missing and `create`, grown to `min_len` with zero bytes, `f`
+    // run on it and its bytes counted again; the codes say why nothing was done.
+    enum class edit_result { ok, missing, wrong_type, denied };
+    template <class F>
+    edit_result string_edit(std::string_view key, size_t min_len, bool create, F&& f)
+    {
+        check_expiry(key);
+        auto it = m_data.find(key);
+        if (it == m_data.end())
+        {
+            if (has_type_conflict_for_string(key)) return edit_result::wrong_type;
+            if (!create) return edit_result::missing;
+            if (!check_memory(stored_string(min_len) + new_key_cost(key.size()), key)) return edit_result::denied;
+            it = m_data.emplace(std::string(key), std::string(min_len, '\0')).first;
+            track_add(entry_cost(it->first, it->second));
+        }
+        else if (it->second.size() < min_len)
+        {
+            if (m_max_memory != 0)
+            {
+                const size_t held = stored_string(it->second), want = rewritten_string(it->second, min_len);
+                if (want > held && !check_memory(want - held, key)) return edit_result::denied;
+                it = m_data.find(key);
+                if (it == m_data.end()) return edit_result::denied;
+            }
+        }
+        track_sub(stored_string(it->second));
+        if (it->second.size() < min_len) it->second.resize(min_len, '\0');
+        f(it->second);
+        track_add(stored_string(it->second));
+        touch_lru(key);
+        return edit_result::ok;
+    }
+    // A string's bytes, null when missing; `wrong` when another type is there.
+    const std::string* string_peek(std::string_view key, bool& wrong);
+    // One key's whole value and deadline as DUMP's payload (cache_ext.cpp), and the key made from one; false where
+    // the key is missing or the payload is not one.
+    bool dump_key(std::string_view key, std::string& out);
+    enum class restore_result { ok, busy, bad_payload, denied };
+    restore_result restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
+    static void dump_value(const ext_value& v, std::string& out);
+    // The type name, encoding and element count OBJECT and MEMORY read.
+    std::string_view encoding(std::string_view key) const;
+
     // `f` run on the stream at `key` with whatever its heap moved by charged,
     // the one way a stream changes so the books cannot miss a change.
     template <class F>
@@ -723,6 +792,7 @@ private:
     void adopt_loaded_hash(std::string&& key, hash_inner&& fields);
     void adopt_loaded_zset(std::string&& key, zset_inner&& members);
     void adopt_loaded_stream(std::string&& key, stream_inner&& s);
+    void adopt_loaded_ext(std::string&& key, ext_value&& v);
 
     // Populate the eviction order from data already resident, needed when a
     // limit is switched on after the fact.
@@ -875,6 +945,10 @@ private:
     {
         return stored_string(key) + stream_entry_extra + s.heap_bytes();
     }
+    static size_t entry_cost(std::string_view key, const ext_value& v)
+    {
+        return stored_string(key) + (v.p ? v.p->heap_bytes() : 0);
+    }
 
     // One open-addressed slot, of which every per-element overhead above
     // includes at least one.
@@ -966,7 +1040,7 @@ private:
     size_t structural_overhead() const
     {
         return (m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size()
-                + m_zsets.size() + m_streams.size()) * key_entry_overhead
+                + m_zsets.size() + m_streams.size() + m_ext.size()) * key_entry_overhead
              + m_lru.size() * lru_entry_overhead
              + m_expiry.size()  * expiry_entry_overhead
              + m_list_elems     * list_elem_overhead
@@ -991,6 +1065,7 @@ private:
     hash_map m_hashes;
     zset_map m_zsets;
     stream_map m_streams;
+    ext_map m_ext;
     expiry_map m_expiry;
     // key_table_erasures when the tables were last settled; none yet, so the first command settles.
     uint64_t m_settled_at{~uint64_t{0}};

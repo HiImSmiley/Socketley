@@ -360,6 +360,8 @@ constexpr cache_cmd_class cache_classify(uint32_t h)
         case fnv1a("xinfo"):
         // A stream write as the replication log carries it, keyed first.
         case fnv1a("xapply"):
+        // A write of Redis 8's newer families as the replication log carries it, keyed first.
+        case fnv1a("rapply"):
             return cache_cmd_class::single_key;
 
         case fnv1a("del"):        case fnv1a("exists"):

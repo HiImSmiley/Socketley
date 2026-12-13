@@ -1,0 +1,673 @@
+// The door of Redis 8's newer commands into the cache: one table of every family's commands, the context each runs
+// in, the module types' place in the store (DUMP/RESTORE, OBJECT, a follower's copy), the replication record that
+// carries any of them binary-safe, and the keyspace notifications.
+#include "cache_instance.h"
+#include "cache_ext.h"
+#include "cache_ext_impl.h"
+#include "cache_ext_state.h"
+#include "resp_command_table.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+#include "../../shared/ipc/cache_command.h"
+#include "../../shared/util/crc.h"
+#include "../../shared/util/wall_clock.h"
+
+// ─── the module types ───────────────────────────────────────────────────────
+
+std::string_view ext_type_name(ext_kind k)
+{
+    switch (k)
+    {
+        case ext_kind::json:       return "ReJSON-RL";
+        case ext_kind::timeseries: return "TSDB-TYPE";
+        case ext_kind::bloom:      return "MBbloom--";
+        case ext_kind::cuckoo:     return "MBbloomCF";
+        case ext_kind::cms:        return "CMSk-TYPE";
+        case ext_kind::topk:       return "TopK-TYPE";
+        case ext_kind::tdigest:    return "TDIS-TYPE";
+        case ext_kind::vectorset:  return "vectorset";
+        case ext_kind::array:      return "array";
+    }
+    return "none";
+}
+
+uint8_t ext_kind_of_name(std::string_view name)
+{
+    for (uint8_t k = 1; k <= 9; ++k)
+    {
+        const std::string_view n = ext_type_name(static_cast<ext_kind>(k));
+        if (n.size() == name.size() && std::equal(n.begin(), n.end(), name.begin(), [](char a, char b) {
+                return (a | 0x20) == (b | 0x20);
+            }))
+            return k;
+    }
+    return 0;
+}
+
+// A family not linked in reads nothing back.
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_json(std::string_view) { return nullptr; }
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_ts(std::string_view) { return nullptr; }
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_prob(ext_kind, std::string_view) { return nullptr; }
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_vset(std::string_view) { return nullptr; }
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_array(std::string_view) { return nullptr; }
+__attribute__((weak)) ext_family ext_family_bits() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_geo() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_core() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_server() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_json() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_prob() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_ts() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_vset() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_array() { return {nullptr, 0}; }
+
+std::unique_ptr<ext_object> ext_deserialize(ext_kind k, std::string_view blob)
+{
+    switch (k)
+    {
+        case ext_kind::json:       return ext_load_json(blob);
+        case ext_kind::timeseries: return ext_load_ts(blob);
+        case ext_kind::bloom: case ext_kind::cuckoo: case ext_kind::cms: case ext_kind::topk: case ext_kind::tdigest:
+            return ext_load_prob(k, blob);
+        case ext_kind::vectorset:  return ext_load_vset(blob);
+        case ext_kind::array:      return ext_load_array(blob);
+    }
+    return nullptr;
+}
+
+ext_object* cache_store::ext_find(std::string_view key, ext_kind k, bool& wrong)
+{
+    wrong = false;
+    check_expiry(key);
+    if (!m_ext.empty())
+        if (auto it = m_ext.find(key); it != m_ext.end())
+        {
+            if (it->second.p && it->second.p->kind() == k) { touch_lru(key); return it->second.p.get(); }
+            wrong = true;
+            return nullptr;
+        }
+    wrong = exists(key);
+    return nullptr;
+}
+
+const ext_object* cache_store::ext_get(std::string_view key, ext_kind k, bool& wrong) const
+{
+    return const_cast<cache_store*>(this)->ext_find(key, k, wrong);
+}
+
+const ext_object* cache_store::ext_any(std::string_view key) const
+{
+    if (m_ext.empty()) return nullptr;
+    auto it = m_ext.find(key);
+    return it == m_ext.end() ? nullptr : it->second.p.get();
+}
+
+ext_object* cache_store::ext_make(std::string_view key, std::unique_ptr<ext_object> v)
+{
+    const size_t need = new_key_cost(key.size()) + v->heap_bytes();
+    if (!check_memory(need, key))
+        return nullptr;
+    auto it = m_ext.insert_or_assign(std::string(key), ext_value(std::move(v))).first;
+    track_add(entry_cost(it->first, it->second));
+    touch_lru(key);
+    return it->second.p.get();
+}
+
+const std::string* cache_store::string_peek(std::string_view key, bool& wrong)
+{
+    wrong = false;
+    check_expiry(key);
+    if (auto it = m_data.find(key); it != m_data.end())
+    {
+        touch_lru(key);
+        return &it->second;
+    }
+    wrong = has_type_conflict_for_string(key);
+    return nullptr;
+}
+
+// ─── DUMP and RESTORE ───────────────────────────────────────────────────────
+// A payload is the value's type, its body, a version and a CRC-64 over both, as Redis's is shaped (its own bytes are
+// RDB's; a payload is only ever read back by this cache).
+
+namespace
+{
+enum : uint8_t { dump_string = 0, dump_list = 1, dump_set = 2, dump_hash = 3, dump_zset = 4, dump_stream = 5,
+                 dump_ext = 6 };
+constexpr uint16_t dump_version = 1;
+
+void put_u32(std::string& o, uint32_t v) { o.append(reinterpret_cast<const char*>(&v), 4); }
+void put_str(std::string& o, std::string_view s) { put_u32(o, static_cast<uint32_t>(s.size())); o.append(s); }
+
+void seal(std::string& out)
+{
+    out.append(reinterpret_cast<const char*>(&dump_version), 2);
+    const uint64_t c = socketley::crc::crc64nvme(out.data(), out.size());
+    out.append(reinterpret_cast<const char*>(&c), 8);
+}
+
+struct reader
+{
+    const char* p;
+    const char* e;
+    bool u32(uint32_t& v)
+    {
+        if (e - p < 4) return false;
+        std::memcpy(&v, p, 4);
+        p += 4;
+        return true;
+    }
+    bool str(std::string& s)
+    {
+        uint32_t n = 0;
+        if (!u32(n) || static_cast<size_t>(e - p) < n) return false;
+        s.assign(p, n);
+        p += n;
+        return true;
+    }
+};
+}   // namespace
+
+void cache_store::dump_value(const ext_value& v, std::string& out)
+{
+    out.push_back(static_cast<char>(dump_ext));
+    out.push_back(static_cast<char>(v.p->kind()));
+    v.p->serialize(out);
+    seal(out);
+}
+
+bool cache_store::dump_key(std::string_view key, std::string& out)
+{
+    check_expiry(key);
+    out.clear();
+    if (auto it = m_data.find(key); it != m_data.end())
+    {
+        out.push_back(static_cast<char>(dump_string));
+        out.append(it->second);
+    }
+    else if (auto it = m_lists.find(key); it != m_lists.end())
+    {
+        out.push_back(static_cast<char>(dump_list));
+        put_u32(out, static_cast<uint32_t>(it->second.size()));
+        for (const auto& v : it->second) put_str(out, v);
+    }
+    else if (auto it = m_sets.find(key); it != m_sets.end())
+    {
+        out.push_back(static_cast<char>(dump_set));
+        put_u32(out, static_cast<uint32_t>(it->second.size()));
+        for (const auto& m : it->second) put_str(out, m);
+    }
+    else if (auto it = m_hashes.find(key); it != m_hashes.end())
+    {
+        out.push_back(static_cast<char>(dump_hash));
+        put_u32(out, static_cast<uint32_t>(it->second.size()));
+        for (const auto& [f, v] : it->second) { put_str(out, f); put_str(out, v); }
+    }
+    else if (auto it = m_zsets.find(key); it != m_zsets.end())
+    {
+        out.push_back(static_cast<char>(dump_zset));
+        put_u32(out, static_cast<uint32_t>(it->second.size()));
+        for (const auto& [sc, m] : it->second.order)
+        {
+            put_str(out, m);
+            out.append(reinterpret_cast<const char*>(&sc), 8);
+        }
+    }
+    else if (auto it = m_streams.find(key); it != m_streams.end())
+    {
+        out.push_back(static_cast<char>(dump_stream));
+        it->second.serialize(out);
+    }
+    else if (auto it = m_ext.find(key); it != m_ext.end())
+    {
+        dump_value(it->second, out);
+        return true;
+    }
+    else
+        return false;
+    seal(out);
+    return true;
+}
+
+cache_store::restore_result cache_store::restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms,
+                                                     bool replace)
+{
+    if (payload.size() < 11)
+        return restore_result::bad_payload;
+    uint16_t ver = 0;
+    std::memcpy(&ver, payload.data() + payload.size() - 10, 2);
+    uint64_t crc = 0;
+    std::memcpy(&crc, payload.data() + payload.size() - 8, 8);
+    if (ver != dump_version || socketley::crc::crc64nvme(payload.data(), payload.size() - 8) != crc)
+        return restore_result::bad_payload;
+    check_expiry(key);
+    if (exists(key) && !replace)
+        return restore_result::busy;
+    const std::string_view body = payload.substr(1, payload.size() - 11);
+    reader r{body.data(), body.data() + body.size()};
+    std::string k(key);
+    const auto done = [&]() {
+        if (ttl_ms > 0) set_expiry_ms(key, ttl_ms);
+        return restore_result::ok;
+    };
+    if (!check_memory(new_key_cost(key.size()) + body.size(), key))
+        return restore_result::denied;
+    switch (static_cast<uint8_t>(payload[0]))
+    {
+        case dump_string:
+            del(key);
+            adopt_loaded_string(std::move(k), std::string(body));
+            return done();
+        case dump_list:
+        {
+            uint32_t n = 0;
+            if (!r.u32(n)) return restore_result::bad_payload;
+            list_inner l;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                std::string v;
+                if (!r.str(v)) return restore_result::bad_payload;
+                l.push_back(std::move(v));
+            }
+            if (l.empty()) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_list(std::move(k), std::move(l));
+            return done();
+        }
+        case dump_set:
+        {
+            uint32_t n = 0;
+            if (!r.u32(n)) return restore_result::bad_payload;
+            set_inner s;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                std::string v;
+                if (!r.str(v)) return restore_result::bad_payload;
+                s.insert(std::move(v));
+            }
+            if (s.empty()) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_set(std::move(k), std::move(s));
+            return done();
+        }
+        case dump_hash:
+        {
+            uint32_t n = 0;
+            if (!r.u32(n)) return restore_result::bad_payload;
+            hash_inner h;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                std::string f, v;
+                if (!r.str(f) || !r.str(v)) return restore_result::bad_payload;
+                h.set(f, v);
+            }
+            if (h.size() == 0) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_hash(std::move(k), std::move(h));
+            return done();
+        }
+        case dump_zset:
+        {
+            uint32_t n = 0;
+            if (!r.u32(n)) return restore_result::bad_payload;
+            zset_inner z;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                std::string m;
+                double sc = 0;
+                if (!r.str(m) || r.e - r.p < 8) return restore_result::bad_payload;
+                std::memcpy(&sc, r.p, 8);
+                r.p += 8;
+                double old = 0;
+                if (z.score_of(m, old)) z.rescore(m, old, sc);
+                else z.add(sc, m);
+            }
+            if (z.empty()) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_zset(std::move(k), std::move(z));
+            return done();
+        }
+        case dump_stream:
+        {
+            stream_inner s;
+            if (!s.deserialize(body)) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_stream(std::move(k), std::move(s));
+            return done();
+        }
+        case dump_ext:
+        {
+            if (body.empty()) return restore_result::bad_payload;
+            auto v = ext_deserialize(static_cast<ext_kind>(body[0]), body.substr(1));
+            if (!v) return restore_result::bad_payload;
+            del(key);
+            adopt_loaded_ext(std::move(k), ext_value(std::move(v)));
+            return done();
+        }
+        default:
+            return restore_result::bad_payload;
+    }
+}
+
+std::string_view cache_store::encoding(std::string_view key) const
+{
+    if (auto it = m_data.find(key); it != m_data.end())
+    {
+        const std::string& v = it->second;
+        int64_t n = 0;
+        if (!v.empty() && v.size() <= 20)
+        {
+            bool ok = true, neg = v[0] == '-';
+            size_t i = neg ? 1 : 0;
+            if (i == v.size() || (v[i] == '0' && v.size() > i + 1)) ok = false;
+            for (; ok && i < v.size(); ++i) ok = v[i] >= '0' && v[i] <= '9';
+            if (ok && std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{}) return "int";
+        }
+        return v.size() <= 44 ? "embstr" : "raw";
+    }
+    if (auto it = m_lists.find(key); it != m_lists.end())
+        return it->second.size() <= 128 ? "listpack" : "quicklist";
+    if (auto it = m_sets.find(key); it != m_sets.end())
+    {
+        bool ints = it->second.size() <= 512;
+        for (const auto& m : it->second)
+        {
+            if (!ints) break;
+            int64_t n = 0;
+            ints = !m.empty() && m.size() <= 20 && std::from_chars(m.data(), m.data() + m.size(), n).ec == std::errc{} &&
+                   std::to_string(n) == m;
+        }
+        if (ints) return "intset";
+        return it->second.size() <= 128 ? "listpack" : "hashtable";
+    }
+    if (auto it = m_hashes.find(key); it != m_hashes.end())
+    {
+        bool small = it->second.size() <= 128;
+        for (const auto& [f, v] : it->second)
+            if (f.size() > 64 || v.size() > 64) { small = false; break; }
+        return small ? "listpack" : "hashtable";
+    }
+    if (auto it = m_zsets.find(key); it != m_zsets.end())
+    {
+        bool small = it->second.size() <= 128;
+        for (const auto& [sc, m] : it->second.order)
+            if (m.size() > 64) { small = false; break; }
+        return small ? "listpack" : "skiplist";
+    }
+    if (m_streams.find(key) != m_streams.end()) return "stream";
+    if (auto it = m_ext.find(key); it != m_ext.end())
+        return it->second.p && it->second.p->kind() == ext_kind::array ? "sliced-array" : "raw";
+    return {};
+}
+
+// ─── the table ──────────────────────────────────────────────────────────────
+
+namespace
+{
+struct ext_entry
+{
+    uint32_t h;
+    const ext_cmd* c;
+};
+
+const std::vector<ext_entry>& ext_table()
+{
+    static const std::vector<ext_entry> t = [] {
+        std::vector<ext_entry> v;
+        for (const ext_family f : { ext_family_bits(), ext_family_geo(), ext_family_core(), ext_family_server(),
+                                    ext_family_json(), ext_family_prob(), ext_family_ts(), ext_family_vset(),
+                                    ext_family_array() })
+            for (size_t i = 0; i < f.n; ++i) v.push_back({ fnv1a(f.cmds[i].name), &f.cmds[i] });
+        std::sort(v.begin(), v.end(), [](const ext_entry& a, const ext_entry& b) { return a.h < b.h; });
+        return v;
+    }();
+    return t;
+}
+
+const ext_cmd* ext_lookup(uint32_t h)
+{
+    const auto& t = ext_table();
+    auto it = std::lower_bound(t.begin(), t.end(), h, [](const ext_entry& e, uint32_t v) { return e.h < v; });
+    return it != t.end() && it->h == h ? it->c : nullptr;
+}
+}   // namespace
+
+bool cache_instance::ext_owns(uint32_t h)
+{
+    return ext_lookup(h) != nullptr;
+}
+
+bool cache_instance::ext_writes(uint32_t h)
+{
+    const ext_cmd* c = ext_lookup(h);
+    return c && (c->flags & xf_write);
+}
+
+ext_state& cache_instance::xs()
+{
+    if (!m_xs) m_xs = std::make_unique<ext_state>();
+    return *m_xs;
+}
+
+void cache_instance::ext_command(client_connection* conn, uint32_t h, std::string_view* args, int argc)
+{
+    const ext_cmd* c = ext_lookup(h);
+    std::string& rb = conn->response_buf;
+    const bool r3 = conn->resp_proto == 3 || m_reply_r3;
+    ext_ctx ctx{ *this, conn, args, argc, h, rw{ rb, r3 }, m_store };
+    if (!c)
+    {
+        ctx.out.err("ERR unknown command");
+        return;
+    }
+    if ((c->flags & xf_write) && ctx.readonly_refused())
+        return;
+    c->fn(ctx);
+}
+
+// ─── the context ────────────────────────────────────────────────────────────
+
+bool ext_ctx::readonly_refused()
+{
+    if (ci.m_mode != cache_mode_readonly || ci.m_applying_replicated)
+        return false;
+    out.err("READONLY You can't write against a read only replica.");
+    return true;
+}
+
+void ext_ctx::repl_key(std::string_view key)
+{
+    if (!ci.mutation_log_wanted()) return;
+    if (key.find(' ') != std::string_view::npos || key.find('\n') != std::string_view::npos)
+    {
+        ci.repl_unfaithful(key);
+        return;
+    }
+    std::string rec = "rapply ";
+    rec.append(key.empty() ? std::string_view("-") : key);
+    rec.push_back(' ');
+    socketley::stream_args_encode(rec, a, static_cast<size_t>(n));
+    ci.replicate_command(rec);
+}
+
+void ext_ctx::repl()
+{
+    repl_key(n > 1 ? a[1] : std::string_view{});
+}
+
+void ext_ctx::repl_as(std::string_view key, const std::vector<std::string_view>& args)
+{
+    if (!ci.mutation_log_wanted()) return;
+    if (key.find(' ') != std::string_view::npos || key.find('\n') != std::string_view::npos)
+    {
+        ci.repl_unfaithful(key);
+        return;
+    }
+    std::string rec = "rapply ";
+    rec.append(key.empty() ? std::string_view("-") : key);
+    rec.push_back(' ');
+    socketley::stream_args_encode(rec, args.data(), args.size());
+    ci.replicate_command(rec);
+}
+
+void ext_ctx::repl_as(std::string_view key, std::initializer_list<std::string_view> args)
+{
+    repl_as(key, std::vector<std::string_view>(args));
+}
+
+void ext_ctx::notify(char cls, std::string_view event, std::string_view key)
+{
+    ci.keyspace_notify(notify_bit(cls), event, key);
+}
+
+void ext_ctx::ready(std::string_view key)
+{
+    ci.key_ready(key);
+}
+
+void ext_ctx::touched(std::string_view key)
+{
+    ci.note_key_written(key);
+}
+
+bool ext_ctx::applying() const { return ci.m_applying_replicated; }
+bool ext_ctx::in_script() const
+{
+#ifndef SOCKETLEY_NO_LUA
+    return ci.m_script_depth > 0;
+#else
+    return false;
+#endif
+}
+bool ext_ctx::in_multi() const { return conn->in_exec; }
+int64_t ext_ctx::now_ms() const { return socketley::wall::now_ms(); }
+ext_state& ext_ctx::xs() { return ci.xs(); }
+
+// ─── keyspace notifications ─────────────────────────────────────────────────
+
+void cache_instance::keyspace_notify(uint32_t cls, std::string_view event, std::string_view key)
+{
+    if (SOCKETLEY_LIKELY(!m_xs) || !(m_xs->notify & cls) || !(m_xs->notify & (nk_keyspace | nk_keyevent)))
+        return;
+    if (m_xs->notify & nk_keyspace)
+    {
+        std::string ch = "__keyspace@0__:";
+        ch.append(key);
+        publish(ch, event);
+    }
+    if (m_xs->notify & nk_keyevent)
+    {
+        std::string ch = "__keyevent@0__:";
+        ch.append(event);
+        publish(ch, key);
+    }
+}
+
+// ─── the replication record ─────────────────────────────────────────────────
+
+// "rapply <key> <encoded arguments>": a command of these families as a client sent it (or the effect it had), run
+// again by the follower and the journal's replay as a client's command, its answer dropped.
+void cache_instance::ext_apply_record(client_connection* conn, std::string_view args, std::string& rb)
+{
+    std::vector<std::string_view> a;
+    const size_t sp = args.find(' ');
+    if (!m_applying_replicated || sp == std::string_view::npos ||
+        !socketley::stream_args_decode(args.substr(sp + 1), a) || a.empty())
+    {
+        rb.append("failed: unknown command\n", 24);
+        return;
+    }
+    std::string held;
+    held.swap(conn->response_buf);
+    const uint8_t proto = conn->resp_proto;
+    conn->resp_proto = 2;
+    process_resp_command_local(conn, a.data(), static_cast<int>(a.size()));
+    conn->resp_proto = proto;
+    const bool failed = !conn->response_buf.empty() && conn->response_buf[0] == '-';
+    conn->response_buf.swap(held);
+    rb.append(failed ? "failed: refused\n" : "ok\n");
+}
+
+// ─── keys of any command, by Redis's key specs ──────────────────────────────
+
+const resp_command_info* cache_command_info(std::string_view name)
+{
+    static const auto index = [] {
+        std::vector<std::pair<uint32_t, const resp_command_info*>> t;
+        for (const auto& c : resp_command_table) t.emplace_back(fnv1a(c.name), &c);
+        std::sort(t.begin(), t.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        return t;
+    }();
+    const uint32_t h = fnv1a_lower(name);
+    auto it = std::lower_bound(index.begin(), index.end(), h, [](const auto& e, uint32_t v) { return e.first < v; });
+    return it != index.end() && it->first == h ? it->second : nullptr;
+}
+
+// The keys `args` names by its command's key specs (a container's subcommand by its own), appended to `out`; with
+// `writes_only` only those a spec says may be written.
+void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only)
+{
+    if (argc < 1) return;
+    const resp_command_info* c = cache_command_info(args[0]);
+    if (!c) return;
+    if (c->nspecs == 0 && argc >= 2)
+    {
+        std::string sub = lower(args[0]);
+        sub += '|';
+        sub += lower(args[1]);
+        if (const resp_command_info* s = cache_command_info(sub)) c = s;
+    }
+    for (uint8_t si = 0; si < c->nspecs; ++si)
+    {
+        const resp_key_spec& s = c->specs[si];
+        if (writes_only && !s.write) continue;
+        int begin = -1;
+        if (s.bs == 1) begin = s.bs_index;
+        else if (s.bs == 2)
+        {
+            const int from = s.bs_index;
+            if (from >= 0)
+            {
+                for (int i = from; i < argc; ++i)
+                    if (ieq(args[i], lower(s.keyword))) { begin = i + 1; break; }
+            }
+            else
+            {
+                for (int i = argc + from; i >= 1; --i)
+                    if (ieq(args[i], lower(s.keyword))) { begin = i + 1; break; }
+            }
+        }
+        if (begin < 1 || begin >= argc) continue;
+        if (s.fk == 1)
+        {
+            int last = s.p1;
+            if (last >= 0) last = begin + last;
+            else if (s.p3 > 0) last = begin + ((argc - begin) / s.p3) - 1;   // limit: a share of what is left
+            else last = argc + last;
+            const int step = s.p2 > 0 ? s.p2 : 1;
+            for (int i = begin; i <= last && i < argc; i += step) out.push_back(args[i]);
+        }
+        else if (s.fk == 2)
+        {
+            const int numidx = begin + s.p1;
+            if (numidx >= argc) continue;
+            int64_t num = 0;
+            if (!pi64(args[numidx], num) || num < 0) continue;
+            const int first = begin + s.p2;
+            const int step = s.p3 > 0 ? s.p3 : 1;
+            for (int64_t i = 0; i < num; ++i)
+            {
+                const int at = first + static_cast<int>(i) * step;
+                if (at >= argc) break;
+                out.push_back(args[at]);
+            }
+        }
+    }
+}
+
+void cache_instance::key_ready(std::string_view key)
+{
+    while (wake_one_waiter(key)) {}
+}
