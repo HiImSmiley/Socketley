@@ -303,6 +303,10 @@ workspace "Socketley"
             symbols "On"
             buildoptions { "-g0" }
             linkoptions { "-g0", "-Wl,--emit-relocs" }
+        -- The profile's average size turns a copy of variable length into rep movsq, slower than libc's memcpy on small copies.
+        filter { "configurations:Release", "platforms:x64" }
+            buildoptions { "-mmemcpy-strategy=libcall:-1:noalign", "-mmemset-strategy=libcall:-1:noalign" }
+            linkoptions { "-mmemcpy-strategy=libcall:-1:noalign", "-mmemset-strategy=libcall:-1:noalign" }
         filter {}
     end
     filter { "configurations:Release", "platforms:x64" }

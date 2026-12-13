@@ -445,8 +445,9 @@ SKL_AVX2 void smixx(unsigned char* const* B, size_t r, uint64_t N, __m128i* cons
                 set_word(B[h], k * 16 + i * 5 % 16, word_at(X, lane_word<C>(k, h, i)));
 }
 
+// Kept out of line: inlined into derive_avx2_any, a width the profile never ran is built for size inside a trained function.
 template <int C>
-SKL_AVX2 bool derive_avx2(const job* jobs, uint64_t N, uint32_t r)
+[[gnu::noinline]] SKL_AVX2 bool derive_avx2(const job* jobs, uint64_t N, uint32_t r)
 {
     constexpr int H = 2 * C;
     const size_t blen = size_t(128) * r;

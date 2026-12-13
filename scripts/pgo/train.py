@@ -184,6 +184,12 @@ CACHE_MIX = [
         lambda: resp('ZREVRANGEBYSCORE', k(b'z', 200), '+inf', '-inf', 'WITHSCORES', 'LIMIT', 0, 10),
         lambda: resp('ZPOPMIN', k(b'z', 200)), lambda: resp('ZPOPMAX', k(b'z', 200)),
         lambda: resp('ZREMRANGEBYSCORE', k(b'z', 200), 0, R.randrange(1000)), lambda: resp('ZSCAN', k(b'z', 200), 0)))()),
+    # One sorted set grown large, a leaderboard: its tree is many levels deep where the small sets above stay one leaf.
+    ('board', 3, lambda: R.choice((
+        lambda: resp('ZADD', b'board', R.randrange(10 ** 9), k(b'p', 100000)),
+        lambda: resp('ZINCRBY', b'board', R.randint(1, 50), k(b'p', 100000)),
+        lambda: resp('ZSCORE', b'board', k(b'p', 100000)), lambda: resp('ZRANK', b'board', k(b'p', 100000)),
+        lambda: resp('ZREVRANK', b'board', k(b'p', 100000)), lambda: resp('ZREM', b'board', k(b'p', 100000))))()),
     ('streams', 6, lambda: R.choice((
         lambda: resp('XADD', k(b'x', 20), '*', 'f', val(), 'g', b'1'), lambda: resp('XADD', k(b'x', 20), 'MAXLEN', '~', 1000, '*', 'f', b'v'),
         lambda: resp('XLEN', k(b'x', 20)), lambda: resp('XRANGE', k(b'x', 20), '-', '+', 'COUNT', R.randint(1, 50)),
@@ -276,6 +282,15 @@ def train_cache():
         for j in range(20):
             s.sendall(resp('XGROUP', 'CREATE', b'x%d' % j, 'g', '0', 'MKSTREAM'))
             read_reply(f)
+        s.close()
+    # The leaderboard starts with the players it has, a pipeline at a time, as a game loads its scores.
+    for port in (PB, PB + 20):
+        s = socket.create_connection(('127.0.0.1', port))
+        f = s.makefile('rb')
+        for j in range(0, 40000, 500):
+            s.sendall(b''.join(resp('ZADD', b'board', R.randrange(10 ** 9), b'p%d' % (j + m)) for m in range(500)))
+            for _ in range(500):
+                read_reply(f)
         s.close()
     side = threading.Thread(target=lambda: for_a_while(cache_side, 3))
     side.start()
