@@ -28,6 +28,7 @@
 #include "../../shared/lua/lua_context.h"
 #include "../../shared/lua/lua_pages.h"
 #include "../../shared/http/ws_protocol.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/deflate.h"
 #include "../../shared/util/invariants.h"
 #include "../../shared/util/logging.h"
@@ -72,6 +73,9 @@
 static constexpr char relay_note_tag = 'r';
 static constexpr char master_note_tag = 'm';
 static constexpr char forward_note_tag = 'f';
+// A group's message for its members on the other shards, and how many members a shard's group has now.
+static constexpr char group_note_tag = 'g';
+static constexpr char group_count_tag = 'c';
 
 server_instance::server_instance(std::string_view name)
     : runtime_instance(runtime_server, name), m_mode(mode_inout), m_listen_fd(-1), m_loop(nullptr)
@@ -3021,6 +3025,7 @@ void server_instance::teardown(event_loop& loop)
     m_routes.clear();
     m_conn_by_serial.clear();
     m_groups.clear();
+    m_group_remote.clear();
 
     // Zeroize password memory
     if (!m_master_pw.empty())
@@ -6349,6 +6354,12 @@ void server_instance::relay_to_others(const std::shared_ptr<const std::string>& 
 
 void server_instance::on_shard_note(std::string_view payload)
 {
+    // A script's groups, which any mode has.
+    if (!payload.empty() && (payload[0] == group_note_tag || payload[0] == group_count_tag))
+    {
+        group_note(payload);
+        return;
+    }
     if (payload.empty() || (m_mode != mode_inout && m_mode != mode_master))
         return;
     const auto valid = [](char k) {
@@ -8856,11 +8867,80 @@ void server_instance::remove_from_all_groups(int fd)
         {
             auto& vec = it->second;
             vec.erase(std::remove(vec.begin(), vec.end(), fd), vec.end());
+            const size_t left = vec.size();
             if (vec.empty())
                 m_groups.erase(it);
+            group_count_changed(g, left);
         }
     }
     conn->groups.clear();
+}
+
+// How many members this shard's group has, told to the siblings, which add it to what group_send() answers.
+void server_instance::group_count_changed(std::string_view group, size_t count)
+{
+    if (get_shards() <= 1)
+        return;
+    std::string note;
+    note.reserve(9 + group.size());
+    note.push_back(group_count_tag);
+    socketley::bytes::append32(note, get_shard_index());
+    socketley::bytes::append32(note, static_cast<uint32_t>(std::min<size_t>(count, UINT32_MAX)));
+    note.append(group);
+    if (!note_shard(UINT32_MAX, note)) {}
+}
+
+void server_instance::group_note(std::string_view payload)
+{
+    if (payload[0] == group_count_tag)
+    {
+        if (payload.size() < 9)
+            return;
+        const uint32_t shard = socketley::bytes::load32(payload.data() + 1);
+        const uint32_t count = socketley::bytes::load32(payload.data() + 5);
+        const uint32_t n = get_shards();
+        if (shard >= n || shard == get_shard_index())
+            return;
+        const std::string group(payload.substr(9));
+        auto it = m_group_remote.find(group);
+        if (count == 0)
+        {
+            if (it == m_group_remote.end())
+                return;
+            it->second[shard] = 0;
+            if (std::all_of(it->second.begin(), it->second.end(), [](uint32_t c) { return c == 0; }))
+                m_group_remote.erase(it);
+            return;
+        }
+        if (it == m_group_remote.end())
+            it = m_group_remote.emplace(group, std::vector<uint32_t>(n, 0)).first;
+        it->second[shard] = count;
+        return;
+    }
+    // 'g', u16 the group's length, the group, then the line as group_send() made it.
+    if (payload.size() < 3)
+        return;
+    const size_t gl = static_cast<uint8_t>(payload[1]) | (static_cast<size_t>(static_cast<uint8_t>(payload[2])) << 8);
+    if (payload.size() - 3 < gl)
+        return;
+    group_deliver(payload.substr(3, gl), payload.substr(3 + gl));
+}
+
+size_t server_instance::group_deliver(std::string_view group, std::string_view line)
+{
+    auto it = m_groups.find(std::string(group));
+    if (it == m_groups.end()) return 0;
+    fanout_placement at;
+    size_t sent = 0;
+    for (int fd : it->second)
+    {
+        auto* conn = (fd >= 0 && fd < MAX_FDS) ? m_conn_idx[fd] : nullptr;
+        if (!conn || conn->closing) continue;
+        // The backlog bound is the relay's, which records why a slow member was let go.
+        if (fanout_take(conn, line, ws_kind::by_payload, at))
+            ++sent;
+    }
+    return sent;
 }
 
 bool server_instance::join_group(int fd, std::string_view group)
@@ -8876,7 +8956,9 @@ bool server_instance::join_group(int fd, std::string_view group)
         if (g == gname) return true;
 
     conn->groups.push_back(gname);
-    m_groups[gname].push_back(fd);
+    auto& members = m_groups[gname];
+    members.push_back(fd);
+    group_count_changed(gname, members.size());
     return true;
 }
 
@@ -8896,9 +8978,13 @@ bool server_instance::leave_group(int fd, std::string_view group)
     if (it != m_groups.end())
     {
         auto& vec = it->second;
+        const size_t before = vec.size();
         vec.erase(std::remove(vec.begin(), vec.end(), fd), vec.end());
+        const size_t left = vec.size();
         if (vec.empty())
             m_groups.erase(it);
+        if (left != before)
+            group_count_changed(gname, left);
     }
     return true;
 }
@@ -8909,8 +8995,6 @@ bool server_instance::leave_group(int fd, std::string_view group)
 size_t server_instance::group_send(std::string_view group, std::string_view msg)
 {
     if (!m_loop) return 0;
-    auto it = m_groups.find(std::string(group));
-    if (it == m_groups.end()) return 0;
 
     std::string line;
     line.reserve(msg.size() + 1);
@@ -8918,15 +9002,22 @@ size_t server_instance::group_send(std::string_view group, std::string_view msg)
     if (line.empty() || line.back() != '\n')
         line.push_back('\n');
 
-    fanout_placement at;
-    size_t sent = 0;
-    for (int fd : it->second)
+    size_t sent = group_deliver(group, line);
+    // Every sibling delivers to its own members, counted by what each last told of its group; a member that has
+    // just joined there is reached even before its count arrives here.
+    if (get_shards() > 1 && group.size() <= UINT16_MAX)
     {
-        auto* conn = (fd >= 0 && fd < MAX_FDS) ? m_conn_idx[fd] : nullptr;
-        if (!conn || conn->closing) continue;
-        // The backlog bound is the relay's, which records why a slow member was let go.
-        if (fanout_take(conn, line, ws_kind::by_payload, at))
-            ++sent;
+        std::string note;
+        note.reserve(3 + group.size() + line.size());
+        note.push_back(group_note_tag);
+        note.push_back(static_cast<char>(group.size() & 0xff));
+        note.push_back(static_cast<char>(group.size() >> 8));
+        note.append(group);
+        note.append(line);
+        if (note_shard(UINT32_MAX, note))
+            if (const auto it = m_group_remote.find(std::string(group)); it != m_group_remote.end())
+                for (const uint32_t c : it->second)
+                    sent += c;
     }
     return sent;
 }

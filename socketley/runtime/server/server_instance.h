@@ -1752,7 +1752,12 @@ private:
 
     // Multicast groups: group_name → list of fds in that group
     std::unordered_map<std::string, std::vector<int>, string_hash, string_equal> m_groups;
+    // By group, the members each sibling shard last told it has there.
+    std::unordered_map<std::string, std::vector<uint32_t>, string_hash, string_equal> m_group_remote;
     void remove_from_all_groups(int fd);
+    void group_count_changed(std::string_view group, size_t count);
+    void group_note(std::string_view payload);
+    size_t group_deliver(std::string_view group, std::string_view line);
 
     // Upstream connections
     std::vector<upstream_target> m_upstream_targets;
