@@ -5134,6 +5134,143 @@ def nats_seeds():
     return out
 
 
+
+# ─── fuzz_metrics_syslog ────────────────────────────────────────────────────
+# The first byte chooses: 0 a syslog message, 1 a JSON push, 2 a PushRequest's protobuf (the target compresses it),
+# 3 a body as sent. Messages as logger, rsyslog, a router and a NAS send them, framed and not, and the cut ones.
+def metrics_syslog_seeds():
+    sl = lambda m: b"\x00" + m
+    pushreq = lambda labels, *lines: _pb_bytes(1, _pb_bytes(1, labels) + b"".join(
+        _pb_bytes(2, _pb_bytes(1, _pb_tag(1, 0) + _pb_uv(1700000000) + _pb_tag(2, 0) + _pb_uv(5)) + _pb_bytes(2, l))
+        for l in lines))
+    return {
+        "rfc5424_logger": sl(b'<13>1 2026-12-13T22:10:47.123456+01:00 lima jonas - - [timeQuality tzKnown="1" '
+                             b'isSynced="1" syncAccuracy="654000"] hello'),
+        "rfc5424_sd_kept": sl(b'<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 '
+                              b'[exampleSDID@32473 iut="3" eventSource="Application" eventID="1011"][origin ip="1.2.3.4"]'
+                              b' \xef\xbb\xbfAn application event'),
+        "rfc5424_escaped": sl(b'<14>1 - - app 12 - [x@1 a="q\\"]uote" b="\\\\"] text after'),
+        "rfc5424_nil": sl(b"<14>1 - - - - - -"),
+        "rfc3164_full": sl(b"<34>Oct 11 22:14:15 mymachine su[230]: 'su root' failed for lonvick on /dev/pts/8"),
+        "rfc3164_nohost": sl(b"<13>Dec 13 22:10:47 sshd[1]: Accepted publickey"),
+        "rfc3164_iso": sl(b"<30>2026-12-13T22:10:47.5+00:00 nas kernel: disk 2 warm"),
+        "router": sl(b"<190>Dec  1 00:00:00 RT-AX88U dnsmasq-dhcp[1]: DHCPACK(br0) 10.0.0.7"),
+        "no_pri": sl(b"just text from a device"),
+        "pri_only": sl(b"<191>"),
+        "pri_big": sl(b"<999>1 - - - - - - x"),
+        "cut_sd": sl(b'<14>1 - h a - - [x@1 k="v'),
+        "long_host": sl(b"<14>1 - " + b"h" * 300 + b" app - - - text"),
+        "push_json": b"\x01" + json.dumps({"streams": [{"stream": {"app": "web", "env": "prod"},
+                                                        "values": [["1700000000000000000", "a line"],
+                                                                   ["1700000000000000001", "another"]]}]}).encode(),
+        "push_json_bad_value": b"\x01" + json.dumps({"streams": [
+            {"stream": {"a": "1"}, "values": [["1", "kept?"]]},
+            {"stream": {"b": "2"}, "values": [[1, "a number for a time"]]}]}).encode(),
+        "push_json_dup": b"\x01" + b'{"streams":[{"stream":{"a":"1","a":"2"},"values":[["1","x"]]}]}',
+        "push_proto": b"\x02" + pushreq(b'{app="api", level="warn"}', b"one", b"two"),
+        "push_proto_comma": b"\x02" + pushreq(b'{app="api",}', b"trailing comma"),
+        "push_proto_escape": b"\x02" + pushreq(b'{msg="a \\"q\\" b\\n"}', b"escaped"),
+        "push_raw_snappy": b"\x03" + b"\x0b\x28" + b'{"x":"y"}\x00\x00',
+    }
+
+
+# ─── fuzz_metrics_journal ───────────────────────────────────────────────────
+# The first byte: bit 0 fits the header's arena to the file, bits 1-2 the window, bits 3-4 the step's budget. Then a
+# journal file, written here as journald lays one out (systemd.io/JOURNAL_FILE_FORMAT): regular and compact, data
+# objects shared between entries, entry arrays chained, fields compressed with zstd, lz4 and xz.
+def _journal(entries, compact=False, compress=None, per_array=2):
+    import lzma
+    obj_flag = {"zstd": 4, "lz4": 2, "xz": 1}.get(compress, 0)
+    file_flag = {"zstd": 8, "lz4": 2, "xz": 1}.get(compress, 0) | (16 if compact else 0)
+    header_size = 272
+    body = bytearray()
+
+    def place(b):
+        off = header_size + len(body)
+        body.extend(b)
+        body.extend(b"\0" * (-len(b) % 8))
+        return off
+
+    def obj(kind, payload, flags=0):
+        return struct.pack("<BB6xQ", kind, flags, 16 + len(payload)) + payload
+
+    def squeeze(v):
+        if compress == "zstd":
+            # One raw block in a single-segment frame: a frame every zstd opens.
+            fcs = struct.pack("<B", len(v)) if len(v) < 256 else struct.pack("<H", len(v) - 256)
+            return (struct.pack("<IB", 0xFD2FB528, 0x20 if len(v) < 256 else 0x60) + fcs +
+                    struct.pack("<I", 1 | (len(v) << 3))[:3] + v)
+        if compress == "lz4":
+            n = len(v)
+            lit = bytes([min(n, 15) << 4]) + (b"" if n < 15 else b"\xff" * ((n - 15) // 255) + bytes([(n - 15) % 255]))
+            return struct.pack("<Q", n) + lit + v
+        return lzma.compress(v, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64)
+
+    data = {}
+
+    def datum(field):
+        if field not in data:
+            flags, payload = 0, field
+            if compress and field.startswith(b"MESSAGE="):
+                flags, payload = obj_flag, squeeze(field)
+            head = struct.pack("<QQQQQQ", 0, 0, 0, 0, 0, 1) + (struct.pack("<II", 0, 0) if compact else b"")
+            data[field] = place(obj(1, head + payload, flags))
+        return data[field]
+
+    offsets = []
+    for i, fields in enumerate(entries):
+        items = [datum(f) for f in fields]
+        packed = b"".join(struct.pack("<I", o) if compact else struct.pack("<QQ", o, 0) for o in items)
+        head = struct.pack("<QQQ", i + 1, 1700000000000000 + i * 1000, 5000 + i) + b"\x11" * 16 + struct.pack("<Q", 0)
+        offsets.append(place(obj(3, head + packed)))
+    first = 0
+    arrays = [offsets[i:i + per_array] for i in range(0, len(offsets), per_array)]
+    # Written last first, so each array names the next.
+    nxt = 0
+    for chunk in reversed(arrays):
+        packed = b"".join(struct.pack("<I", o) if compact else struct.pack("<Q", o) for o in chunk)
+        nxt = place(obj(6, struct.pack("<Q", nxt) + packed))
+    first = nxt
+    h = bytearray(header_size)
+    h[0:8] = b"LPKSHHRH"
+    struct.pack_into("<II", h, 8, 0, file_flag)
+    h[16] = 0
+    h[24:40] = bytes(range(16))
+    struct.pack_into("<QQ", h, 88, header_size, len(body))
+    struct.pack_into("<Q", h, 152, len(entries))
+    struct.pack_into("<Q", h, 176, first)
+    struct.pack_into("<QQ", h, 184, 1700000000000000, 1700000000000000 + 1000 * max(0, len(entries) - 1))
+    return bytes(h) + bytes(body)
+
+
+def metrics_journal_seeds():
+    host, unit = b"_HOSTNAME=box", b"_SYSTEMD_UNIT=nginx.service"
+    entries = [[b"MESSAGE=started", b"PRIORITY=6", host, unit, b"_COMM=nginx", b"SYSLOG_IDENTIFIER=nginx"],
+               [b"MESSAGE=upstream timed out", b"PRIORITY=3", host, unit, b"_COMM=nginx"],
+               [b"MESSAGE=hello from a container", b"PRIORITY=5", host, b"CONTAINER_NAME=web-1",
+                b"_COMM=python3", b"SYSLOG_IDENTIFIER=app"],
+               [b"MESSAGE=" + b"x" * 300, b"PRIORITY=7", host],
+               [b"PRIORITY=4", host, b"OTHER=field without a message"]]
+    plain = _journal(entries)
+    seeds = {
+        "plain": b"\x09" + plain,
+        "plain_small_windows": b"\x01" + plain,
+        "plain_one_step": b"\x03" + plain,
+        "compact": b"\x0b" + _journal(entries, compact=True),
+        "one_array": b"\x0d" + _journal(entries, per_array=8),
+        "zstd": b"\x05" + _journal(entries, compress="zstd"),
+        "lz4": b"\x05" + _journal(entries, compress="lz4"),
+        "xz": b"\x05" + _journal(entries, compress="xz"),
+        "empty": b"\x01" + _journal([]),
+        "cut": b"\x00" + plain[:len(plain) * 2 // 3],
+    }
+    # More entries in the header than the arrays hold, as a file journald is still writing says.
+    ahead = bytearray(plain)
+    struct.pack_into("<Q", ahead, 152, len(entries) + 3)
+    seeds["count_ahead"] = b"\x09" + bytes(ahead)
+    return seeds
+
+
 def main(argv):
     root = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
     total = 0
@@ -5197,6 +5334,8 @@ def main(argv):
                         ("sqlmybinlog", sqlmybinlog_seeds()),
                         ("decompress", decompress_seeds()),
                         ("protobufwire", protobufwire_seeds()),
+                        ("metrics_syslog", metrics_syslog_seeds()),
+                        ("metrics_journal", metrics_journal_seeds()),
                         ("searchtokenizer", searchtokenizer_seeds()),
                         ("searchfilter", searchfilter_seeds()),
                         ("searchquery", searchquery_seeds()),

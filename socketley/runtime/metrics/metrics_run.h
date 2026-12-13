@@ -17,6 +17,7 @@
 #include <linux/time_types.h>
 
 #include "metrics_archive.h"
+#include "metrics_collect.h"
 #include "metrics_local.h"
 #include "metrics_query.h"
 #include "metrics_remote.h"
@@ -129,6 +130,8 @@ private:
     void on_alert(const alert_event& e);
     // A remote_write body's samples stored (--receive); false with `why` when it is no WriteRequest.
     bool receive(std::string_view body, std::string& why);
+    // A Loki push's lines kept (--receive with --logs); false with `why` when the body is no push.
+    bool push(std::string_view body, bool json, std::string& why);
     // An alert as the dashboard and the notifications have always carried one.
     std::string alert_json(const alert_event& e) const;
 public:
@@ -188,6 +191,11 @@ private:
     remote::write_decoder m_remote;
     log_store m_logs;
     int64_t m_logs_retained{0};
+    // The journal, log files and syslog the --scrape file names, collected into m_logs; after it, so it goes first.
+    std::unique_ptr<log_collector> m_collect;
+    uint64_t m_collect_gen{0};
+    // The log sources the --scrape file names now taken up; false with `why` when one cannot start.
+    bool collect(std::string& why);
     std::optional<socketley::file_stamp> m_rules_stamp;
     std::optional<socketley::file_stamp> m_rules_refused;
     int64_t m_rules_due{0};
@@ -236,6 +244,7 @@ private:
     struct counters
     {
         uint64_t requests{0}, queries{0}, refused{0}, unauthorized{0}, ticks{0}, received{0}, received_refused{0};
+        uint64_t pushed{0}, push_refused{0};
     } m_c;
 };
 

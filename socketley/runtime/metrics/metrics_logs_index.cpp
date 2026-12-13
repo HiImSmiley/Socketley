@@ -57,6 +57,9 @@ struct fd_closer
 std::string_view log_record_text(const std::string& data, const std::pair<size_t, size_t>& rec)
 {
     const char* p = data.data() + rec.first;
+    // A stream's line after its id; a stream's labels are no line and hold no trigrams.
+    if (const uint8_t k = static_cast<uint8_t>(p[8]); k & 0xc0) [[unlikely]]
+        return (k & 0x80) && rec.second >= 13 ? std::string_view(p + 13, rec.second - 13) : std::string_view();
     uint16_t rl = 0;
     std::memcpy(&rl, p + 9, 2);
     if (11u + rl > rec.second)

@@ -1,0 +1,1 @@
+{"streams": [{"stream": {"a": "1"}, "values": [["1", "kept?"]]}, {"stream": {"b": "2"}, "values": [[1, "a number for a time"]]}]}

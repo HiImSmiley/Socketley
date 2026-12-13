@@ -4773,6 +4773,40 @@ project "fuzz_metrics_remote"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: what the metrics runtime takes from anyone on its ports, a syslog message and a Loki push ───
+
+project "fuzz_metrics_syslog"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_metrics_syslog.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
+-- ─── Fuzz: the metrics runtime's reader of systemd journal files, whole and window by window ───
+
+project "fuzz_metrics_journal"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_metrics_journal.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the storage runtime's parsers of whole inputs ───
 --
 -- An LZ4 block and a compressed body's table, a SelectObjectContent request and its records, an ACL and grant headers,

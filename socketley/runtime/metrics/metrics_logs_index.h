@@ -57,7 +57,8 @@ private:
     figures m_fig;
 };
 
-// A record's text in a day file: after its time (8), level (1), runtime's length (2) and runtime.
+// A record's text in a day file: after its time (8), level (1), runtime's length (2) and runtime; a stream line's after
+// its time, kind (1) and stream id (4); none for a stream's labels.
 std::string_view log_record_text(const std::string& data, const std::pair<size_t, size_t>& rec);
 
 }   // namespace socketley::metrics

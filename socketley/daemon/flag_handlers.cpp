@@ -3415,8 +3415,9 @@ int parse_metrics_flags(metrics_instance* mt, const parsed_args& pa, size_t& i, 
             // The file is read now too, so a broken line or an open credentials file refuses the create, not the start.
             std::string text, why;
             std::vector<socketley::metrics::target_config> cfgs;
+            std::vector<socketley::metrics::log_source_config> logs;
             if (!socketley::read_file(std::string(next), text, {.missing_ok = false, .max_bytes = 1u << 20}, &why) ||
-                !socketley::metrics::parse_targets(text, 10000, cfgs, why))
+                !socketley::metrics::parse_targets(text, 10000, cfgs, why, nullptr, &logs))
             {
                 flag_out() << "--scrape " << next << ": " << why << "\n";
                 return 1;

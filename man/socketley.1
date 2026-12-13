@@ -23194,6 +23194,104 @@ or
 .BR targets .
 MySQL is asked in its text protocol, so a query= line holds its values
 written into it.
+.IP
+A line may also name a source of log lines, which the runtime collects into
+.B \-\-logs
+itself, so a server needs no promtail, Alloy, Vector or Fluent Bit beside it:
+.IP
+.nf
+system journal: priority=info
+nginx  journal: unit=nginx,php-fpm
+host   journal:/var/log/journal
+web    file:/var/log/nginx/*.log site=home
+lan    syslog://0.0.0.0:1514 rate-limit=500
+.fi
+.IP
+.B journal:
+reads this machine's systemd journal, or the journal files of a directory
+named after the colon, such as a container's.
+Each line is labelled
+.B unit
+(the
+.BR _SYSTEMD_UNIT ),
+.B priority
+.RB ( emerg " ... " debug ),
+.BR level ,
+.BR hostname ,
+.B comm
+.RB ( _COMM ),
+.B syslog_identifier
+and
+.BR container_name ,
+where the entry has them.
+.B unit=
+takes those units alone, a comma between each, a name without a type being a
+service; and
+.B priority=
+takes that priority and the more urgent ones, as
+.B journalctl \-p
+does.
+The journal's files are read as they lie on disk, without libsystemd, and
+inotify says when they grow.
+A first start takes the last 7 hours, as promtail and Alloy do.
+.IP
+.B file:
+follows the files a glob names, each line labelled
+.B filename
+with the file's path.
+A file rotated by renaming is read to its end, and its successor from its
+start; one cut back in place (copytruncate) is read again from its start.
+A file found new is read from its start.
+.IP
+Where each journal file and each log file stands is saved with the lines it
+brought, in the same write, so a restart, or a kill of the runtime, neither
+loses a line nor collects one twice.
+The journal is read by the groups
+.B systemd\-journal
+and
+.BR adm ,
+and most of
+.B /var/log
+by
+.BR adm :
+a file the daemon's user may not read is said in the log, naming the group to
+add it to, and a source that may read none of its files refuses to start.
+.IP
+.B syslog://
+takes RFC 5424 and RFC 3164 messages, from a router, a NAS or rsyslog, over UDP
+and TCP on that port, the address before it the one bound (none: every one);
+.B syslog+udp://
+or
+.B syslog+tcp://
+takes one of the two.
+A TCP stream is framed by a length before each message (RFC 6587) or by line
+ends.
+Each line is labelled
+.BR hostname ,
+.BR syslog_identifier ,
+.BR priority ,
+.B facility
+and
+.BR level ,
+and stamped with the time it came, as a device's own clock is often wrong.
+Anyone who reaches the port can send, so a message is at most 64 KiB (a longer
+TCP frame ends its connection), and
+.B rate\-limit=
+lines a second are taken from one sender (an IPv4 address, an IPv6 /64), 1000
+by default, twice that in a burst; the rest are counted in
+.BR stats .
+A port under 1024 needs root or
+.BR CAP_NET_BIND_SERVICE .
+.IP
+Every line of a source is also labelled
+.B job
+with the line's name and has the line's own labels.
+A source needs
+.BR \-\-logs .
+A changed file starts, stops and replaces sources at the next tick; one whose
+line did not change goes on as it was.
+.B stats
+counts what each source collected and says what is wrong with it.
 .TP
 .BI \-\-every " duration"
 How often the runtime collects this daemon's series and scrapes a target that
@@ -23340,6 +23438,18 @@ A series is taken only as a scraped line would be: at most 64 labels, a name of 
 64 KiB of names and values in all; a larger series' samples are counted as refused.
 A Prometheus, a Grafana Agent or another metrics runtime behind a firewall can
 then send what it has, instead of being scraped.
+.IP
+With
+.B \-\-logs
+too, Loki's push is taken at
+.BR "POST /loki/api/v1/push" :
+a Snappy-compressed PushRequest, which promtail, Alloy, Vector and Fluent Bit
+send, or its JSON.
+A stream keeps its own labels, at most 64 of them in 4 KiB, or its lines are
+counted as refused; and so is a line older than
+.B \-\-logs\-keep
+or more than ten minutes ahead.
+It needs a key or an admin's token as remote_write does.
 .TP
 .BI \-\-statsd " port"
 Takes StatsD and DogStatsD lines on this UDP port where the API listens:
@@ -23440,6 +23550,12 @@ household asks; a group logged with
 or
 .B log=none
 is so there too.
+Lines collected by a
+.B \-\-scrape
+source or pushed keep the labels their stream brought instead, and this
+daemon as their
+.B instance
+unless they name another.
 .B socketley_log_lines_total
 counts the lines by
 .B name

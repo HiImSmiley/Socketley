@@ -55,9 +55,11 @@ bool same(const target_config& a, const target_config& b)
 }   // namespace
 
 bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why,
-                   bool* mesh_lines)
+                   bool* mesh_lines, std::vector<log_source_config>* logs)
 {
     out.clear();
+    if (logs)
+        logs->clear();
     if (mesh_lines)
         *mesh_lines = false;
     for (const auto& line : socketley::split_target_lines(text))
@@ -75,7 +77,23 @@ bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<
         for (const auto& o : out)
             if (o.name == t.name)
                 return refuse("the target " + t.name + " is named twice");
+        if (logs)
+            for (const auto& o : *logs)
+                if (o.name == t.name)
+                    return refuse("the target " + t.name + " is named twice");
         t.url.assign(line.fields[1]);
+        if (is_log_url(t.url))
+        {
+            if (!logs)
+                return refuse(t.url + " is a log source, which this file is not read for");
+            log_source_config lc;
+            std::string bad;
+            if (!parse_log_source(t.name, t.url, {line.fields.begin() + 2, line.fields.end()}, lc, bad))
+                return refuse(bad);
+            lc.line_no = line.line_no;
+            logs->push_back(std::move(lc));
+            continue;
+        }
         // mesh:<node>/<selector>:<port>[/path]: read whole here, its members found once the line's options are.
         std::string mesh_node, mesh_selector, mesh_tail;
         if (t.url.starts_with("mesh:"))
@@ -292,10 +310,16 @@ bool scraper::configure(std::string path, int64_t default_every_ms, std::string&
     if (!socketley::read_file(m_path, text, {.missing_ok = false, .max_bytes = 1u << 20}, &why))
         return false;
     std::vector<target_config> cfgs;
-    if (!parse_targets(text, default_every_ms, cfgs, why, &m_mesh_lines))
+    std::vector<log_source_config> logs;
+    if (!parse_targets(text, default_every_ms, cfgs, why, &m_mesh_lines, &logs))
     {
         why = m_path + ": " + why;
         return false;
+    }
+    if (logs != m_log_sources)
+    {
+        m_log_sources = std::move(logs);
+        ++m_log_sources_gen;
     }
     const int64_t now = wall::now_ms_coarse();
     std::vector<std::unique_ptr<target>> next;

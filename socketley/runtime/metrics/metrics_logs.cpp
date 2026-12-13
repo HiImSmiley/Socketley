@@ -3,12 +3,14 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 #include "metrics_query.h"
 #include "../../shared/json/json_escape.h"
@@ -16,6 +18,7 @@
 #include "../../shared/persist/private_dir.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/record_frames.h"
+#include "../../shared/persist/replaced_file.h"
 #include "../../shared/util/crc.h"
 #include "../../shared/search/regex_terms.h"
 #include "../../shared/search/segment.h"
@@ -30,7 +33,7 @@ namespace
 
 constexpr int64_t a_day = 86'400'000;
 constexpr size_t record_head = 8;
-constexpr size_t max_text = 64u << 10;
+constexpr size_t max_text = log_max_text;
 constexpr std::string_view levels[] = {"debug", "info", "warn", "error"};
 
 uint8_t level_code(std::string_view l)
@@ -78,6 +81,39 @@ std::vector<std::pair<int64_t, std::string>> day_files(const std::string& dir)
 
 log_store::~log_store() { close(); }
 
+namespace
+{
+
+// The longest labels a stream keeps; a collector bounds each value well below.
+constexpr size_t max_stream_labels = 4096;
+// The day files a store keeps open at once: today's, and the past days a collector catching up writes to.
+constexpr size_t max_open_days = 4;
+
+// A record of `kind` at `t`, `a` then `b` after its fixed head, framed with its length and crc32c.
+void put_record(std::string& buf, int64_t t, uint8_t kind, std::string_view a, std::string_view b)
+{
+    const uint32_t len = static_cast<uint32_t>(9 + a.size() + b.size());
+    const size_t at = buf.size();
+    buf.resize(at + record_head + 9);
+    char* p = buf.data() + at;
+    socketley::bytes::store32(p, len);
+    // In this machine's byte order, as the reader takes it back; the files are this machine's alone.
+    std::memcpy(p + record_head, &t, 8);
+    p[record_head + 8] = static_cast<char>(kind);
+    buf += a;
+    buf += b;
+    socketley::bytes::store32(buf.data() + at + 4, socketley::crc::crc32c(static_cast<const void*>(buf.data() + at + record_head), size_t{len}));
+}
+
+bool is_stream_kind(uint8_t k) { return (k & (log_stream_def | log_stream_line)) != 0; }
+
+}   // namespace
+
+std::string_view log_level_name(uint8_t level)
+{
+    return level < 4 ? levels[level] : std::string_view();
+}
+
 std::string log_store::path_of(int64_t day) const
 {
     return m_dir + "/" + std::to_string(day) + ".log";
@@ -89,6 +125,10 @@ bool log_store::open(const std::string& dir, int64_t keep_ms, std::string& why)
         return why = dir + " is not a directory of this user's alone", false;
     m_dir = dir;
     m_keep_ms = keep_ms;
+    // A write the positions' intent names and that did not reach the disk whole is taken back first, so the day file
+    // and the positions agree before anything else reads either.
+    if (!load_positions(why))
+        return false;
     const auto files = day_files(dir);
     m_st.files = files.size();
     // The newest line kept, so the first lines sent after a start are not kept twice.
@@ -107,32 +147,155 @@ bool log_store::open(const std::string& dir, int64_t keep_ms, std::string& why)
             LOG_WARN(("metrics: " + newest + ": " + std::to_string(data.size() - end) +
                       " bytes of a record a crash cut short were cut off").c_str());
         }
-        if (!recs.empty())
-        {
-            int64_t t = 0;
-            std::memcpy(&t, data.data() + recs.back().first, 8);
-            m_last_t = t;
-        }
+        // The daemon's own lines alone: a collected line may carry a time of its own, a device's clock far ahead.
+        for (size_t i = recs.size(); i-- > 0;)
+            if (!is_stream_kind(static_cast<uint8_t>(data[recs[i].first + 8])))
+            {
+                int64_t t = 0;
+                std::memcpy(&t, data.data() + recs[i].first, 8);
+                m_last_t = t;
+                break;
+            }
     }
     m_open = true;
     return true;
 }
 
-size_t log_store::read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data) const
+bool log_store::load_positions(std::string& why)
+{
+    const std::string path = m_dir + "/positions";
+    std::string text;
+    if (!socketley::read_file(path, text))
+        return true;
+    std::map<std::string, std::string, std::less<>> done, next;
+    struct write_at
+    {
+        int64_t day;
+        uint64_t before, after;
+    };
+    std::vector<write_at> writes;
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos)
+            nl = text.size();
+        const std::string_view line(text.data() + at, nl - at);
+        at = nl + 1;
+        const size_t a = line.find('\t'), b = a == std::string_view::npos ? a : line.find('\t', a + 1);
+        if (b == std::string_view::npos || line.size() < 2)
+            continue;
+        const std::string_view k = line.substr(a + 1, b - a - 1), v = line.substr(b + 1);
+        if (line[0] == 'P')
+            done[std::string(k)] = std::string(v);
+        else if (line[0] == 'N')
+            next[std::string(k)] = std::string(v);
+        else if (line[0] == 'F')
+        {
+            write_at w{};
+            const size_t c = v.find('\t');
+            if (c == std::string_view::npos || std::from_chars(k.data(), k.data() + k.size(), w.day).ec != std::errc() ||
+                std::from_chars(v.data(), v.data() + c, w.before).ec != std::errc() ||
+                std::from_chars(v.data() + c + 1, v.data() + v.size(), w.after).ec != std::errc())
+                continue;
+            writes.push_back(w);
+        }
+    }
+    bool whole = true;
+    for (const auto& w : writes)
+    {
+        struct stat st{};
+        const uint64_t size = ::stat(path_of(w.day).c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+        whole = whole && size >= w.after;
+    }
+    if (whole)
+    {
+        // Every write the intent names is on disk: its positions are those of the lines there.
+        for (auto& [k, v] : next)
+            if (v.empty())
+                done.erase(k);
+            else
+                done[k] = std::move(v);
+    }
+    else
+        for (const auto& w : writes)
+        {
+            // A write cut short: its lines go, so they are collected once more from the positions before it.
+            struct stat st{};
+            const std::string f = path_of(w.day);
+            if (::stat(f.c_str(), &st) == 0 && static_cast<uint64_t>(st.st_size) > w.before &&
+                ::truncate(f.c_str(), static_cast<off_t>(w.before)) != 0)
+                return why = f + " holds lines of a write cut short that could not be taken back", false;
+            LOG_WARN(("metrics: " + f + ": the lines of a write a crash cut short were taken back").c_str());
+        }
+    m_pos = done;
+    m_pos_disk = std::move(done);
+    if (!writes.empty())
+    {
+        std::string clean;
+        for (const auto& [k, v] : m_pos_disk)
+            clean += "P\t" + k + "\t" + v + "\n";
+        if (!replace_file(path, clean, durability::none, &why))
+            return false;
+    }
+    return true;
+}
+
+size_t log_store::read_file(const std::string& path, std::vector<std::pair<size_t, size_t>>& recs, std::string& data,
+                            bool* streams) const
 {
     recs.clear();
+    if (streams)
+        *streams = false;
     if (!socketley::read_file(path, data))
         return 0;
-    // A record that does not fit or does not check is where a crash cut the file.
+    // A record that does not fit or does not check is where a crash cut the file; its kind is read here, while the
+    // check has its bytes at hand, so a scan of a file without streams never reads them again.
+    uint8_t kinds = 0;
     const size_t end = socketley::persist::walk_frames(data, 0, socketley::persist::frame_crc::crc32c,
                                                        {11, static_cast<uint32_t>(max_text + 512)},
                                                        [&](std::string_view rec, size_t at) {
                                                            recs.emplace_back(at, rec.size());
+                                                           kinds |= static_cast<uint8_t>(rec[8]);
                                                            return true;
                                                        });
+    if (streams)
+        *streams = is_stream_kind(kinds);
     if (end < data.size())
         ++m_st.torn;
     return end;
+}
+
+log_store::day_out* log_store::out_for(int64_t day)
+{
+    ++m_use;
+    for (auto& o : m_out)
+        if (o.day == day)
+        {
+            o.used = m_use;
+            return &o;
+        }
+    if (m_out.size() >= max_open_days)
+    {
+        // The day used least lately is closed, after everything waiting is written as one.
+        flush();
+        auto lru = std::min_element(m_out.begin(), m_out.end(),
+                                    [](const day_out& a, const day_out& b) { return a.used < b.used; });
+        if (lru->fd >= 0)
+            ::close(lru->fd);
+        m_out.erase(lru);
+    }
+    day_out o;
+    o.day = day;
+    o.used = m_use;
+    o.fd = ::open(path_of(day).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    struct stat st{};
+    if (o.fd >= 0 && ::fstat(o.fd, &st) == 0)
+        o.size = static_cast<uint64_t>(st.st_size);
+    if (o.fd >= 0 && o.size == 0)
+        ++m_st.files;
+    m_out.push_back(std::move(o));
+    return &m_out.back();
 }
 
 void log_store::append(int64_t t, std::string_view level, std::string_view runtime, std::string_view text)
@@ -143,50 +306,128 @@ void log_store::append(int64_t t, std::string_view level, std::string_view runti
         text = text.substr(0, max_text);
     if (runtime.size() > 255)
         runtime = runtime.substr(0, 255);
-    const int64_t day = day_of(t);
-    if (day != m_day)
-    {
-        flush();
-        if (m_fd >= 0)
-            ::close(m_fd);
-        m_fd = ::open(path_of(day).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-        m_day = day;
-        ++m_st.files;
-    }
-    // In this machine's byte order, as the reader takes it back; the files are this machine's alone.
+    day_out* o = out_for(day_of(t));
     const uint16_t rl = static_cast<uint16_t>(runtime.size());
-    const uint32_t len = static_cast<uint32_t>(11 + runtime.size() + text.size());
-    const size_t at = m_buf.size();
-    m_buf.resize(at + record_head + 11);
-    char* p = m_buf.data() + at;
-    socketley::bytes::store32(p, len);
-    std::memcpy(p + record_head, &t, 8);
-    p[record_head + 8] = static_cast<char>(level_code(level));
-    std::memcpy(p + record_head + 9, &rl, 2);
-    m_buf += runtime;
-    m_buf += text;
-    const uint32_t crc = socketley::crc::crc32c(m_buf.data() + at + record_head, static_cast<size_t>(len));
-    socketley::bytes::store32(m_buf.data() + at + 4, crc);
+    char head[2 + 255];
+    std::memcpy(head, &rl, 2);
+    std::memcpy(head + 2, runtime.data(), runtime.size());
+    const size_t before = o->buf.size();
+    put_record(o->buf, t, level_code(level), std::string_view(head, 2 + runtime.size()), text);
+    m_pending += o->buf.size() - before;
     m_last_t = std::max(m_last_t, t);
     ++m_st.lines;
 }
 
+uint32_t log_store::stream(std::string_view labels)
+{
+    if (labels.size() > max_stream_labels)
+        labels = labels.substr(0, labels.rfind('\0', max_stream_labels - 1) + 1);
+    if (const auto it = m_streams.find(labels); it != m_streams.end())
+        return it->second;
+    if (m_streams.size() >= max_streams)
+    {
+        // Every id is given again from 0, and each file defines a stream again before its next line.
+        m_streams.clear();
+        m_stream_labels.clear();
+        ++m_stream_epoch;
+        for (auto& o : m_out)
+            o.defined.clear();
+    }
+    const uint32_t id = static_cast<uint32_t>(m_stream_labels.size());
+    const auto it = m_streams.emplace(std::string(labels), id).first;
+    m_stream_labels.push_back(&it->first);
+    return id;
+}
+
+void log_store::append_line(int64_t t, uint32_t id, uint8_t level, std::string_view text)
+{
+    if (!m_open || id >= m_stream_labels.size())
+        return;
+    if (text.size() > max_text)
+        text = text.substr(0, max_text);
+    day_out* o = out_for(day_of(t));
+    const size_t before = o->buf.size();
+    char idb[4];
+    std::memcpy(idb, &id, 4);
+    if (o->defined.size() <= id)
+        o->defined.resize(id + 1, false);
+    if (!o->defined[id])
+    {
+        // The stream's labels before its first line in this file, which every line of it after takes.
+        put_record(o->buf, t, log_stream_def, std::string_view(idb, 4), *m_stream_labels[id]);
+        o->defined[id] = true;
+    }
+    put_record(o->buf, t, static_cast<uint8_t>(log_stream_line | std::min<uint8_t>(level, log_no_level)),
+               std::string_view(idb, 4), text);
+    m_pending += o->buf.size() - before;
+    ++m_st.lines;
+}
+
+void log_store::set_position(std::string_view key, std::string_view value)
+{
+    const auto it = m_pos.find(key);
+    if (value.empty())
+    {
+        if (it != m_pos.end())
+            m_pos.erase(it), m_pos_dirty = true;
+        return;
+    }
+    if (it == m_pos.end())
+        m_pos.emplace(std::string(key), std::string(value));
+    else if (it->second != value)
+        it->second.assign(value);
+    else
+        return;
+    m_pos_dirty = true;
+}
+
 void log_store::flush()
 {
-    if (!m_buf.empty() && m_fd >= 0)
+    m_pending = 0;
+    if (m_pos_dirty)
     {
-        if (!write_all(m_fd, m_buf.data(), m_buf.size()))
-            LOG_WARN(("metrics: " + path_of(m_day) + " could not be written; its lines are lost").c_str());
-        m_st.bytes_on_disk += m_buf.size();
+        // The intent first: the positions after this write, and every file's size before and after it.
+        std::string intent;
+        for (const auto& [k, v] : m_pos_disk)
+            intent += "P\t" + k + "\t" + v + "\n";
+        for (const auto& [k, v] : m_pos)
+        {
+            const auto d = m_pos_disk.find(k);
+            if (d == m_pos_disk.end() || d->second != v)
+                intent += "N\t" + k + "\t" + v + "\n";
+        }
+        for (const auto& [k, v] : m_pos_disk)
+            if (!m_pos.contains(k))
+                intent += "N\t" + k + "\t\n";
+        for (const auto& o : m_out)
+            if (!o.buf.empty() && o.fd >= 0)
+                intent += "F\t" + std::to_string(o.day) + "\t" + std::to_string(o.size) + "\t" +
+                          std::to_string(o.size + o.buf.size()) + "\n";
+        if (std::string why; !replace_file(m_dir + "/positions", intent, durability::none, &why))
+            LOG_WARN(("metrics: the collectors' positions could not be saved: " + why).c_str());
+        m_pos_disk = m_pos;
+        m_pos_dirty = false;
     }
-    m_buf.clear();
+    for (auto& o : m_out)
+    {
+        if (o.buf.empty())
+            continue;
+        if (o.fd < 0 || !write_all(o.fd, o.buf.data(), o.buf.size()))
+            LOG_WARN(("metrics: " + path_of(o.day) + " could not be written; its lines are lost").c_str());
+        else
+            o.size += o.buf.size();
+        m_st.bytes_on_disk += o.buf.size();
+        o.buf.clear();
+    }
 }
 
 void log_store::retain(int64_t now)
 {
     // Whole days, as their files, once they lie wholly past the retention.
     for (const auto& [day, name] : day_files(m_dir))
-        if (day + a_day + m_keep_ms < now && day != m_day && ::unlink((m_dir + "/" + name).c_str()) == 0)
+        if (day + a_day + m_keep_ms < now &&
+            std::none_of(m_out.begin(), m_out.end(), [&](const day_out& o) { return o.day == day; }) &&
+            ::unlink((m_dir + "/" + name).c_str()) == 0)
         {
             ::unlink((m_dir + "/" + name + ".grams").c_str());
             m_grams.forget(m_dir + "/" + name);
@@ -199,16 +440,87 @@ void log_store::close()
 {
     if (!m_open)
         return;
-    if (!m_buf.empty() && m_fd >= 0 && !write_all(m_fd, m_buf.data(), m_buf.size())) {}
-    m_buf.clear();
-    if (m_fd >= 0)
-        ::close(m_fd);
-    m_fd = -1;
+    flush();
+    for (auto& o : m_out)
+        if (o.fd >= 0)
+            ::close(o.fd);
+    m_out.clear();
     m_open = false;
 }
 
+namespace
+{
+
+// A line of a day for log_store::scan: one of the store's records (at, len in its data, and the definition of its
+// stream's labels its file gave before it), or one of the resolvers' (owned index). 32 bytes, as a day of lines is
+// sorted whole.
+struct scan_line
+{
+    int64_t t;
+    size_t at;
+    uint32_t len;
+    uint32_t def;
+    bool own;
+};
+constexpr uint32_t no_def = UINT32_MAX;
+
+// The lines of a file that holds streams, each with its stream's definition, the definitions handed to `streams`.
+// Apart from scan, whose loop over a file of the daemon's own lines stays as small as it was; the trigrams' lines are
+// walked in order beside the records, so the bitmap's lookup keeps scan as its one caller here.
+[[gnu::noinline]] void stream_records(const std::string& data, const std::vector<std::pair<size_t, size_t>>& recs,
+                                      const search::bitmap* only, int64_t mint, int64_t maxt, size_t max_streams,
+                                      std::vector<scan_line>& lines, std::vector<std::string_view>& defs,
+                                      std::vector<uint32_t>& def_of,
+                                      const std::function<void(std::string_view)>* streams)
+{
+    const std::vector<uint32_t> may = only ? only->to_vector() : std::vector<uint32_t>{};
+    size_t next = 0;
+    for (size_t i = 0; i < recs.size(); ++i)
+    {
+        const char* p = data.data() + recs[i].first;
+        uint32_t def = no_def;
+        if (const uint8_t k = static_cast<uint8_t>(p[8]); k & (log_stream_def | log_stream_line))
+        {
+            if (recs[i].second < 13)
+                continue;
+            uint32_t id = 0;
+            std::memcpy(&id, p + 9, 4);
+            if (k & log_stream_def)
+            {
+                // A stream's labels, for the lines of its id after it.
+                if (id >= max_streams)
+                    continue;
+                if (def_of.size() <= id)
+                    def_of.resize(id + 1, no_def);
+                def_of[id] = static_cast<uint32_t>(defs.size());
+                defs.emplace_back(p + 13, recs[i].second - 13);
+                if (streams)
+                    (*streams)(defs.back());
+                continue;
+            }
+            if (id >= def_of.size() || def_of[id] == no_def || defs[def_of[id]].empty())
+                continue;
+            def = def_of[id];
+        }
+        if (only)
+        {
+            while (next < may.size() && may[next] < i)
+                ++next;
+            if (next == may.size() || may[next] != i)
+                continue;
+        }
+        int64_t t = 0;
+        std::memcpy(&t, p, 8);
+        if (t >= mint && t <= maxt)
+            lines.push_back({t, recs[i].first, static_cast<uint32_t>(recs[i].second), def, true});
+    }
+}
+
+}   // namespace
+
 void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::function<bool(const log_view&)>& each,
-                     const std::vector<std::vector<uint32_t>>* needles) const
+                     const std::vector<std::vector<uint32_t>>* needles,
+                     const std::function<void(std::string_view)>* streams) const
 {
     // The store's own day files, and each resolver's query log (a segment log, read whole in the range first).
     const auto files = day_files(m_dir);
@@ -253,44 +565,49 @@ void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::funct
     if (backward)
         std::reverse(days.begin(), days.end());
     std::stable_sort(dns.begin(), dns.end(), [](const owned& x, const owned& y) { return x.t < y.t; });
-    // A line of the day: one of the store's records (at, len in `data`), or one of the resolvers' (owned index).
-    struct line
-    {
-        int64_t t;
-        bool own;
-        size_t at, len;
-    };
+    using line = scan_line;
     std::vector<std::pair<size_t, size_t>> recs;
     std::string data;
     std::vector<line> lines;
+    // Every definition the file gave, in order, and the one each stream id names now: an id may be defined again.
+    std::vector<std::string_view> defs;
+    std::vector<uint32_t> def_of;
     for (const int64_t day : days)
     {
         lines.clear();
         data.clear();
+        defs.clear();
+        def_of.clear();
         const auto it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return f.first == day; });
         if (it != files.end())
         {
             const std::string path = m_dir + "/" + it->second;
-            read_file(path, recs, data);
+            bool streams_here = false;
+            read_file(path, recs, data, &streams_here);
             // The line filters' trigrams narrow the store's day to the lines that may hold them; a day being written
             // is indexed as far as it reaches and kept in memory, a day over saved beside its file.  The resolvers'
             // lines have no trigrams and are all taken.
             std::optional<search::bitmap> only;
             if (needles)
                 only = m_grams.candidates(path, day + a_day <= now_day_start(), data, recs, *needles);
-            for (size_t i = 0; i < recs.size(); ++i)
-            {
-                if (only && !only->contains(static_cast<uint32_t>(i)))
-                    continue;
-                int64_t t = 0;
-                std::memcpy(&t, data.data() + recs[i].first, 8);
-                if (t >= mint && t <= maxt)
-                    lines.push_back({t, true, recs[i].first, recs[i].second});
-            }
+            // A file of the daemon's own lines alone, as every file before a collector, is read as it always was.
+            if (streams_here)
+                stream_records(data, recs, only ? &*only : nullptr, mint, maxt, max_streams, lines, defs, def_of,
+                               streams);
+            else
+                for (size_t i = 0; i < recs.size(); ++i)
+                {
+                    if (only && !only->contains(static_cast<uint32_t>(i)))
+                        continue;
+                    int64_t t = 0;
+                    std::memcpy(&t, data.data() + recs[i].first, 8);
+                    if (t >= mint && t <= maxt)
+                        lines.push_back({t, recs[i].first, static_cast<uint32_t>(recs[i].second), no_def, true});
+                }
         }
         const auto lo = std::lower_bound(dns.begin(), dns.end(), day, [](const owned& o, int64_t d) { return o.t < d; });
         for (auto o = lo; o != dns.end() && o->t < day + a_day; ++o)
-            lines.push_back({o->t, false, static_cast<size_t>(o - dns.begin()), 0});
+            lines.push_back({o->t, static_cast<size_t>(o - dns.begin()), 0, no_def, false});
         std::stable_sort(lines.begin(), lines.end(), [](const line& x, const line& y) { return x.t < y.t; });
         const auto one = [&](const line& l) {
             log_view v;
@@ -305,8 +622,16 @@ void log_store::scan(int64_t mint, int64_t maxt, bool backward, const std::funct
                 return each(v);
             }
             const char* p = data.data() + l.at;
-            v.job = "socketley";
             const uint8_t lv = static_cast<uint8_t>(p[8]);
+            if (lv & log_stream_line)
+            {
+                const uint8_t sl = lv & 7;
+                v.level = sl < 4 ? levels[sl] : std::string_view();
+                v.labels = defs[l.def];
+                v.text = std::string_view(p + 13, l.len - 13);
+                return each(v);
+            }
+            v.job = "socketley";
             v.level = levels[lv < 4 ? lv : 1];
             uint16_t rl = 0;
             std::memcpy(&rl, p + 9, 2);
@@ -728,7 +1053,7 @@ bool parse_logql(std::string_view q, logql& out, bool& is_log, std::string& why)
     return true;
 }
 
-void log_labels(const log_view& l, std::string_view instance, label_set& out)
+void own_log_labels(const log_view& l, std::string_view instance, label_set& out)
 {
     out.clear();
     out.push_back({"instance", std::string(instance)});
@@ -736,6 +1061,32 @@ void log_labels(const log_view& l, std::string_view instance, label_set& out)
     out.push_back({"level", std::string(l.level)});
     if (!l.runtime.empty())
         out.push_back({"name", std::string(l.runtime)});
+}
+
+// A stream's own labels, in order, and this daemon as its instance unless it names one of its own.
+void stream_log_labels(const log_view& l, std::string_view instance, label_set& out)
+{
+    out.clear();
+    const std::string_view labels = l.labels;
+    bool named = false;
+    for (size_t at = 0; at < labels.size();)
+    {
+        const size_t a = labels.find('\0', at);
+        const size_t b = a == std::string_view::npos ? a : labels.find('\0', a + 1);
+        if (b == std::string_view::npos)
+            break;
+        const std::string_view n = labels.substr(at, a - at);
+        if (!named && n >= "instance")
+        {
+            if (n != "instance")
+                out.push_back({"instance", std::string(instance)});
+            named = true;
+        }
+        out.push_back({std::string(n), std::string(labels.substr(a + 1, b - a - 1))});
+        at = b + 1;
+    }
+    if (!named)
+        out.push_back({"instance", std::string(instance)});
 }
 
 namespace
@@ -999,38 +1350,64 @@ void logql_instant(const log_store& s, const logql& q, std::string_view instance
 
 void log_label_names(const log_store& s, std::string_view, int64_t start, int64_t end, std::string& out)
 {
-    bool named = false;
+    std::set<std::string, std::less<>> names{"instance"};
+    bool own = false, named = false;
+    const std::function<void(std::string_view)> stream = [&](std::string_view labels) {
+        for (size_t at = 0; at < labels.size();)
+        {
+            const size_t a = labels.find('\0', at);
+            const size_t b = a == std::string_view::npos ? a : labels.find('\0', a + 1);
+            if (b == std::string_view::npos)
+                break;
+            if (const std::string_view n = labels.substr(at, a - at); !names.contains(n))
+                names.emplace(n);
+            at = b + 1;
+        }
+    };
     s.scan(start, end, true, [&](const log_view& l) {
-        named = named || !l.runtime.empty();
+        if (l.labels.empty())
+        {
+            own = true;
+            named = named || !l.runtime.empty();
+        }
         return !named;
-    });
-    out += named ? R"(["instance","job","level","name"])" : R"(["instance","job","level"])";
+    }, nullptr, &stream);
+    if (own)
+        names.insert({"job", "level"});
+    if (named)
+        names.insert("name");
+    out += '[';
+    bool first = true;
+    for (const auto& n : names)
+    {
+        if (!first)
+            out += ',';
+        first = false;
+        json::quote_into(out, n);
+    }
+    out += ']';
 }
 
 void log_label_values(const log_store& s, std::string_view instance, std::string_view name, int64_t start, int64_t end,
                       std::string& out)
 {
-    std::vector<std::string> vals;
-    if (name == "instance")
-        vals.emplace_back(instance);
-    else if (name == "level" || name == "name" || name == "job")
-    {
-        std::map<std::string, bool> seen;
-        s.scan(start, end, true, [&](const log_view& l) {
-            const std::string_view v = name == "level" ? l.level : name == "job" ? l.job : l.runtime;
-            if (!v.empty())
-                seen.emplace(std::string(v), true);
-            return seen.size() < 10'000;
-        });
-        for (const auto& [v, _] : seen)
-            vals.push_back(v);
-    }
+    std::set<std::string, std::less<>> vals;
+    label_set ls;
+    s.scan(start, end, true, [&](const log_view& l) {
+        log_labels(l, instance, ls);
+        for (const auto& x : ls)
+            if (x.name == name && !x.value.empty() && !vals.contains(x.value))
+                vals.insert(x.value);
+        return vals.size() < 10'000;
+    });
     out += '[';
-    for (size_t i = 0; i < vals.size(); ++i)
+    bool first = true;
+    for (const auto& v : vals)
     {
-        if (i)
+        if (!first)
             out += ',';
-        json::quote_into(out, vals[i]);
+        first = false;
+        json::quote_into(out, v);
     }
     out += ']';
 }

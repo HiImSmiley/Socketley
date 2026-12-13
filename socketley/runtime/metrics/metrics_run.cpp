@@ -1,5 +1,6 @@
 #include "metrics_run.h"
 #include "metrics_otlp.h"
+#include "metrics_push.h"
 #include "../../shared/net/bind_address.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
@@ -132,6 +133,8 @@ struct metrics_run::statsd_batch
 
 metrics_run::~metrics_run()
 {
+    // Before m_udp, declared after it, goes: its syslog ports are retired into that set.
+    m_collect.reset();
     end_sliced();
     m_scrape.stop();
     m_archive.stop();
@@ -208,6 +211,8 @@ bool metrics_run::start(std::string& why)
             return false;
         m_local.keep_logs(&m_logs);
     }
+    if (!collect(why))
+        return false;
     m_rules->persist_at(dir + "/alerts", wall::now_ms_coarse());
 
     // Loopback unless --bind names another address, which config_refusal() lets through only behind --keys or --idp.
@@ -345,12 +350,29 @@ void metrics_run::statsd_got(socketley::net::udp_port& p, std::string_view first
     }
 }
 
+bool metrics_run::collect(std::string& why)
+{
+    const auto& sources = m_scrape.log_sources();
+    m_collect_gen = m_scrape.log_sources_gen();
+    if (sources.empty() && !m_collect)
+        return true;
+    if (!sources.empty() && !m_owner.get_logs())
+        return why = m_scrape.path() + ": line " + std::to_string(sources.front().line_no) + ": " +
+                     sources.front().name + " is a log source, which needs --logs",
+               false;
+    if (!m_collect)
+        m_collect = std::make_unique<log_collector>(m_loop, m_io, *this, m_owner, m_logs, m_udp);
+    return m_collect->configure(sources, why);
+}
+
 void metrics_run::stop()
 {
     if (m_stopped)
         return;
     m_stopped = true;
     end_sliced();
+    if (m_collect)
+        m_collect->stop();
     m_scrape.stop();
     m_archive.stop();
     m_http.stop();
@@ -371,7 +393,8 @@ void metrics_run::stop()
 
 bool metrics_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_scrape.drained() && m_udp.drained();
+    return m_loop.owner_drained(this) && m_scrape.drained() && m_udp.drained() &&
+           (!m_collect || m_collect->drained());
 }
 
 void metrics_run::on_loop_turn()
@@ -379,6 +402,8 @@ void metrics_run::on_loop_turn()
     if (m_stopped)
         return;
     m_http.on_loop_turn();
+    if (m_collect)
+        m_collect->on_loop_turn();
 }
 
 void metrics_run::on_cqe(struct io_uring_cqe* cqe)
@@ -400,6 +425,8 @@ void metrics_run::on_cqe(struct io_uring_cqe* cqe)
             tick();
         return;
     }
+    if (m_collect && m_collect->on_cqe(req, cqe))
+        return;
     m_http.on_cqe(req, cqe);
 }
 
@@ -416,6 +443,9 @@ void metrics_run::arm_tick()
         at = std::min(at, now + watch_ms);
     if (!m_http.empty())
         at = std::min(at, now + conn_watch_ms);
+    // A collector looks at its files each second, for what inotify did not say.
+    if (m_collect && m_collect->size())
+        at = std::min(at, now + 1000);
     const int64_t delay = std::max<int64_t>(at - now, 1);
     m_tick_at = at;
     m_tick_req = io_request{};
@@ -443,6 +473,17 @@ void metrics_run::tick()
         m_statsd->flush(stamp);
     }
     m_scrape.refresh(m_every_ms);
+    if (m_scrape.log_sources_gen() != m_collect_gen)
+    {
+        if (std::string why; !collect(why))
+            LOG_ERROR(("metrics " + std::string(m_owner.get_name()) + ": " + why + "; the log sources before go on")
+                          .c_str());
+        else
+            LOG_INFO(("metrics " + std::string(m_owner.get_name()) + ": " + std::to_string(m_collect->size()) +
+                      " log source(s) from " + m_scrape.path()).c_str());
+    }
+    if (m_collect)
+        m_collect->tick(now);
     m_scrape.run_due(now);
     m_scrape.tick(now);
     if (m_store_due <= now + 2 || m_store.busy())
@@ -535,6 +576,38 @@ bool metrics_run::receive(std::string_view body, std::string& why)
     m_c.received_refused += into.refused;
     // Samples of a window long past are cut at the store's next look, which a sender of old ones should not wait for.
     m_store_due = std::min(m_store_due, wall::now_ms_coarse() + 1000);
+    return true;
+}
+
+bool metrics_run::push(std::string_view body, bool json, std::string& why)
+{
+    push_counts n;
+    const int64_t now = wall::now_ms_coarse();
+    // A line from a clock far ahead, or older than the log keeps, would only sit in a file no query reaches as it should.
+    const int64_t oldest = now - m_logs.keep_ms(), newest = now + 600'000;
+    std::string last;
+    uint32_t id = 0;
+    uint64_t epoch = UINT64_MAX;
+    uint64_t late = 0;
+    if (!decode_loki_push(body, json, n, why, [&](std::string_view labels, int64_t ms, std::string_view line) {
+            if (ms < oldest || ms > newest)
+            {
+                ++late;
+                return;
+            }
+            if (labels != last || epoch != m_logs.stream_epoch())
+            {
+                last.assign(labels);
+                id = m_logs.stream(labels);
+                epoch = m_logs.stream_epoch();
+            }
+            m_logs.append_line(ms, id, log_no_level, line);
+        }))
+        return false;
+    m_c.pushed += n.lines - late;
+    m_c.push_refused += n.lines_refused + late;
+    if (m_logs.flush_due())
+        m_logs.flush();
     return true;
 }
 
@@ -910,6 +983,27 @@ void metrics_run::handle(const std::shared_ptr<socketley::http::server_conn>& c,
                 R"({"status":"error","errorType":"forbidden","error":"the log is read with a key of --keys or by an admin of --idp"})");
         return;
     }
+    if (rq.path == "/loki/api/v1/push")
+    {
+        if (!m_owner.get_receive() || !m_logs.is_open())
+            return respond(*c, 404, "text/plain; charset=utf-8", "Loki's push is taken with --receive and --logs\n");
+        if (rq.method != "POST")
+            return respond(*c, 405, "text/plain; charset=utf-8", "a push is a POST\n");
+        // As remote_write: a sender this runtime trusts with what every query of the log reads.
+        if (m_owner.guarded() && (!admin || rq.authorization.empty()))
+        {
+            ++m_c.unauthorized;
+            return respond(*c, 403, "text/plain; charset=utf-8",
+                           "a push is taken with a key of --keys or the token of an admin of --idp\n");
+        }
+        std::string why;
+        if (!push(rq.body, rq.content_type.starts_with("application/json"), why))
+        {
+            ++m_c.refused;
+            return respond(*c, 400, "text/plain; charset=utf-8", why + "\n");
+        }
+        return respond(*c, 204, {}, {});
+    }
     // A checkpoint is the daemon's to ask, for an export, and no client's.
     if (rq.path.starts_with("/-/checkpoint"))
         return respond(*c, 404, "text/plain; charset=utf-8", "no such path\n");
@@ -996,6 +1090,19 @@ std::string metrics_run::stats() const
     const store_stats s = m_store.stats();
     const local_stats& l = m_local.stats();
     const scrape_figures& f = m_scrape.figures();
+    std::string collected;
+    if (m_collect)
+    {
+        const collect_figures& g = m_collect->figures();
+        collected = "\nlog_sources:" + std::to_string(m_collect->size()) + "\nlog_collected:" + std::to_string(g.lines) +
+                    "\nlog_collected_bytes:" + std::to_string(g.bytes) + "\nlog_collect_refused:" +
+                    std::to_string(g.refused) + "\nlog_collect_cut:" + std::to_string(g.cut) +
+                    "\nlog_collect_denied:" + std::to_string(g.denied) + "\nlog_collect_rotations:" +
+                    std::to_string(g.rotations) + "\nlog_collect_truncations:" + std::to_string(g.truncations) +
+                    "\nlog_journal_corrupt:" + std::to_string(g.corrupt) + "\nlog_journal_unopened:" +
+                    std::to_string(g.unopened);
+        m_collect->stats_lines(collected);
+    }
     return "series:" + std::to_string(s.series) + "\nhead_series:" + std::to_string(s.head_series) +
            "\nmaintenance_held:" + std::to_string(s.held ? 1 : 0) +
            "\nlog_lines:" + std::to_string(m_logs.stats().lines) +
@@ -1026,7 +1133,9 @@ std::string metrics_run::stats() const
            "\nalerts_active:" + std::to_string(m_rules ? m_rules->active_alerts() : 0) +
            "\narchived_blocks:" + std::to_string(m_archive.figures().blocks) +
            "\narchived_bytes:" + std::to_string(m_archive.figures().bytes) +
-           "\narchive_failures:" + std::to_string(m_archive.figures().failures) + "\n" + statsd_stats();
+           "\narchive_failures:" + std::to_string(m_archive.figures().failures) +
+           "\nlog_pushed:" + std::to_string(m_c.pushed) + "\nlog_push_refused:" + std::to_string(m_c.push_refused) +
+           collected + "\n" + statsd_stats();
 }
 
 std::string metrics_run::statsd_stats() const

@@ -14,6 +14,7 @@
 #include "../../shared/http/outbound_http.h"
 #include "../../shared/persist/file_stamp.h"
 #include "../../shared/util/transparent_string.h"
+#include "metrics_collect.h"
 #include "metrics_sql.h"
 #include "metrics_store.h"
 #include "metrics_text.h"
@@ -43,8 +44,10 @@ struct target_config
 // A url written mesh:<node>/<selector>:<port>[/path] is every member of that mesh node's network the selector names
 // (tag:<name>, a user, autogroup:tagged) at that port, each a target of its own named <name>-<member> with the label
 // node=<member>; `mesh_lines` is then set, since who that is changes without the file changing.
+// A line whose url is journal:, file: or syslog:// is a log source (metrics_collect.h), put in `logs`; without
+// `logs` such a line is refused.
 bool parse_targets(std::string_view text, int64_t default_every_ms, std::vector<target_config>& out, std::string& why,
-                   bool* mesh_lines = nullptr);
+                   bool* mesh_lines = nullptr, std::vector<log_source_config>* logs = nullptr);
 
 struct scrape_figures
 {
@@ -86,6 +89,9 @@ public:
     size_t up() const;
     const scrape_figures& figures() const { return m_fig; }
     const std::string& path() const { return m_path; }
+    // The log sources the file names, and a count that moves whenever they change.
+    const std::vector<log_source_config>& log_sources() const { return m_log_sources; }
+    uint64_t log_sources_gen() const { return m_log_sources_gen; }
 
     // The Prometheus API's activeTargets entries, appended to `out` as a JSON array's members.
     void targets_json(std::string& out, bool& first) const;
@@ -111,6 +117,8 @@ private:
     bool m_mesh_lines{false};
     int64_t m_mesh_looked_ms{0};
     std::vector<std::unique_ptr<target>> m_targets;
+    std::vector<log_source_config> m_log_sources;
+    uint64_t m_log_sources_gen{0};
     text_parser m_parser;
     scrape_figures m_fig;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
