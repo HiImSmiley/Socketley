@@ -56,6 +56,9 @@ __attribute__((weak)) std::unique_ptr<ext_object> ext_load_array(std::string_vie
 __attribute__((weak)) ext_family ext_family_bits() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_geo() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_core() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_core2() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_core3() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_core4() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_server() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_json() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_prob() { return {nullptr, 0}; }
@@ -420,7 +423,7 @@ const std::vector<ext_entry>& ext_table()
         std::vector<ext_entry> v;
         for (const ext_family f : { ext_family_bits(), ext_family_geo(), ext_family_core(), ext_family_server(),
                                     ext_family_json(), ext_family_prob(), ext_family_ts(), ext_family_vset(),
-                                    ext_family_array() })
+                                    ext_family_array(), ext_family_core2(), ext_family_core3(), ext_family_core4() })
             for (size_t i = 0; i < f.n; ++i) v.push_back({ fnv1a(f.cmds[i].name), &f.cmds[i] });
         std::sort(v.begin(), v.end(), [](const ext_entry& a, const ext_entry& b) { return a.h < b.h; });
         return v;

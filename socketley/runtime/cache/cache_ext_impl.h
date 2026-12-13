@@ -96,6 +96,10 @@ struct ext_family
 ext_family ext_family_bits();
 ext_family ext_family_geo();
 ext_family ext_family_core();
+// The core's gaps, in four files built side by side.
+ext_family ext_family_core2();
+ext_family ext_family_core3();
+ext_family ext_family_core4();
 ext_family ext_family_server();
 ext_family ext_family_json();
 ext_family ext_family_prob();
