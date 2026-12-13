@@ -19,10 +19,13 @@ constexpr std::string_view dashboard_page = R"HTML(<!doctype html>
 @media(min-width:900px){.tiles.t3{grid-template-columns:repeat(3,1fr)}}
 .tile svg.spark{display:block;width:100%;height:42px;margin-top:8px}
 .tile svg.spark path.l{fill:none;stroke:var(--a1);stroke-width:1.8}
+.tile svg.spark path.l2{fill:none;stroke:var(--a2);stroke-width:1.6}
+.tile .two{color:var(--a2)}
 .tile svg.spark path.f{fill:url(#sg);stroke:none;opacity:.35}
 .tile svg.spark line.x{stroke:var(--fg);stroke-width:1;opacity:.45;vector-effect:non-scaling-stroke}
 .tile .tip{position:absolute;right:12px;top:12px;font-size:12px;background:rgba(0,0,0,.55);border:1px solid var(--line);border-radius:8px;padding:3px 9px;pointer-events:none;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tile .tip i{font-style:normal;color:var(--mut)}
+.tile .tip div{margin-top:2px}
 .nav .cnt{margin-left:auto;font-size:11px;font-weight:700;min-width:20px;text-align:center;padding:1px 7px;border-radius:999px;background:var(--warn);color:#1a1300}
 .nav .cnt.crit{background:var(--bad);color:#fff}
 .fbar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;min-width:110px;margin-top:4px}
@@ -523,17 +526,17 @@ async function loadSeries(name) {
   series[name] = Object.assign(had || {}, { loading: true });
   // What the page holds is added to: the buckets after its last, and the few before it, which may have filled since.
   const old = had && had.range === range && had.d ? had.d : null, pts = Math.max(10, Math.min(180, range / 10));
-  const keys = ['conn', 'msg', 'in', 'out', 'cpu', 'rss'];
+  const keys = ['conn', 'msg', 'in', 'out', 'cpu', 'rss', 'dmem'];
   try {
     const d = await (await must(await api('GET', '/api/history?runtime=' + encodeURIComponent(name) + '&range=' + range + '&points=' + pts +
       (old ? '&since=' + (old.from + old.step * old.msg.length) : '')))).json();
     let got = d.from ? d : null;
     if (old && got && got.step === old.step && got.from >= old.from) {
       const m = Object.assign({}, old);
-      for (const k of keys) m[k] = old[k].slice();
+      for (const k of keys) m[k] = (old[k] || old.msg.map(() => null)).slice();
       for (let j = 0; j < got.msg.length; j++) {
         const i = (got.from - m.from) / m.step + j;
-        for (const k of keys) m[k][i] = got[k][j];
+        for (const k of keys) m[k][i] = got[k] ? got[k][j] : null;
       }
       const over = m.msg.length - pts;
       if (over > 0) { for (const k of keys) m[k] = m[k].slice(over); m.from += over * m.step; }
@@ -551,35 +554,46 @@ function rangePick() {
 // greatest value, `fmt` saying a value for the hover; null while there is none.
 function line(name, key, fmt, span, scale) {
   const h = series[name];
-  if (!h || !h.d) return null;
+  if (!h || !h.d || !h.d[key]) return null;
   const vals = h.d[key].map(v => v === null ? null : v * (scale || 1));
   return { vals, from: h.d.from, step: h.d.step, fmt, span };
 }
+// `ln` with a second line, `key2`, drawn on its scale in the second accent; `tip` says both for the hover.
+function line2(ln, name, key2, tip) {
+  const h = series[name];
+  if (!ln || !h.d[key2] || !h.d[key2].some(v => v !== null)) return ln;
+  return Object.assign(ln, { vals2: h.d[key2], tip });
+}
 function spark(ln) {
   const s = document.createElementNS(SVGNS, 'svg'); s.setAttribute('class', 'spark'); s.setAttribute('viewBox', '0 0 100 30'); s.setAttribute('preserveAspectRatio', 'none');
-  const vals = ln.vals, n = vals.length, some = vals.filter(v => v !== null);
-  if (some.length < 2) return s;
+  const vals = ln.vals, n = vals.length, some = vals.concat(ln.vals2 || []).filter(v => v !== null);
+  if (vals.filter(v => v !== null).length < 2) return s;
   // A gauge spans at least a tenth of its greatest value, so a change of a few hundred kilobytes in 116 MB stays flat.
   const mx = Math.max(...some), mn = Math.min(...some), want = Math.max(mx - mn, mx * 0.1);
   const lo = ln.span ? Math.max(0, mn - (want - (mx - mn)) / 2) : 0, top = ln.span ? Math.max(want, mx - lo) : mx;
   const y = v => top ? 28 - ((v - lo) / top) * 26 : ln.span ? 15 : 28;
   // A stretch without points is a gap in the line, not a fall to zero.
-  let d = '', f = '', run = [];
-  const flush = () => {
-    if (!run.length) return;
-    const seg = run.map(([i, v], j) => (j ? 'L' : 'M') + (i / (n - 1) * 100).toFixed(2) + ' ' + y(v).toFixed(2)).join('');
-    d += seg; f += seg + 'L' + (run[run.length - 1][0] / (n - 1) * 100).toFixed(2) + ' 30L' + (run[0][0] / (n - 1) * 100).toFixed(2) + ' 30Z';
-    run = [];
+  const path = vs => {
+    let d = '', f = '', run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const seg = run.map(([i, v], j) => (j ? 'L' : 'M') + (i / (n - 1) * 100).toFixed(2) + ' ' + y(v).toFixed(2)).join('');
+      d += seg; f += seg + 'L' + (run[run.length - 1][0] / (n - 1) * 100).toFixed(2) + ' 30L' + (run[0][0] / (n - 1) * 100).toFixed(2) + ' 30Z';
+      run = [];
+    };
+    vs.forEach((v, i) => { if (v === null || v === undefined) flush(); else run.push([i, v]); });
+    flush();
+    return [d, f];
   };
-  vals.forEach((v, i) => { if (v === null) flush(); else run.push([i, v]); });
-  flush();
-  s.innerHTML = '<path class="f" d="' + f + '"/><path class="l" d="' + d + '"/>';
+  const [d, f] = path(vals);
+  s.innerHTML = '<path class="f" d="' + f + '"/><path class="l" d="' + d + '"/>' + (ln.vals2 ? '<path class="l2" d="' + path(ln.vals2)[0] + '"/>' : '');
   return s;
 }
 // The time under the pointer: the hour for a day or less, the day beside it for longer ranges.
 const hhmm = t => range > 86400 ? new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 function tile(icon, k, v, s, ln) {
-  const T = el('div', { class: 'tile' }, el('div', { class: 'k' }, ico(icon), el('span', { text: k })), el('div', { class: 'v', text: v }), s ? el('div', { class: 's', text: s }) : null);
+  const T = el('div', { class: 'tile' }, el('div', { class: 'k' }, ico(icon), el('span', { text: k })), el('div', { class: 'v', text: v }),
+    s ? typeof s === 'string' ? el('div', { class: 's', text: s }) : el('div', { class: 's' }, s) : null);
   if (!ln) return T;
   const S = spark(ln);
   T.append(S);
@@ -594,7 +608,8 @@ function tile(icon, k, v, s, ln) {
     if (at < 0) return;
     const L = document.createElementNS(SVGNS, 'line'); const px = (at / (n - 1) * 100).toFixed(2);
     L.setAttribute('class', 'x'); L.setAttribute('x1', px); L.setAttribute('x2', px); L.setAttribute('y1', 0); L.setAttribute('y2', 30); S.append(L);
-    T.append(el('div', { class: 'tip' }, ln.fmt(ln.vals[at]) + ' ', el('i', { text: hhmm(ln.from + (at + 0.5) * ln.step) })));
+    T.append(el('div', { class: 'tip' }, ln.fmt(ln.vals[at]) + ' ', el('i', { text: hhmm(ln.from + (at + 0.5) * ln.step) }),
+      ln.vals2 && ln.vals2[at] != null ? el('div', {}, ...ln.tip(ln.vals[at], ln.vals2[at])) : null));
   };
   T.onmousemove = e => { const r = S.getBoundingClientRect(); hover = { k, x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) }; show(hover.x); };
   T.onmouseleave = () => { hover = null; T.querySelector('.tip')?.remove(); S.querySelector('line')?.remove(); };
@@ -630,7 +645,9 @@ function overview() {
       tile('download', 'In', rate(cur.bin), human(over.bytes_in) + ' since start', line('', 'in', rate)),
       tile('upload', 'Out', rate(cur.bout), human(over.bytes_out) + ' since start', line('', 'out', rate)),
       tile('cpu', 'CPU', pct(cur.cpu), cpus + ' CPUs · ' + over.processes + ' processes', line('', 'cpu', pct, false, 1 / cpus)),
-      tile('gauge', 'Memory', human(over.memory_bytes), 'held, daemon and workers', line('', 'rss', exact, true))));
+      tile('gauge', 'Memory', human(over.memory_bytes), over.daemon_memory_bytes === undefined ? 'held, daemon and workers'
+        : el('span', {}, 'held, ', el('span', { class: 'two', text: 'daemon ' + human(over.daemon_memory_bytes) }), ' and workers ' + human(Math.max(0, over.memory_bytes - over.daemon_memory_bytes))),
+        line2(line('', 'rss', exact, true), '', 'dmem', (all, d) => [el('span', { class: 'two', text: 'daemon ' + human(d) }), el('i', { text: ' · workers ' + human(Math.max(0, all - d)) })]))));
   C.append(el('section', { class: 'sec' }, el('h2', {}, el('span', { class: 'hb' }, ico('server')), el('span', { text: 'Runtimes' }), el('span', { class: 'n', text: String(rts.length) }))), table(rts));
 }
 function runtimes() {

@@ -270,7 +270,8 @@ std::string metrics_endpoint::history_json(std::string_view runtime, int64_t ran
                           part("in", "sum(rate(socketley_runtime_bytes_received_total" + sel + w + "))") + " or " +
                           part("out", "sum(rate(socketley_runtime_bytes_sent_total" + sel + w + "))") + " or " +
                           part("cpu", "100 * sum(rate(socketley_runtime_cpu_seconds_total" + sel + w + ")" + self_cpu + ")") +
-                          " or " + part("rss", "sum(socketley_runtime_memory_bytes" + sel + self_mem + ")");
+                          " or " + part("rss", "sum(socketley_runtime_memory_bytes" + sel + self_mem + ")") +
+                          (sel.empty() ? " or " + part("dmem", "socketley_daemon_memory_bytes") : std::string());
     const std::string reply = ask_store(store, {"query_range", q, "--start", std::to_string(from + step), "--end",
                                                 std::to_string(now), "--step", std::to_string(step), "--json"});
     socketley::json::jvalue doc;
@@ -278,8 +279,9 @@ std::string metrics_endpoint::history_json(std::string_view runtime, int64_t ran
         return {};
     const socketley::json::jvalue* data = socketley::json::member(doc, "data");
     const socketley::json::jvalue* result = data ? socketley::json::member(*data, "result") : nullptr;
-    static constexpr std::string_view keys[6] = {"conn", "msg", "in", "out", "cpu", "rss"};
-    std::vector<std::string> col[6];
+    // `dmem`, the daemon's own memory, stays null for a single runtime.
+    static constexpr std::string_view keys[7] = {"conn", "msg", "in", "out", "cpu", "rss", "dmem"};
+    std::vector<std::string> col[7];
     for (auto& c : col)
         c.assign(points, "null");
     // A runtime the store has no series of has no history, as one never seen had none.
@@ -311,7 +313,7 @@ std::string metrics_endpoint::history_json(std::string_view runtime, int64_t ran
             }
         }
     std::string j = "{\"from\":" + std::to_string(from) + ",\"step\":" + std::to_string(step);
-    for (size_t k = 0; k < 6; ++k)
+    for (size_t k = 0; k < std::size(keys); ++k)
     {
         j += ",\"";
         j += keys[k];
@@ -1365,6 +1367,8 @@ std::string metrics_endpoint::build_json_overview() const
     json_append_uint(j, total_bytes_out);
     // The daemon and every runtime's processes, with the CPUs online so that a reader can say what share of the host it is.
     append_usage_json(j, usage_of(pids));
+    j += ",\"daemon_memory_bytes\":";
+    json_append_uint(j, cached_pss(::getpid()));
     j += ",\"cpus\":";
     json_append_uint(j, static_cast<uint64_t>(std::max(1L, ::sysconf(_SC_NPROCESSORS_ONLN))));
     j += "}";
