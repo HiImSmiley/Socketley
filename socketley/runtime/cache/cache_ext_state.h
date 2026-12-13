@@ -34,6 +34,16 @@ struct ext_state
     std::map<std::string, std::deque<std::pair<int64_t, int64_t>>> latency;
     std::map<std::string, int64_t> latency_max;
 
+    // Per command, its calls and time and a histogram of its microseconds by powers of two (LATENCY HISTOGRAM).
+    struct cmd_stat
+    {
+        uint64_t calls{0}, usec{0}, failed{0};
+        uint64_t hist[40]{};
+    };
+    std::map<std::string, cmd_stat> cmd_stats;
+    // Whether CONFIG SET named the slow log or latency tracking, which turns timing every command on.
+    bool timing{false};
+
     // MONITOR: the descriptors that asked.
     std::set<int> monitors;
 
@@ -54,27 +64,33 @@ struct ext_state
     std::shared_ptr<void> json_cfg, ts_cfg, bf_cfg, vset_cfg;
 };
 
-// The notification classes, one bit each.
+// The notification classes, one bit each, as Redis 8.12 numbers them.
 enum : uint32_t
 {
-    nk_keyspace = 1u << 0,   // K
-    nk_keyevent = 1u << 1,   // E
-    nk_generic  = 1u << 2,   // g
-    nk_string   = 1u << 3,   // $
-    nk_list     = 1u << 4,   // l
-    nk_set      = 1u << 5,   // s
-    nk_hash     = 1u << 6,   // h
-    nk_zset     = 1u << 7,   // z
-    nk_expired  = 1u << 8,   // x
-    nk_evicted  = 1u << 9,   // e
-    nk_stream   = 1u << 10,  // t
-    nk_keymiss  = 1u << 11,  // m
-    nk_module   = 1u << 12,  // d
-    nk_new      = 1u << 13,  // n
-    nk_overwrite = 1u << 14, // o
-    nk_typechange = 1u << 15,// c
-    nk_all      = nk_generic | nk_string | nk_list | nk_set | nk_hash | nk_zset | nk_expired | nk_evicted |
-                  nk_stream | nk_module
+    nk_keyspace   = 1u << 0,   // K
+    nk_keyevent   = 1u << 1,   // E
+    nk_generic    = 1u << 2,   // g
+    nk_string     = 1u << 3,   // $
+    nk_list       = 1u << 4,   // l
+    nk_set        = 1u << 5,   // s
+    nk_hash       = 1u << 6,   // h
+    nk_zset       = 1u << 7,   // z
+    nk_expired    = 1u << 8,   // x
+    nk_evicted    = 1u << 9,   // e
+    nk_stream     = 1u << 10,  // t
+    nk_keymiss    = 1u << 11,  // m
+    nk_module     = 1u << 13,  // d
+    nk_new        = 1u << 14,  // n
+    nk_overwrite  = 1u << 15,  // o
+    nk_typechange = 1u << 16,  // c
+    nk_bitmap     = 1u << 18,  // b
+    nk_subspace   = 1u << 19,  // S
+    nk_subevent   = 1u << 20,  // T
+    nk_subitem    = 1u << 21,  // I
+    nk_subspevent = 1u << 22,  // V
+    nk_array      = 1u << 23,  // a
+    nk_all        = nk_generic | nk_string | nk_list | nk_set | nk_hash | nk_zset | nk_expired | nk_evicted |
+                    nk_stream | nk_module | nk_bitmap | nk_array
 };
 
 inline uint32_t notify_bit(char c)
@@ -89,6 +105,9 @@ inline uint32_t notify_bit(char c)
         case 't': return nk_stream;     case 'm': return nk_keymiss;
         case 'd': return nk_module;     case 'n': return nk_new;
         case 'o': return nk_overwrite;  case 'c': return nk_typechange;
+        case 'b': return nk_bitmap;     case 'a': return nk_array;
+        case 'S': return nk_subspace;   case 'T': return nk_subevent;
+        case 'I': return nk_subitem;    case 'V': return nk_subspevent;
         case 'A': return nk_all;
         default:  return 0;
     }
@@ -101,15 +120,12 @@ inline std::string notify_text_of(uint32_t f)
     if ((f & nk_all) == nk_all) s += 'A';
     else
     {
-        const char order[] = "g$lshzxetd";
+        const char order[] = "g$lshzxetdba";
         for (const char* c = order; *c; ++c)
             if (f & notify_bit(*c)) s += *c;
     }
-    if (f & nk_keyspace) s += 'K';
-    if (f & nk_keyevent) s += 'E';
-    if (f & nk_keymiss) s += 'm';
-    if (f & nk_new) s += 'n';
-    if (f & nk_overwrite) s += 'o';
-    if (f & nk_typechange) s += 'c';
+    const char tail[] = "nocKEmSTIV";
+    for (const char* c = tail; *c; ++c)
+        if (f & notify_bit(*c)) s += *c;
     return s;
 }

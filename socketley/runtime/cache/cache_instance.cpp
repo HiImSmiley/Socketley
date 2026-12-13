@@ -488,6 +488,8 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
 
     m_store.unsubscribe_all(fd);
     m_store.punsubscribe_all(fd);
+    if (SOCKETLEY_UNLIKELY(m_xs) && m_xs->monitors.erase(fd))
+        ext_hooks_update();
     // And a blocked pop on this descriptor, for the same reason and in the
     // same place: it holds the number, not the connection.
     drop_blocked(fd);
@@ -9688,7 +9690,7 @@ bool cache_instance::load_from(std::string_view path)
 
 bool cache_instance::resp_fast_store_ok() const
 {
-    if (m_fenced || m_ft != nullptr || !m_watching.empty() || mutation_log_wanted())
+    if (m_fenced || m_ft != nullptr || !m_watching.empty() || mutation_log_wanted() || m_ext_nofast)
         return false;
 #ifndef SOCKETLEY_NO_LUA
     if (m_script_depth > 0 || (lua() && (lua()->has_on_write() || lua()->has_on_miss())))
@@ -10319,7 +10321,7 @@ bool cache_instance::process_resp(client_connection* conn)
             const size_t rb_before = conn->response_buf.size();
             // One shard over RESP2 with nobody tracking is what process_resp_command and its routing pass straight
             // through, so it is called past them; the routed path forwards these bytes as they came.
-            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty()))
+            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks))
                 process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
             else
                 process_resp_command(conn, cargs, argc);
@@ -10440,8 +10442,6 @@ static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* ar
             return argc >= 3 ? set.get() : nullptr;
         case fnv1a("hgetall"):
             return map.get();
-        case fnv1a("config"):
-            return sub == fnv1a("get") ? map.get() : nullptr;
         case fnv1a("zscore"): case fnv1a("zincrby"):
             return dbl.get();
         case fnv1a("zadd"):
@@ -10460,9 +10460,6 @@ static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* ar
         case fnv1a("client"):
             if (sub == fnv1a("trackinginfo")) return tracking.get();
             return sub == fnv1a("info") || sub == fnv1a("list") ? text.get() : nullptr;
-        case fnv1a("command"):
-            if (argc < 2 || sub == fnv1a("info")) return commands.get();
-            return sub == fnv1a("docs") ? map.get() : nullptr;
         default:
             return nullptr;
     }
@@ -10471,6 +10468,11 @@ static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* ar
 void cache_instance::process_resp_command(client_connection* conn,
                                           std::string_view* args, int argc)
 {
+    if (SOCKETLEY_UNLIKELY(m_ext_hooks) && !m_in_hook && argc > 0)
+    {
+        ext_observe(conn, args, argc);
+        return;
+    }
     if (SOCKETLEY_LIKELY((conn->resp_proto != 3 && m_trackers.empty()) || argc <= 0 || m_r3_active))
     {
         process_resp_command_routed(conn, args, argc);
@@ -10520,6 +10522,23 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         ++m_stat_shared_cmds;
 
     const uint32_t h = fnv1a_lower(args[0]);
+
+    // Redis 8's newer commands go where their keys are, by Redis's key specs; keyless ones run here.
+    if (SOCKETLEY_UNLIKELY(ext_owns(h)) && !conn->in_multi)
+    {
+        // The runtime's settings are every shard's: a CONFIG SET reaches them all and is OK when all took it.
+        if (h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat")) &&
+            can_cross(conn) && !conn->cluster_port)
+        {
+            std::string raw;
+            rebuild_resp(raw, args, argc);
+            fan_all_shards(conn, h, raw, true);
+            return;
+        }
+        if (!ext_route(conn, args, argc))
+            run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
+        return;
+    }
 
     // A transaction is queued and replayed by this shard alone, so inside one
     // -- and in the WATCH that guards it -- a command this shard cannot run by
@@ -10826,6 +10845,16 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     m_store.settle_tables();
     if (SOCKETLEY_UNLIKELY(argc == 0))
         return;
+    // A sibling's crossing of a RESP3 client's command: the verb carries the mark, and the families answer RESP3.
+    if (SOCKETLEY_UNLIKELY(args[0].size() > 1 && args[0][0] == '\x03'))
+    {
+        args[0].remove_prefix(1);
+        const bool was = m_reply_r3;
+        m_reply_r3 = true;
+        process_resp_command_local(conn, args, argc, fnv1a_lower(args[0]));
+        m_reply_r3 = was;
+        return;
+    }
     if (SOCKETLEY_UNLIKELY(conn->mesh_plain) && !is_replicate(args[0]))
     {
         resp::encode_error_code_into(conn->response_buf,
@@ -12980,90 +13009,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 case fnv1a("no-evict"):
                 case fnv1a("reply"):   resp::encode_ok_into(rb);                break;
                 default: resp::encode_error_into(rb, "unknown CLIENT subcommand"); break;
-            }
-            break;
-        }
-        case fnv1a("command"):
-        {
-            // The table is resp_command_table.h's; COUNT, LIST and INFO read it,
-            // and DOCS answers an empty map, which says "no docs" in RESP2.
-            auto entry = [&](const resp_command_info& c) {
-                resp::encode_array_header_into(rb, 6);
-                resp::encode_bulk_into(rb, c.name);
-                resp::encode_integer_into(rb, c.arity);
-                int nflags = 0;
-                for (std::string_view f = c.flags; !f.empty(); )
-                {
-                    const size_t sp = f.find(' ');
-                    ++nflags;
-                    f = (sp == std::string_view::npos) ? std::string_view{} : f.substr(sp + 1);
-                }
-                resp::encode_array_header_into(rb, nflags);
-                for (std::string_view f = c.flags; !f.empty(); )
-                {
-                    const size_t sp = f.find(' ');
-                    rb.push_back('+');
-                    rb.append(f.substr(0, sp));
-                    rb.append("\r\n", 2);
-                    f = (sp == std::string_view::npos) ? std::string_view{} : f.substr(sp + 1);
-                }
-                resp::encode_integer_into(rb, c.first_key);
-                resp::encode_integer_into(rb, c.last_key);
-                resp::encode_integer_into(rb, c.step);
-            };
-            const uint32_t sub = argc >= 2 ? fnv1a_lower(args[1]) : 0;
-            if (argc < 2)
-            {
-                resp::encode_array_header_into(rb, static_cast<int>(std::size(resp_command_table)));
-                for (const auto& c : resp_command_table) entry(c);
-            }
-            else if (sub == fnv1a("count"))
-                resp::encode_integer_into(rb, static_cast<int64_t>(std::size(resp_command_table)));
-            else if (sub == fnv1a("list"))
-            {
-                resp::encode_array_header_into(rb, static_cast<int>(std::size(resp_command_table)));
-                for (const auto& c : resp_command_table) resp::encode_bulk_into(rb, c.name);
-            }
-            else if (sub == fnv1a("info"))
-            {
-                resp::encode_array_header_into(rb, argc - 2);
-                for (int i = 2; i < argc; ++i)
-                {
-                    const resp_command_info* hit = nullptr;
-                    for (const auto& c : resp_command_table)
-                        if (fnv1a_lower(args[i]) == fnv1a(c.name)) { hit = &c; break; }
-                    if (hit) entry(*hit);
-                    else     rb.append("*-1\r\n", 5);
-                }
-            }
-            else if (sub == fnv1a("docs"))
-                resp::encode_array_header_into(rb, 0);
-            else
-                resp::encode_error_into(rb, "unknown subcommand for COMMAND");
-            break;
-        }
-        // Only the two fields a client actually reads back are answered, and
-        // an unknown parameter comes back empty rather than invented.
-        case fnv1a("config"):
-        {
-            if (argc < 3 || fnv1a_lower(args[1]) != fnv1a("get"))
-            { resp::encode_array_header_into(rb, 0); break; }
-            switch (fnv1a_lower(args[2]))
-            {
-                case fnv1a("maxmemory"):
-                    resp::encode_array_header_into(rb, 2);
-                    resp::encode_bulk_into(rb, "maxmemory");
-                    resp::encode_bulk_into(rb, std::to_string(get_max_memory()));
-                    break;
-                // Both are empty here, and empty is the true answer rather
-                // than an absent one.
-                case fnv1a("save"):
-                case fnv1a("appendonly"):
-                    resp::encode_array_header_into(rb, 2);
-                    resp::encode_bulk_into(rb, args[2]);
-                    resp::encode_bulk_into(rb, "");
-                    break;
-                default: resp::encode_array_header_into(rb, 0); break;
             }
             break;
         }

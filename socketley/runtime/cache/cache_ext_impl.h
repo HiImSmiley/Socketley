@@ -50,6 +50,20 @@ struct ext_ctx
     bool in_multi() const;
     int64_t now_ms() const;      // wall clock, ms
     ext_state& xs();
+
+    // What the server family answers with: the replication role, the dump file, the journal, the shards.
+    struct server_facts
+    {
+        int role;   // 0 alone, 1 leader, 2 follower
+        size_t followers;
+        std::string_view leader;
+        std::string_view dump_path;
+        bool journal;
+        uint32_t shards;
+    };
+    server_facts server() const;
+    // A key was given a deadline: the expiry sweep starts looking.
+    void ttl_marked();
 };
 
 struct ext_cmd

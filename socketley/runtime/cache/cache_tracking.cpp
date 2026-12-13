@@ -459,34 +459,37 @@ void cache_instance::tracking_text_command(client_connection* conn, std::string_
     m_tr_pending_all = false;
 }
 
+// A socket's address as Redis prints it in CLIENT LIST and MONITOR: ip:port, or /unix.
+std::string cache_peer_addr(int fd, bool local)
+{
+    sockaddr_storage ss{};
+    socklen_t len = sizeof ss;
+    const int r = local ? ::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len)
+                        : ::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len);
+    if (r != 0) return std::string();
+    char ip[INET6_ADDRSTRLEN] = {};
+    uint16_t port = 0;
+    if (ss.ss_family == AF_INET)
+    {
+        const auto* a = reinterpret_cast<const sockaddr_in*>(&ss);
+        ::inet_ntop(AF_INET, &a->sin_addr, ip, sizeof ip);
+        port = ntohs(a->sin_port);
+    }
+    else if (ss.ss_family == AF_INET6)
+    {
+        const auto* a = reinterpret_cast<const sockaddr_in6*>(&ss);
+        ::inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof ip);
+        port = ntohs(a->sin6_port);
+    }
+    else return std::string("/unix");
+    return std::string(ip) + ':' + std::to_string(port);
+}
+
 void cache_instance::client_info_line(const client_connection* c, std::string& out) const
 {
-    const auto addr_of = [](int fd, bool local) {
-        sockaddr_storage ss{};
-        socklen_t len = sizeof ss;
-        const int r = local ? ::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len)
-                            : ::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len);
-        if (r != 0) return std::string();
-        char ip[INET6_ADDRSTRLEN] = {};
-        uint16_t port = 0;
-        if (ss.ss_family == AF_INET)
-        {
-            const auto* a = reinterpret_cast<const sockaddr_in*>(&ss);
-            ::inet_ntop(AF_INET, &a->sin_addr, ip, sizeof ip);
-            port = ntohs(a->sin_port);
-        }
-        else if (ss.ss_family == AF_INET6)
-        {
-            const auto* a = reinterpret_cast<const sockaddr_in6*>(&ss);
-            ::inet_ntop(AF_INET6, &a->sin6_addr, ip, sizeof ip);
-            port = ntohs(a->sin6_port);
-        }
-        else return std::string("/unix");
-        return std::string(ip) + ':' + std::to_string(port);
-    };
     out += "id=" + std::to_string(c->fd);
-    out += " addr=" + addr_of(c->fd, false);
-    out += " laddr=" + addr_of(c->fd, true);
+    out += " addr=" + cache_peer_addr(c->fd, false);
+    out += " laddr=" + cache_peer_addr(c->fd, true);
     out += " fd=" + std::to_string(c->fd);
     out += " name=" + c->client_name;
     out += " age=0 idle=0 flags=";

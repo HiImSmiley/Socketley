@@ -1,0 +1,1210 @@
+// The server's own commands as Redis 8.12.2 answers them: COMMAND from Redis's table, CONFIG over its parameters,
+// MODULE, OBJECT, DUMP and RESTORE, DEBUG, MEMORY, SLOWLOG, LATENCY, MONITOR, TIME, LASTSAVE, ROLE, LOLWUT, WAIT,
+// WAITAOF, SAVE, BGSAVE, BGREWRITEAOF, SWAPDB, MOVE; and the replication and cluster commands a cache with its own
+// replication and sharding answers with the reason.
+#include "cache_instance.h"
+#include "cache_ext_impl.h"
+#include "cache_ext_state.h"
+#include "resp_command_table.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+#include "../../shared/util/glob_match.h"
+#include "../../shared/util/crc.h"
+#include "../../shared/util/wall_clock.h"
+
+#include <unistd.h>
+
+// ─── RESP3 to RESP2 ────────────────────────────────────────────────────────
+// A reply written in RESP3 made RESP2 as Redis writes the same reply there: maps flat, sets and pushes arrays, a
+// double or a big number a bulk string, a boolean an integer, a verbatim string a bulk without its format, `_` a nil.
+
+size_t resp3_down(std::string_view in, size_t at, std::string& out)
+{
+    const size_t crlf = in.find("\r\n", at);
+    if (crlf == std::string_view::npos) return in.size();
+    const char t = in[at];
+    const std::string_view line = in.substr(at + 1, crlf - at - 1);
+    size_t next = crlf + 2;
+    int64_t n = 0;
+    const auto num = [&] {
+        n = 0;
+        bool neg = !line.empty() && line[0] == '-';
+        for (size_t i = neg ? 1 : 0; i < line.size(); ++i) n = n * 10 + (line[i] - '0');
+        if (neg) n = -n;
+    };
+    switch (t)
+    {
+        case '+': case '-': case ':':
+            out.append(in.substr(at, next - at));
+            return next;
+        case '$':
+            num();
+            if (n < 0) { out.append("$-1\r\n"); return next; }
+            out.append(in.substr(at, next + static_cast<size_t>(n) + 2 - at));
+            return next + static_cast<size_t>(n) + 2;
+        case '_':
+            out.append("$-1\r\n");
+            return next;
+        case ',': case '(':
+            out += '$';
+            out += std::to_string(line.size());
+            out.append("\r\n");
+            out.append(line);
+            out.append("\r\n");
+            return next;
+        case '#':
+            out.append(line == "t" ? ":1\r\n" : ":0\r\n");
+            return next;
+        case '=': case '!':
+        {
+            num();
+            const std::string_view body = in.substr(next, static_cast<size_t>(n));
+            if (t == '!') { out += '-'; out.append(body); out.append("\r\n"); }
+            else
+            {
+                const std::string_view text = body.size() >= 4 ? body.substr(4) : body;
+                out += '$';
+                out += std::to_string(text.size());
+                out.append("\r\n");
+                out.append(text);
+                out.append("\r\n");
+            }
+            return next + static_cast<size_t>(n) + 2;
+        }
+        case '*': case '~': case '>': case '%':
+        {
+            num();
+            if (n < 0) { out.append("*-1\r\n"); return next; }
+            const int64_t items = t == '%' ? 2 * n : n;
+            out += '*';
+            out += std::to_string(items);
+            out.append("\r\n");
+            for (int64_t i = 0; i < items; ++i) next = resp3_down(in, next, out);
+            return next;
+        }
+        case '|':
+        {
+            num();
+            for (int64_t i = 0; i < 2 * n; ++i)
+            {
+                std::string skip;
+                next = resp3_down(in, next, skip);
+            }
+            return resp3_down(in, next, out);
+        }
+        default:
+            return in.size();
+    }
+}
+
+namespace
+{
+
+void put3(ext_ctx& c, std::string_view r3)
+{
+    if (c.out.r3) { c.out.b.append(r3); return; }
+    size_t at = 0;
+    while (at < r3.size()) at = resp3_down(r3, at, c.out.b);
+}
+
+// The element after `at` in a RESP3 text, its end.
+size_t skip3(std::string_view in, size_t at)
+{
+    std::string sink;
+    return resp3_down(in, at, sink);
+}
+
+std::string_view bulk_at(std::string_view in, size_t at)
+{
+    const size_t crlf = in.find("\r\n", at);
+    if (crlf == std::string_view::npos || in[at] != '$') return {};
+    const size_t n = static_cast<size_t>(std::atoll(std::string(in.substr(at + 1, crlf - at - 1)).c_str()));
+    return in.substr(crlf + 2, n);
+}
+
+bool top_level(const resp_command_info& c) { return c.name.find('|') == std::string_view::npos; }
+
+// The name as Redis spells it in its replies (FT.SEARCH, json.get).
+std::string_view display_name(const resp_command_info& c)
+{
+    const size_t crlf = c.info3.find("\r\n");
+    return crlf == std::string_view::npos ? c.name : bulk_at(c.info3, crlf + 2);
+}
+
+std::vector<std::string_view> acl_cats(const resp_command_info& c)
+{
+    std::vector<std::string_view> out;
+    std::string_view s = c.info3;
+    size_t at = s.find("\r\n");
+    if (at == std::string_view::npos) return out;
+    at += 2;
+    for (int i = 0; i < 6; ++i) at = skip3(s, at);
+    const size_t crlf = s.find("\r\n", at);
+    const int64_t n = std::atoll(std::string(s.substr(at + 1, crlf - at - 1)).c_str());
+    at = crlf + 2;
+    for (int64_t i = 0; i < n; ++i)
+    {
+        const size_t e = s.find("\r\n", at);
+        out.push_back(s.substr(at + 2, e - at - 2));   // "+@read" -> "read"
+        at = e + 2;
+    }
+    return out;
+}
+
+// The "module" field of the command's COMMAND DOCS entry, walked as the map it is.
+std::string_view module_of(const resp_command_info& c)
+{
+    const std::string_view d = c.docs3;
+    if (d.empty()) return {};
+    size_t at = skip3(d, 0);   // the name
+    const size_t crlf = d.find("\r\n", at);
+    if (crlf == std::string_view::npos || d[at] != '%') return {};
+    const int64_t n = std::atoll(std::string(d.substr(at + 1, crlf - at - 1)).c_str());
+    at = crlf + 2;
+    for (int64_t i = 0; i < n && at < d.size(); ++i)
+    {
+        const std::string_view k = bulk_at(d, at);
+        at = skip3(d, at);
+        if (k == "module") return bulk_at(d, at);
+        at = skip3(d, at);
+    }
+    return {};
+}
+
+void help_of(ext_ctx& c, std::string_view name)
+{
+    const resp_command_info* i = cache_command_info(name);
+    if (!i || i->help3.empty()) return c.out.err("ERR unknown command");
+    put3(c, i->help3);
+}
+
+void unknown_sub(ext_ctx& c, std::string_view cmd)
+{
+    std::string up(cmd);
+    for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    c.out.err("ERR unknown subcommand '" + std::string(c.n > 1 ? c.a[1] : "") + "'. Try " + up + " HELP.");
+}
+
+// ─── COMMAND ───────────────────────────────────────────────────────────────
+
+void cmd_command(ext_ctx& c)
+{
+    if (c.n == 1)
+    {
+        size_t n = 0;
+        for (const auto& e : resp_command_table) n += top_level(e);
+        c.out.arr(n);
+        for (const auto& e : resp_command_table)
+            if (top_level(e)) put3(c, e.info3);
+        return;
+    }
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "command");
+    if (ieq(sub, "count"))
+    {
+        int64_t n = 0;
+        for (const auto& e : resp_command_table) n += top_level(e);
+        return c.out.integer(n);
+    }
+    if (ieq(sub, "list"))
+    {
+        int kind = 0;   // 1 module, 2 aclcat, 3 pattern
+        std::string_view what;
+        if (c.n == 5 && ieq(c.a[2], "filterby"))
+        {
+            if (ieq(c.a[3], "module")) kind = 1;
+            else if (ieq(c.a[3], "aclcat")) kind = 2;
+            else if (ieq(c.a[3], "pattern")) kind = 3;
+            else return c.out.syntax();
+            what = c.a[4];
+        }
+        else if (c.n != 2)
+            return c.out.syntax();
+        std::vector<std::string_view> names;
+        for (const auto& e : resp_command_table)
+        {
+            const bool top = top_level(e);
+            if (kind == 0 && !top) continue;
+            if (kind == 1 && (!top || module_of(e) != what)) continue;
+            if (kind == 2)
+            {
+                if (!top) continue;
+                bool hit = false;
+                for (auto cat : acl_cats(e)) hit |= ieq(cat, lower(what));
+                if (!hit) continue;
+            }
+            if (kind == 3 && !socketley::glob_match(lower(what), e.name)) continue;
+            names.push_back(top ? display_name(e) : e.name);
+        }
+        c.out.arr(names.size());
+        for (auto nm : names) c.out.bulk(nm);
+        return;
+    }
+    if (ieq(sub, "info"))
+    {
+        if (c.n == 2)
+        {
+            size_t n = 0;
+            for (const auto& e : resp_command_table) n += top_level(e);
+            c.out.arr(n);
+            for (const auto& e : resp_command_table)
+                if (top_level(e)) put3(c, e.info3);
+            return;
+        }
+        c.out.arr(static_cast<size_t>(c.n - 2));
+        for (int i = 2; i < c.n; ++i)
+        {
+            const resp_command_info* e = cache_command_info(c.a[i]);
+            if (e && !e->info3.empty()) put3(c, e->info3);
+            else c.out.null_array();
+        }
+        return;
+    }
+    if (ieq(sub, "docs"))
+    {
+        std::vector<const resp_command_info*> hit;
+        if (c.n == 2)
+        {
+            for (const auto& e : resp_command_table)
+                if (top_level(e) && !e.docs3.empty()) hit.push_back(&e);
+        }
+        else
+            for (int i = 2; i < c.n; ++i)
+                if (const resp_command_info* e = cache_command_info(c.a[i]); e && !e->docs3.empty()) hit.push_back(e);
+        c.out.map(hit.size());
+        for (const auto* e : hit) put3(c, e->docs3);
+        return;
+    }
+    if (ieq(sub, "getkeys") || ieq(sub, "getkeysandflags"))
+    {
+        if (c.n < 3) return c.out.arity("command|" + lower(sub));
+        const bool flags = ieq(sub, "getkeysandflags");
+        const resp_command_info* e = cache_command_info(c.a[2]);
+        if (!e) return c.out.err("ERR Invalid command specified");
+        const int argc = c.n - 2;
+        if ((e->arity > 0 && argc != e->arity) || (e->arity < 0 && argc < -e->arity))
+            return c.out.err("ERR Invalid number of arguments specified for command");
+        std::vector<std::string_view> keys;
+        std::vector<const resp_key_spec*> specs;
+        cache_spec_keys(c.a + 2, argc, keys, false, &specs);
+        if (keys.empty())
+        {
+            if (e->nspecs == 0) return c.out.err("ERR The command has no key arguments");
+            return c.out.err("ERR Invalid arguments specified for command");
+        }
+        // SET, DELEX and BITFIELD flag their key by their arguments, as Redis's getkeys procedures do.
+        std::string varflags;
+        const std::string verb = lower(c.a[2]);
+        const auto any_of_from = [&](int from, std::initializer_list<std::string_view> words) {
+            for (int i = from; i < c.n; ++i)
+                for (auto w : words)
+                    if (ieq(c.a[i], w)) return true;
+            return false;
+        };
+        if (verb == "set")
+        {
+            const bool get = any_of_from(5, {"get"});
+            const bool cond = any_of_from(5, {"ifeq", "ifne", "ifdeq", "ifdne"});
+            varflags = std::string(get || cond ? "RW" : "OW") + (get ? " access" : "") + " update";
+        }
+        else if (verb == "delex")
+            varflags = any_of_from(4, {"ifeq", "ifne", "ifdeq", "ifdne"}) ? "RW delete" : "RM delete";
+        else if (verb == "bitfield")
+        {
+            bool ro = true;
+            for (int i = 4; i < c.n; ++i)
+            {
+                const int rem = c.n - i - 1;
+                if (ieq(c.a[i], "get") && rem >= 2) i += 2;
+                else if (ieq(c.a[i], "overflow") && rem >= 1) i += 1;
+                else { ro = false; break; }
+            }
+            varflags = ro ? "RO access" : "RW access update";
+        }
+        c.out.arr(keys.size());
+        for (size_t ki = 0; ki < keys.size(); ++ki)
+        {
+            if (!flags) { c.out.bulk(keys[ki]); continue; }
+            c.out.arr(2);
+            c.out.bulk(keys[ki]);
+            std::vector<std::string_view> fl;
+            for (std::string_view f = varflags.empty() ? specs[ki]->sflags : std::string_view(varflags); !f.empty();)
+            {
+                const size_t sp = f.find(' ');
+                fl.push_back(f.substr(0, sp));
+                f = sp == std::string_view::npos ? std::string_view{} : f.substr(sp + 1);
+            }
+            c.out.set(fl.size());
+            for (auto f : fl) c.out.simple(f);
+        }
+        return;
+    }
+    unknown_sub(c, "command");
+}
+
+// ─── CONFIG ────────────────────────────────────────────────────────────────
+
+const std::vector<std::pair<std::string, std::string>>& config_defaults()
+{
+    static const auto v = [] {
+        std::vector<std::pair<std::string, std::string>> out;
+        const std::string_view s = redis_config_defaults_v;
+        size_t at = s.find("\r\n") + 2;
+        while (at < s.size())
+        {
+            const std::string_view k = bulk_at(s, at);
+            at = skip3(s, at);
+            const std::string_view v = bulk_at(s, at);
+            at = skip3(s, at);
+            out.emplace_back(std::string(k), std::string(v));
+        }
+        return out;
+    }();
+    return v;
+}
+
+const char* policy_name(eviction_policy p)
+{
+    switch (p)
+    {
+        case evict_allkeys_lru: return "allkeys-lru";
+        case evict_allkeys_random: return "allkeys-random";
+        default: return "noeviction";
+    }
+}
+
+// Redis's old names for its parameters, each read and written as the new one.
+std::string config_canonical(std::string name)
+{
+    static constexpr std::pair<std::string_view, std::string_view> aliases[] = {
+        {"cluster-slave-no-failover", "cluster-replica-no-failover"}, {"slave-lazy-flush", "replica-lazy-flush"},
+        {"slave-serve-stale-data", "replica-serve-stale-data"}, {"slave-read-only", "replica-read-only"},
+        {"slave-ignore-maxmemory", "replica-ignore-maxmemory"}, {"slave-announce-ip", "replica-announce-ip"},
+        {"cluster-slave-validity-factor", "cluster-replica-validity-factor"},
+        {"list-max-ziplist-size", "list-max-listpack-size"}, {"slave-priority", "replica-priority"},
+        {"slave-announce-port", "replica-announce-port"}, {"repl-ping-slave-period", "repl-ping-replica-period"},
+        {"min-slaves-to-write", "min-replicas-to-write"}, {"min-slaves-max-lag", "min-replicas-max-lag"},
+        {"lua-time-limit", "busy-reply-threshold"}, {"hash-max-ziplist-entries", "hash-max-listpack-entries"},
+        {"zset-max-ziplist-entries", "zset-max-listpack-entries"}, {"hash-max-ziplist-value", "hash-max-listpack-value"},
+        {"zset-max-ziplist-value", "zset-max-listpack-value"}, {"slaveof", "replicaof"} };
+    for (const auto& [old, now] : aliases)
+        if (name == old) return std::string(now);
+    return name;
+}
+
+std::string config_value(ext_ctx& c, const std::string& alias, const std::string& dflt)
+{
+    auto& x = c.xs();
+    const std::string name = config_canonical(alias);
+    std::string fallback = dflt;
+    if (name != alias)
+        for (const auto& [k, v] : config_defaults())
+            if (k == name) fallback = v;
+    if (name == "maxmemory") return std::to_string(c.ci.get_max_memory());
+    if (name == "maxmemory-policy")
+    {
+        if (auto it = x.config.find(name); it != x.config.end()) return it->second;
+        return policy_name(c.st.get_eviction());
+    }
+    if (name == "notify-keyspace-events") return notify_text_of(x.notify);
+    if (name == "slowlog-log-slower-than") return std::to_string(x.slower_than_us);
+    if (name == "slowlog-max-len") return std::to_string(x.slow_max);
+    if (name == "latency-monitor-threshold") return std::to_string(x.latency_threshold_ms);
+    if (name == "databases") return "1";
+    if (name == "cluster-enabled") return c.server().shards > 1 ? "yes" : "no";
+    if (name == "enable-debug-command") return "yes";
+    if (auto it = x.config.find(name); it != x.config.end()) return it->second;
+    return fallback;
+}
+
+bool parse_memory(std::string_view v, int64_t& out)
+{
+    std::string s = lower(v);
+    int64_t mul = 1;
+    const auto ends = [&](std::string_view suf) { return s.size() > suf.size() && s.ends_with(suf); };
+    if (ends("kb")) { mul = 1024; s.resize(s.size() - 2); }
+    else if (ends("mb")) { mul = 1024 * 1024; s.resize(s.size() - 2); }
+    else if (ends("gb")) { mul = 1024LL * 1024 * 1024; s.resize(s.size() - 2); }
+    else if (ends("k")) { mul = 1000; s.resize(s.size() - 1); }
+    else if (ends("m")) { mul = 1000 * 1000; s.resize(s.size() - 1); }
+    else if (ends("g")) { mul = 1000LL * 1000 * 1000; s.resize(s.size() - 1); }
+    int64_t n = 0;
+    if (!pi64(s, n) || n < 0) return false;
+    out = n * mul;
+    return true;
+}
+
+void cmd_config(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("config");
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "config");
+    if (ieq(sub, "get"))
+    {
+        if (c.n < 3) return c.out.arity("config|get");
+        std::vector<std::pair<std::string, std::string>> hit;
+        for (const auto& [k, v] : config_defaults())
+            for (int i = 2; i < c.n; ++i)
+                if (socketley::glob_match(lower(c.a[i]), k))
+                {
+                    hit.emplace_back(k, config_value(c, k, v));
+                    break;
+                }
+        c.out.map(hit.size());
+        for (const auto& [k, v] : hit) { c.out.bulk(k); c.out.bulk(v); }
+        return;
+    }
+    if (ieq(sub, "set"))
+    {
+        if (c.n < 4 || (c.n - 2) % 2) return c.out.arity("config|set");
+        const auto& defs = config_defaults();
+        // Every parameter checked before any is set, as Redis applies a CONFIG SET whole or not at all.
+        for (int i = 2; i < c.n; i += 2)
+        {
+            const std::string name = config_canonical(lower(c.a[i]));
+            const auto def = std::find_if(defs.begin(), defs.end(), [&](const auto& d) { return d.first == name; });
+            if (def == defs.end())
+                return c.out.err("ERR Unknown option or number of arguments for CONFIG SET - '" + std::string(c.a[i]) +
+                                 "'");
+            const std::string_view v = c.a[i + 1];
+            const auto fail = [&](std::string_view why) {
+                c.out.err("ERR CONFIG SET failed (possibly related to argument '" + std::string(c.a[i]) + "') - " +
+                          std::string(why));
+            };
+            // The type each parameter has, read off its default: a yes/no, a number, or free text.
+            const std::string& d = def->second;
+            if ((d == "yes" || d == "no") && !ieq(v, "yes") && !ieq(v, "no"))
+                return fail("argument must be 'yes' or 'no'");
+            int64_t num = 0;
+            const bool numeric = !d.empty() && (pi64(d, num) || parse_memory(d, num)) && name != "save";
+            if (numeric && !parse_memory(v, num) && !pi64(v, num))
+                return fail("argument couldn't be parsed into an integer");
+            if (name == "notify-keyspace-events")
+                for (char ch : v)
+                    if (!notify_bit(ch)) return fail("Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.");
+            int64_t n = 0;
+            if (name == "maxmemory" && !parse_memory(v, n)) return fail("argument must be a memory value");
+            if ((name == "slowlog-log-slower-than" || name == "slowlog-max-len" || name == "latency-monitor-threshold" ||
+                 name == "hll-sparse-max-bytes") && !pi64(v, n))
+                return fail("argument couldn't be parsed into an integer");
+            if (name == "maxmemory-policy" &&
+                !(ieq(v, "noeviction") || ieq(v, "allkeys-lru") || ieq(v, "allkeys-random") || ieq(v, "allkeys-lfu") ||
+                  ieq(v, "volatile-lru") || ieq(v, "volatile-lfu") || ieq(v, "volatile-random") ||
+                  ieq(v, "volatile-ttl") || ieq(v, "allkeys-lrm") || ieq(v, "volatile-lrm")))
+                return fail("argument(s) must be one of the following: volatile-lru, allkeys-lru, volatile-lfu, "
+                            "allkeys-lfu, volatile-random, allkeys-random, volatile-ttl, noeviction");
+        }
+        auto& x = c.xs();
+        for (int i = 2; i < c.n; i += 2)
+        {
+            const std::string name = config_canonical(lower(c.a[i]));
+            const std::string v(c.a[i + 1]);
+            int64_t n = 0;
+            if (name == "notify-keyspace-events")
+            {
+                uint32_t f = 0;
+                for (char ch : v) f |= notify_bit(ch);
+                x.notify = f;
+                c.ci.ext_hooks_update();
+            }
+            else if (name == "maxmemory" && parse_memory(v, n))
+                c.ci.set_max_memory(static_cast<size_t>(n));
+            else if (name == "maxmemory-policy")
+            {
+                const std::string p = lower(v);
+                x.config[name] = p;
+                // The policies the store evicts by; the volatile and LFU ones evict as their nearest, LRU or random.
+                c.ci.set_eviction(p == "noeviction" ? evict_none
+                                  : p.find("random") != std::string::npos ? evict_allkeys_random
+                                                                          : evict_allkeys_lru);
+            }
+            else if (name == "slowlog-log-slower-than" && pi64(v, n))
+            {
+                x.slower_than_us = n;
+                x.timing = true;
+                c.ci.ext_hooks_update();
+            }
+            else if (name == "slowlog-max-len" && pi64(v, n))
+            {
+                x.slow_max = static_cast<size_t>(std::max<int64_t>(0, n));
+                while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
+            }
+            else if (name == "latency-monitor-threshold" && pi64(v, n))
+            {
+                x.latency_threshold_ms = n;
+                x.timing = true;
+                c.ci.ext_hooks_update();
+            }
+            else if (name == "latency-tracking")
+            {
+                x.config[name] = v;
+                x.timing = ieq(v, "yes");
+                c.ci.ext_hooks_update();
+            }
+            else
+                x.config[name] = v;
+        }
+        return c.out.ok();
+    }
+    if (ieq(sub, "resetstat"))
+    {
+        c.ci.m_stat_commands = 0;
+        auto& x = c.xs();
+        x.cmd_stats.clear();
+        return c.out.ok();
+    }
+    if (ieq(sub, "rewrite")) return c.out.err("ERR The server is running without a config file");
+    unknown_sub(c, "config");
+}
+
+// ─── MODULE ────────────────────────────────────────────────────────────────
+
+void cmd_module(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("module");
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "module");
+    if (ieq(sub, "list"))
+    {
+        struct m { const char* name; int64_t ver; };
+        static constexpr m mods[] = { {"timeseries", 81200}, {"search", 81201}, {"ReJSON", 81200},
+                                      {"vectorset", 1}, {"bf", 81200} };
+        c.out.arr(std::size(mods));
+        for (const m& x : mods)
+        {
+            c.out.map(4);
+            c.out.bulk("name"); c.out.bulk(x.name);
+            c.out.bulk("ver"); c.out.integer(x.ver);
+            c.out.bulk("path"); c.out.bulk("");
+            c.out.bulk("args"); c.out.arr(0);
+        }
+        return;
+    }
+    if (ieq(sub, "load") || ieq(sub, "loadex"))
+        return c.out.err("ERR Error loading the extension. Please check the server logs.");
+    if (ieq(sub, "unload"))
+        return c.out.err("ERR Error unloading module: no such module with that name");
+    unknown_sub(c, "module");
+}
+
+// ─── OBJECT, DUMP, RESTORE ─────────────────────────────────────────────────
+
+void cmd_object(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("object");
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "object");
+    if (c.n != 3)
+    {
+        if (ieq(sub, "encoding") || ieq(sub, "freq") || ieq(sub, "idletime") || ieq(sub, "refcount"))
+            return c.out.arity("object|" + lower(sub));
+        return unknown_sub(c, "object");
+    }
+    c.st.check_expiry(c.a[2]);
+    if (!c.st.exists(c.a[2])) return c.out.null();
+    if (ieq(sub, "encoding")) return c.out.bulk(c.st.encoding(c.a[2]));
+    if (ieq(sub, "refcount"))
+    {
+        const std::string_view e = c.st.encoding(c.a[2]);
+        if (e == "int")
+        {
+            bool w = false;
+            const std::string* v = c.st.string_peek(c.a[2], w);
+            int64_t n = -1;
+            if (v && pi64(*v, n) && n >= 0 && n < 10000) return c.out.integer(2147483647);
+        }
+        return c.out.integer(1);
+    }
+    if (ieq(sub, "idletime"))
+    {
+        const auto& p = c.xs().config;
+        auto it = p.find("maxmemory-policy");
+        if (it != p.end() && it->second.find("lfu") != std::string::npos)
+            return c.out.err("ERR An LRU maxmemory policy is not selected, access time not tracked. Please note that "
+                             "when switching between policies at runtime LRU and LFU data will take some time to "
+                             "adjust.");
+        return c.out.integer(0);
+    }
+    if (ieq(sub, "freq"))
+    {
+        const auto& p = c.xs().config;
+        auto it = p.find("maxmemory-policy");
+        if (it == p.end() || it->second.find("lfu") == std::string::npos)
+            return c.out.err("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note "
+                             "that when switching between policies at runtime LRU and LFU data will take some time "
+                             "to adjust.");
+        return c.out.integer(1);
+    }
+    unknown_sub(c, "object");
+}
+
+void cmd_dump(ext_ctx& c)
+{
+    if (c.n != 2) return c.out.arity("dump");
+    std::string payload;
+    if (!c.st.dump_key(c.a[1], payload)) return c.out.null();
+    c.out.bulk(payload);
+}
+
+void cmd_restore(ext_ctx& c)
+{
+    if (c.n < 4) return c.out.arity(lower(c.a[0]));
+    int64_t ttl = 0;
+    bool replace = false, abs = false;
+    for (int i = 4; i < c.n; ++i)
+    {
+        if (ieq(c.a[i], "replace")) replace = true;
+        else if (ieq(c.a[i], "absttl")) abs = true;
+        else if ((ieq(c.a[i], "idletime") || ieq(c.a[i], "freq")) && i + 1 < c.n)
+        {
+            int64_t v = 0;
+            if (!pi64(c.a[++i], v)) return c.out.not_int();
+            if (v < 0)
+                return c.out.err(ieq(c.a[i - 1], "idletime") ? "ERR Invalid IDLETIME value, must be >= 0"
+                                                              : "ERR Invalid FREQ value, must be >= 0 and <= 255");
+            if (ieq(c.a[i - 1], "freq") && v > 255) return c.out.err("ERR Invalid FREQ value, must be >= 0 and <= 255");
+        }
+        else return c.out.syntax();
+    }
+    // Redis's order: the options, then a key already there, then the TTL, then the payload.
+    c.st.check_expiry(c.a[1]);
+    if (!replace && c.st.exists(c.a[1])) return c.out.err("BUSYKEY Target key name already exists.");
+    if (!pi64(c.a[2], ttl)) return c.out.not_int();
+    if (ttl < 0) return c.out.err("ERR Invalid TTL value, must be >= 0");
+    if (abs && ttl > 0)
+    {
+        ttl -= c.now_ms();
+        if (ttl <= 0)
+        {
+            // Already past: Redis takes it and deletes it at once.
+            c.st.check_expiry(c.a[1]);
+            if (c.st.exists(c.a[1]) && !replace) return c.out.err("BUSYKEY Target key name already exists.");
+            if (c.st.del(c.a[1])) c.notify('g', "del", c.a[1]);
+            c.repl();
+            return c.out.ok();
+        }
+    }
+    switch (c.st.restore_key(c.a[1], c.a[3], ttl, replace))
+    {
+        case cache_store::restore_result::busy: return c.out.err("BUSYKEY Target key name already exists.");
+        case cache_store::restore_result::bad_payload: return c.out.err("ERR DUMP payload version or checksum are wrong");
+        case cache_store::restore_result::denied:
+            return c.out.err("OOM command not allowed when used memory > 'maxmemory'.");
+        case cache_store::restore_result::ok: break;
+    }
+    if (ttl > 0) c.ttl_marked();
+    c.out.ok();
+    c.notify('g', "restore", c.a[1]);
+    c.ready(c.a[1]);
+    c.repl();
+}
+
+// ─── DEBUG ─────────────────────────────────────────────────────────────────
+
+std::string hex_digest(uint64_t a, uint64_t b, uint32_t c3)
+{
+    char buf[41];
+    std::snprintf(buf, sizeof buf, "%016llx%016llx%08x", static_cast<unsigned long long>(a),
+                  static_cast<unsigned long long>(b), c3);
+    return buf;
+}
+
+// A key's value as a digest: its DUMP payload's CRC under two seeds, which two equal values share.
+std::string value_digest(ext_ctx& c, std::string_view key)
+{
+    std::string p;
+    if (!c.st.dump_key(key, p)) return std::string(40, '0');
+    const std::string_view body(p.data(), p.size() - 10);
+    return hex_digest(socketley::crc::crc64nvme(body.data(), body.size()),
+                      socketley::crc::crc64nvme(body.data(), body.size(), 0x9e3779b97f4a7c15ULL),
+                      static_cast<uint32_t>(body.size()));
+}
+
+void cmd_debug(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("debug");
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help"))
+    {
+        static constexpr const char* lines[] = {
+            "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "DIGEST", "    Output a hex signature representing the current DB content.",
+            "DIGEST-VALUE <key> [<key> ...]", "    Output a hex signature of the values of all the specified keys.",
+            "OBJECT <key>", "    Show low level info about the `key` and associated value.",
+            "PROTOCOL <type>", "    Reply with a test value of the specified type.",
+            "RELOAD", "    Save the dataset to disk and reload it back to memory.",
+            "SET-ACTIVE-EXPIRE <0|1>", "    Setting it to 0 disables expiring keys in the background.",
+            "SLEEP <seconds>", "    Stop the server for <seconds>. Decimals allowed.",
+            "HELP", "    Print this help." };
+        c.out.arr(std::size(lines));
+        for (const char* l : lines) c.out.simple(l);
+        return;
+    }
+    if (ieq(sub, "sleep") && c.n == 3)
+    {
+        double s = 0;
+        if (!pf64(c.a[2], s) || s < 0) return c.out.not_float();
+        std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(s * 1e6)));
+        return c.out.ok();
+    }
+    if (ieq(sub, "object") && c.n == 3)
+    {
+        c.st.check_expiry(c.a[2]);
+        if (!c.st.exists(c.a[2])) return c.out.err("ERR no such key");
+        std::string p;
+        c.st.dump_key(c.a[2], p);
+        return c.out.simple("Value at:0x0 refcount:1 encoding:" + std::string(c.st.encoding(c.a[2])) +
+                            " serializedlength:" + std::to_string(p.size()) + " lru:0 lru_seconds_idle:0");
+    }
+    if (ieq(sub, "digest"))
+    {
+        if (c.st.size() == 0) return c.out.bulk(std::string(40, '0'));
+        std::vector<std::string_view> keys;
+        c.st.keys("*", keys);
+        std::sort(keys.begin(), keys.end());
+        uint64_t a = 0, b = 0;
+        uint32_t n = 0;
+        for (auto k : keys)
+        {
+            const std::string d = value_digest(c, k);
+            a ^= socketley::crc::crc64nvme(k.data(), k.size()) * 31 + socketley::crc::crc64nvme(d.data(), d.size());
+            b += socketley::crc::crc64nvme(d.data(), d.size(), a);
+            ++n;
+        }
+        return c.out.bulk(hex_digest(a, b, n));
+    }
+    if (ieq(sub, "digest-value"))
+    {
+        c.out.arr(static_cast<size_t>(c.n - 2));
+        for (int i = 2; i < c.n; ++i) c.out.bulk(value_digest(c, c.a[i]));
+        return;
+    }
+    if (ieq(sub, "protocol") && c.n == 3)
+    {
+        const std::string_view t = c.a[2];
+        if (ieq(t, "string")) return c.out.bulk("Hello World");
+        if (ieq(t, "integer")) return c.out.integer(12345);
+        if (ieq(t, "double")) return c.out.dbl(3.141);
+        if (ieq(t, "bignum"))
+        {
+            if (c.out.r3) return c.out.b.append("(1234567999999999999999999999999999999\r\n"), void();
+            return c.out.bulk("1234567999999999999999999999999999999");
+        }
+        if (ieq(t, "null")) return c.out.null();
+        if (ieq(t, "array")) { c.out.arr(3); for (int i = 0; i < 3; ++i) c.out.integer(i); return; }
+        if (ieq(t, "set")) { c.out.set(3); for (int i = 0; i < 3; ++i) c.out.integer(i); return; }
+        if (ieq(t, "map"))
+        {
+            c.out.map(3);
+            for (int i = 0; i < 3; ++i) { c.out.integer(i); c.out.boolean(i == 1); }
+            return;
+        }
+        if (ieq(t, "attrib"))
+        {
+            if (c.out.r3) c.out.b.append("|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n");
+            return c.out.bulk("Some real reply following the attribute");
+        }
+        if (ieq(t, "push"))
+        {
+            if (!c.out.r3) return c.out.err("ERR RESP2 is not supported by this command");
+            c.out.b.append(">2\r\n$12\r\nserver-cpu-usage\r\n:42\r\n");
+            return c.out.bulk("Some real reply following the push reply");
+        }
+        if (ieq(t, "true")) return c.out.boolean(true);
+        if (ieq(t, "false")) return c.out.boolean(false);
+        if (ieq(t, "verbatim")) return c.out.verbatim("This is a verbatim\nstring");
+        return c.out.err("ERR Wrong protocol type name. Please use one of the following: string|integer|double|"
+                         "bignum|null|array|set|map|attrib|push|verbatim|true|false");
+    }
+    if (ieq(sub, "reload"))
+    {
+        const std::string path = "/tmp/socketley-cache-reload-" + std::to_string(::getpid()) + ".dump";
+        if (!c.st.save(path)) return c.out.err("ERR Error trying to save the DB");
+        const bool ok = c.st.load(path);
+        ::unlink(path.c_str());
+        if (!ok) return c.out.err("ERR Error trying to load the RDB dump");
+        return c.out.ok();
+    }
+    if (ieq(sub, "set-active-expire") || ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
+        ieq(sub, "listpack") || ieq(sub, "quicklist") || ieq(sub, "change-repl-id") || ieq(sub, "stringmatch-len") ||
+        ieq(sub, "set-skip-checksum-validation") || ieq(sub, "replybuffer") || ieq(sub, "dict-resizing") ||
+        ieq(sub, "pause-cron") || ieq(sub, "log") || ieq(sub, "script"))
+        return c.out.ok();
+    c.out.err("ERR unknown subcommand or wrong number of arguments for '" + std::string(sub) + "'. Try DEBUG HELP.");
+}
+
+// ─── MEMORY ────────────────────────────────────────────────────────────────
+
+void cmd_memory(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("memory");
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "memory");
+    if (ieq(sub, "usage"))
+    {
+        if (c.n != 3 && c.n != 5) return c.out.arity("memory|usage");
+        if (c.n == 5)
+        {
+            int64_t s = 0;
+            if (!ieq(c.a[3], "samples")) return c.out.syntax();
+            if (!pi64(c.a[4], s) || s < 0) return c.out.not_int();
+        }
+        c.st.check_expiry(c.a[2]);
+        if (!c.st.exists(c.a[2])) return c.out.null();
+        return c.out.integer(static_cast<int64_t>(c.st.memory_usage(c.a[2])));
+    }
+    if (ieq(sub, "stats"))
+    {
+        const int64_t used = static_cast<int64_t>(c.st.get_memory_used());
+        const int64_t keys = c.st.size();
+        c.out.map(10);
+        c.out.bulk("peak.allocated"); c.out.integer(used);
+        c.out.bulk("total.allocated"); c.out.integer(used);
+        c.out.bulk("startup.allocated"); c.out.integer(0);
+        c.out.bulk("replication.backlog"); c.out.integer(0);
+        c.out.bulk("clients.normal"); c.out.integer(0);
+        c.out.bulk("aof.buffer"); c.out.integer(0);
+        c.out.bulk("keys.count"); c.out.integer(keys);
+        c.out.bulk("keys.bytes-per-key"); c.out.integer(keys ? used / keys : 0);
+        c.out.bulk("dataset.bytes"); c.out.integer(used);
+        c.out.bulk("dataset.percentage"); c.out.dbl(100.0);
+        return;
+    }
+    if (ieq(sub, "doctor"))
+        return c.out.verbatim("Hi Sam, I can't find any memory issue in your instance. I can only account for what "
+                              "occurs on this base.");
+    if (ieq(sub, "malloc-stats")) return c.out.verbatim("Stats not supported for the current allocator");
+    if (ieq(sub, "purge")) return c.out.ok();
+    unknown_sub(c, "memory");
+}
+
+// ─── SLOWLOG, LATENCY ──────────────────────────────────────────────────────
+
+void cmd_slowlog(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("slowlog");
+    auto& x = c.xs();
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "slowlog");
+    if (ieq(sub, "len")) return c.out.integer(static_cast<int64_t>(x.slowlog.size()));
+    if (ieq(sub, "reset")) { x.slowlog.clear(); return c.out.ok(); }
+    if (ieq(sub, "get"))
+    {
+        int64_t n = 10;
+        if (c.n == 3 && (!pi64(c.a[2], n) || n < -1))
+            return c.out.err("ERR count should be greater than or equal to -1");
+        const size_t k = n == -1 ? x.slowlog.size() : std::min<size_t>(x.slowlog.size(), static_cast<size_t>(n));
+        c.out.arr(k);
+        for (size_t i = 0; i < k; ++i)
+        {
+            const auto& e = x.slowlog[i];
+            c.out.arr(6);
+            c.out.integer(static_cast<int64_t>(e.id));
+            c.out.integer(e.when_s);
+            c.out.integer(e.micros);
+            c.out.arr(e.args.size());
+            for (const auto& a : e.args) c.out.bulk(a);
+            c.out.bulk(e.peer);
+            c.out.bulk(e.name);
+        }
+        return;
+    }
+    unknown_sub(c, "slowlog");
+}
+
+void cmd_latency(ext_ctx& c)
+{
+    if (c.n < 2) return c.out.arity("latency");
+    auto& x = c.xs();
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "latency");
+    if (ieq(sub, "latest"))
+    {
+        c.out.arr(x.latency.size());
+        for (const auto& [ev, samples] : x.latency)
+        {
+            c.out.arr(4);
+            c.out.bulk(ev);
+            c.out.integer(samples.back().first);
+            c.out.integer(samples.back().second);
+            c.out.integer(x.latency_max[ev]);
+        }
+        return;
+    }
+    if (ieq(sub, "history"))
+    {
+        if (c.n != 3) return c.out.arity("latency|history");
+        auto it = x.latency.find(std::string(c.a[2]));
+        if (it == x.latency.end()) return c.out.arr(0);
+        c.out.arr(it->second.size());
+        for (const auto& [t, ms] : it->second) { c.out.arr(2); c.out.integer(t); c.out.integer(ms); }
+        return;
+    }
+    if (ieq(sub, "reset"))
+    {
+        int64_t n = 0;
+        if (c.n == 2) { n = static_cast<int64_t>(x.latency.size()); x.latency.clear(); x.latency_max.clear(); }
+        else
+            for (int i = 2; i < c.n; ++i) n += static_cast<int64_t>(x.latency.erase(std::string(c.a[i])));
+        return c.out.integer(n);
+    }
+    if (ieq(sub, "graph"))
+    {
+        if (c.n != 3) return c.out.arity("latency|graph");
+        auto it = x.latency.find(std::string(c.a[2]));
+        if (it == x.latency.end())
+            return c.out.err("ERR No samples available for event '" + std::string(c.a[2]) + "'");
+        std::string g = std::string(c.a[2]) + " - high " + std::to_string(x.latency_max[it->first]) + " ms\n";
+        for (const auto& [t, ms] : it->second) g += std::to_string(t) + " " + std::to_string(ms) + "\n";
+        return c.out.verbatim(g);
+    }
+    if (ieq(sub, "doctor"))
+    {
+        if (x.latency.empty())
+            return c.out.verbatim("Dave, no latency spike was observed during the lifetime of this Redis instance, not "
+                                  "in the slightest bit. I honestly think you ought to sleep tonight.\n");
+        std::string r = "Dave, I have observed latency spikes in this Redis instance.\n";
+        for (const auto& [ev, s] : x.latency)
+            r += ev + ": " + std::to_string(s.size()) + " latency spikes (average " +
+                 std::to_string(s.empty() ? 0 : s.back().second) + "ms, max " + std::to_string(x.latency_max[ev]) +
+                 "ms).\n";
+        return c.out.verbatim(r);
+    }
+    if (ieq(sub, "histogram"))
+    {
+        std::vector<const std::pair<const std::string, ext_state::cmd_stat>*> hit;
+        for (const auto& e : x.cmd_stats)
+        {
+            if (c.n == 2) { hit.push_back(&e); continue; }
+            for (int i = 2; i < c.n; ++i)
+                if (ieq(c.a[i], e.first)) { hit.push_back(&e); break; }
+        }
+        c.out.map(hit.size());
+        for (const auto* e : hit)
+        {
+            c.out.bulk(e->first);
+            c.out.map(2);
+            c.out.bulk("calls");
+            c.out.integer(static_cast<int64_t>(e->second.calls));
+            c.out.bulk("histogram_usec");
+            size_t buckets = 0;
+            for (uint64_t b : e->second.hist) buckets += b != 0;
+            c.out.map(buckets);
+            uint64_t cum = 0;
+            for (size_t i = 0; i < std::size(e->second.hist); ++i)
+            {
+                if (!e->second.hist[i]) continue;
+                cum += e->second.hist[i];
+                c.out.integer(int64_t{1} << i);
+                c.out.integer(static_cast<int64_t>(cum));
+            }
+        }
+        return;
+    }
+    unknown_sub(c, "latency");
+}
+
+// ─── small ones ────────────────────────────────────────────────────────────
+
+void cmd_time(ext_ctx& c)
+{
+    if (c.n != 1) return c.out.arity("time");
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    c.out.arr(2);
+    c.out.bulk(std::to_string(us / 1000000));
+    c.out.bulk(std::to_string(us % 1000000));
+}
+
+void cmd_lastsave(ext_ctx& c)
+{
+    auto& x = c.xs();
+    if (x.last_save_s == 0) x.last_save_s = c.now_ms() / 1000;
+    c.out.integer(x.last_save_s);
+}
+
+void cmd_save(ext_ctx& c)
+{
+    if (c.n != 1 && !ieq(c.a[0], "bgsave")) return c.out.arity(lower(c.a[0]));
+    const std::string path(c.server().dump_path);
+    if (path.empty())
+        return c.out.err("ERR this cache keeps no dump: start it with --persistent <file> to save one");
+    if (!c.st.save(path)) return c.out.err("ERR Error saving DB on disk");
+    c.xs().last_save_s = c.now_ms() / 1000;
+    if (ieq(c.a[0], "bgsave")) return c.out.simple("Background saving started");
+    c.out.ok();
+}
+
+void cmd_bgrewriteaof(ext_ctx& c)
+{
+    c.out.simple("Background append only file rewriting started");
+}
+
+void cmd_role(ext_ctx& c)
+{
+    const auto f = c.server();
+    if (f.role == 2)
+    {
+        std::string_view t = f.leader;
+        const size_t colon = t.rfind(':');
+        c.out.arr(5);
+        c.out.bulk("slave");
+        c.out.bulk(colon == std::string_view::npos ? t : t.substr(0, colon));
+        int64_t port = 0;
+        if (colon != std::string_view::npos) pi64(t.substr(colon + 1), port);
+        c.out.integer(port);
+        c.out.bulk("connected");
+        c.out.integer(0);
+        return;
+    }
+    c.out.arr(3);
+    c.out.bulk("master");
+    c.out.integer(0);
+    c.out.arr(f.followers);
+    for (size_t i = 0; i < f.followers; ++i)
+    {
+        c.out.arr(3);
+        c.out.bulk("127.0.0.1");
+        c.out.bulk("0");
+        c.out.bulk("0");
+    }
+}
+
+void cmd_lolwut(ext_ctx& c)
+{
+    for (int i = 1; i < c.n; ++i)
+        if (ieq(c.a[i], "version") && i + 1 < c.n)
+        {
+            int64_t v = 0;
+            if (!pi64(c.a[++i], v)) return c.out.not_int();
+        }
+    c.out.verbatim("  _  _\n /  \\/ \\   socketley cache\n \\_/\\_/\nRedis ver. 8.12.2\n");
+}
+
+void cmd_wait(ext_ctx& c)
+{
+    if (c.n != 3) return c.out.arity("wait");
+    int64_t n = 0, t = 0;
+    if (!pi64(c.a[1], n) || !pi64(c.a[2], t)) return c.out.not_int();
+    if (t < 0) return c.out.err("ERR timeout is negative");
+    const auto f = c.server();
+    c.out.integer(f.role == 1 ? static_cast<int64_t>(f.followers) : 0);
+}
+
+void cmd_waitaof(ext_ctx& c)
+{
+    if (c.n != 4) return c.out.arity("waitaof");
+    int64_t local = 0, reps = 0, t = 0;
+    if (!pi64(c.a[1], local) || !pi64(c.a[2], reps) || !pi64(c.a[3], t)) return c.out.not_int();
+    if (t < 0) return c.out.err("ERR timeout is negative");
+    const bool journal = c.server().journal;
+    if (local > 0 && !journal)
+        return c.out.err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.");
+    c.out.arr(2);
+    c.out.integer(journal ? 1 : 0);
+    c.out.integer(0);
+}
+
+void cmd_swapdb(ext_ctx& c)
+{
+    if (c.n != 3) return c.out.arity("swapdb");
+    int64_t a = 0, b = 0;
+    if (!pi64(c.a[1], a) || !pi64(c.a[2], b)) return c.out.err("ERR invalid first DB index");
+    if (a != 0 || b != 0) return c.out.err("ERR DB index is out of range");
+    c.out.ok();
+}
+
+void cmd_move(ext_ctx& c)
+{
+    if (c.n != 3) return c.out.arity("move");
+    int64_t db = 0;
+    if (!pi64(c.a[2], db)) return c.out.not_int();
+    if (db == 0) return c.out.err("ERR source and destination objects are the same");
+    c.out.err("ERR DB index is out of range");
+}
+
+void cmd_monitor(ext_ctx& c)
+{
+    if (c.in_multi() || c.in_script()) return c.out.err("ERR MONITOR isn't allowed in this context");
+    c.xs().monitors.insert(c.conn->fd);
+    c.ci.ext_hooks_update();
+    c.out.ok();
+}
+
+void refuse(ext_ctx& c, std::string_view why) { c.out.err(why); }
+
+void cmd_replicaof(ext_ctx& c)
+{
+    if (c.n != 3) return c.out.arity(lower(c.a[0]));
+    if (ieq(c.a[1], "no") && ieq(c.a[2], "one"))
+    {
+        if (c.server().role == 2)
+            return refuse(c, "ERR this cache follows its leader by --replicate; change it with socketley edit");
+        return c.out.ok();
+    }
+    refuse(c, "ERR this cache replicates with its own protocol: make it a follower with socketley edit <name> "
+              "--replicate <host:port>");
+}
+
+void cmd_sync(ext_ctx& c)
+{
+    refuse(c, "ERR this cache replicates with its own protocol; a follower is another socketley cache started with "
+              "--replicate");
+}
+
+void cmd_failover(ext_ctx& c) { refuse(c, "ERR FAILOVER is not supported: this cache's roles are set by --replicate"); }
+
+void cmd_shutdown(ext_ctx& c)
+{
+    refuse(c, "ERR a cache runtime is stopped by its daemon: socketley stop <name>");
+}
+
+void cmd_trimslots(ext_ctx& c)
+{
+    refuse(c, "ERR this cache shards by --shards; its slots are fixed and owned by its shards");
+}
+
+constexpr ext_cmd cmds[] = {
+    {"command", cmd_command, xf_admin},
+    {"config", cmd_config, xf_admin},
+    {"module", cmd_module, xf_admin},
+    {"object", cmd_object, 0},
+    {"dump", cmd_dump, 0},
+    {"restore", cmd_restore, xf_write},
+    {"restore-asking", cmd_restore, xf_write},
+    {"debug", cmd_debug, xf_admin},
+    {"memory", cmd_memory, 0},
+    {"slowlog", cmd_slowlog, xf_admin},
+    {"latency", cmd_latency, xf_admin},
+    {"time", cmd_time, 0},
+    {"lastsave", cmd_lastsave, 0},
+    {"save", cmd_save, xf_admin},
+    {"bgsave", cmd_save, xf_admin},
+    {"bgrewriteaof", cmd_bgrewriteaof, xf_admin},
+    {"role", cmd_role, 0},
+    {"lolwut", cmd_lolwut, 0},
+    {"wait", cmd_wait, 0},
+    {"waitaof", cmd_waitaof, 0},
+    {"swapdb", cmd_swapdb, xf_write},
+    {"move", cmd_move, xf_write},
+    {"monitor", cmd_monitor, xf_admin},
+    {"replicaof", cmd_replicaof, xf_admin},
+    {"slaveof", cmd_replicaof, xf_admin},
+    {"sync", cmd_sync, xf_admin},
+    {"psync", cmd_sync, xf_admin},
+    {"replconf", cmd_sync, xf_admin},
+    {"failover", cmd_failover, xf_admin},
+    {"shutdown", cmd_shutdown, xf_admin},
+    {"trimslots", cmd_trimslots, xf_write},
+};
+
+}   // namespace
+
+ext_family ext_family_server()
+{
+    return { cmds, std::size(cmds) };
+}

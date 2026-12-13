@@ -1298,6 +1298,16 @@ private:
     void key_ready(std::string_view key);
     // Set while a sibling shard runs a command a RESP3 client sent: the families answer RESP3.
     bool m_reply_r3{false};
+    // Whether a command is watched as it runs, by MONITOR, the slow log or LATENCY; one test on the path when not.
+    bool m_ext_hooks{false};
+    bool m_in_hook{false};
+    // Set while hooks or keyspace notifications are on: the GET and SET fast lane stands aside for the general path.
+    bool m_ext_nofast{false};
+public:
+    void ext_hooks_update();
+private:
+    void ext_observe(client_connection* conn, std::string_view* args, int argc);
+    bool ext_route(client_connection* conn, std::string_view* args, int argc);
     // Every stream command, answered in RESP into `rb` whichever protocol asked.
     void stream_command(client_connection* conn, uint32_t h, std::string_view* args, int argc,
                         std::string& rb);

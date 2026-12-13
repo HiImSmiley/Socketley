@@ -685,6 +685,8 @@ public:
 
     bool save(std::string_view path, std::string_view prefix = {}) const;
     bool load(std::string_view path, size_t offset = 0);
+    // What a key costs in memory, its name and its books included (MEMORY USAGE).
+    size_t memory_usage(std::string_view key) const { return key_cost(key); }
     // Adds the keys shard `shard_index` of `shard_count` owns out of a dump, read straight off the file so a reshard
     // never holds a whole dump beside its own slice; what it cannot map is loaded whole and adopted, as before.
     bool load_owned(std::string_view path, size_t offset, uint32_t shard_index, uint32_t shard_count);

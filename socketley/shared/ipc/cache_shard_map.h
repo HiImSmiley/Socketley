@@ -273,6 +273,8 @@ constexpr cache_merge cache_merge_for(uint32_t h)
         case fnv1a("keys"):   return cache_merge::key_list;
         case fnv1a("flush"):  case fnv1a("load"):
         case fnv1a("flushall"): case fnv1a("flushdb"):
+        // CONFIG SET and RESETSTAT, which every shard takes (CONFIG's other forms are answered where asked).
+        case fnv1a("config"):
             return cache_merge::all_ok;
 
         case fnv1a("dbsize"): case fnv1a("size"):

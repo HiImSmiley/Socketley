@@ -365,6 +365,8 @@ std::string_view cache_store::encoding(std::string_view key) const
             for (; ok && i < v.size(); ++i) ok = v[i] >= '0' && v[i] <= '9';
             if (ok && std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{}) return "int";
         }
+        // A HyperLogLog is made raw by PFADD whatever its size.
+        if (v.size() >= 16 && v.compare(0, 4, "HYLL") == 0) return "raw";
         return v.size() <= 44 ? "embstr" : "raw";
     }
     if (auto it = m_lists.find(key); it != m_lists.end())
@@ -607,7 +609,8 @@ const resp_command_info* cache_command_info(std::string_view name)
 
 // The keys `args` names by its command's key specs (a container's subcommand by its own), appended to `out`; with
 // `writes_only` only those a spec says may be written.
-void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only)
+void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
+                     std::vector<const resp_key_spec*>* specs)
 {
     if (argc < 1) return;
     const resp_command_info* c = cache_command_info(args[0]);
@@ -647,7 +650,11 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
             else if (s.p3 > 0) last = begin + ((argc - begin) / s.p3) - 1;   // limit: a share of what is left
             else last = argc + last;
             const int step = s.p2 > 0 ? s.p2 : 1;
-            for (int i = begin; i <= last && i < argc; i += step) out.push_back(args[i]);
+            for (int i = begin; i <= last && i < argc; i += step)
+            {
+                out.push_back(args[i]);
+                if (specs) specs->push_back(&s);
+            }
         }
         else if (s.fk == 2)
         {
@@ -662,6 +669,7 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
                 const int at = first + static_cast<int>(i) * step;
                 if (at >= argc) break;
                 out.push_back(args[at]);
+                if (specs) specs->push_back(&s);
             }
         }
     }
@@ -670,4 +678,205 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
 void cache_instance::key_ready(std::string_view key)
 {
     while (wake_one_waiter(key)) {}
+}
+
+ext_ctx::server_facts ext_ctx::server() const
+{
+    return { ci.m_repl_role == cache_instance::repl_follower ? 2 : ci.m_repl_role == cache_instance::repl_leader ? 1 : 0,
+             ci.m_followers.size(), ci.m_replicate_target, ci.m_persistent_path, ci.m_journal.is_open(),
+             ci.m_shard_n };
+}
+
+void ext_ctx::ttl_marked() { ci.mark_ttl_keys(); }
+
+// ─── MONITOR, SLOWLOG, LATENCY ──────────────────────────────────────────────
+
+void cache_instance::ext_hooks_update()
+{
+    m_ext_hooks = m_xs && (!m_xs->monitors.empty() || m_xs->timing);
+    m_ext_nofast = m_ext_hooks || (m_xs && m_xs->notify != 0);
+}
+
+namespace
+{
+
+bool has_flag(std::string_view flags, std::string_view f)
+{
+    for (std::string_view s = flags; !s.empty();)
+    {
+        const size_t sp = s.find(' ');
+        if (s.substr(0, sp) == f) return true;
+        s = sp == std::string_view::npos ? std::string_view{} : s.substr(sp + 1);
+    }
+    return false;
+}
+
+// An argument as Redis's sdscatrepr writes it: quoted, with escapes for quotes, backslashes and unprintable bytes.
+void quote_arg(std::string& out, std::string_view a)
+{
+    out.push_back('"');
+    for (unsigned char ch : a)
+    {
+        switch (ch)
+        {
+            case '\\': out.append("\\\\"); break;
+            case '"': out.append("\\\""); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            case '\a': out.append("\\a"); break;
+            case '\b': out.append("\\b"); break;
+            default:
+                if (ch >= 0x20 && ch < 0x7f) out.push_back(static_cast<char>(ch));
+                else
+                {
+                    static constexpr char hx[] = "0123456789abcdef";
+                    out.append("\\x");
+                    out.push_back(hx[ch >> 4]);
+                    out.push_back(hx[ch & 15]);
+                }
+        }
+    }
+    out.push_back('"');
+}
+
+}   // namespace
+
+void cache_instance::ext_observe(client_connection* conn, std::string_view* args, int argc)
+{
+    ext_state& x = *m_xs;
+    const resp_command_info* info = cache_command_info(args[0]);
+    // A container's flags are its subcommand's: CONFIG GET is an admin command where CONFIG names none.
+    std::string name = lower(args[0]);
+    if (info && !info->help3.empty() && argc > 1)
+        if (const resp_command_info* sub = cache_command_info(name + "|" + lower(args[1])))
+        {
+            info = sub;
+            name = std::string(sub->name);
+        }
+    const bool admin = info && has_flag(info->flags, "admin");
+    if (!x.monitors.empty() && !admin && conn->fd >= 0)
+    {
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+        char ts[48];
+        std::snprintf(ts, sizeof ts, "+%lld.%06lld [0 ", static_cast<long long>(us / 1000000),
+                      static_cast<long long>(us % 1000000));
+        std::string line = ts;
+        line += cache_peer_addr(conn->fd, false);
+        line.push_back(']');
+        const bool redact = fnv1a_lower(args[0]) == fnv1a("auth") || fnv1a_lower(args[0]) == fnv1a("hello");
+        for (int i = 0; i < argc; ++i)
+        {
+            line.push_back(' ');
+            if (redact && i > 0) line.append("\"(redacted)\"");
+            else quote_arg(line, args[i]);
+        }
+        line.append("\r\n");
+        for (int fd : x.monitors)
+        {
+            if (fd < 0 || fd >= MAX_FDS || !m_conn_idx[fd] || fd == conn->fd) continue;
+            client_connection* m = m_conn_idx[fd];
+            if (m->closing) continue;
+            m->write_queue.push_coalesced(line, 16384);
+            if (!m->write_pending && !flush_write_queue(m)) m->closing = true;
+        }
+    }
+    m_in_hook = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    process_resp_command(conn, args, argc);
+    const int64_t us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    m_in_hook = false;
+    if (!x.timing || !m_xs) return;
+    auto& st = x.cmd_stats[name];
+    ++st.calls;
+    st.usec += static_cast<uint64_t>(us);
+    int b = 0;
+    while (b < 39 && (int64_t{1} << b) < us) ++b;
+    ++st.hist[b];
+    const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec") || fnv1a_lower(args[0]) == fnv1a("slowlog");
+    if (x.slower_than_us >= 0 && us >= x.slower_than_us && !skip_slow && x.slow_max > 0)
+    {
+        ext_state::slow_entry e;
+        e.id = x.slow_next++;
+        e.when_s = static_cast<int64_t>(std::time(nullptr));
+        e.micros = us;
+        const int shown = std::min(argc, 32);
+        for (int i = 0; i < shown; ++i)
+        {
+            if (i == 31 && argc > 32)
+            {
+                e.args.push_back("... (" + std::to_string(argc - 31) + " more arguments)");
+                break;
+            }
+            std::string a(args[i].substr(0, 128));
+            if (args[i].size() > 128) a += "... (" + std::to_string(args[i].size() - 128) + " more bytes)";
+            e.args.push_back(std::move(a));
+        }
+        e.peer = conn->fd >= 0 ? cache_peer_addr(conn->fd, false) : std::string();
+        e.name = conn->client_name;
+        x.slowlog.push_front(std::move(e));
+        while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
+    }
+    if (x.latency_threshold_ms > 0 && us / 1000 >= x.latency_threshold_ms)
+    {
+        const std::string ev = info && has_flag(info->flags, "fast") ? "fast-command" : "command";
+        auto& s = x.latency[ev];
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        if (!s.empty() && s.back().first == now) s.back().second = std::max(s.back().second, us / 1000);
+        else s.emplace_back(now, us / 1000);
+        while (s.size() > 160) s.pop_front();
+        x.latency_max[ev] = std::max(x.latency_max[ev], us / 1000);
+    }
+}
+
+// ─── shards ────────────────────────────────────────────────────────────────
+
+bool cache_instance::ext_route(client_connection* conn, std::string_view* args, int argc)
+{
+    thread_local std::vector<std::string_view> keys;
+    keys.clear();
+    cache_spec_keys(args, argc, keys, false);
+    if (keys.empty()) return false;
+    const uint32_t owner = cache_shard_of(keys[0], m_shard_n);
+    for (size_t i = 1; i < keys.size(); ++i)
+        if (cache_shard_of(keys[i], m_shard_n) != owner)
+        {
+            run_in_reply_order(conn, [&] {
+                resp::encode_error_code_into(conn->response_buf,
+                                             "CROSSSLOT Keys in request don't hash to the same slot");
+            });
+            return true;
+        }
+    note_key_owner(conn, owner);
+    if (owner == m_shard_i) return false;
+    if (conn->cluster_port)
+    {
+        const std::string_view k = keys[0];
+        run_in_reply_order(conn, [&] { emit_moved(conn, k, owner, true); });
+        return true;
+    }
+    if (SOCKETLEY_UNLIKELY(!can_cross(conn)))
+    {
+        run_in_reply_order(conn, [&] {
+            emit_unrouted(conn, args[0], true, "names a key another shard owns, and this path cannot wait for it");
+        });
+        return true;
+    }
+    // The sibling answers in the client's protocol when the verb carries the RESP3 mark.
+    const uint32_t slot = slot_open(conn, true, cache_merge::single, 1);
+    std::string raw;
+    resp::encode_array_header_into(raw, argc);
+    if (conn->resp_proto == 3)
+    {
+        std::string v = "\x03";
+        v.append(args[0]);
+        resp::encode_bulk_into(raw, v);
+    }
+    else
+        resp::encode_bulk_into(raw, args[0]);
+    for (int i = 1; i < argc; ++i) resp::encode_bulk_into(raw, args[i]);
+    route_part(conn, owner, slot, 0, raw, true);
+    return true;
 }

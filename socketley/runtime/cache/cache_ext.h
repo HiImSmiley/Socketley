@@ -153,4 +153,8 @@ struct rw
 #include <vector>
 struct resp_command_info;
 const resp_command_info* cache_command_info(std::string_view name);
-void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only);
+struct resp_key_spec;
+// The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
+void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
+                     std::vector<const resp_key_spec*>* specs = nullptr);
+std::string cache_peer_addr(int fd, bool local);
