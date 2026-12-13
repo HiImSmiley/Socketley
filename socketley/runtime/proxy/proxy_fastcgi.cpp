@@ -722,7 +722,7 @@ void proxy_instance::fcgi_file_next(proxy_client_connection* conn, bool inline_c
     size_t held = conn->write_queue.bytes();
     if (stream)
         held += stream_answer_held(conn);
-    if (held >= write_watermark_bytes())
+    if (held >= write_watermark_bytes() || (stream && stream_answer_full(conn, held)))
         return;
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(f.left, file_window));
     // Sized without being cleared, the read writing every byte that is sent, and in a kept buffer when one fits.

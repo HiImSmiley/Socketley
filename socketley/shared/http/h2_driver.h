@@ -185,17 +185,11 @@ void frame_answer(session<S>& s, stream& st, std::string data)
         }
         if (st.os == stream::out_state::body)
         {
-            // A piece of a file is taken as it was handed over, when nothing is waiting before it.
-            if (st.tx_off == st.tx.size())
-            {
-                st.tx_off = 0;
-                if (rest.data() == data.data() && rest.size() == data.size())
-                    st.tx = std::move(data);
-                else
-                    st.tx.assign(rest);
-            }
+            // A piece of a file is taken as it was handed over, which is also how it is let go once it is framed.
+            if (rest.data() == data.data() && rest.size() == data.size())
+                st.tx.put(std::move(data));
             else
-                st.tx.append(rest);
+                st.tx.put(rest);
             rest = {};
             break;
         }
@@ -209,7 +203,7 @@ void frame_answer(session<S>& s, stream& st, std::string data)
             const chunk_step k = http_chunked_next(st.dechunk, view, out);
             if (k == chunk_step::payload)
             {
-                st.tx.append(out);
+                st.tx.put(out);
                 continue;
             }
             break;
@@ -276,8 +270,7 @@ void drain(session<S>& s, std::string& out, size_t unsent_now, size_t out_high, 
         {
             const size_t n = std::min<size_t>({st.tx_left(), static_cast<size_t>(win), s.peer_max_frame});
             const bool last = st.end_pending && n == st.tx_left();
-            put_data(out, sid, std::string_view(st.tx).substr(st.tx_off, n), last);
-            st.tx_off   += n;
+            put_data(out, sid, st.tx, n, last);
             st.send_win -= static_cast<int64_t>(n);
             s.send_win  -= static_cast<int64_t>(n);
             wrote(h);
@@ -286,8 +279,6 @@ void drain(session<S>& s, std::string& out, size_t unsent_now, size_t out_high, 
         }
         if (!st.tx_left())
         {
-            st.tx.clear();
-            st.tx_off = 0;
             if (st.end_pending && !st.local_closed)
             {
                 put_data(out, sid, {}, true);

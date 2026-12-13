@@ -356,7 +356,7 @@ TEST_CASE("a SETTINGS that would take one stream's window past 2^31-1 is refused
     // One stream with a body waiting at the default window, one the client already widened by 0x01780000.
     auto quiet = std::make_shared<h2_node>();
     quiet->h2s->sid = 1;
-    quiet->h2s->tx = "body";
+    quiet->h2s->tx.assign("body");
     auto wide = std::make_shared<h2_node>();
     wide->h2s->sid = 3;
     wide->h2s->send_win = h2::default_window + 0x01780000;
@@ -414,7 +414,7 @@ TEST_CASE("a WINDOW_UPDATE on the connection walks the streams only when the con
     {
         auto n = std::make_shared<counted_node>();
         n->h2s->sid = 1 + 2 * i;
-        n->h2s->tx = "body";
+        n->h2s->tx.assign("body");
         s.streams.emplace(n->h2s->sid, n);
     }
     s.last_sid = 255;
@@ -447,8 +447,7 @@ TEST_CASE("a WINDOW_UPDATE on the connection walks the streams only when the con
     s.send_win = 0;
     for (auto& [sid, n] : s.streams)
     {
-        n->h2s->tx = "more";
-        n->h2s->tx_off = 0;
+        n->h2s->tx.assign("more");
     }
     CHECK(s.rr.empty());
     walks = 0;

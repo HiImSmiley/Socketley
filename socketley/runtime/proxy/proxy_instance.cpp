@@ -1212,9 +1212,14 @@ bool proxy_instance::client_backpressured(const proxy_backend_connection* conn) 
     if (ce.side != conn_client)
         return false;
     size_t held = ce.client->write_queue.bytes();
-    // A stream's write queue is emptied into its framing at once, so what it holds is counted there.
+    // A stream's write queue is emptied into its framing at once, so what it holds is counted there; the watermark
+    // stays as the brake behind what its client takes.
     if (SOCKETLEY_UNLIKELY(ce.client->h2s != nullptr || ce.client->h3s != nullptr))
+    {
         held += stream_answer_held(ce.client);
+        if (stream_answer_full(ce.client, held))
+            return true;
+    }
     return held >= write_watermark_bytes();
 }
 

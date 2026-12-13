@@ -190,6 +190,9 @@ void answer(stream& st, std::string data, bool finish);
 bool answer_end(stream& st);
 // A stream's acknowledged bytes, let go of: QUIC may have to send them again until then.
 void acked(stream& st, uint64_t len);
+// What QUIC takes of a stream's answer now: its congestion window in flight and as much again waiting, as far as the
+// peer's credit for the stream allows -- what the path carries, not a constant.
+uint64_t room(const stream& st);
 // The host has let go of a stream that nothing answered: it is reset toward the client and forgotten.
 void gone(stream& st);
 // And the same for one whose answer is finished: the host's object goes now, the stream stays until its last frame

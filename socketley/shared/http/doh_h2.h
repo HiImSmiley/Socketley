@@ -127,7 +127,6 @@ bool frame_stream_answer(h2::session<S>& s, h2::stream& st, int status, std::str
     h2::put_header_block(st.hdr, st.sid, block, false, s.peer_max_frame);
     st.os = h2::stream::out_state::body;
     st.tx.assign(body);
-    st.tx_off = 0;
     st.end_pending = true;
     h2::enqueue(s, st);
     return true;

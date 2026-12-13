@@ -90,8 +90,7 @@ void client::pump()
             const size_t n = std::min<size_t>({st.tx_left(), static_cast<size_t>(st.send_win),
                                                static_cast<size_t>(m_s.send_win), m_s.peer_max_frame});
             const bool last = n == st.tx_left();
-            put_data(m_out, sid, std::string_view(st.tx).substr(st.tx_off, n), last);
-            st.tx_off += n;
+            put_data(m_out, sid, st.tx, n, last);
             st.send_win -= static_cast<int64_t>(n);
             m_s.send_win -= static_cast<int64_t>(n);
         }

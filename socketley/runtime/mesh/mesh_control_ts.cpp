@@ -255,7 +255,6 @@ void control_run::ts_answer(const std::shared_ptr<http::server_conn>& c, uint32_
     h2::put_header_block(st.hdr, st.sid, block, false, s.peer_max_frame);
     st.os = h2::stream::out_state::body;
     st.tx.assign(body);
-    st.tx_off = 0;
     st.end_pending = end;
     h2::enqueue(s, st);
     if (!f.ts->in_serve)
@@ -581,12 +580,9 @@ void control_run::ts_push(const std::shared_ptr<http::server_conn>& c, const std
         return;
     f.ts->last_sent = wall::now_sec();
     h2::stream& st = *it->second->h2s;
-    if (st.tx_off == st.tx.size())
-    {
-        st.tx.clear();
-        st.tx_off = 0;
-    }
-    ts::frame_map(st.tx, json, f.ts->zstd);
+    std::string framed;
+    ts::frame_map(framed, json, f.ts->zstd);
+    st.tx.put(std::move(framed));
     h2::enqueue(f.ts->s, st);
     ++m_c.netmaps;
     m_c.netmap_bytes += json.size();
@@ -611,12 +607,9 @@ void control_run::ts_tick(const std::shared_ptr<http::server_conn>& c, int64_t n
         return;
     f.ts->last_sent = now;
     h2::stream& st = *it->second->h2s;
-    if (st.tx_off == st.tx.size())
-    {
-        st.tx.clear();
-        st.tx_off = 0;
-    }
-    ts::frame_map(st.tx, ts::keep_alive(), f.ts->zstd);
+    std::string framed;
+    ts::frame_map(framed, ts::keep_alive(), f.ts->zstd);
+    st.tx.put(std::move(framed));
     h2::enqueue(f.ts->s, st);
     ts_schedule(c);
 }

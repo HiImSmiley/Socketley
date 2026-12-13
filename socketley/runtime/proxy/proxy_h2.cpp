@@ -364,6 +364,29 @@ size_t proxy_instance::stream_answer_held(const proxy_client_connection* conn) c
     return st.tx_left() + st.hdr.size() + st.head_acc.size() + st.dechunk_in.size();
 }
 
+// What a stream's client takes now: on HTTP/2 the smaller of its windows and its session's queue, which fit_to_path()
+// holds to 64 KiB over the kernel's own autotuned buffer on a path with a round trip; on HTTP/3 what QUIC's
+// congestion window and the peer's credit for the stream say.
+size_t proxy_instance::stream_answer_room(const proxy_client_connection* conn) const
+{
+    if (conn->h3s)
+        return static_cast<size_t>(socketley::h3::room(*conn->h3s));
+    const proxy_client_connection* parent = conn->h2_parent;
+    if (!conn->h2s || !parent || !parent->h2)
+        return 0;
+    const proxy_h2_conn& s = *parent->h2;
+    const int64_t win = std::min(conn->h2s->send_win, s.send_win);
+    return win > 0 ? std::min(static_cast<size_t>(win), s.out_high) : 0;
+}
+
+// Whether a stream holds more of its answer than its client takes now, past one read's worth: its backend is then
+// not read, so the backend's own TCP window closes and the slowest reader sets the pace of the whole chain, where a
+// fixed point let a stream read megabytes ahead of a client that had stopped taking them.
+bool proxy_instance::stream_answer_full(const proxy_client_connection* conn, size_t held) const
+{
+    return held >= socketley::write_pacing_floor && held >= stream_answer_room(conn);
+}
+
 // The answer is over, which on a stream is END_STREAM and not a half-closed socket.
 void proxy_instance::h2_child_end(proxy_client_connection* child)
 {

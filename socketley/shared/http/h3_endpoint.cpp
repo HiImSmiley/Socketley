@@ -898,6 +898,16 @@ void stop(endpoint& e)
 
 const sockaddr_storage* peer_of(const stream& st) { return st.owner ? &st.owner->qc->remote : nullptr; }
 std::string peer_text_of(const stream& st) { return st.owner ? st.owner->qc->peer : std::string(); }
+
+uint64_t room(const stream& st)
+{
+    if (st.gone || !st.owner || !st.owner->q || st.owner->dead())
+        return 0;
+    ngtcp2_conn_info ci;
+    ngtcp2_conn_get_conn_info(st.owner->q, &ci);
+    const uint64_t credit = ngtcp2_conn_get_max_stream_data_left(st.owner->q, st.sid);
+    return ci.cwnd + std::min<uint64_t>(ci.cwnd, credit);
+}
 ssl_st* tls_of(const stream& st) { return st.owner ? st.owner->qc->ssl : nullptr; }
 
 }   // namespace socketley::h3
@@ -910,6 +920,7 @@ namespace socketley::h3
 // What a runtime holds of HTTP/3 whether or not it is built in: an endpoint never opened, a stream never made.
 void endpoint_free::operator()(endpoint*) const {}
 ssl_st* tls_of(const stream&) { return nullptr; }
+uint64_t room(const stream&) { return 0; }
 bool owns_retired(const io_request*) { return false; }
 void completion_retired(io_request*, int) {}
 quic::counters quic_counted(const endpoint&) { return {}; }

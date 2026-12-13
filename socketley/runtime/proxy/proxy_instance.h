@@ -834,6 +834,8 @@ public:
     // What a stream's connection holds of its answer past its write queue, framed for HTTP/2 or HTTP/3 and not yet
     // taken by the wire, which its backend's pause has to count.
     size_t stream_answer_held(const proxy_client_connection* conn) const;
+    size_t stream_answer_room(const proxy_client_connection* conn) const;
+    bool stream_answer_full(const proxy_client_connection* conn, size_t held) const;
     // A stream's backend read again once its answer has drained, which no write completion reports for a stream.
     void resume_stream_backend(proxy_client_connection* child);
 

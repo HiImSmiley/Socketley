@@ -7,10 +7,12 @@
 // A session is a template on what the host hangs off a stream id: the storage gives it a connection of its own with
 // no socket, so that every operation runs as it does over HTTP/1.1. A template and not an interface because this is
 // walked once per frame, and a virtual call per frame is a cost the hot path does not have to carry.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "../net/socket_tuning.h"
@@ -37,6 +39,73 @@ constexpr uint32_t resets_max      = 400;
 constexpr uint32_t empty_data_max  = 1000;
 constexpr size_t   max_head        = 32 * 1024;
 
+// A stream's body waiting for windows, kept as the pieces it was handed in, so a piece is let go the moment its last
+// byte is framed and nothing is moved to make room.
+struct tx_queue
+{
+    std::deque<std::string> parts;
+    // What of parts.front() is framed already, and what is left to frame in all of them.
+    size_t head{0};
+    size_t bytes{0};
+
+    size_t size() const { return bytes; }
+    bool empty() const { return bytes == 0; }
+    void clear()
+    {
+        parts.clear();
+        head = bytes = 0;
+    }
+    void put(std::string s)
+    {
+        if (s.empty())
+            return;
+        bytes += s.size();
+        parts.push_back(std::move(s));
+    }
+    void put(std::string_view s)
+    {
+        if (s.empty())
+            return;
+        bytes += s.size();
+        // A small piece joins a small tail rather than costing a node of its own.
+        if (!parts.empty() && parts.back().size() + s.size() <= 4096)
+            parts.back().append(s);
+        else
+            parts.emplace_back(s);
+    }
+    void put(const char* s) { put(std::string_view(s)); }
+    void assign(std::string_view s)
+    {
+        clear();
+        put(s);
+    }
+    // `n` bytes off the front, appended to `o`.
+    void take(std::string& o, size_t n)
+    {
+        while (n > 0)
+        {
+            const std::string& f = parts.front();
+            const size_t k = std::min(n, f.size() - head);
+            o.append(f, head, k);
+            head += k;
+            bytes -= k;
+            n -= k;
+            if (head == f.size())
+            {
+                parts.pop_front();
+                head = 0;
+            }
+        }
+    }
+};
+
+// A DATA frame of the next `n` bytes of `q`.
+inline void put_data(std::string& o, uint32_t sid, tx_queue& q, size_t n, bool end)
+{
+    put_head(o, static_cast<uint32_t>(n), DATA, end ? END_STREAM : 0, sid);
+    q.take(o, n);
+}
+
 struct stream
 {
     uint32_t sid{0};
@@ -59,8 +128,7 @@ struct stream
 
     // Going out: HEADERS already framed, which no window holds, then the body's bytes waiting for windows.
     std::string hdr;
-    std::string tx;
-    size_t      tx_off{0};
+    tx_queue    tx;
     int64_t     send_win{h2::default_window};
     enum class out_state : uint8_t { head, body, dechunk } os{out_state::head};
     std::string head_acc;
@@ -72,7 +140,7 @@ struct stream
     bool        reset{false};
     bool        queued{false};
 
-    size_t tx_left() const { return tx.size() - tx_off; }
+    size_t tx_left() const { return tx.size(); }
 };
 
 // `S` is what the host keeps per stream; the session only holds it and hands it back by stream id.

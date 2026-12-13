@@ -469,7 +469,7 @@ void storage_run::h2_stream_gone(const std::shared_ptr<conn>& c)
     s.streams.erase(st.sid);
     st.rxq.clear();
     st.rx_bytes = 0;
-    std::string().swap(st.tx);
+    st.tx.clear();
     if (!s.dying)
         if (auto p = find(parent->id))
             h2_schedule(p);
