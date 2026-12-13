@@ -69,6 +69,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/loop/hash_pool.h"
 #include "../../shared/util/lru_index.h"
+#include "../../shared/util/test_access.h"
 #include "../../shared/util/transparent_string.h"
 
 namespace socketley::storage
@@ -1304,8 +1305,9 @@ public:
     // ── Reads ───────────────────────────────────────────────────────────────
     // Opens the object's file and reads its header, with up to `prefetch` bytes
     // of the body behind it; the caller closes the descriptor.
+    // `keep` false reads another shard's key without keeping its place, so its owner is not asked to hold this shard.
     void open_object(std::string_view bucket, std::string_view key, size_t prefetch,
-                     std::function<void(open_result)> cb);
+                     std::function<void(open_result)> cb, bool keep = true);
 
     store_totals totals() const;
     // The filesystem syncs --fsync interval made, and those that failed.
@@ -1454,6 +1456,7 @@ public:
 
 private:
     friend class put_op;
+    friend struct test_access<object_store>;
     struct bucket;
     struct lane;
     static inline uint64_t s_bucket_gen = 0;
@@ -1918,7 +1921,8 @@ private:
     void durable_rebuild(const std::string& bucket, const std::string& key, const std::string& journal,
                          std::function<void()> done);
     void stat_object_now(std::string_view bucket, std::string_view key, std::function<void(st, const object_meta&)> cb);
-    void open_object_now(std::string_view bucket, std::string_view key, size_t prefetch, std::function<void(open_result)> cb);
+    void open_object_now(std::string_view bucket, std::string_view key, size_t prefetch, std::function<void(open_result)> cb,
+                         bool keep = true);
     // Test hooks for a change of a key with these prefixes: killed once its events are durable, and never confirmed.
     std::string m_kill_after_event;
     std::string m_hold_confirm;
@@ -1966,9 +1970,21 @@ private:
         uint32_t len{0};
     };
     std::unordered_map<std::string, foreign_loc, string_hash, string_equal> m_foreign_at;
+    // A copy read under a place whose hold is still on its way, kept when that hold's answer comes.
+    struct loc_wait
+    {
+        bool        copy{false};
+        uint64_t    epoch{0};
+        object_meta read;
+        std::string body;
+    };
+    // The keys whose place this shard asked its owner to hold, so a copy read meanwhile asks nothing of its own.
+    std::unordered_map<std::string, loc_wait, string_hash, string_equal> m_loc_asked;
     static constexpr size_t foreign_at_max = 1u << 20;
     // How long a file of another shard's log is read before its owner is asked again, so a compaction's old file goes.
     static constexpr uint64_t seg_file_ms = 10000;
+    // Whether the owner of `id` holds this shard as a holder of the key, so a copy of it needs no new hold.
+    bool held_foreign(const std::string& id);
     void loc_put_foreign(std::string_view bucket, std::string_view key, uint64_t epoch, const object_meta& read,
                          const std::shared_ptr<seg_file>& f, uint64_t pos, uint32_t len);
     // Whether a read of another shard's key that began at `epoch` saw no drop of it or of its bucket since.
@@ -1988,9 +2004,9 @@ private:
     // Whether a read of another shard's key that began at `epoch` may still be kept: no drop of it or of its bucket since.
     bool hot_foreign_fresh(std::string_view bucket, std::string_view key, uint64_t epoch);
     uint64_t m_drop_epoch{0};
+    // The epoch of a read that keeps no place of another shard's key, which no drop epoch ever reaches.
+    static constexpr uint64_t unkept_epoch = UINT64_MAX;
     uint64_t m_drop_ring[drop_ring_size]{};
-    // For each slot of another shard, the drop epoch from which its owner drops this shard for any key of it, or 0.
-    std::vector<uint64_t> m_held_since = std::vector<uint64_t>(cache_slot_count, 0);
     uint64_t m_reserved{0};
     // Buckets with CORS rules, with lifecycle rules and with a policy.
     uint32_t m_cors_buckets{0};

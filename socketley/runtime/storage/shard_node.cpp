@@ -218,7 +218,11 @@ void shard_node::invalidate(std::string bucket, std::string key, std::function<v
         return;
     }
     // Until every sibling has answered this shard's start, one may hold a copy it never asked about.
-    const uint64_t held = m_holders_known ? m_holders[object_slot(bucket, key)] : ~uint64_t{0};
+    uint64_t taken = take_holders(bucket, key);
+    if (!m_key_dropping.empty())
+        if (const auto it = m_key_dropping.find(holder_id(bucket, key)); it != m_key_dropping.end())
+            taken |= it->second.mask;
+    const uint64_t held = m_holders_known ? taken : ~uint64_t{0};
     const uint64_t mask = held & ~(m_store.shard() < 64 ? uint64_t{1} << m_store.shard() : uint64_t{0}) &
                           (m_store.shards() >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_store.shards()) - 1);
     if (mask == 0)
@@ -227,9 +231,77 @@ void shard_node::invalidate(std::string bucket, std::string key, std::function<v
         return;
     }
     m_c.hot_drops_out += static_cast<uint64_t>(std::popcount(mask));
+    std::string id = holder_id(bucket, key);
+    dropping& on_way = m_key_dropping[id];
+    on_way.mask |= mask;
+    ++on_way.drops;
     // A sibling that is gone holds nothing when it comes back, so it is not waited for.
     const std::string payload = wire::encode_hot_drop(bucket, key);
-    each_peer([payload](uint32_t) { return payload; }, [](uint32_t, bool, std::string_view) {}, std::move(done), mask);
+    // A sibling the drop did not reach may still hold the copy, so it stays a holder of the key.
+    each_peer([payload](uint32_t) { return payload; },
+              [this, b = std::move(bucket), k = std::move(key)](uint32_t peer, bool ok, std::string_view)
+              {
+                  if (!ok)
+                      hold_key(b, k, peer < 64 ? uint64_t{1} << peer : ~uint64_t{0});
+              },
+              [this, id = std::move(id), done = std::move(done)]()
+              {
+                  if (const auto it = m_key_dropping.find(id); it != m_key_dropping.end() && --it->second.drops == 0)
+                      m_key_dropping.erase(it);
+                  done();
+              },
+              mask);
+}
+
+const std::string& shard_node::holder_id(std::string_view bucket, std::string_view key)
+{
+    m_holder_id.assign(bucket);
+    m_holder_id.push_back('\0');
+    m_holder_id.append(key);
+    return m_holder_id;
+}
+
+void shard_node::hold_key(std::string_view bucket, std::string_view key, uint64_t bit)
+{
+    const uint32_t slot = object_slot(bucket, key);
+    const std::string& id = holder_id(bucket, key);
+    if (const auto it = m_key_holders.find(id); it != m_key_holders.end())
+    {
+        it->second |= bit;
+        return;
+    }
+    if (m_key_holders.size() >= m_key_holders_max)
+    {
+        m_holders[slot] |= bit;
+        return;
+    }
+    m_key_holders.emplace(id, bit);
+    ++m_slot_keys[slot];
+}
+
+uint64_t shard_node::take_holders(std::string_view bucket, std::string_view key)
+{
+    const uint32_t slot = object_slot(bucket, key);
+    uint64_t held = m_holders[slot];
+    if (m_slot_keys[slot] == 0)
+        return held;
+    if (const auto it = m_key_holders.find(holder_id(bucket, key)); it != m_key_holders.end())
+    {
+        held |= it->second;
+        m_key_holders.erase(it);
+        --m_slot_keys[slot];
+    }
+    return held;
+}
+
+uint64_t shard_node::holders(std::string_view bucket, std::string_view key)
+{
+    const uint32_t slot = object_slot(bucket, key);
+    uint64_t held = m_holders[slot];
+    if (m_slot_keys[slot] != 0)
+        if (const auto it = m_key_holders.find(holder_id(bucket, key)); it != m_key_holders.end())
+            held |= it->second;
+    return held;
 }
 
 void shard_node::hold(uint32_t owner, std::string bucket, std::string key, const object_meta& read,
@@ -1388,7 +1460,7 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
                 if (!cur || !(*cur == e.meta))
                     continue;
                 // A sibling past the 64 a mask can name is counted as any of them, which tells all and misses none.
-                m_holders[object_slot(e.bucket, e.key)] |= from < 64 ? uint64_t{1} << from : ~uint64_t{0};
+                hold_key(e.bucket, e.key, from < 64 ? uint64_t{1} << from : ~uint64_t{0});
                 held[i] = 1;
             }
             reply(true, wire::encode_held(held));

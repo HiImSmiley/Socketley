@@ -320,12 +320,12 @@ struct cluster : shard_transport
     }
 
     put_result put(uint32_t s, const std::string& bucket, const std::string& key,
-                   const std::string& body, bool create_only = false, object_meta meta = {})
+                   const std::string& body, bool create_only = false, object_meta meta = {}, bool plain = false)
     {
         put_result out;
         bool fired = false;
         auto op = begin(s, bucket, key, body, create_only,
-                        [&](put_result r) { out = std::move(r); fired = true; }, std::move(meta));
+                        [&](put_result r) { out = std::move(r); fired = true; }, std::move(meta), plain);
         REQUIRE(until([&] { return fired; }));
         return out;
     }
@@ -865,7 +865,58 @@ static std::string same_slot(const std::string& bucket, const std::string& key, 
     }
 }
 
-TEST_CASE("a change is dropped only on the siblings that read from its slot, and on none for a slot nobody read")
+template <>
+struct test_access<shard_node>
+{
+    static void limit(shard_node& n, size_t max) { n.m_key_holders_max = max; }
+    static size_t held_keys(const shard_node& n) { return n.m_key_holders.size(); }
+};
+
+template <>
+struct test_access<object_store>
+{
+    // The copy of a key given up as a full cache gives up its coldest.
+    static void evict(object_store& s, std::string_view bucket, std::string_view key)
+    {
+        if (const auto h = s.m_hot.locate(s.hot_id(bucket, key)))
+        {
+            s.m_hot_bytes -= object_store::held_bytes(s.m_hot.key(h), s.m_hot.value(h));
+            s.m_hot.erase(h);
+        }
+    }
+    // The place of a key's record kept as a read through its owner's segment file keeps it, for the copy held.
+    static void place(object_store& s, const std::string& bucket, const std::string& key,
+                      const std::shared_ptr<seg_file>& f, const object_meta* read = nullptr)
+    {
+        object_store::hot_hit hit;
+        if (!read)
+        {
+            REQUIRE(s.hot_find(bucket, key, hit));
+            read = hit.meta;
+        }
+        s.loc_put_foreign(bucket, key, s.hot_epoch(), *read, f, 0, 1);
+    }
+    static size_t places(const object_store& s) { return s.m_foreign_at.size(); }
+    // Every place kept looks read through a file opened too long ago to read through again.
+    static void age_places(object_store& s)
+    {
+        for (auto& [id, at] : s.m_foreign_at)
+            if (const auto f = at.file.lock())
+                f->opened_ms -= object_store::seg_file_ms;
+    }
+    // Every place kept is read through a file opened just now whose every read fails, kept alive by the caller.
+    static std::shared_ptr<seg_file> break_places(object_store& s)
+    {
+        auto f = std::make_shared<seg_file>();
+        f->opened_ms = s.now_ms();
+        f->fd = std::make_shared<const int>(-1);
+        for (auto& [id, at] : s.m_foreign_at)
+            at.file = f;
+        return f;
+    }
+};
+
+TEST_CASE("a change is dropped only on the siblings that hold its key, and each is told once per copy it asked for")
 {
     tmpdir d;
     cluster c(d.path, 4);
@@ -880,48 +931,204 @@ TEST_CASE("a change is dropped only on the siblings that read from its slot, and
     REQUIRE(c.del(a, "bkt", key) == st::ok);
     CHECK(drops_sent(c) == 0);
 
-    // One sibling reads it, and only that one is told of the next change, wherever it lands, and of every one after.
+    // One sibling reads it, and only that one is told of the next change, wherever it lands; the one after that tells
+    // nobody, since the drop ended the hold.
     REQUIRE(c.put(owner, "bkt", key, pattern(3000, 7)).status == st::ok);
     REQUIRE(c.warm(a, "bkt", key));
-    CHECK(c.m[owner]->node->holders(object_slot("bkt", key)) == uint64_t{1} << a);
+    CHECK(c.m[owner]->node->holders("bkt", key) == uint64_t{1} << a);
     REQUIRE(c.put(b, "bkt", key, pattern(3000, 8)).status == st::ok);
     CHECK(drops_sent(c) == 1);
     CHECK(c.copies("bkt", key) == 0);
+    CHECK(c.m[owner]->node->holders("bkt", key) == 0);
     REQUIRE(c.put(b, "bkt", key, pattern(3000, 9)).status == st::ok);
-    CHECK(drops_sent(c) == 2);
+    CHECK(drops_sent(c) == 1);
 
-    // Another key of the slot is kept without asking and dropped like the first; one of another slot is told to nobody.
-    REQUIRE(c.put(owner, "bkt", near, pattern(3000, 10)).status == st::ok);
-    CHECK(drops_sent(c) == 3);
+    // A read after the first change asks again and is told of the next, so it never keeps a replaced version.
+    std::string body;
+    REQUIRE(c.warm(a, "bkt", key));
+    REQUIRE(c.held(a, "bkt", key, &body));
+    CHECK(body == pattern(3000, 9));
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 10)).status == st::ok);
+    CHECK(drops_sent(c) == 2);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 10));
+
+    // Another key of the slot is asked for on its own, and a change of one key of the slot tells no holder of another.
+    REQUIRE(c.put(owner, "bkt", near, pattern(3000, 11)).status == st::ok);
+    CHECK(drops_sent(c) == 2);
     const uint64_t asked = c.m[a]->node->counters().hot_holds_out;
     REQUIRE(c.warm(a, "bkt", near));
-    CHECK(c.m[a]->node->counters().hot_holds_out == asked);
-    REQUIRE(c.put(b, "bkt", near, pattern(3000, 11)).status == st::ok);
-    CHECK(drops_sent(c) == 4);
+    CHECK(c.m[a]->node->counters().hot_holds_out == asked + 1);
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 12)).status == st::ok);
+    CHECK(drops_sent(c) == 2);
+    CHECK(c.held(a, "bkt", near));
+    REQUIRE(c.put(b, "bkt", near, pattern(3000, 13)).status == st::ok);
+    CHECK(drops_sent(c) == 3);
     CHECK(c.copies("bkt", near) == 0);
-    REQUIRE(c.put(owner, "bkt", far, pattern(3000, 12)).status == st::ok);
-    CHECK(drops_sent(c) == 4);
+    REQUIRE(c.put(owner, "bkt", far, pattern(3000, 14)).status == st::ok);
+    CHECK(drops_sent(c) == 3);
 
     // Two readers, and a delete landed on one of them drops both.
     REQUIRE(c.warm(a, "bkt", key));
     REQUIRE(c.warm(b, "bkt", key));
     REQUIRE(c.del(a, "bkt", key) == st::ok);
-    CHECK(drops_sent(c) == 6);
+    CHECK(drops_sent(c) == 5);
     CHECK(c.copies("bkt", key) == 0);
-    std::string body;
     CHECK(c.get(b, "bkt", key, body) == st::no_such_key);
+    CHECK(test_access<shard_node>::held_keys(*c.m[owner]->node) == 0);
 
     // An owner that started again is asked again before a copy of its keys is kept.
-    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 13)).status == st::ok);
+    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 15)).status == st::ok);
     c.m[a]->store->hot_forget_owner(owner);
     const uint64_t before = c.m[a]->node->counters().hot_holds_out;
     REQUIRE(c.warm(a, "bkt", key));
     CHECK(c.m[a]->node->counters().hot_holds_out == before + 1);
+
+    // The place of a held key is kept without asking, and a copy given up for room is kept again without asking while
+    // the place is, as the owner holds this shard until the key's next change; that change still reaches it.
+    const uint64_t kept = c.m[a]->node->counters().hot_holds_out;
+    const auto file = std::make_shared<seg_file>();
+    test_access<object_store>::place(*c.m[a]->store, "bkt", key, file);
+    c.settle();
+    CHECK(c.m[a]->node->counters().hot_holds_out == kept);
+    object_store::hot_hit hit;
+    REQUIRE(c.m[a]->store->hot_find("bkt", key, hit));
+    const object_meta read = *hit.meta;
+    const std::string copy = *hit.body;
+    test_access<object_store>::evict(*c.m[a]->store, "bkt", key);
+    REQUIRE_FALSE(c.held(a, "bkt", key));
+    // What a read through the place brings back.
+    c.m[a]->store->hot_put_foreign("bkt", key, c.m[a]->store->hot_epoch(), read, copy);
+    c.settle();
+    CHECK(c.held(a, "bkt", key));
+    CHECK(c.m[a]->node->counters().hot_holds_out == kept);
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 16)).status == st::ok);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 16));
+    REQUIRE(c.warm(a, "bkt", key));
+    CHECK(c.m[a]->node->counters().hot_holds_out > kept);
+
+    // A copy read while the hold of its place is on its way asks nothing more and is kept by that hold's answer; the
+    // change after it still reaches the copy.
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 17)).status == st::ok);
+    REQUIRE(c.warm(a, "bkt", key));
+    REQUIRE(c.m[a]->store->hot_find("bkt", key, hit));
+    const object_meta now = *hit.meta;
+    const std::string fresh = *hit.body;
+    test_access<object_store>::evict(*c.m[a]->store, "bkt", key);
+    const uint64_t first = c.m[a]->node->counters().hot_holds_out;
+    test_access<object_store>::place(*c.m[a]->store, "bkt", key, file, &now);
+    c.m[a]->store->hot_put_foreign("bkt", key, c.m[a]->store->hot_epoch(), now, fresh);
+    CHECK(c.m[a]->node->counters().hot_holds_out == first + 1);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    c.settle();
+    CHECK(c.held(a, "bkt", key, &body));
+    CHECK(body == pattern(3000, 17));
+    CHECK(c.m[a]->node->counters().hot_holds_out == first + 1);
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 18)).status == st::ok);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 18));
+}
+
+TEST_CASE("a write landed on a sibling reads what its owner has of the key without becoming a holder of it")
+{
+    tmpdir d;
+    cluster c(d.path, 4);
+    REQUIRE(c.make_bucket(0, "bkt") == st::ok);
+    const std::string key = "k";
+    const uint32_t owner = object_owner("bkt", key, 4);
+    const uint32_t a = (owner + 1) % 4, b = (owner + 2) % 4;
+    // Bodies sent as S3 sends them, so each is a record of the owner's log that a sibling finds through its owner.
+    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 1), false, {}, true).status == st::ok);
+    const uint64_t asked = c.m[a]->node->counters().hot_holds_out + c.m[b]->node->counters().hot_holds_out;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        REQUIRE(c.put(a, "bkt", key, pattern(3000, 2 + i), false, {}, true).status == st::ok);
+        REQUIRE(c.put(b, "bkt", key, pattern(3000, 5 + i), false, {}, true).status == st::ok);
+    }
+    c.settle();
+    CHECK(c.m[a]->node->counters().hot_holds_out + c.m[b]->node->counters().hot_holds_out == asked);
+    CHECK(c.m[owner]->node->holders("bkt", key) == 0);
+    CHECK(drops_sent(c) == 0);
+    std::string body;
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 7));
+}
+
+TEST_CASE("a hold past the table's bound is kept by its slot, which drops that sibling for every key of the slot")
+{
+    tmpdir d;
+    cluster c(d.path, 4);
+    REQUIRE(c.make_bucket(0, "bkt") == st::ok);
+    const std::string key = "k", near = same_slot("bkt", key, true);
+    const uint32_t owner = object_owner("bkt", key, 4);
+    const uint32_t a = (owner + 1) % 4, b = (owner + 2) % 4;
+    test_access<shard_node>::limit(*c.m[owner]->node, 0);
+    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 1)).status == st::ok);
+    REQUIRE(c.put(owner, "bkt", near, pattern(3000, 2)).status == st::ok);
+    REQUIRE(c.warm(a, "bkt", key));
+    REQUIRE(c.warm(a, "bkt", near));
+    CHECK(test_access<shard_node>::held_keys(*c.m[owner]->node) == 0);
+    // Each change of either key tells the holder, again and again, and its copy is never one the owner replaced.
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        REQUIRE(c.put(b, "bkt", key, pattern(3000, 10 + i)).status == st::ok);
+        CHECK(drops_sent(c) == 2 * i + 1);
+        CHECK_FALSE(c.held(a, "bkt", key));
+        REQUIRE(c.put(b, "bkt", near, pattern(3000, 20 + i)).status == st::ok);
+        CHECK(drops_sent(c) == 2 * i + 2);
+        CHECK_FALSE(c.held(a, "bkt", near));
+        REQUIRE(c.warm(a, "bkt", key));
+        REQUIRE(c.warm(a, "bkt", near));
+    }
 }
 
 // The two homes a small plain body has on its owner: a file taken from the bucket's pool, or a record of the bucket's
 // segment log. A change is answered only after every sibling that read the key has dropped it, whichever it took. (A
 // body past the log's largest is past what a sibling keeps a copy of too, hot_max_object, so no drop waits for it.)
+TEST_CASE("a sibling's place of a record that aged or read wrong is found again without a new hold, which still holds")
+{
+    tmpdir d;
+    cluster c(d.path, 4);
+    REQUIRE(c.make_bucket(0, "bkt") == st::ok);
+    const std::string key = "k";
+    const uint32_t owner = object_owner("bkt", key, 4), a = (owner + 1) % 4, b = (owner + 2) % 4;
+    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 1), false, {}, true).status == st::ok);
+    c.settle();
+    REQUIRE(c.warm(a, "bkt", key));
+    REQUIRE(test_access<object_store>::places(*c.m[a]->store) == 1);
+    const uint64_t kept = c.m[a]->node->counters().hot_holds_out;
+    std::string body;
+
+    // The owner holds this shard until the key's next change, however old the file of the place it read through.
+    test_access<object_store>::evict(*c.m[a]->store, "bkt", key);
+    test_access<object_store>::age_places(*c.m[a]->store);
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 1));
+    c.settle();
+    CHECK(c.m[a]->node->counters().hot_holds_out == kept);
+    CHECK(test_access<object_store>::places(*c.m[a]->store) == 1);
+
+    // A place that reads wrong is found again the same way.
+    const auto broken = test_access<object_store>::break_places(*c.m[a]->store);
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 1));
+    c.settle();
+    CHECK(c.m[a]->node->counters().hot_holds_out == kept);
+
+    // And the change after it still reaches this shard.
+    REQUIRE(c.warm(a, "bkt", key));
+    CHECK(c.m[a]->node->counters().hot_holds_out == kept);
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 2), false, {}, true).status == st::ok);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    CHECK(test_access<object_store>::places(*c.m[a]->store) == 0);
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 2));
+}
+
 static void drop_on_its_way(uint64_t seg_max, size_t size, bool record)
 {
     tmpdir d;
@@ -1171,6 +1378,7 @@ TEST_CASE("a sibling that cannot be reached does not stop a commit or a delete f
     CHECK(c.m[0]->node->counters().peer_failures > failed);
     // The sibling that could be told has dropped it; the one that could not is what a restart would empty.
     CHECK_FALSE(c.held(1, "bkt", key));
+    // The one that could not be told stays a holder of the key, so the delete tries it again.
     failed = c.m[0]->node->counters().peer_failures;
     CHECK(c.del(0, "bkt", key) == st::ok);
     CHECK(c.m[0]->node->counters().peer_failures > failed);

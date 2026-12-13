@@ -13,8 +13,11 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "../../shared/ipc/cache_shard_map.h"
+#include "../../shared/util/test_access.h"
+#include "../../shared/util/transparent_string.h"
 #include "multipart.h"
 #include "object_store.h"
 #include "shard_wire.h"
@@ -106,10 +109,10 @@ public:
     void announce_start(std::function<void(bool)> done);
     // Sends the holds asked for since the last call, one message per owner, which the runtime does once a turn.
     void flush_holds();
-    // Every copy a sibling holds of this shard's keys is now in a slot it asked about, so a drop goes only to those.
+    // Every copy a sibling holds of this shard's keys is now one it asked about, so a drop goes only to those.
     void trust_holders() { m_holders_known = true; }
-    // The siblings that may hold a copy of a key in `slot`.
-    uint64_t holders(uint32_t slot) const { return m_holders[slot]; }
+    // The siblings that may hold a copy of the current version of a key.
+    uint64_t holders(std::string_view bucket, std::string_view key);
 
     // ── Buckets are made and dropped by shard 0 and told to the rest ────────
     // `owner` is the id of the user that makes it, empty for the default owner.  Each change but a `quiet` one, which
@@ -201,8 +204,28 @@ private:
     // The number of the last change shard 0 asked the others to prepare for.
     uint64_t m_doc_seq{0};
     std::string m_doc_fault;
-    // The siblings that may hold a copy of a key of each slot, one bit per shard, kept for the life of this shard
-    // so that a change never finds a sibling missing that an earlier change of the slot still had to tell.
+    friend struct test_access<shard_node>;
+    // Notes a sibling as holding the current version of a key.
+    void hold_key(std::string_view bucket, std::string_view key, uint64_t bit);
+    // The siblings to tell of a change of a key, forgotten as they are told: each asks again for the next version.
+    uint64_t take_holders(std::string_view bucket, std::string_view key);
+    const std::string& holder_id(std::string_view bucket, std::string_view key);
+    // The siblings holding each held key, one bit per shard, by bucket '\0' key: a change drops only those of its key.
+    std::unordered_map<std::string, uint64_t, string_hash, string_equal> m_key_holders;
+    // How many of those keys each slot has, so a change of a key nobody holds costs no hash.
+    std::vector<uint32_t> m_slot_keys = std::vector<uint32_t>(cache_slot_count, 0);
+    std::string m_holder_id;
+    // The siblings the drops of a key on their way go to, and how many are on their way: a change meanwhile drops them
+    // too, since the copy the first is for may still be read.
+    struct dropping
+    {
+        uint64_t mask{0};
+        uint32_t drops{0};
+    };
+    std::unordered_map<std::string, dropping, string_hash, string_equal> m_key_dropping;
+    // Past this many held keys a hold is kept by its slot for the life of this shard, which drops the sibling for every
+    // key of the slot: a sibling evicts a copy without saying so, and a key nobody changes would stay in the table.
+    size_t m_key_holders_max{size_t{1} << 16};
     std::vector<uint64_t> m_holders = std::vector<uint64_t>(cache_slot_count, 0);
     bool        m_holders_known{false};
     // The holds waiting for the end of the turn, by owner, and what each was asked with.

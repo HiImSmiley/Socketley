@@ -138,9 +138,8 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
     ++store->m_inflight;
     ++store->m_puts_active;
 
-    // The owner knows the object there when finish() asks; another shard reads its file now, beside the body's
-    // arrival -- the file itself, not through the hot cache, whose copy would make this shard one the owner tells of
-    // every change of the slot after.
+    // The owner knows the object there when finish() asks; another shard reads it now, beside the body's arrival,
+    // keeping neither a copy nor its place, either of which would make this shard one the owner tells of every change.
     m_there_known = !m_carry_id || store->owns(m_bucket, m_key);
     if (!m_there_known)
     {
@@ -169,7 +168,7 @@ void put_op::begin(object_store* store, std::string bucket, std::string key, obj
                 self->m_finish_wait = false;
                 self->finish_now();
             }
-        });
+        }, false);
     }
 
     object_store::bucket* b = store->find_bucket(m_bucket);

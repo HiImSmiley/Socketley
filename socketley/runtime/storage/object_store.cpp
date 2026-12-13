@@ -282,34 +282,46 @@ void object_store::hot_put_foreign(std::string_view bucket_name, std::string_vie
     const bool whole = body.size() == read.size && read.size <= hot_max_object;
     if ((!whole && !body.empty()) || !hot_foreign_fresh(bucket_name, key, epoch))
         return;
-    // A read that began after the owner started dropping this shard for the key's slot is caught by the drop epoch alone.
-    const uint32_t slot = object_slot(bucket_name, key);
-    if (!m_peers || (m_held_since[slot] != 0 && epoch >= m_held_since[slot]))
+    const std::string& id = hot_id(bucket_name, key);
+    if (!m_peers || held_foreign(id))
     {
-        hot_insert(hot_id(bucket_name, key), read, body, nullptr);
+        hot_insert(id, read, body, nullptr);
         return;
     }
-    // Otherwise the owner first says the version read is current, and from then on drops this shard for the slot.
+    // The hold its place was read with is on its way, and keeps this copy too when it says the version is current.
+    if (!m_loc_asked.empty())
+        if (const auto it = m_loc_asked.find(id); it != m_loc_asked.end())
+        {
+            it->second = {true, epoch, read, std::string(body)};
+            return;
+        }
+    // The owner first says the version read is current, and drops this shard with the change that replaces it.
     auto alive = m_alive;
     m_peers->hold(owner_of(bucket_name, key), std::string(bucket_name), std::string(key), read,
-        [this, alive, epoch, slot, read, b = std::string(bucket_name), k = std::string(key), kept = std::string(body)](bool current)
+        [this, alive, epoch, read, b = std::string(bucket_name), k = std::string(key), kept = std::string(body)](bool current)
         {
             if (!*alive || !current || !hot_foreign_fresh(b, k, epoch))
                 return;
-            if (m_held_since[slot] == 0)
-            {
-                hot_note_drop(~uint64_t{0});
-                m_held_since[slot] = m_drop_epoch;
-            }
             hot_insert(hot_id(b, k), read, kept, nullptr);
         });
+}
+
+bool object_store::held_foreign(const std::string& id)
+{
+    // A place or a copy of another shard's key is kept only from its owner's hold to its drop, which takes both.
+    if (!m_foreign_at.empty() && m_foreign_at.contains(id))
+        return true;
+    if (m_hot.empty())
+        return false;
+    const auto h = m_hot.locate(id);
+    return h && !m_hot.value(h).live;
 }
 
 void object_store::loc_put_foreign(std::string_view bucket_name, std::string_view key, uint64_t epoch,
                                    const object_meta& read, const std::shared_ptr<seg_file>& f, uint64_t pos,
                                    uint32_t len)
 {
-    if (!loc_fresh(bucket_name, key, epoch))
+    if (epoch == unkept_epoch || !loc_fresh(bucket_name, key, epoch))
         return;
     const auto put = [this, w = std::weak_ptr<seg_file>(f), pos, len](std::string_view b, std::string_view k)
     {
@@ -317,25 +329,32 @@ void object_store::loc_put_foreign(std::string_view bucket_name, std::string_vie
             m_foreign_at.clear();
         m_foreign_at.insert_or_assign(std::string(hot_id(b, k)), foreign_loc{w, pos, len});
     };
-    // Kept as a hot copy is: once the owner drops this shard for the key's slot, it says when the key changes.
-    const uint32_t slot = object_slot(bucket_name, key);
-    if (!m_peers || (m_held_since[slot] != 0 && epoch >= m_held_since[slot]))
+    // Kept as a hot copy is: the owner says the version read is current, and drops this shard when the key changes.
+    const std::string& id = hot_id(bucket_name, key);
+    if (!m_peers || held_foreign(id))
     {
         put(bucket_name, key);
         return;
     }
     auto alive = m_alive;
+    m_loc_asked.try_emplace(id);
     m_peers->hold(owner_of(bucket_name, key), std::string(bucket_name), std::string(key), read,
-        [this, alive, epoch, slot, put, b = std::string(bucket_name), k = std::string(key)](bool current)
+        [this, alive, epoch, read, put, b = std::string(bucket_name), k = std::string(key)](bool current)
         {
-            if (!*alive || !current || !loc_fresh(b, k, epoch))
+            if (!*alive)
                 return;
-            if (m_held_since[slot] == 0)
+            loc_wait w;
+            if (const auto it = m_loc_asked.find(hot_id(b, k)); it != m_loc_asked.end())
             {
-                hot_note_drop(~uint64_t{0});
-                m_held_since[slot] = m_drop_epoch;
+                w = std::move(it->second);
+                m_loc_asked.erase(it);
             }
-            put(b, k);
+            if (!current)
+                return;
+            if (loc_fresh(b, k, epoch))
+                put(b, k);
+            if (w.copy && same_version(w.read, read) && hot_foreign_fresh(b, k, w.epoch))
+                hot_insert(hot_id(b, k), w.read, w.body, nullptr);
         });
 }
 
@@ -424,10 +443,6 @@ void object_store::hot_invalidate(std::string_view bucket_name, std::string_view
 void object_store::hot_forget_owner(uint32_t shard)
 {
     hot_note_drop(0);
-    // The owner started again and drops nobody for a slot until it is asked again.
-    for (uint32_t slot = 0; slot < cache_slot_count; ++slot)
-        if (cache_shard_of_slot(slot, m_opts.nshards) == shard)
-            m_held_since[slot] = 0;
     std::erase_if(m_foreign_at, [&](const auto& e)
     {
         const size_t z = e.first.find('\0');
@@ -3968,15 +3983,16 @@ void object_store::replace_body(std::string bucket_name, std::string key, std::s
 // ─── Reading an object ──────────────────────────────────────────────────────
 
 void object_store::open_object(std::string_view bucket_name, std::string_view key_sv,
-                               size_t prefetch, std::function<void(open_result)> cb)
+                               size_t prefetch, std::function<void(open_result)> cb, bool keep)
 {
     if (!m_durable.empty() &&
-        durable_hold(bucket_name, key_sv, [this, b = std::string(bucket_name), k = std::string(key_sv), prefetch, cb]() mutable
+        durable_hold(bucket_name, key_sv,
+                     [this, b = std::string(bucket_name), k = std::string(key_sv), prefetch, cb, keep]() mutable
         {
-            open_object_now(b, k, prefetch, std::move(cb));
+            open_object_now(b, k, prefetch, std::move(cb), keep);
         }))
         return;
-    open_object_now(bucket_name, key_sv, prefetch, std::move(cb));
+    open_object_now(bucket_name, key_sv, prefetch, std::move(cb), keep);
 }
 
 void object_store::open_object_own(std::string_view bucket_name, std::string_view key_sv, size_t prefetch,
@@ -3986,7 +4002,7 @@ void object_store::open_object_own(std::string_view bucket_name, std::string_vie
 }
 
 void object_store::open_object_now(std::string_view bucket_name, std::string_view key_sv, size_t prefetch,
-                                   std::function<void(open_result)> cb)
+                                   std::function<void(open_result)> cb, bool keep)
 {
     bucket* b = find_bucket(bucket_name);
     if (!b || b->closing)
@@ -4003,7 +4019,7 @@ void object_store::open_object_now(std::string_view bucket_name, std::string_vie
     // Another shard's key: where its record was read before, while its owner has not dropped it, else its file.
     if (m_peers && m_opts.nshards > 1 && !owns(bucket_name, key_sv))
     {
-        const uint64_t epoch = m_drop_epoch;
+        const uint64_t epoch = keep ? m_drop_epoch : unkept_epoch;
         if (!m_foreign_at.empty())
             if (const auto it = m_foreign_at.find(hot_id(bucket_name, key_sv)); it != m_foreign_at.end())
             {
@@ -4021,12 +4037,14 @@ void object_store::open_object_now(std::string_view bucket_name, std::string_vie
                                 cb(std::move(o));
                                 return;
                             }
-                            m_foreign_at.erase(hot_id(bn, k));
+                            // Only the place is wrong; the entry stays as the owner's hold, which only its drop ends.
+                            if (const auto at = m_foreign_at.find(hot_id(bn, k)); at != m_foreign_at.end())
+                                at->second.file.reset();
                             open_foreign(std::move(bn), std::move(k), prefetch, epoch, std::move(cb));
                         });
                     return;
                 }
-                m_foreign_at.erase(it);
+                // A file too old to read through is opened again, and the place found there is kept without a new hold.
             }
         open_foreign(std::string(bucket_name), std::string(key_sv), prefetch, epoch, std::move(cb));
         return;
