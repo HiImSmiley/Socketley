@@ -47,20 +47,6 @@ struct buf_ring_pool
     bool     cursor_ok{true};
 };
 
-// Work a loop is handed in shared memory, which no completion reports: asked while the loop spins and before it
-// sleeps, so a frame that came in that way ends the wait as a completion would.
-class idle_watch
-{
-public:
-    virtual ~idle_watch() = default;
-    // Work waiting now.
-    virtual bool ready() = 0;
-    // Said just before the loop sleeps: false when work came in meanwhile, and then it does not sleep.
-    virtual bool sleep() = 0;
-    // After the sleep, whatever ended it.
-    virtual void woke() = 0;
-};
-
 class event_loop
 {
     friend struct test_access<event_loop>;
@@ -123,8 +109,6 @@ public:
     // One pass of run()'s completion drain for a caller that owns the thread,
     // using the same body run() does, and observing no stop eventfd.
     uint32_t poll_completions(int timeout_ms = 0);
-    // What poll_completions() asks besides the ring before it spins on or sleeps; null for none.
-    void set_idle_watch(idle_watch* w) { m_idle = w; }
 
     void request_stop();
     int get_signal_write_fd() const;
@@ -443,8 +427,6 @@ public:
 
     // Every nanosecond this loop has spun waiting for work, so a load read off the thread's CPU time can leave it out.
     uint64_t spun_total_ns() const { return m_spun_total_ns; }
-    // Entries into the kernel ring this loop made, each one syscall.
-    uint64_t entries() const { return m_entries; }
 
     // The CPU set this loop was configured with.
     const cpu_set_spec& cpus() const { return m_cpus; }
@@ -537,7 +519,6 @@ private:
     uint64_t m_spun_ns{0};
     uint64_t m_slept_ns{0};
     uint64_t m_spun_total_ns{0};
-    uint64_t m_entries{0};
     bool     m_cpu_contended{false};
     bool     m_spin_over_budget{false};
     // Closes the window at `now`: the core is contended when this thread waited for it more than a 32nd of the
@@ -546,12 +527,6 @@ private:
     // Waits in user space from `from` until the kernel flags queued work or a completion is posted, entering the ring
     // only then, up to `ns`; true with `cqe` set when it found one, and `end` the clock when it stopped.
     bool spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& cqe, uint64_t& end);
-    // An entry is owed when submissions wait or the kernel holds task work, or cannot say whether it does.
-    bool entry_owed() const
-    {
-        return m_pending_submissions > 0 || !m_taskrun_flag
-            || (IO_URING_READ_ONCE(*m_ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0;
-    }
     // Spins that found work and sleeps a spin would have caught, less spins that found nothing and longer sleeps; a
     // quiet turn spins only while it is positive, so spinning ends within SPIN_SCORE_MAX / SPIN_MISS spins of the last
     // message.
@@ -559,7 +534,6 @@ private:
     // A miss costs a whole spin and a catch saves about one sleep, so spinning goes on only where two of three catch.
     static constexpr int SPIN_MISS = 2;
     int      m_spin_score{1};
-    idle_watch* m_idle{nullptr};
     // Sleeps with no spin before them, of which every SLEEP_SAMPLE-th is timed for the score and the window.
     static constexpr uint32_t SLEEP_SAMPLE = 8;
     uint32_t m_sleeps{0};

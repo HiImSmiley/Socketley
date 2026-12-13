@@ -439,8 +439,6 @@ public:
                 // slept up to thirty seconds on a peer link the same refusal
                 // had left unarmed -- and a one-shard worker has no mesh at
                 // all, so the walk was over nothing.
-                if (m_waker && m_waker->needs_wake())
-                    wait_ms = std::min(wait_ms, ctl_fallback_ms);
                 for_each_link([&](shard_link& link) {
                     if (link.needs_wake())
                         wait_ms = std::min(wait_ms, ctl_fallback_ms);
@@ -513,8 +511,6 @@ public:
             });
             if (m_link_recv)
                 m_link_recv->pump();
-            if (m_waker)
-                m_waker->arm();
 
             // Once per turn, because the condition it waits for is a property
             // of this turn and not of any one completion.
@@ -769,16 +765,6 @@ private:
             for (const auto& link : m_mesh_links)
                 held += link->held();
             s.detail += "mesh_held:"    + std::to_string(held) + "\n";
-            size_t rings = 0;
-            uint64_t ring_frames = 0;
-            for (const auto& link : m_mesh_links)
-            {
-                rings += link->ring_up() ? 1 : 0;
-                ring_frames += link->ring_frames();
-            }
-            s.detail += "mesh_rings:"       + std::to_string(rings) + "\n";
-            s.detail += "mesh_ring_frames:" + std::to_string(ring_frames) + "\n";
-            s.detail += "mesh_ring_wakes:"  + std::to_string(m_waker ? m_waker->wakes() : 0) + "\n";
 
             // The same three for other runtimes, separate lines because a
             // sibling crossing and a cross-runtime one are answered by
@@ -1149,20 +1135,6 @@ private:
             m_mesh_shards = std::min(cfg.shards, max_shards);
             // Read once, here: a cache's links carry client descriptors unless the operator said 0.
             m_hand_off = cfg.type == runtime_cache && socketley::settings::flag("SOCKETLEY_CACHE_HANDOFF", true);
-            // Each link's frames through rings in shared memory unless the operator said 0; a ring's size shares
-            // 4 MiB a shard among its siblings, between 64 KiB and 1 MiB.
-            if (socketley::settings::flag("SOCKETLEY_MESH_RING", true))
-            {
-                auto waker = std::make_unique<mesh_waker>();
-                if (waker->open())
-                {
-                    m_waker = std::move(waker);
-                    const size_t share = (size_t{4} << 20) / std::max<uint32_t>(1, m_mesh_shards - 1);
-                    m_ring_cap = size_t{64} << 10;
-                    while (m_ring_cap * 2 <= std::min(share, size_t{1} << 20))
-                        m_ring_cap *= 2;
-                }
-            }
             for (uint32_t j = 0; j < m_mesh_shards; ++j)
             {
                 if (j == me || (g_inherited_mesh & (uint64_t{1} << j)) == 0)
@@ -1226,11 +1198,6 @@ private:
         // the daemon gave none, so a sibling's crossings are counted by route and its link can arrive later.
         for (auto& link : m_mesh_links)
             link->attach(m_loop);
-        if (m_waker)
-        {
-            m_waker->attach(m_loop);
-            m_loop.set_idle_watch(&m_ring_idle);
-        }
         if (m_mesh_wired)
             for (uint32_t j = 0; j < m_mesh_shards; ++j)
             {
@@ -1850,8 +1817,6 @@ private:
         link->set_noter(&worker_mesh_note);
         if (m_hand_off)
             link->enable_fd_passing(&worker_mesh_handoff);
-        if (m_waker)
-            link->enable_ring(m_waker.get(), m_ring_cap);
         return link;
     }
 
@@ -3004,33 +2969,6 @@ private:
     bool     m_mesh_wired{false};
     uint32_t m_mesh_shards{0};
     bool     m_hand_off{false};
-    // The eventfd the siblings wake this shard by when a ring of its says it sleeps, and each ring's size.
-    std::unique_ptr<mesh_waker> m_waker;
-    size_t   m_ring_cap{0};
-    // What the loop asks of every link's ring before it spins or sleeps.
-    struct ring_idle final : idle_watch
-    {
-        worker* w;
-        explicit ring_idle(worker* owner) : w(owner) {}
-        bool ready() override
-        {
-            bool r = false;
-            w->for_each_link([&](shard_link& l) { r = r || l.ring_ready(); });
-            return r;
-        }
-        bool sleep() override
-        {
-            bool ok = true;
-            w->for_each_link([&](shard_link& l) { ok = ok && l.ring_sleep(); });
-            if (!ok)
-                woke();
-            return ok;
-        }
-        void woke() override
-        {
-            w->for_each_link([](shard_link& l) { l.ring_woke(); });
-        }
-    } m_ring_idle{this};
     // Links to restarted siblings, read from at once and written to once arm_pending_mesh() switches them in; and
     // the ends they replaced, freed once the ring is done with them.
     std::vector<std::unique_ptr<shard_link>> m_mesh_pending;

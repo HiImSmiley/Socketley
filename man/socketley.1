@@ -37018,24 +37018,6 @@ and
 .B handoff_busy
 per shard while it is on.
 .TP
-.B SOCKETLEY_MESH_RING
-.B 0
-stops two linked shards from sending each other their requests, answers and
-messages through a ring in shared memory; everything then goes over the
-socket between them, which carries descriptors either way.
-On by default wherever shards are linked.
-Each shard makes the ring it reads from, 4 MiB shared among its siblings,
-between 64 KiB and 1 MiB each, and wakes only when one says it sleeps.
-A frame longer than a quarter of the ring, or one that finds it full, goes by
-the socket, in order with the ring.
-.B "stats"
-shows
-.BR mesh_rings ,
-.B mesh_ring_frames
-and
-.B mesh_ring_wakes
-per shard.
-.TP
 .B SOCKETLEY_NO_PEER_LINKS
 Any value but
 .B 0

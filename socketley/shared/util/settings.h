@@ -178,8 +178,6 @@ inline constexpr setting table[] = {
      "shards relay through the daemon instead of to each other"},
     {"SOCKETLEY_CACHE_HANDOFF", kind::flag, audience::tuning, 0, 0, "on",
      "a sharded cache hands a connection to the shard that owns its keys"},
-    {"SOCKETLEY_MESH_RING", kind::flag, audience::tuning, 0, 0, "on",
-     "shards linked to each other send through rings in shared memory"},
     {"SOCKETLEY_NO_PEER_LINKS", kind::flag, audience::tuning, 0, 0, "off",
      "no direct links between the daemons of a cluster"},
     {"SOCKETLEY_NO_COMPANION", kind::flag, audience::tuning, 0, 0, "off",

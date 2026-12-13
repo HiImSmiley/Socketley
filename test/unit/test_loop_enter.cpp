@@ -120,38 +120,6 @@ TEST_CASE("a sleeping turn hands its queued submissions over in the entry it sle
     CHECK(took < 500.0);
 }
 
-namespace
-{
-// Work handed over in shared memory, as a shard ring is, which no completion reports.
-struct shared_work final : idle_watch
-{
-    bool work{true};
-    bool ready() override { return work; }
-    bool sleep() override { return !work; }
-    void woke() override {}
-};
-}   // namespace
-
-TEST_CASE("work in shared memory alone takes no entry into the kernel; queued task work does")
-{
-    fixture f;
-    REQUIRE(f.reader->arm());
-    f.loop.flush();
-    shared_work w;
-    f.loop.set_idle_watch(&w);
-    const uint64_t before = f.loop.entries();
-    for (int i = 0; i < 4; i++)
-        CHECK(f.loop.poll_completions(1000) == 0);
-    CHECK(f.loop.entries() == before);
-    // Bytes that came in are task work the kernel flags, which an entry runs and the reader gets.
-    REQUIRE(::write(f.far, "x", 1) == 1);
-    for (int i = 0; i < 50 && f.reader->bytes < 1; i++)
-        f.loop.poll_completions(1000);
-    CHECK(f.reader->bytes == 1);
-    CHECK(f.loop.entries() > before);
-    f.loop.set_idle_watch(nullptr);
-}
-
 TEST_CASE("a quiet turn sleeps as long as it was asked and no longer")
 {
     fixture f;
