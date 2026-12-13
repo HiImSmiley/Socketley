@@ -189,6 +189,12 @@ public:
             && m_r.hdr()->sleeping.exchange(0, std::memory_order_relaxed) != 0;
     }
 
+    // The consumer said it sleeps, and nothing of this turn waits in the ring to be published before it.
+    bool peer_sleeps() const
+    {
+        return m_local == m_published && m_r.hdr()->sleeping.load(std::memory_order_relaxed) != 0;
+    }
+
     // The socket bytes of this link the consumer has handled, which the ring may follow only once they are all of
     // those sent, or a ring frame would overtake a socket frame still on its way.
     uint64_t sock_done() const { return m_r.hdr()->sock_done.load(std::memory_order_acquire); }

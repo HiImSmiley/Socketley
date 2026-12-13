@@ -731,8 +731,9 @@ private:
     template <class Fill>
     bool put(size_t size, Fill&& fill)
     {
-        // Into the ring while every socket frame sent before has been read, so none of them is overtaken.
-        if (m_tx && size <= ring_frame_max && size <= m_tx->max_frame())
+        // Into the ring while every socket frame sent before has been read, so none of them is overtaken; to a far
+        // end that sleeps by the socket, whose read wakes it inside the turn's one entry where the ring needs a write.
+        if (m_tx && size <= ring_frame_max && size <= m_tx->max_frame() && !m_tx->peer_sleeps())
         {
             const uint64_t sent = m_writer.total() + m_sock_direct;
             if (m_done_seen != sent)

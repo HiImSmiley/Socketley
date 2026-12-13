@@ -543,6 +543,12 @@ private:
     // Waits in user space from `from` until the kernel flags queued work or a completion is posted, entering the ring
     // only then, up to `ns`; true with `cqe` set when it found one, and `end` the clock when it stopped.
     bool spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& cqe, uint64_t& end);
+    // An entry is owed when submissions wait or the kernel holds task work, or cannot say whether it does.
+    bool entry_owed() const
+    {
+        return m_pending_submissions > 0 || !m_taskrun_flag
+            || (IO_URING_READ_ONCE(*m_ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0;
+    }
     // Spins that found work and sleeps a spin would have caught, less spins that found nothing and longer sleeps; a
     // quiet turn spins only while it is positive, so spinning ends within SPIN_SCORE_MAX / SPIN_MISS spins of the last
     // message.

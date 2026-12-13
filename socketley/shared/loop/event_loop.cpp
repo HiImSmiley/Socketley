@@ -1662,7 +1662,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         if (m_pending_submissions > 0)
             enter_get_events();
     }
-    else if (timeout_ms <= 0 || (m_idle && m_idle->ready()))
+    else if (timeout_ms <= 0)
     {
         // Peeking is not enough on its own, because with DEFER_TASKRUN the
         // kernel only runs the task work that posts completions when the
@@ -1670,6 +1670,14 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         if (enter_get_events() < 0)
             return 0;
         if (!look_cqe(cqe))
+            return 0;
+    }
+    else if (m_idle && m_idle->ready())
+    {
+        // Work in shared memory needs no entry of its own: only one owed, which sends what is queued or runs task work.
+        if (entry_owed() && (enter_get_events() < 0 || !look_cqe(cqe)))
+            return 0;
+        if (!cqe)
             return 0;
     }
     else
@@ -1707,7 +1715,9 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         if (!cqe && m_idle && ((spin_end && m_idle->ready()) || !m_idle->sleep()))
         {
             m_idle->woke();
-            if (enter_get_events() < 0 || !look_cqe(cqe))
+            if (entry_owed() && (enter_get_events() < 0 || !look_cqe(cqe)))
+                return 0;
+            if (!cqe)
                 return 0;
         }
         if (!cqe)

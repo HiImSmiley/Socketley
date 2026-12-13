@@ -1160,12 +1160,28 @@ TEST_CASE("two linked shards set up rings and send through them, the socket keep
     CHECK(inode_of(got.fds[0]) == inode_of(p[0]));
     ::close(got.fds[0]);
 
-    // The far end said it sleeps: one frame wakes it through its eventfd.
+    // The far end said it sleeps: a frame goes by the socket, whose read wakes it, and no eventfd is written.
     turn(loop, a, b, 2);
-    const uint64_t wakes = wb.wakes();
+    uint64_t wakes = wb.wakes();
     REQUIRE(b.ring_sleep());
     got.seen.clear();
+    const uint64_t frames = a.ring_frames();
+    REQUIRE(a.send_note(worker_proto::frame_type::shard_note, "asleep"));
+    CHECK(a.ring_frames() == frames);
+    a.pump();
+    for (int i = 0; i < 8 && got.seen.empty(); i++)
+        loop.poll_completions(1);
+    b.ring_woke();
+    CHECK(got.seen == std::vector<std::string>{"asleep"});
+    CHECK(wb.wakes() == wakes);
+
+    // A frame put into the ring before the far end said it sleeps wakes it through its eventfd once published.
+    turn(loop, a, b, 2);
+    wakes = wb.wakes();
+    got.seen.clear();
     REQUIRE(a.send_note(worker_proto::frame_type::shard_note, "wake"));
+    CHECK(a.ring_frames() == frames + 1);
+    REQUIRE(b.ring_sleep());
     a.pump();
     for (int i = 0; i < 8 && wb.wakes() == wakes; i++)
         loop.poll_completions(1);
