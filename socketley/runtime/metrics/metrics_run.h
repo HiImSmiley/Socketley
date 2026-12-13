@@ -121,6 +121,7 @@ private:
     void pull_local(int64_t stamp, bool extra, int64_t now);
     // StatsD's port (--statsd), its datagrams taken many at a time, and what they add up to written at each flush.
     bool start_statsd(std::string& why);
+    std::unique_ptr<socketley::net::udp_port> statsd_socket(const sockaddr* a, socklen_t len, std::string& why);
     void statsd_got(socketley::net::udp_port& p, std::string_view first);
     void statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n);
     // The built-in rules and --rules read again when the file changed; false with `why` when they do not read.
@@ -208,7 +209,9 @@ private:
     socketley::http::key_bar m_wrong_keys;
 
     socketley::net::udp_ports m_udp{m_loop, *this};
+    // A socket a family, as the API listens: IPv4 and IPv6 loopback, or --bind's address.
     std::unique_ptr<socketley::net::udp_port> m_statsd_port;
+    std::unique_ptr<socketley::net::udp_port> m_statsd_port6;
     statsd_into_store m_statsd_store{m_store};
     std::unique_ptr<statsd_agg> m_statsd;
     struct statsd_batch;

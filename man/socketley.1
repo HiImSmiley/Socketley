@@ -3911,8 +3911,12 @@ field of
 .BR import ,
 and
 .B "ls \-\-json"
-shows it. A value that is not an IPv4 address is refused when it is given. An
-address the host does not have makes the start fail.
+shows it. A value that is not an IPv4 address is refused when it is given,
+except that a metrics runtime also takes an IPv6 address, such as
+.BR ::1 ,
+for its API and its
+.B \-\-statsd
+port. An address the host does not have makes the start fail.
 .IP
 Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP
 services, listen on every IPv6 address as well, on a socket of their own; a
@@ -23004,13 +23008,13 @@ three million samples.
 .BR \-p ", " \-\-port " \fIport\fR"
 The port of the API.
 Default: 9090.
-It listens on 127.0.0.1 unless
+It listens on 127.0.0.1 and ::1 unless
 .B \-\-bind
-names another address, and only a runtime guarded by
+names one address, and an address other than these two only a runtime guarded by
 .B \-\-keys
 or
 .B \-\-idp
-may do that.
+may name.
 From outside the machine, the API is reached through the entrance with
 .BR \-\-domain ,
 like any HTTP runtime.
@@ -23272,9 +23276,11 @@ A Prometheus, a Grafana Agent or another metrics runtime behind a firewall can
 then send what it has, instead of being scraped.
 .TP
 .BI \-\-statsd " port"
-Takes StatsD and DogStatsD lines on this UDP port, on the address of
-.B \-\-bind
-(127.0.0.1 unless given), as statsd_exporter and Telegraf's statsd input take them:
+Takes StatsD and DogStatsD lines on this UDP port where the API listens:
+on 127.0.0.1 and ::1, a socket each, or on the one address of
+.BR \-\-bind ,
+IPv4 or IPv6.
+It reads them as statsd_exporter and Telegraf's statsd input do:
 .BI name: value | type\fR[\fB|@\fIrate\fR][\fB|#\fItag\fB:\fIvalue\fB,\fR...]\fR,
 several to a datagram, a newline between.
 What comes is added up in memory and stored at every

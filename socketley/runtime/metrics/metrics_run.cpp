@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <charconv>
+#include <cstring>
 
 #include "metrics_instance.h"
 #include "metrics_remote.h"
@@ -215,8 +217,9 @@ bool metrics_run::start(std::string& why)
         return false;
     m_loop.register_owner(this);
     m_http.start_accepting();
-    if (m_statsd_port && !m_udp.arm(*m_statsd_port))
-        return why = "the ring took no receive for --statsd's port", false;
+    for (auto* p : {m_statsd_port.get(), m_statsd_port6.get()})
+        if (p && !m_udp.arm(*p))
+            return why = "the ring took no receive for --statsd's port", false;
 
     const int64_t now = wall::now_ms_coarse();
     m_started_ms = now;
@@ -243,28 +246,70 @@ bool metrics_run::start(std::string& why)
 
 bool metrics_run::start_statsd(std::string& why)
 {
-    // On the API's address, loopback unless --bind names another, which a sender of StatsD reaches without a key.
-    sockaddr_storage on{};
-    auto& in = reinterpret_cast<sockaddr_in&>(on);
-    in.sin_family = AF_INET;
-    in.sin_port = htons(m_owner.get_statsd());
-    const std::string bind(m_owner.get_bind_address().empty() ? "127.0.0.1" : m_owner.get_bind_address());
-    if (::inet_pton(AF_INET, bind.c_str(), &in.sin_addr) != 1)
-        return why = "--statsd listens on an IPv4 address, and --bind is " + bind, false;
+    // Where the API listens (listen_dual): IPv4 and IPv6 loopback, or --bind's address of either family, a mesh
+    // node's IPv6 one beside its IPv4 one; a sender of StatsD reaches it without a key.
+    const uint16_t port = m_owner.get_statsd();
+    const std::string bind(m_owner.get_bind_address());
+    sockaddr_in a4{};
+    a4.sin_family = AF_INET;
+    a4.sin_port = htons(port);
+    sockaddr_in6 a6{};
+    a6.sin6_family = AF_INET6;
+    a6.sin6_port = htons(port);
+    bool v4 = true, v6 = false, v6_beside = false;
+    if (bind.empty())
+    {
+        a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a6.sin6_addr = in6addr_loopback;
+        v6 = v6_beside = true;
+    }
+    else if (::inet_pton(AF_INET, bind.c_str(), &a4.sin_addr) == 1)
+        v6 = v6_beside = m_owner.bind_mesh_v6(a6.sin6_addr);
+    else if (::inet_pton(AF_INET6, bind.c_str(), &a6.sin6_addr) == 1)
+        v4 = false, v6 = true;
+    else
+        return why = "--bind " + bind + " is no IP address", false;
+    const std::string what = "--statsd " + std::to_string(port) + ": ";
     std::string err;
-    m_statsd_port = socketley::net::open_udp(on, sizeof(sockaddr_in), false, statsd_buf, err);
-    if (!m_statsd_port)
-        return why = "--statsd " + std::to_string(m_owner.get_statsd()) + ": " + err, false;
-    const int fd = m_statsd_port->fd;
-    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &statsd_rcvbuf, sizeof statsd_rcvbuf) != 0) {}
-    // Datagrams of one size from one sender come joined where the card can, and are cut apart again here.
-    socketley::net::udp_gso::enable_gro(fd);
-    m_statsd_port->ctrl.resize(socketley::net::udp_gso::segment_space);
-    m_statsd_port->poll_first = true;
-    m_statsd_port->got = [this](socketley::net::udp_port& p, std::string_view d) { statsd_got(p, d); };
+    if (v4 && !(m_statsd_port = statsd_socket(reinterpret_cast<const sockaddr*>(&a4), sizeof a4, err)))
+        return why = what + err, false;
+    if (v6 && !(m_statsd_port6 = statsd_socket(reinterpret_cast<const sockaddr*>(&a6), sizeof a6, err)))
+    {
+        if (!v6_beside)
+            return why = what + err, false;
+        LOG_WARN(("metrics " + std::string(m_owner.get_name()) + ": " + what + "IPv6: " + err + "; StatsD over IPv4 alone")
+                     .c_str());
+    }
     m_statsd = std::make_unique<statsd_agg>(m_statsd_store);
     m_statsd_rx = std::make_unique<statsd_batch>();
     return true;
+}
+
+std::unique_ptr<socketley::net::udp_port> metrics_run::statsd_socket(const sockaddr* a, socklen_t len, std::string& why)
+{
+    const int fd = ::socket(a->sa_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return why = std::strerror(errno), nullptr;
+    // IPv6 alone on an IPv6 socket, so an IPv4 sender is never a mapped address and the two families bind apart.
+    const int one = 1;
+    if (a->sa_family == AF_INET6 && ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) {}
+    m_owner.prepare_bind(fd);
+    if (::bind(fd, a, len) < 0)
+    {
+        why = std::strerror(errno);
+        ::close(fd);
+        return nullptr;
+    }
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &statsd_rcvbuf, sizeof statsd_rcvbuf) != 0) {}
+    // Datagrams of one size from one sender come joined where the card can, and are cut apart again here.
+    socketley::net::udp_gso::enable_gro(fd);
+    auto p = std::make_unique<socketley::net::udp_port>();
+    p->fd = fd;
+    p->buf.resize(statsd_buf);
+    p->ctrl.resize(socketley::net::udp_gso::segment_space);
+    p->poll_first = true;
+    p->got = [this](socketley::net::udp_port& q, std::string_view d) { statsd_got(q, d); };
+    return p;
 }
 
 void metrics_run::statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n)
@@ -327,6 +372,7 @@ void metrics_run::stop()
     if (m_statsd && m_opened)
         m_statsd->flush(std::max(wall::now_ms_coarse(), m_statsd_next - m_every_ms + 1));
     m_udp.retire(std::move(m_statsd_port));
+    m_udp.retire(std::move(m_statsd_port6));
     if (m_rules)
         m_rules->flush(wall::now_ms_coarse());
     m_logs.close();

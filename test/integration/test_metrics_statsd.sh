@@ -9,6 +9,7 @@
 #   * a timer not in seconds, a histogram whose buckets do not add up, a set counting a value twice
 #   * DogStatsD tags that are not labels, or two orders of them two series
 #   * a broken line that takes the datagram, or the runtime, down with it, and is not counted
+#   * a port on one family alone: without --bind both loopbacks take StatsD, with --bind ::1 that address alone
 #   * a flag that is not kept, not taken by an edit, or not in the man page and the help
 set -uo pipefail
 
@@ -31,7 +32,7 @@ echo "=== Integration: StatsD into a metrics runtime ==="
 daemon_isolate metricsstatsd
 T=$SOCKETLEY_TMPD
 B=$((SL_PORT_BASE + 470))
-PA=$((B+0)); PS=$((B+1)); PS2=$((B+2))
+PA=$((B+0)); PS=$((B+1)); PS2=$((B+2)); PA6=$((B+3)); PS6=$((B+4))
 unset SOCKETLEY_CONFIG
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
@@ -128,6 +129,25 @@ expect "a counter's type is kept" "$(curl -s "http://127.0.0.1:$PA/api/v1/metada
 "$PY" -c "import socket,sys; socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b'api.hits:10|c', ('127.0.0.1', int(sys.argv[1])))" "$PS"
 until_value 'api_hits' 15 || true
 expect "the next interval adds to it" "$(V api_hits)" 15
+
+# ── both families, as the API listens ───────────────────────────────────────
+# One datagram a family, each from a socket of that family.
+send_to() { "$PY" -c 'import socket,sys; f=socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET; socket.socket(f,socket.SOCK_DGRAM).sendto(sys.argv[3].encode(), (sys.argv[1], int(sys.argv[2])))' "$@"; }
+send_to ::1 "$PS" 'fam.six:1|c'
+send_to 127.0.0.1 "$PS" 'fam.four:1|c'
+until_value 'fam_six' 1 || true
+expect "a datagram over ::1 arrives" "$(V fam_six)" 1
+expect "a datagram over 127.0.0.1 arrives" "$(V fam_four)" 1
+# With --bind ::1 the runtime listens there alone, its API as well.
+expect "a runtime with --bind ::1 starts" "$(S create metrics m6 -p "$PA6" --statsd "$PS6" --bind ::1 --every 1s --no-local -s >/dev/null 2>&1; echo $?)" 0
+V6() { curl -s -g --data-urlencode "query=$1" "http://[::1]:$PA6/api/v1/query" |
+        python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(r[0]["value"][1] if r else "none")' 2>/dev/null || echo none; }
+send_to 127.0.0.1 "$PS6" 'bound.four:1|c'
+send_to ::1 "$PS6" 'bound.six:1|c'
+for i in $(seq 1 100); do [ "$(V6 bound_six)" = 1 ] && break; sleep 0.1; done
+expect "--bind ::1 takes a datagram over ::1" "$(V6 bound_six)" 1
+expect "and none over 127.0.0.1" "$(V6 bound_four)" none
+S stop m6 >/dev/null 2>&1; S remove m6 >/dev/null 2>&1
 
 # ── the runtime outlives what any sender writes ─────────────────────────────
 "$PY" - "$PS" <<'PY'

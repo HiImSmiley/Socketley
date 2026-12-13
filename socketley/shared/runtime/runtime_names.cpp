@@ -181,6 +181,9 @@ std::string http_address(const runtime_instance& r)
     if (!r.get_listen_path().empty())
         return "unix:" + std::string(r.get_listen_path());
     const std::string_view bind = r.get_bind_address();
+    // An IPv6 address (a metrics runtime's --bind) in brackets, so its port is told from it.
+    if (bind.find(':') != std::string_view::npos)
+        return "[" + std::string(bind) + "]:" + std::to_string(r.effective_port());
     return (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : std::string(bind)) + ":" +
            std::to_string(r.effective_port());
 }

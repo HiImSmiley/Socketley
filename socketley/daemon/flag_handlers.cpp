@@ -104,8 +104,8 @@ static bool refuse_client_flag_elsewhere(const runtime_instance* instance,
 // the common create and edit parsers dispatch to it.
 static int parse_listen_flag(runtime_instance* rt, const parsed_args& pa, size_t& i);
 
-// `--bind address`, the IPv4 address the port is bound on alone, 0.0.0.0 for every address again; or mesh:<node>, the
-// address a mesh node of this machine has in its network.
+// `--bind address`, the IPv4 address the port is bound on alone, 0.0.0.0 for every address again (a metrics runtime's
+// an IPv6 one too); or mesh:<node>, the address a mesh node of this machine has in its network.
 static int apply_bind_address(runtime_instance* instance, std::string_view address)
 {
     in_addr a{};
@@ -126,7 +126,16 @@ static int apply_bind_address(runtime_instance* instance, std::string_view addre
     }
     if (::inet_pton(AF_INET, text.c_str(), &a) != 1)
     {
-        flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1, or mesh:<node>\n";
+        // A metrics runtime listens through listen_dual and its StatsD port likewise, which take an IPv6 address too.
+        // In brackets too, as -p [::1]:9090 gives it.
+        const std::string bare = text.size() > 2 && text.front() == '[' && text.back() == ']' ? text.substr(1, text.size() - 2) : text;
+        if (in6_addr a6{}; instance->get_type() == runtime_metrics && ::inet_pton(AF_INET6, bare.c_str(), &a6) == 1)
+        {
+            instance->set_bind_address(bare);
+            return 0;
+        }
+        flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1, or mesh:<node>"
+                   << (instance->get_type() == runtime_metrics ? "; a metrics runtime's an IPv6 address as well" : "") << "\n";
         return 1;
     }
     // A metrics or sql runtime keeps 0.0.0.0 as given, since its port unset is loopback alone.
