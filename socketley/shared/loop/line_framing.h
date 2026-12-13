@@ -170,8 +170,8 @@ inline constexpr size_t k_long_line = 256;
 
 // The offset of every '\n' in [data, data + len) into `ends`, and how many of
 // the lines they end for_each_line would deliver, for a reader that walks the
-// lines again without searching for them.
-inline size_t index_lines(const char* data, size_t len, line_ends& ends)
+// lines again without searching for them; out of line, so a large caller leaves its loop the registers.
+[[gnu::noinline]] inline size_t index_lines(const char* data, size_t len, line_ends& ends)
 {
     // The count and the array held in locals, since a store through ends would be read back after every '\r' test,
     // a char that may alias it.
