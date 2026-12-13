@@ -108,6 +108,8 @@ void cmd_bitcount(ext_ctx& c)
     if (!s) return c.out.integer(0);
     const int64_t len = static_cast<int64_t>(s->size()) * (bit ? 8 : 1);
     if (c.n < 4) { start = 0; end = len - 1; }
+    // Two negative ends the wrong way round count nothing, before they are clipped to the string.
+    if (start < 0 && end < 0 && start > end) return c.out.integer(0);
     if (!cache_bits::clip_range(start, end, len)) return c.out.integer(0);
     c.out.integer(static_cast<int64_t>(cache_bits::count_bits(*s, start, end, bit)));
 }
@@ -510,6 +512,12 @@ void cmd_pfmerge(ext_ctx& c)
 void cmd_pfdebug(ext_ctx& c)
 {
     if (c.n != 3) return c.out.arity("pfdebug");
+    // SIMD takes ON or OFF in place of a key; the register loops here are plain code, so it is always off.
+    if (ieq(c.a[1], "simd"))
+    {
+        if (!ieq(c.a[2], "on") && !ieq(c.a[2], "off")) return c.out.err("ERR Argument must be ON or OFF");
+        return c.out.simple("disabled");
+    }
     const std::string* cur = nullptr;
     if (!read_string(c, c.a[2], cur)) return;
     if (!cur) return c.out.err("ERR The specified key does not exist");

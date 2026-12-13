@@ -143,6 +143,20 @@ static bool read_shard_dump_header(const std::string& path,
 // The header of a framed run of commands between two shards, a control byte no
 // command can begin with followed by which interpreter the bytes are for,
 // written and read by cache_instance alone.
+// Parses a command with more arguments than the stack slots hold into `room`, up to Redis's bound of 1024*1024.
+static resp::parse_result parse_wide(std::string_view buf, std::vector<std::string_view>& room, int& argc,
+                                     size_t& consumed, size_t bulk_limit)
+{
+    const size_t crlf = buf.find("\r\n");
+    int64_t want = 0;
+    if (crlf == std::string_view::npos || buf.size() < 2 || buf[0] != '*')
+        return resp::parse_result::too_many_args;
+    std::from_chars(buf.data() + 1, buf.data() + crlf, want);
+    if (want <= 0 || want > resp::RESP_MAX_ARRAY_HARD) return resp::parse_result::too_many_args;
+    if (room.size() < static_cast<size_t>(want)) room.resize(static_cast<size_t>(want));
+    return resp::parse_message_views(buf, room.data(), static_cast<int>(want), argc, consumed, bulk_limit);
+}
+
 static constexpr char shard_batch_marker = '\x01';
 static constexpr std::string_view shard_batch_text = "\x01skl-shard t\n";
 static constexpr std::string_view shard_batch_resp = "\x01skl-shard r\n";
@@ -3741,7 +3755,13 @@ void cache_instance::run_local_raw(client_connection* conn, std::string_view raw
         std::string_view* args = slots.v;
         int    argc     = 0;
         size_t consumed = 0;
-        const auto pr = resp::parse_message_views(raw, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit());
+        std::vector<std::string_view> wide;
+        auto pr = resp::parse_message_views(raw, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit());
+        if (SOCKETLEY_UNLIKELY(pr == resp::parse_result::too_many_args))
+        {
+            pr = parse_wide(raw, wide, argc, consumed, read_bulk_limit());
+            args = wide.data();
+        }
         if (pr == resp::parse_result::ok && argc > 0)
             process_resp_command_local(conn, args, argc);
         else if (pr == resp::parse_result::too_many_args)
@@ -5742,10 +5762,17 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                     continue;
                 }
             }
-            const auto pr = resp::parse_message_views(one, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit());
+            std::vector<std::string_view> wide;
+            std::string_view* use = args;
+            auto pr = resp::parse_message_views(one, args, MAX_RESP_ARGS, argc, consumed, read_bulk_limit());
+            if (SOCKETLEY_UNLIKELY(pr == resp::parse_result::too_many_args))
+            {
+                pr = parse_wide(one, wide, argc, consumed, read_bulk_limit());
+                use = wide.data();
+            }
             if (pr == resp::parse_result::ok && argc > 0)
             {
-                process_resp_command_local(conn, args, argc);
+                process_resp_command_local(conn, use, argc);
                 lane = resp_fast_store_ok();
             }
             else if (pr == resp::parse_result::too_many_args)
@@ -10228,21 +10255,32 @@ bool cache_instance::process_resp(client_connection* conn)
             }
         }
 
+        // More arguments than the stack holds: the command's own room on the heap, up to Redis's bound.
+        if (SOCKETLEY_UNLIKELY(result == resp::parse_result::too_many_args) && qn == 0)
+        {
+            thread_local std::vector<std::string_view> wide;
+            result = parse_wide(std::string_view(conn->partial.data() + offset, conn->partial.size() - offset),
+                                wide, argc, consumed, read_bulk_limit());
+            if (result == resp::parse_result::ok)
+            {
+                cargs = wide.data();
+                scan = offset + consumed;
+                scan_stalled = false;
+            }
+        }
+
         if (result == resp::parse_result::incomplete)
             break;
 
         if (result == resp::parse_result::too_many_args)
         {
-            // Named, with the limit in it.  Redis accepts up to 1024*1024
-            // elements; ours is 1024 because args[] is a stack array, and a
-            // client that hits it deserves to be told which wall it met rather
-            // than "protocol error".  The stream is still framed here -- the
-            // header was read and the message length is known -- but the
-            // arguments were never stored, so the connection cannot continue
-            // from a message it did not take.
+            // Past Redis's own bound of 1024*1024 elements, which a client
+            // that hits it is told by name rather than as "protocol error".
+            // The arguments were never stored, so the connection cannot
+            // continue from a message it did not take.
             conn->response_buf.append(
                 "-ERR too many arguments in one command (limit ");
-            conn->response_buf.append(std::to_string(MAX_RESP_ARGS));
+            conn->response_buf.append(std::to_string(resp::RESP_MAX_ARRAY_HARD));
             conn->response_buf.append(")\r\n");
             conn->partial.clear();
             if (SOCKETLEY_UNLIKELY(!flush_responses(conn)))
@@ -11228,9 +11266,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             {
                 int              qargc = 0;
                 size_t           qconsumed = 0;
-                if (resp::parse_message_views(q, qargs.data(), QUEUED_MAX_ARGS, qargc,
-                                              qconsumed, read_bulk_limit()) != resp::parse_result::ok
-                    || qargc <= 0)
+                auto qpr = resp::parse_message_views(q, qargs.data(), QUEUED_MAX_ARGS, qargc, qconsumed,
+                                                     read_bulk_limit());
+                if (qpr == resp::parse_result::too_many_args)
+                    qpr = parse_wide(q, qargs, qargc, qconsumed, read_bulk_limit());
+                if (qpr != resp::parse_result::ok || qargc <= 0)
                 {
                     resp::encode_error_code_into(
                         rb, "EXECABORT Transaction discarded because of previous errors.");

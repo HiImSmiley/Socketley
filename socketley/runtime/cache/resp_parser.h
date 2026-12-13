@@ -13,6 +13,8 @@ namespace resp {
 
 // Safety limits to prevent resource exhaustion
 constexpr int RESP_MAX_ARRAY_SIZE = 1024;
+// The most elements one command may have at all, Redis's own bound; past RESP_MAX_ARRAY_SIZE they live on the heap.
+constexpr int RESP_MAX_ARRAY_HARD = 1024 * 1024;
 
 // ─── Room for one command's arguments, without the zeroing ──────────────────
 // `std::string_view args[RESP_MAX_ARRAY_SIZE]` reads as a bare stack array and
@@ -338,7 +340,7 @@ inline parse_result parse_message(std::string_view buf, std::vector<std::string>
             return parse_result::too_many_args;
         return parse_result::error;
     }
-    if (count > RESP_MAX_ARRAY_SIZE)
+    if (count > RESP_MAX_ARRAY_HARD)
         return parse_result::too_many_args;
 
     size_t offset = static_cast<size_t>(crlf - data) + 2;
@@ -493,7 +495,7 @@ inline parse_result parse_message_views(std::string_view buf,
         // is a REFUSAL and not a framing failure, and the two get different
         // words further up.  Checked here as well as against max_args below,
         // because this test comes first and reported the wrong one.
-        if (__builtin_expect(count > RESP_MAX_ARRAY_SIZE, 0))
+        if (__builtin_expect(count > RESP_MAX_ARRAY_HARD, 0))
             return parse_result::too_many_args;
 
         offset = static_cast<size_t>(crlf - data) + 2;
