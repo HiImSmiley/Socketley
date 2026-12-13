@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
+#include <ctime>
 #include <thread>
 
 #include "../../shared/util/glob_match.h"
@@ -177,6 +179,7 @@ std::string_view module_of(const resp_command_info& c)
 
 void help_of(ext_ctx& c, std::string_view name)
 {
+    if (c.n != 2) return c.out.arity(std::string(name) + "|help");
     const resp_command_info* i = cache_command_info(name);
     if (!i || i->help3.empty()) return c.out.err("ERR unknown command");
     put3(c, i->help3);
@@ -416,6 +419,8 @@ std::string config_value(ext_ctx& c, const std::string& alias, const std::string
     if (name == "notify-keyspace-events") return notify_text_of(x.notify);
     if (name == "slowlog-log-slower-than") return std::to_string(x.slower_than_us);
     if (name == "slowlog-max-len") return std::to_string(x.slow_max);
+    if (name == "off-cpu-tracking") return x.off_cpu ? "yes" : "no";
+    if (name == "hz") return std::to_string(c.ci.ttl_sweep_hz());
     if (name == "latency-monitor-threshold") return std::to_string(x.latency_threshold_ms);
     if (name == "databases") return "1";
     if (name == "cluster-enabled") return c.server().shards > 1 ? "yes" : "no";
@@ -491,6 +496,8 @@ void cmd_config(ext_ctx& c)
                     if (!notify_bit(ch)) return fail("Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.");
             int64_t n = 0;
             if (name == "maxmemory" && !parse_memory(v, n)) return fail("argument must be a memory value");
+            if (name == "hz" && (!pi64(v, n) || n < 0 || n > 2147483647))
+                return fail("argument must be between 0 and 2147483647 inclusive");
             if ((name == "proto-max-bulk-len" || name == "client-query-buffer-limit") &&
                 (!parse_memory(v, n) || n < 1024 * 1024))
                 return fail("argument must be between 1048576 and 9223372036854775807 inclusive");
@@ -549,6 +556,10 @@ void cmd_config(ext_ctx& c)
                 x.timing = true;
                 c.ci.ext_hooks_update();
             }
+            else if (name == "off-cpu-tracking")
+                x.off_cpu = ieq(v, "yes");
+            else if (name == "hz" && pi64(v, n))
+                c.ci.set_ttl_sweep_hz(n);
             else if (name == "latency-tracking")
             {
                 x.config[name] = v;
@@ -912,7 +923,7 @@ void cmd_slowlog(ext_ctx& c)
         for (size_t i = 0; i < k; ++i)
         {
             const auto& e = x.slowlog[i];
-            c.out.arr(6);
+            c.out.arr(8);
             c.out.integer(static_cast<int64_t>(e.id));
             c.out.integer(e.when_s);
             c.out.integer(e.micros);
@@ -920,10 +931,51 @@ void cmd_slowlog(ext_ctx& c)
             for (const auto& a : e.args) c.out.bulk(a);
             c.out.bulk(e.peer);
             c.out.bulk(e.name);
+            c.out.integer(e.argc);
+            c.out.integer(e.cpu_us);
         }
         return;
     }
     unknown_sub(c, "slowlog");
+}
+
+// The samples as columns of '#', the tallest the highest, with each column's age under it in seconds.
+std::string latency_graph(const std::string& ev, const std::deque<std::pair<int64_t, int64_t>>& s, int64_t all)
+{
+    int64_t hi = 0, lo = INT64_MAX;
+    for (const auto& p : s)
+    {
+        hi = std::max(hi, p.second);
+        lo = std::min(lo, p.second);
+    }
+    std::string g = ev + " - high " + std::to_string(hi) + " ms, low " + std::to_string(lo) + " ms (all time high " +
+                    std::to_string(all) + " ms)\n";
+    g += std::string(80, '-') + "\n";
+    constexpr int rows = 8;
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    for (int r = rows; r >= 1; --r)
+    {
+        std::string row;
+        for (const auto& p : s) row.push_back(hi > 0 && p.second * rows >= hi * r ? '#' : r == 1 ? '_' : ' ');
+        while (!row.empty() && row.back() == ' ') row.pop_back();
+        g += row + "\n";
+    }
+    // The age of each column, written downwards a digit per line.
+    std::vector<std::string> ages;
+    size_t deepest = 0;
+    for (const auto& p : s)
+    {
+        ages.push_back(std::to_string(std::max<int64_t>(0, now - p.first)) + "s");
+        deepest = std::max(deepest, ages.back().size());
+    }
+    for (size_t d = 0; d < deepest; ++d)
+    {
+        std::string row;
+        for (const auto& a : ages) row.push_back(d < a.size() ? a[d] : ' ');
+        while (!row.empty() && row.back() == ' ') row.pop_back();
+        g += row + "\n";
+    }
+    return g;
 }
 
 void cmd_latency(ext_ctx& c)
@@ -968,9 +1020,7 @@ void cmd_latency(ext_ctx& c)
         auto it = x.latency.find(std::string(c.a[2]));
         if (it == x.latency.end())
             return c.out.err("ERR No samples available for event '" + std::string(c.a[2]) + "'");
-        std::string g = std::string(c.a[2]) + " - high " + std::to_string(x.latency_max[it->first]) + " ms\n";
-        for (const auto& [t, ms] : it->second) g += std::to_string(t) + " " + std::to_string(ms) + "\n";
-        return c.out.verbatim(g);
+        return c.out.verbatim(latency_graph(it->first, it->second, x.latency_max[it->first]));
     }
     if (ieq(sub, "doctor"))
     {
@@ -990,8 +1040,14 @@ void cmd_latency(ext_ctx& c)
         for (const auto& e : x.cmd_stats)
         {
             if (c.n == 2) { hit.push_back(&e); continue; }
+            // A container names its subcommands that ran, as Redis answers for CLIENT or CONFIG.
             for (int i = 2; i < c.n; ++i)
-                if (ieq(c.a[i], e.first)) { hit.push_back(&e); break; }
+                if (ieq(c.a[i], e.first) || (e.first.size() > c.a[i].size() && e.first[c.a[i].size()] == '|' &&
+                                             ieq(c.a[i], std::string_view(e.first).substr(0, c.a[i].size()))))
+                {
+                    hit.push_back(&e);
+                    break;
+                }
         }
         c.out.map(hit.size());
         for (const auto* e : hit)

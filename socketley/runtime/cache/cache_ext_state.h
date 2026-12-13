@@ -23,11 +23,17 @@ struct ext_state
         int64_t micros;
         std::vector<std::string> args;
         std::string peer, name;
+        int argc;
+        // An upper bound on the time it spent on the CPU, 0 when not measured (under 10 ms, or off-cpu-tracking no).
+        int64_t cpu_us;
     };
     std::deque<slow_entry> slowlog;
     uint64_t slow_next{0};
     int64_t slower_than_us{10000};
     size_t slow_max{128};
+    bool off_cpu{true};
+    // Logged commands that spent at least 10 ms of their time off the CPU (INFO slow_command_off_cpu_events).
+    uint64_t off_cpu_events{0};
 
     // LATENCY: per event, (unix seconds, ms) samples, the latest 160.
     int64_t latency_threshold_ms{0};

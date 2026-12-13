@@ -78,7 +78,7 @@ inline constexpr setting table[] = {
      "bytes of each buffer in a cache's receive ring"},
     {"SOCKETLEY_CACHE_BUF_COUNT", kind::number, audience::tuning, 1, std::numeric_limits<uint32_t>::max(), "64",
      "buffers in a cache's receive ring"},
-    {"SOCKETLEY_CACHE_TTL_SWEEP_MS", kind::number, audience::tuning, 1, 86400000, "500",
+    {"SOCKETLEY_CACHE_TTL_SWEEP_MS", kind::number, audience::tuning, 1, 86400000, "100",
      "milliseconds between sweeps for expired cache keys"},
     {"SOCKETLEY_CACHE_DUMP_STALL_MS", kind::number, audience::tuning, 1, 86400000, "60000",
      "milliseconds a full dump to a follower may move nothing before another REPLICATE gives it up"},

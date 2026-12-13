@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 
 #include "../../shared/ipc/cache_command.h"
 #include "../../shared/util/crc.h"
@@ -754,6 +755,47 @@ void quote_arg(std::string& out, std::string_view a)
 
 void cache_instance::ext_observe(client_connection* conn, std::string_view* args, int argc)
 {
+    // A command a transaction queues is seen when EXEC runs it, as Redis feeds MONITOR and the slow log from there.
+    if (conn->in_multi)
+    {
+        const uint32_t h = fnv1a_lower(args[0]);
+        if (h != fnv1a("exec") && h != fnv1a("discard") && h != fnv1a("multi") && h != fnv1a("watch") &&
+            h != fnv1a("reset") && h != fnv1a("quit"))
+        {
+            m_in_hook = true;
+            process_resp_command(conn, args, argc);
+            m_in_hook = false;
+            return;
+        }
+    }
+    ext_run_observed(conn, args, argc, false);
+}
+
+namespace
+{
+int64_t thread_cpu_ns()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+}
+
+void cache_instance::ext_latency_add(const std::string& event, int64_t ms)
+{
+    if (!m_xs) return;
+    ext_state& x = *m_xs;
+    if (x.latency_threshold_ms <= 0 || ms < x.latency_threshold_ms) return;
+    auto& s = x.latency[event];
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    if (!s.empty() && s.back().first == now) s.back().second = std::max(s.back().second, ms);
+    else s.emplace_back(now, ms);
+    while (s.size() > 160) s.pop_front();
+    x.latency_max[event] = std::max(x.latency_max[event], ms);
+}
+
+void cache_instance::ext_run_observed(client_connection* conn, std::string_view* args, int argc, bool local)
+{
     ext_state& x = *m_xs;
     const resp_command_info* info = cache_command_info(args[0]);
     // A container's flags are its subcommand's: CONFIG GET is an admin command where CONFIG names none.
@@ -765,6 +807,8 @@ void cache_instance::ext_observe(client_connection* conn, std::string_view* args
             name = std::string(sub->name);
         }
     const bool admin = info && has_flag(info->flags, "admin");
+    // The line MONITOR shows, taken before the command runs because it may consume its arguments' buffer.
+    std::string line;
     if (!x.monitors.empty() && !admin && conn->fd >= 0)
     {
         const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -772,7 +816,7 @@ void cache_instance::ext_observe(client_connection* conn, std::string_view* args
         char ts[48];
         std::snprintf(ts, sizeof ts, "+%lld.%06lld [0 ", static_cast<long long>(us / 1000000),
                       static_cast<long long>(us % 1000000));
-        std::string line = ts;
+        line = ts;
         line += cache_peer_addr(conn->fd, false);
         line.push_back(']');
         const bool redact = fnv1a_lower(args[0]) == fnv1a("auth") || fnv1a_lower(args[0]) == fnv1a("hello");
@@ -783,6 +827,38 @@ void cache_instance::ext_observe(client_connection* conn, std::string_view* args
             else quote_arg(line, args[i]);
         }
         line.append("\r\n");
+    }
+    // The slow log's copy of the arguments, taken for the same reason, and only when the log could take it.
+    const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec") || fnv1a_lower(args[0]) == fnv1a("slowlog");
+    const bool may_log = x.timing && x.slower_than_us >= 0 && x.slow_max > 0 && !skip_slow;
+    std::vector<std::string> shown;
+    if (may_log)
+    {
+        const int n = std::min(argc, 32);
+        shown.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i)
+        {
+            if (i == 31 && argc > 32)
+            {
+                shown.push_back("... (" + std::to_string(argc - 31) + " more arguments)");
+                break;
+            }
+            std::string a(args[i].substr(0, 128));
+            if (args[i].size() > 128) a += "... (" + std::to_string(args[i].size() - 128) + " more bytes)";
+            shown.push_back(std::move(a));
+        }
+    }
+    const bool was = m_in_hook;
+    m_in_hook = true;
+    const int64_t cpu0 = x.timing ? thread_cpu_ns() : 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (local) process_resp_command_local(conn, args, argc);
+    else process_resp_command(conn, args, argc);
+    const int64_t us =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    const int64_t cpu_ns = x.timing ? thread_cpu_ns() - cpu0 : 0;
+    m_in_hook = was;
+    if (!line.empty())
         for (int fd : x.monitors)
         {
             if (fd < 0 || fd >= MAX_FDS || !m_conn_idx[fd] || fd == conn->fd) continue;
@@ -791,54 +867,34 @@ void cache_instance::ext_observe(client_connection* conn, std::string_view* args
             m->write_queue.push_coalesced(line, 16384);
             if (!m->write_pending && !flush_write_queue(m)) m->closing = true;
         }
-    }
-    m_in_hook = true;
-    const auto t0 = std::chrono::steady_clock::now();
-    process_resp_command(conn, args, argc);
-    const int64_t us =
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    m_in_hook = false;
-    if (!x.timing || !m_xs) return;
+    if (!x.timing) return;
     auto& st = x.cmd_stats[name];
     ++st.calls;
     st.usec += static_cast<uint64_t>(us);
     int b = 0;
     while (b < 39 && (int64_t{1} << b) < us) ++b;
     ++st.hist[b];
-    const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec") || fnv1a_lower(args[0]) == fnv1a("slowlog");
-    if (x.slower_than_us >= 0 && us >= x.slower_than_us && !skip_slow && x.slow_max > 0)
+    if (may_log && us >= x.slower_than_us)
     {
         ext_state::slow_entry e;
         e.id = x.slow_next++;
         e.when_s = static_cast<int64_t>(std::time(nullptr));
         e.micros = us;
-        const int shown = std::min(argc, 32);
-        for (int i = 0; i < shown; ++i)
-        {
-            if (i == 31 && argc > 32)
-            {
-                e.args.push_back("... (" + std::to_string(argc - 31) + " more arguments)");
-                break;
-            }
-            std::string a(args[i].substr(0, 128));
-            if (args[i].size() > 128) a += "... (" + std::to_string(args[i].size() - 128) + " more bytes)";
-            e.args.push_back(std::move(a));
-        }
+        e.args = std::move(shown);
         e.peer = conn->fd >= 0 ? cache_peer_addr(conn->fd, false) : std::string();
         e.name = conn->client_name;
+        e.argc = argc;
+        // Measured from 10 ms on, as Redis does; a run of this length always used some CPU, so the floor is 1.
+        e.cpu_us = 0;
+        if (x.off_cpu && us >= 10000)
+        {
+            e.cpu_us = std::max<int64_t>(1, std::min<int64_t>((cpu_ns + 999) / 1000, us));
+            if (us - e.cpu_us >= 10000) ++x.off_cpu_events;
+        }
         x.slowlog.push_front(std::move(e));
         while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
     }
-    if (x.latency_threshold_ms > 0 && us / 1000 >= x.latency_threshold_ms)
-    {
-        const std::string ev = info && has_flag(info->flags, "fast") ? "fast-command" : "command";
-        auto& s = x.latency[ev];
-        const int64_t now = static_cast<int64_t>(std::time(nullptr));
-        if (!s.empty() && s.back().first == now) s.back().second = std::max(s.back().second, us / 1000);
-        else s.emplace_back(now, us / 1000);
-        while (s.size() > 160) s.pop_front();
-        x.latency_max[ev] = std::max(x.latency_max[ev], us / 1000);
-    }
+    ext_latency_add(info && has_flag(info->flags, "fast") ? "fast-command" : "command", us / 1000);
 }
 
 // ─── shards ────────────────────────────────────────────────────────────────

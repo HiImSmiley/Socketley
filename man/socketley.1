@@ -36764,7 +36764,8 @@ Inherited by worker processes, which have no command line of their own.
 Sets the interval in milliseconds between periodic sweeps for expired cache
 keys.
 Default:
-.BR 500 .
+.BR 100 ,
+as Redis's hz 10; CONFIG SET hz changes it while the cache runs.
 This never affects correctness: an expired key is not served no matter when the
 sweep runs, because every read path checks the expiry itself. The interval
 controls only how quickly keys that are never accessed again release their

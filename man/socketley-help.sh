@@ -3527,7 +3527,7 @@ architecture() {
     echo "    own; a script that does wins. Inherited by worker processes. See"
     echo "    'socketley help lua'."
     echo ""
-    echo -e "  ${CYAN}SOCKETLEY_CACHE_TTL_SWEEP_MS${NC}  default 500"
+    echo -e "  ${CYAN}SOCKETLEY_CACHE_TTL_SWEEP_MS${NC}  default 100 (Redis's hz 10; CONFIG SET hz changes it)"
     echo "    Interval between sweeps for expired cache keys. Never affects"
     echo "    correctness — expired keys are never served regardless, since every"
     echo "    read checks the expiry itself. It only controls how fast untouched"

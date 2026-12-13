@@ -1315,8 +1315,18 @@ private:
     bool m_ext_nofast{false};
 public:
     void ext_hooks_update();
+    // CONFIG hz: how often a second the TTL sweep runs while keys carry an expiry, as Redis's active expiry does.
+    long ttl_sweep_hz() const { return m_ttl_sweep_ms > 0 ? 1000 / m_ttl_sweep_ms : 0; }
+    void set_ttl_sweep_hz(int64_t hz) { m_ttl_sweep_ms = hz <= 0 ? 1000 : hz >= 1000 ? 1 : static_cast<long>(1000 / hz); }
 private:
     void ext_observe(client_connection* conn, std::string_view* args, int argc);
+public:
+    // Runs one command watched: MONITOR sees it after it ran, the slow log and LATENCY time it; `local` runs it in
+    // place, as EXEC runs what it queued.
+    void ext_run_observed(client_connection* conn, std::string_view* args, int argc, bool local);
+    // A LATENCY sample for `event` when it reached latency-monitor-threshold.
+    void ext_latency_add(const std::string& event, int64_t ms);
+private:
     bool ext_route(client_connection* conn, std::string_view* args, int argc);
     // Every stream command, answered in RESP into `rb` whichever protocol asked.
     void stream_command(client_connection* conn, uint32_t h, std::string_view* args, int argc,
@@ -1858,7 +1868,7 @@ private:
     // Periodic TTL sweep timer
     std::unique_ptr<timer_op> m_ttl_timer;
     // The interval between sweeps once one has reached the table's end.
-    long m_ttl_sweep_ms{500};
+    long m_ttl_sweep_ms{100};
 
     // Cached config values (read once in setup, avoid virtual calls on hot path)
     uint32_t m_idle_timeout_cached{0};

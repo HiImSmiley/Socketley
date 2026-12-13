@@ -985,8 +985,9 @@ bool cache_instance::setup(event_loop& loop)
     // The TTL sweep starts only once a key carries an expiry, because a timer
     // running for every cache runtime wakes each idle loop for nothing -- and
     // the interval trades memory against CPU, never correctness, since every
-    // read path checks expiry itself.
-    const long sweep_ms = socketley::settings::number<long>("SOCKETLEY_CACHE_TTL_SWEEP_MS").value_or(500);
+    // read path checks expiry itself.  100 ms is Redis's hz 10: an expired key
+    // leaves DBSIZE, SCAN and the keyspace notifications as soon as it does there.
+    const long sweep_ms = socketley::settings::number<long>("SOCKETLEY_CACHE_TTL_SWEEP_MS").value_or(100);
     m_ttl_sweep_ms = sweep_ms;
     // Fresh timers for this run, because the sweep that was running at the
     // stop cannot be cancelled and m_ttl_timer_armed cannot tell the
@@ -1438,8 +1439,12 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
         if (!m_has_ttl_keys)
             return;    // nothing to expire: stay off until mark_ttl_keys()
         bool more = false;
+        const auto t0 = std::chrono::steady_clock::now();
         auto expired_keys = m_store.sweep_some_expired(more);
         m_store.settle_tables();
+        if (SOCKETLEY_UNLIKELY(m_xs != nullptr))
+            ext_latency_add("expire-cycle", std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - t0).count());
         m_has_ttl_keys = m_store.has_expiry_keys();
         m_stat_keys_expired += expired_keys.size();
         if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
@@ -11291,7 +11296,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 std::string held;
                 held.swap(rb);
                 std::string_view* qa = parsed.data() + at;
-                process_resp_command_local(conn, qa, counts[i]);
+                if (SOCKETLEY_UNLIKELY(m_ext_hooks)) ext_run_observed(conn, qa, counts[i], true);
+                else process_resp_command_local(conn, qa, counts[i]);
                 at += static_cast<size_t>(counts[i]);
                 // Under RESP3 each reply takes its own command's shape, as Redis 8's EXEC answers.
                 const uint32_t qh = fnv1a_lower(qa[0]);
