@@ -1447,10 +1447,15 @@ bool search_run::any_open_index() const
 
 void search_run::reconcile_schema()
 {
+    // In force before the tasks below run, which may be at once and read the line (partitions=) as they make an index.
     std::map<std::string, schema_line, std::less<>> next;
     for (const schema_line& l : m_schema.value())
+        next.emplace(l.uid, l);
+    const auto before = std::exchange(m_declared, std::move(next));
+    for (const schema_line& l : m_schema.value())
     {
-        const schema_line* prev = declared(l.uid);
+        const auto was = before.find(l.uid);
+        const schema_line* prev = was == before.end() ? nullptr : &was->second;
         // In a cluster the leader makes what a line asks for, whichever node led when the line was read.
         bool changed = !prev || prev->text != l.text;
         if (m_cluster)
@@ -1499,9 +1504,7 @@ void search_run::reconcile_schema()
                 enqueue(std::move(t));
             }
         }
-        next.emplace(l.uid, l);
     }
-    m_declared = std::move(next);
 }
 
 std::optional<api_error> search_run::authenticate_key(const request& r, const std::string& action, who& w)
