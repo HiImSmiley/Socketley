@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -48,6 +49,8 @@ seglog::options seg_options(sync_mode mode, uint32_t interval_ms)
     // A bucket of a few small objects takes the disk its records do; rooms of zeros begin past a MiB, two at a time.
     o.room_after      = 1u << 20;
     o.room_bytes      = 2u << 20;
+    // A record is read by one pread queued in the turn that found its descriptor, so a replaced one is closed soon.
+    o.delete_delay_ms = 1000;
     return o;
 }
 
@@ -235,8 +238,18 @@ void object_store::on_loop_turn()
 {
     if (!m_seg_ring)
         return;
-    m_seg_ring->end_of_turn(static_cast<int64_t>(now_ms()));
+    const auto now = static_cast<int64_t>(now_ms());
+    m_seg_ring->end_of_turn(now);
     m_seg_ring->reap();
+    if (now < m_seg_reap_ms)
+        return;
+    m_seg_reap_ms = INT64_MAX;
+    for (auto& [name, bp] : m_buckets)
+        if (bp->seg)
+        {
+            bp->seg->reap_doomed(now);
+            m_seg_reap_ms = std::min(m_seg_reap_ms, bp->seg->doomed_due());
+        }
 }
 
 std::string object_store::seg_dir(const bucket& b) const
@@ -299,12 +312,14 @@ void object_store::seg_forget(bucket& b, std::string_view key)
     const auto it = b.seg_at.find(key);
     if (it == b.seg_at.end())
         return;
-    if (const auto o = b.objects.find(key); o != b.objects.end())
-    {
-        const uint64_t n = seg_record_bytes(key, o->second);
-        b.seg_dead += n;
-        m_totals.seg_dead += n;
-    }
+    // The record's own length where its place is known, so a compaction frees exactly what was counted.
+    const auto o = b.objects.find(key);
+    const uint64_t n = it->second.len ? it->second.len : o != b.objects.end() ? seg_record_bytes(key, o->second) : 0;
+    b.seg_dead += n;
+    b.seg_dead_added += n;
+    m_totals.seg_dead += n;
+    if (it->second.seg >= 0 && it->second.seg == b.seg_active_base)
+        b.seg_dead_active += n;
     b.seg_at.erase(it);
     seg_maybe_compact(b);
 }
@@ -314,26 +329,38 @@ void object_store::seg_maybe_compact(bucket& b)
     // Half the log dead at most: each byte a compaction rewrites frees at least one, so a write is copied twice at most.
     if (!b.seg || b.seg_compacting || !m_hash || !m_hash->enabled() || b.seg->offline())
         return;
+    // What the last compaction could not free is left out of both sides, so it never calls for a compaction alone.
     const uint64_t total = b.seg->bytes();
-    if (total < seg_compact_floor || b.seg_dead * 2 <= total)
+    const uint64_t stuck = std::min({b.seg_dead_stuck, b.seg_dead, total});
+    const uint64_t dead = b.seg_dead - stuck;
+    if (total < seg_compact_floor || dead * 2 <= total - stuck)
         return;
-    // The active segment is sealed when it holds most of the dead, so the compaction reaches it.
-    if (b.seg_active * 2 > total)
+    // The active segment is sealed when it holds most of the dead or of the log, so the compaction reaches it.
+    if (b.seg_dead_active * 2 > dead || b.seg_active * 2 > total)
     {
         std::string why;
         if (!b.seg->roll(why))
             return;
         seg_sync_dirs(b, {seg_dir(b)});
         b.seg_active = 0;
+        b.seg_dead_active = 0;
+        b.seg_active_base = -1;
+        b.seg_roll_end = b.seg->end();
     }
+    // A plan leaves out a segment not yet wholly durable, so the compaction waits for the next dead record.
+    if (b.seg->high_watermark() < b.seg_roll_end)
+        return;
     const int64_t now = static_cast<int64_t>(now_ms());
     std::shared_ptr<seglog::compaction> c(b.seg->plan_compaction(now, now - b.seg_cleaned_ms).release());
     if (!c)
         return;
+    c->drop_empty = true;
     b.seg_compacting = true;
+    ++m_totals.seg_compaction_runs;
     auto alive = m_alive;
     const std::string bname = b.name;
-    m_hash->submit(m_hash->next_lane(), [c] { c->run(); }, [this, alive, bname, c, now]
+    const uint64_t mark = b.seg_dead_added;
+    m_hash->submit(m_hash->next_lane(), [c] { c->run(); }, [this, alive, bname, c, now, mark]
     {
         if (!*alive)
             return;
@@ -346,8 +373,17 @@ void object_store::seg_maybe_compact(bucket& b)
             LOG_WARN(("storage: a compaction of the segment log of bucket " + bname + " failed: " + c->why).c_str());
             return;
         }
-        if (!bp->seg->apply_compaction(*c, now))
+        // The dead bytes counted before the plan that are still counted after it were seen and kept.
+        const auto settle = [bp, mark]
         {
+            const uint64_t since = bp->seg_dead_added - mark;
+            bp->seg_dead_stuck = bp->seg_dead > since ? bp->seg_dead - since : 0;
+        };
+        const bool applied = bp->seg->apply_compaction(*c, now);
+        m_seg_reap_ms = std::min(m_seg_reap_ms, bp->seg->doomed_due());
+        if (!applied)
+        {
+            settle();
             bp->seg_compacting = false;
             return;
         }
@@ -356,6 +392,7 @@ void object_store::seg_maybe_compact(bucket& b)
         const uint64_t was = bp->seg_dead;
         bp->seg_dead -= std::min(bp->seg_dead, freed);
         m_totals.seg_dead -= std::min(m_totals.seg_dead, was - bp->seg_dead);
+        settle();
         ++m_totals.seg_compactions;
         // The swapped files' names are durable before a later compaction drops a tombstone this one kept.
         seg_sync_dirs(*bp, {seg_dir(*bp)}, [this, bname, now](bool ok)
@@ -404,6 +441,7 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
         }
         seg_sync_dirs(b, {seg_dir(b)});
         b.seg_active = 0;
+        b.seg_dead_active = 0;
     }
     const int64_t now = static_cast<int64_t>(now_ms());
     seglog::log::appended at;
@@ -418,10 +456,13 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
     placed.len = static_cast<uint32_t>(n);
     placed.gen = b.seg_gen;
     b.seg_active += n;
+    b.seg_active_base = at.seg;
     // A tombstone is read by nobody: it waits for its compaction, which drops it with the record it ended.
     if (!image || dead)
     {
         b.seg_dead += n;
+        b.seg_dead_added += n;
+        b.seg_dead_active += n;
         m_totals.seg_dead += n;
         seg_maybe_compact(b);
     }
@@ -640,6 +681,20 @@ struct seg_read
     int fd{-1};
     uint64_t pos{0};
     std::shared_ptr<const int> held;
+    // A copy of the log's descriptor taken when the read is queued, for a caller that wants no prefetch.
+    int own{-1};
+    // The log's compaction count when the read was queued, and whether it moved since: the descriptor may then be one
+    // the log closed, so it is not copied and a read that fails is made again.
+    uint32_t gen{0};
+    bool replaced{false};
+    seg_read() = default;
+    seg_read(const seg_read&) = delete;
+    seg_read& operator=(const seg_read&) = delete;
+    ~seg_read()
+    {
+        if (own >= 0)
+            ::close(own);
+    }
 };
 
 // The key's record in the batch `s.buf` read from `s.pos` of `s.fd`, made the open_result a file's open gives; false
@@ -682,7 +737,9 @@ bool seg_result(seg_read& s, open_result& out)
         out.prefetch = std::move(s.buf);
         return true;
     }
-    out.fd = ::fcntl(s.fd, F_DUPFD_CLOEXEC, 0);
+    if (s.own < 0 && s.replaced)
+        return false;
+    out.fd = s.own >= 0 ? std::exchange(s.own, -1) : ::fcntl(s.fd, F_DUPFD_CLOEXEC, 0);
     if (out.fd < 0)
     {
         out = open_result{st::io_error, -1, {}, 0, {}};
@@ -718,25 +775,37 @@ void object_store::open_seg(bucket& b, const std::string& key, seg_loc& at, size
     s->key = key;
     s->cb = std::move(cb);
     s->prefetch = prefetch;
-    s->fd = fd;
+    // A caller that wants the descriptor gets a copy taken now, as the log closes a replaced one soon after.
+    if (prefetch == 0)
+        s->own = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    s->fd = s->own >= 0 ? s->own : fd;
+    s->gen = b.seg_gen;
     s->pos = at.pos;
     s->buf.resize_and_overwrite(at.len, [](char*, size_t n) { return n; });
     auto alive = m_alive;
-    // The log keeps a descriptor a compaction replaced open for its delete delay, past any read under way; a bucket
-    // gone meanwhile took its log's, so what was read then is no answer.
+    // The log keeps a descriptor a compaction replaced open for its delete delay, past any read queued in its turn; a
+    // bucket gone meanwhile took its log's, so what was read then is no answer.
     const seglog::log* lg = b.seg.get();
     const bool q = m_io->pread(fd, s->buf.data(), at.len, at.pos, [this, alive, s, lg, bname = b.name](int64_t n)
     {
         if (!*alive)
             return;
-        if (const bucket* bp = find_bucket(bname); !bp || bp->seg.get() != lg)
+        const bucket* bp = find_bucket(bname);
+        if (!bp || bp->seg.get() != lg)
         {
             s->cb({st::no_such_bucket, -1, {}, 0, {}});
             return;
         }
         open_result out;
+        s->replaced = bp->seg_gen != s->gen;
         if (n != static_cast<int64_t>(s->buf.size()) || !seg_result(*s, out))
         {
+            // A read of a log a compaction replaced meanwhile is made again on the log as it is now.
+            if (s->replaced)
+            {
+                open_object_now(bname, s->key, s->prefetch, std::move(s->cb));
+                return;
+            }
             LOG_WARN(("storage: the record of \"" + s->key + "\" is not where its index says").c_str());
             s->cb({st::io_error, -1, {}, 0, {}});
             return;

@@ -245,6 +245,73 @@ def compact():
     after_compaction("after the compaction", keep, gone)
 
 
+def stat_sum(name):
+    """A counter summed over the runtime's shards, which a runtime of one prints once."""
+    out = subprocess.run([BIN, "stats", RT], capture_output=True, text=True).stdout
+    return sum(int(v) for k, _, v in (ln.partition(":") for ln in out.splitlines()) if k.strip() == name and
+               v.strip().isdigit())
+
+
+def worker_pids():
+    s = stats()
+    return [p for p in (s.get("shard_pids") or s.get("pid", "")).split(",") if p]
+
+
+def held_deleted(pids, part):
+    """The descriptors the workers hold of files under `part` that were removed."""
+    n = 0
+    for pid in pids:
+        for fd in os.listdir("/proc/%s/fd" % pid):
+            try:
+                t = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+            except OSError:
+                continue
+            n += part in t and t.endswith("(deleted)")
+    return n
+
+
+def overwrite(data_dir):
+    """One key written over and over beside keys written once: each compaction frees what it was begun for, the
+    segments it empties go, and so do the descriptors of the files it replaced."""
+    c = conn()
+    request(c, "PUT", "/ovw")
+    keep = ["live-%04d" % i for i in range(300)]
+    bad = sum(request(c, "PUT", "/ovw/" + k, body(k, 1200))[0] != 200 for k in keep)
+    runs, applied = stat_sum("seg_compaction_runs"), stat_sum("seg_compactions")
+    hot = body("hot", 1200)
+    failed = []
+
+    def writer():
+        wc = conn()
+        failed.append(sum(request(wc, "PUT", "/ovw/hot", hot)[0] != 200 for _ in range(1125)))
+
+    ws = [threading.Thread(target=writer) for _ in range(8)]
+    for w in ws:
+        w.start()
+    for w in ws:
+        w.join()
+    bad += sum(failed)
+    check("9,300 puts answered", bad == 0 and len(failed) == 8, "%d failed" % bad)
+    time.sleep(0.5)
+    runs, applied = stat_sum("seg_compaction_runs") - runs, stat_sum("seg_compactions") - applied
+    check("the log was compacted as the key's old records filled it", applied >= 4, "%d compactions" % applied)
+    check("no compaction was begun that had nothing to free", runs <= 2 * applied + 2,
+          "%d begun for %d applied" % (runs, applied))
+    logs = [f for d in os.listdir(data_dir + "/ovw/seg") for f in os.listdir(data_dir + "/ovw/seg/" + d)
+            if f.endswith(".log")]
+    check("the segments the compactions emptied are gone", len(logs) <= 10, "%d segments: %s" % (len(logs), logs[:8]))
+    # The files a compaction replaced are closed a second after it, at a turn of the loop.
+    time.sleep(1.5)
+    for _ in range(3):
+        request(c, "GET", "/ovw/hot")
+        time.sleep(0.05)
+    held = held_deleted(worker_pids(), "/ovw/seg/")
+    check("no descriptor of a replaced segment is held", held == 0, "%d held" % held)
+    wrong = sum(1 for k in keep if request(c, "GET", "/ovw/" + k)[:2] != (200, body(k, 1200)))
+    wrong += request(c, "GET", "/ovw/hot")[:2] != (200, hot)
+    check("every key reads its last body", wrong == 0, "%d wrong" % wrong)
+
+
 def after_compaction(label, keep, gone):
     c = conn()
     wrong = sum(1 for k in keep if request(c, "GET", "/cmp/" + k)[:2] != (200, body(k, 1200)))
@@ -637,6 +704,8 @@ def main():
         shard_compact()
     elif cmd == "compacted":
         compacted()
+    elif cmd == "overwrite":
+        overwrite(sys.argv[2])
     elif cmd == "change":
         change(sys.argv[2])
     elif cmd == "changed":

@@ -264,6 +264,9 @@ struct compaction
     std::vector<aborted_range> aborted;
     // The cleaner's reads and writes kept to this a second (0: as fast as they go), as log.cleaner.io.max.bytes.per.second.
     uint64_t io_bytes_per_sec{0};
+    // A sealed segment the compaction leaves empty is let go of, its offsets with it (a store that finds its records by
+    // place, never by offset, sets this; a Kafka log keeps every segment, as its fetches walk the offsets).
+    bool drop_empty{false};
     void throttle(uint64_t bytes);
     std::chrono::steady_clock::time_point m_began{};
     uint64_t m_io{0};
@@ -392,6 +395,10 @@ public:
     // Whether retain() has anything to do now: a segment let go whose delay is over, or one past the time or the
     // size the log keeps, or below its start. Cheap (no allocation), for a caller that looks often.
     bool retain_due(int64_t now_ms) const;
+    // The descriptors of segments let go whose delay is over closed, nothing else of retain() done.
+    void reap_doomed(int64_t now_ms);
+    // When the first descriptor of a segment let go may be closed, INT64_MAX when none waits.
+    int64_t doomed_due() const;
     // Retention lets go only of segments wholly below `offset` (tiered storage: what is uploaded); INT64_MAX: no limit.
     void set_retain_limit(int64_t offset) { m_retain_limit = offset; }
     // DeleteRecords: the log starts at `offset` (bounded by the high watermark); false when it is out of range.

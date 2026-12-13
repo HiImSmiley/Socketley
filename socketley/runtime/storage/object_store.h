@@ -356,11 +356,12 @@ struct store_totals
     uint64_t start_files_read{0};
     // Empty files every bucket's pool holds ready for a small put, durable in pool/.
     uint64_t pool_ready{0};
-    // Bodies committed as records of a segment log, the bytes its records hold that no key reads any longer, and the
-    // compactions that gave those back.
+    // Bodies committed as records of a segment log, the bytes its records hold that no key reads any longer, the
+    // compactions that gave those back, and every compaction begun.
     uint64_t seg_puts{0};
     uint64_t seg_dead{0};
     uint64_t seg_compactions{0};
+    uint64_t seg_compaction_runs{0};
     // Records written to files of their own because they were to be changed where they lie, or a start found them in
     // the logs of another shard count.
     uint64_t seg_moved_out{0};
@@ -1578,6 +1579,15 @@ private:
         uint64_t    seg_dead{0};
         uint64_t    seg_active{0};
         bool        seg_compacting{false};
+        // The dead bytes in the active segment (its base), which no compaction reaches before it is sealed.
+        uint64_t    seg_dead_active{0};
+        int64_t     seg_active_base{-1};
+        // The end of the segment the store last sealed, which a compaction waits to be durable so it can take it.
+        int64_t     seg_roll_end{0};
+        // Every dead byte counted so far, and those the last compaction saw and could not free (a tombstone younger
+        // than its horizon), which wait for a compaction that other dead bytes call for.
+        uint64_t    seg_dead_added{0};
+        uint64_t    seg_dead_stuck{0};
         // When the last compaction that was applied had been planned: a tombstone older than it ended records that
         // compaction already let go of, durably, so the next one may drop it.
         int64_t     seg_cleaned_ms{0};
@@ -1831,6 +1841,8 @@ private:
     std::unique_ptr<seglog::ring_owner> m_seg_ring;
     uint64_t m_seg_dir_syncs{0};
     uint64_t m_seg_skipped{0};
+    // When a descriptor a compaction let go of may first be closed, INT64_MAX when none waits.
+    int64_t m_seg_reap_ms{INT64_MAX};
     std::map<std::string, std::unique_ptr<bucket>, std::less<>> m_buckets;
     // The buckets being made, each with the creates that came while it was.
     std::unordered_map<std::string, std::vector<std::function<void(st)>>, string_hash, string_equal> m_creating;

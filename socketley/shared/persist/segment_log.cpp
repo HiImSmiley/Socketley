@@ -1952,6 +1952,9 @@ std::unique_ptr<compaction> log::plan_compaction(int64_t now_ms, int64_t delete_
         const segment& s = m_segs[i];
         if (s.base >= m_durable_seg || (min_lag_ms > 0 && s.max_ts > now_ms - min_lag_ms))
             break;
+        // An empty segment has nothing to read or clean.
+        if (s.size == 0)
+            continue;
         c->sealed.push_back({s.base, ::dup(s.fd), s.size, m_segs[i + 1].base});
         c->bytes_before += s.size;
     }
@@ -2065,6 +2068,7 @@ void compaction::run()
         o.old_size = s.size;
         std::string file;
         uint64_t since_index = 0;
+        bool dropped = false;
         const auto add = [&](const char* p, uint32_t len, const batch_view& b) {
             // The indexes by Kafka's rule, as index_batch keeps them.
             const auto pos = static_cast<uint32_t>(file.size());
@@ -2109,6 +2113,7 @@ void compaction::run()
             }, batch_records);
             if (kept == total)
                 return add(p, b.size(), b);
+            dropped = true;
             if (kept == 0)
                 return;
             // The batch again with the records kept, its base offset, last offset delta and producer as they were,
@@ -2131,6 +2136,12 @@ void compaction::run()
         {
             why = "a sealed segment does not read";
             return;
+        }
+        // A segment that lost no record stays as it is: no file is written or synced for it.
+        if (!dropped)
+        {
+            bytes_after += s.size;
+            continue;
         }
         char name[40];
         std::snprintf(name, sizeof name, "%020" PRId64 ".log.cleaned", s.base);
@@ -2224,6 +2235,24 @@ bool log::apply_compaction(compaction& c, int64_t now_ms)
             s->ix.to_file();
         any = true;
     }
+    // An empty sealed segment goes, the first kept so the log starts where it did, its descriptor after the delay.
+    for (size_t i = 1; c.drop_empty && i + 1 < m_segs.size();)
+    {
+        segment& s = m_segs[i];
+        if (s.size != 0 || !s.sealed || s.base >= m_durable_seg)
+        {
+            ++i;
+            continue;
+        }
+        m_ring.unlink_later(path_of(s.base, ".index"));
+        m_ring.unlink_later(path_of(s.base, ".timeindex"));
+        m_ring.unlink_later(path_of(s.base, ".log"));
+        segment gone = std::move(s);
+        gone.base = -1;
+        m_doomed.emplace_back(now_ms + m_opt.delete_delay_ms, std::move(gone));
+        m_segs.erase(m_segs.begin() + static_cast<std::ptrdiff_t>(i));
+        any = true;
+    }
     if (any)
     {
         for (auto& cur : m_cursor)
@@ -2258,7 +2287,7 @@ bool log::retain_due(int64_t now_ms) const
     return m_segs[1].base <= m_start;
 }
 
-void log::retain(int64_t now_ms)
+void log::reap_doomed(int64_t now_ms)
 {
     for (auto it = m_doomed.begin(); it != m_doomed.end();)
     {
@@ -2274,6 +2303,19 @@ void log::retain(int64_t now_ms)
             m_ring.unlink_later(path_of(it->second.base, ".log") + ".deleted");
         it = m_doomed.erase(it);
     }
+}
+
+int64_t log::doomed_due() const
+{
+    int64_t due = INT64_MAX;
+    for (const auto& d : m_doomed)
+        due = std::min(due, d.first);
+    return due;
+}
+
+void log::retain(int64_t now_ms)
+{
+    reap_doomed(now_ms);
     if (m_offline || m_destroyed)
         return;
     std::vector<retention_facts> facts;

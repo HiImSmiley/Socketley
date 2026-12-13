@@ -387,6 +387,69 @@ TEST_CASE("a compaction keeps the newest record of each key at its own offset")
     CHECK(l->end() == 30);
 }
 
+TEST_CASE("a compaction writes nothing for a segment it drops nothing from, and a store's log lets go of those it empties")
+{
+    tmpdir d;
+    harness h;
+    sl::options o;
+    o.segment_bytes = 250;
+    sl::log::recovered rec;
+    std::string why;
+    auto l = sl::log::open(*h.ring, d.path + "/p0", o, rec, why);
+    REQUIRE(l);
+    const auto put = [&](const std::string& key, const std::string& value) {
+        sl::batch_builder b(1700000000000);
+        b.add(1700000000000, key, false, value, false);
+        sl::log::appended out;
+        REQUIRE(l->append_copy(b.finish(), 0, out));
+        h.settle(*l);
+    };
+    // Six keys written once, then one key written over and over: a store's hot object beside the rest.
+    for (int i = 0; i < 6; ++i)
+        put("live" + std::to_string(i), "l" + std::to_string(i));
+    for (int i = 0; i < 40; ++i)
+        put("hot", "v" + std::to_string(i));
+    const size_t before = l->segment_count();
+    REQUIRE(before > 8);
+    auto plan = l->plan_compaction(1700000000000 + 3600000, 86400000, 0);
+    REQUIRE(plan);
+    plan->drop_empty = true;
+    plan->run();
+    REQUIRE(plan->ok);
+    // The first segment holds only keys written once: nothing of it is dropped, so no file is written for it.
+    CHECK(std::none_of(plan->out.begin(), plan->out.end(), [](const auto& out) { return out.base == 0; }));
+    CHECK_FALSE(fs::exists(d.path + "/p0/00000000000000000000.log.cleaned"));
+    CHECK(plan->bytes_after < plan->bytes_before);
+    REQUIRE(l->apply_compaction(*plan, 1700000000000));
+    // The segments the hot key's old records filled are gone, the first one and the active one kept.
+    CHECK(l->segment_count() <= 4);
+    CHECK(l->start() == 0);
+    for (deadline t; t.left() && !h.ring->drained();)
+        h.loop.poll_completions(1);
+    size_t logs = 0;
+    for (const auto& e : fs::directory_iterator(d.path + "/p0"))
+        logs += e.path().extension() == ".log";
+    CHECK(logs == l->segment_count());
+    const auto has = [](const std::vector<std::string>& vals, const std::string& v) {
+        return std::find(vals.begin(), vals.end(), v) != vals.end();
+    };
+    auto vals = read_values(*l, 0);
+    for (int i = 0; i < 6; ++i)
+        CHECK(has(vals, "l" + std::to_string(i)));
+    CHECK(has(vals, "v39"));
+    CHECK_FALSE(has(vals, "v20"));
+    CHECK(l->end() == 46);
+    // A start reads the log with the gaps the dropped segments left.
+    l.reset();
+    auto again = sl::log::open(*h.ring, d.path + "/p0", o, rec, why);
+    REQUIRE(again);
+    CHECK(again->end() == 46);
+    vals = read_values(*again, 0);
+    for (int i = 0; i < 6; ++i)
+        CHECK(has(vals, "l" + std::to_string(i)));
+    CHECK(has(vals, "v39"));
+}
+
 TEST_CASE("a compaction counts no record of an aborted or an open transaction as a key's newest")
 {
     tmpdir d;

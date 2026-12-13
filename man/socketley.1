@@ -17555,7 +17555,9 @@ and
 .B seg_dead_bytes
 (bytes of those logs no key reads any longer: replaced, deleted and tombstones),
 .B seg_compactions
-(compactions of a log that was more than half dead) and
+(compactions of a log that was more than half dead),
+.B seg_compaction_runs
+(compactions begun, those that found nothing to free included) and
 .B seg_moved_out
 (records written to files of their own: an object changed in place, or a start under another shard count).
 For uploads, lifecycle and connections:

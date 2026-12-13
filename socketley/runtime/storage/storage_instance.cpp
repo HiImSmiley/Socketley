@@ -827,6 +827,7 @@ std::string storage_instance::stats_lines() const
         << "seg_puts:" << t.seg_puts << "\n"
         << "seg_dead_bytes:" << t.seg_dead << "\n"
         << "seg_compactions:" << t.seg_compactions << "\n"
+        << "seg_compaction_runs:" << t.seg_compaction_runs << "\n"
         << "seg_moved_out:" << t.seg_moved_out << "\n"
         << "timeouts:" << c.timeouts << "\n"
         << "multipart_uploads:" << mp.uploads << "\n"

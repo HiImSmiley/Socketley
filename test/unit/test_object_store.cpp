@@ -305,6 +305,39 @@ size_t count_pool_files(const std::string& dir, const std::string& bucket)
 
 }   // namespace
 
+template <>
+struct test_access<object_store>
+{
+    // Whether the bucket's log is durable to its end, so a compaction plan takes every sealed segment.
+    static bool durable(object_store& s, const std::string& bucket)
+    {
+        object_store::bucket* b = s.find_bucket(bucket);
+        return b && b->seg && b->seg->high_watermark() >= b->seg->end();
+    }
+    static void roll(object_store& s, const std::string& bucket)
+    {
+        object_store::bucket* b = s.find_bucket(bucket);
+        REQUIRE(b);
+        REQUIRE(b->seg);
+        std::string why;
+        REQUIRE(b->seg->roll(why));
+    }
+    // A compaction of the bucket's log run and applied at once, with the descriptors it replaced closed at once.
+    static void compact_now(object_store& s, const std::string& bucket)
+    {
+        object_store::bucket* b = s.find_bucket(bucket);
+        REQUIRE(b);
+        const int64_t now = static_cast<int64_t>(::time(nullptr)) * 1000;
+        auto c = b->seg->plan_compaction(now, 0);
+        REQUIRE(c);
+        c->run();
+        REQUIRE(c->ok);
+        REQUIRE(b->seg->apply_compaction(*c, now));
+        ++b->seg_gen;
+        b->seg->reap_doomed(INT64_MAX);
+    }
+};
+
 TEST_CASE("a meta's encoded length is counted as encode_meta writes it")
 {
     object_meta m;
@@ -4743,4 +4776,40 @@ TEST_CASE("x-amz-meta-mtime: rclone's seconds.nanoseconds both ways, the older f
     CHECK((ft == filetime_1970 - 150323855350000001 && sub == 93));
     m.extra.back().second = "1614830767.123456789";
     CHECK(shown_mtime_ns(m) == 1614830767123456789);
+}
+
+TEST_CASE("a read of a log record that a compaction replaces before it completes is read again from the new log")
+{
+    tmpdir d;
+    rig r(d.path);
+    r.plain = true;
+    REQUIRE(r.make_bucket("bkt") == st::ok);
+    const std::string body(3000, 'k');
+    REQUIRE(r.put("bkt", "k", body).status == st::ok);
+    REQUIRE(r.put("bkt", "x", std::string(3000, '1')).status == st::ok);
+    REQUIRE(r.put("bkt", "x", std::string(3000, '2')).status == st::ok);
+    test_access<object_store>::roll(*r.store, "bkt");
+    // A record in the new segment makes the sealed one wholly durable, which a compaction plan waits for.
+    REQUIRE(r.put("bkt", "y", std::string(100, 'y')).status == st::ok);
+    REQUIRE(r.until([&] { return test_access<object_store>::durable(*r.store, "bkt"); }));
+
+    // The read is queued on the segment's descriptor; the compaction closes it and another file takes its number.
+    open_result o;
+    bool fired = false;
+    r.store->open_object("bkt", "k", 16, [&](open_result got) { o = std::move(got); fired = true; });
+    test_access<object_store>::compact_now(*r.store, "bkt");
+    const std::string junk = d.path + "/junk";
+    {
+        std::ofstream(junk) << std::string(16384, 'z');
+    }
+    const int other = ::open(junk.c_str(), O_RDONLY | O_CLOEXEC);
+    REQUIRE(other >= 0);
+    REQUIRE(r.until([&] { return fired; }));
+    REQUIRE(o.status == st::ok);
+    REQUIRE(o.fd >= 0);
+    std::string got(body.size(), '\0');
+    CHECK(::pread(o.fd, got.data(), got.size(), static_cast<off_t>(o.data_off)) == static_cast<ssize_t>(got.size()));
+    CHECK(got == body);
+    ::close(o.fd);
+    ::close(other);
 }

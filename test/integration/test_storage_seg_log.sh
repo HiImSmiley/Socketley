@@ -9,6 +9,9 @@
 #                  readers read the rest, one of them so slowly that its record
 #                  is still being sent when the compaction is done; every read
 #                  is whole, nothing deleted comes back, also after a restart
+#   overwrite      one key written over and over beside keys written once:
+#                  every compaction begun frees something, the segments it
+#                  empties and the descriptors of the files it replaced go
 #   in-place       a record whose tags are written, or that is renamed, is a
 #                  file of its own first; a small put over it is a record
 #                  again, a large one a file; none of what they ended comes
@@ -48,16 +51,18 @@ daemon_isolate stgseg
 P1=$((SL_PORT_BASE+1654))
 P2=$((SL_PORT_BASE+1655))
 P3=$((SL_PORT_BASE+1656))
+P4=$((SL_PORT_BASE+1658))
 T="$SOCKETLEY_TMPD"
 D1="$T/one"
 D4="$T/four"
 D5="$T/damage"
+D6="$T/over4"
 PASS=0; FAIL=0
 
 cleanup() {
-    for r in sg1 sg4 sg5; do "$BIN" stop "$r" >/dev/null 2>&1 || true; done
+    for r in sg1 sg4 sg5 sgo; do "$BIN" stop "$r" >/dev/null 2>&1 || true; done
     sleep 0.3
-    for r in sg1 sg4 sg5; do "$BIN" remove "$r" >/dev/null 2>&1 || true; done
+    for r in sg1 sg4 sg5 sgo; do "$BIN" remove "$r" >/dev/null 2>&1 || true; done
     daemon_stop
 }
 trap cleanup EXIT
@@ -131,6 +136,19 @@ echo "-- compaction"
 run_lib sg1 "$P1" compact
 restart sg1 "$P1"
 run_lib sg1 "$P1" compacted
+fi
+
+if want overwrite; then
+echo "-- overwrite"
+run_lib sg1 "$P1" overwrite "$D1"
+# Under four shards the key's owner commits what the others land, as many at once as they send.
+if ! "$BIN" create storage sgo -p "$P4" --dir "$D6" --anonymous --shards 4 -s >/dev/null 2>&1; then
+    bad "create sgo" "the runtime of four shards was not created"
+else
+    up "$P4" || bad "up sgo" "no answer"
+    run_lib sgo "$P4" overwrite "$D6"
+    "$BIN" stop sgo >/dev/null 2>&1
+fi
 fi
 
 if want in-place; then
