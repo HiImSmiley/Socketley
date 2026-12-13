@@ -110,7 +110,22 @@ enum class frame_type : uint16_t
 
     // shard <-> shard, on a mesh link only: a runtime's own message to a sibling, which only that runtime reads.
     shard_note = 38,
+
+    // shard <-> shard, on a mesh link only, the link's first frame: u32 mesh_level, what this build's sibling reads,
+    // then u32 mesh_flags.
+    mesh_hello = 39,
+
+    // shard <-> shard, on a mesh link whose far end said mesh_ring_ok: the ring this side reads from, u64 its size,
+    // with the memfd in the same sendmsg; then the eventfd that wakes this side, alone with its descriptor.
+    mesh_ring = 40,
+    mesh_wake = 41,
 };
+
+// What a shard of this build reads from a sibling beyond what every build reads, told in mesh_hello, so a sibling
+// of an older build is sent only what it reads: 1, a sharded cache's run of parsed commands.
+inline constexpr uint32_t mesh_level = 1;
+// The link takes a ring in shared memory and the descriptors that come with it.
+inline constexpr uint32_t mesh_ring_ok = 1u << 0;
 
 // reload_err carries the diagnostic verbatim and is sent only when the reload
 // failed, before the `routes` frame that ends the daemon's wait, so success

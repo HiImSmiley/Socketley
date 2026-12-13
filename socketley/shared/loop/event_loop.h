@@ -46,6 +46,20 @@ struct buf_ring_pool
     bool     cursor_ok{true};
 };
 
+// Work a loop is handed in shared memory, which no completion reports: asked while the loop spins and before it
+// sleeps, so a frame that came in that way ends the wait as a completion would.
+class idle_watch
+{
+public:
+    virtual ~idle_watch() = default;
+    // Work waiting now.
+    virtual bool ready() = 0;
+    // Said just before the loop sleeps: false when work came in meanwhile, and then it does not sleep.
+    virtual bool sleep() = 0;
+    // After the sleep, whatever ended it.
+    virtual void woke() = 0;
+};
+
 class event_loop
 {
 public:
@@ -107,6 +121,8 @@ public:
     // One pass of run()'s completion drain for a caller that owns the thread,
     // using the same body run() does, and observing no stop eventfd.
     uint32_t poll_completions(int timeout_ms = 0);
+    // What poll_completions() asks besides the ring before it spins on or sleeps; null for none.
+    void set_idle_watch(idle_watch* w) { m_idle = w; }
 
     void request_stop();
     int get_signal_write_fd() const;
@@ -532,6 +548,7 @@ private:
     // A miss costs a whole spin and a catch saves about one sleep, so spinning goes on only where two of three catch.
     static constexpr int SPIN_MISS = 2;
     int      m_spin_score{1};
+    idle_watch* m_idle{nullptr};
     // Sleeps with no spin before them, of which every SLEEP_SAMPLE-th is timed for the score and the window.
     static constexpr uint32_t SLEEP_SAMPLE = 8;
     uint32_t m_sleeps{0};

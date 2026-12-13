@@ -186,6 +186,8 @@ public:
     }
 
     bool   dead()    const { return m_dead; }
+    // Every byte ever queued, sent or not.
+    uint64_t total() const { return m_total; }
     void   mark_dead()     { m_dead = true; }
 
     size_t capacity() const { return m_out.capacity() + m_wire.capacity(); }

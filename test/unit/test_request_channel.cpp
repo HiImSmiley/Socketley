@@ -3,6 +3,7 @@
 
 #include "../../socketley/shared/ipc/request_channel.h"
 #include "../../socketley/shared/ipc/shard_mesh.h"
+#include "../../socketley/shared/ipc/shard_ring.h"
 #include "../../socketley/shared/loop/event_loop.h"
 #include "../../socketley/shared/ipc/worker_protocol.h"
 
@@ -912,6 +913,13 @@ TEST_CASE("a descriptor handed off behind a busy link rides on its next send, ea
     to.enable_fd_passing(record_handoff);
     REQUIRE(from.attach(loop));
     REQUIRE(to.attach(loop));
+    // The hello each end says first goes out, so the link is idle.
+    for (int i = 0; i < 4; i++)
+    {
+        from.pump();
+        to.pump();
+        loop.poll_completions(1);
+    }
 
     int p1[2], p2[2];
     REQUIRE(::pipe(p1) == 0);
@@ -942,5 +950,236 @@ TEST_CASE("a descriptor handed off behind a busy link rides on its next send, ea
         ::close(fd);
     for (int fd : { p1[0], p1[1], p2[0], p2[1] })
         ::close(fd);
+    loop.shutdown_ring();
+}
+
+// ─── The ring between two shards ────────────────────────────────────────────
+
+namespace {
+
+// A ring mapped twice in one process, its producer on one mapping and its consumer on the other, as two shards map it.
+struct ring_pair
+{
+    shard_ring::region made, taken;
+    std::optional<shard_ring::producer> tx;
+    std::optional<shard_ring::consumer> rx;
+    explicit ring_pair(size_t cap)
+    {
+        REQUIRE(made.create(cap));
+        const int fd = made.release_fd();
+        REQUIRE(taken.adopt(::dup(fd)));
+        ::close(fd);
+        tx.emplace(taken);
+        rx.emplace(made);
+    }
+    bool push(std::string_view f)
+    {
+        char* at = tx->reserve(f.size());
+        if (!at)
+            return false;
+        std::memcpy(at, f.data(), f.size());
+        tx->commit();
+        return true;
+    }
+    std::vector<std::string> drain()
+    {
+        std::vector<std::string> got;
+        rx->drain([&](std::string_view f) { got.emplace_back(f); return true; });
+        return got;
+    }
+};
+
+std::string numbered(size_t i, size_t len)
+{
+    std::string s = std::to_string(i) + ":";
+    s.resize(std::max(len, s.size()), static_cast<char>('a' + i % 26));
+    return s;
+}
+
+// What a link hands on, notes and connections alike, in the order it handed them.
+struct arrivals
+{
+    std::vector<std::string> seen;
+    std::vector<int> fds;
+};
+
+void arrival_note(void* ctx, worker_proto::frame_type, std::string_view payload)
+{
+    static_cast<arrivals*>(ctx)->seen.emplace_back(payload);
+}
+
+void arrival_handoff(void* ctx, shard_link*, worker_proto::frame_type type, std::string_view payload, int fd)
+{
+    if (type != worker_proto::frame_type::conn_handoff)
+        return;
+    auto* a = static_cast<arrivals*>(ctx);
+    a->seen.push_back("fd:" + std::string(payload));
+    a->fds.push_back(fd);
+}
+
+void turn(event_loop& loop, shard_link& a, shard_link& b, int rounds = 1)
+{
+    for (int i = 0; i < rounds; i++)
+    {
+        a.pump();
+        b.pump();
+        loop.poll_completions(1);
+    }
+}
+
+}   // namespace
+
+TEST_CASE("a ring hands every frame over in order across its end, and refuses what does not fit")
+{
+    ring_pair r(4096);
+    CHECK(r.tx->max_frame() == 4096 / 4 - shard_ring::record_header);
+    CHECK_FALSE(r.push(std::string(r.tx->max_frame() + 1, 'x')));
+
+    // Sizes that do not divide the ring, so records meet its end at every offset and some wrap.
+    std::vector<std::string> sent, got;
+    size_t next = 0;
+    for (int round = 0; round < 200; round++)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            std::string f = numbered(next, 1 + (next * 37) % 700);
+            if (!r.push(f))
+                break;
+            sent.push_back(std::move(f));
+            ++next;
+        }
+        r.tx->publish();
+        for (auto& f : r.drain())
+            got.push_back(std::move(f));
+    }
+    CHECK(next > 300);
+    CHECK(got == sent);
+
+    // Full: nothing more until the consumer releases what it read, then all of it again.
+    size_t taken = 0;
+    while (r.push(std::string(500, 'f')))
+        ++taken;
+    CHECK(taken >= 6);
+    CHECK(taken <= 8);
+    r.tx->publish();
+    CHECK(r.drain().size() == taken);
+    CHECK(r.push(std::string(500, 'g')));
+}
+
+TEST_CASE("a ring's consumer is woken only when it said it sleeps, and does not sleep past a frame")
+{
+    ring_pair r(4096);
+    // Awake: a publish asks for no wake.
+    REQUIRE(r.push("one"));
+    CHECK_FALSE(r.tx->publish());
+    // A frame is waiting, so the consumer may not sleep.
+    CHECK(r.rx->ready());
+    CHECK_FALSE(r.rx->sleep());
+    CHECK(r.drain().size() == 1);
+    // Nothing waiting: it sleeps, and the next publish says to wake it, once.
+    CHECK(r.rx->sleep());
+    REQUIRE(r.push("two"));
+    CHECK(r.tx->publish());
+    REQUIRE(r.push("three"));
+    CHECK_FALSE(r.tx->publish());
+    r.rx->woke();
+    CHECK(r.drain().size() == 2);
+}
+
+TEST_CASE("two linked shards set up rings and send through them, the socket keeping the order for what does not fit")
+{
+    event_loop loop;
+    REQUIRE(loop.init());
+    int sv[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    mesh_waker wa, wb;
+    REQUIRE(wa.open());
+    REQUIRE(wb.open());
+    arrivals got, back;
+    shard_link a(sv[0], 1, nullptr, nullptr, &back);
+    shard_link b(sv[1], 0, nullptr, nullptr, &got);
+    a.set_noter(arrival_note);
+    b.set_noter(arrival_note);
+    b.enable_fd_passing(arrival_handoff);
+    a.enable_ring(&wa, 65536);
+    b.enable_ring(&wb, 65536);
+    REQUIRE(a.attach(loop));
+    REQUIRE(b.attach(loop));
+    wa.attach(loop);
+    wb.attach(loop);
+    for (int i = 0; i < 32 && !(a.ring_up() && b.ring_up()); i++)
+        turn(loop, a, b);
+    REQUIRE(a.ring_up());
+    REQUIRE(b.ring_up());
+    CHECK(a.peer_level() == worker_proto::mesh_level);
+
+    // Small notes go by the ring.
+    std::vector<std::string> want;
+    for (int i = 0; i < 50; i++)
+    {
+        want.push_back("n" + std::to_string(i));
+        REQUIRE(a.send_note(worker_proto::frame_type::shard_note, want.back()));
+    }
+    turn(loop, a, b, 4);
+    CHECK(got.seen == want);
+    CHECK(a.ring_frames() == 50);
+
+    // One too long for the ring, a connection, and enough notes to fill it while the far end does not read: each
+    // goes by the socket or the ring as it can, and the far end sees them in the order they were sent.
+    got.seen.clear();
+    want.clear();
+    int p[2];
+    REQUIRE(::pipe(p) == 0);
+    const uint64_t before = a.ring_frames();
+    for (int i = 0; i < 400; i++)
+    {
+        std::string n = numbered(static_cast<size_t>(i), i == 300 ? 40000 : 300);
+        if (i == 120)
+        {
+            want.push_back("fd:x");
+            REQUIRE(a.send_with_fd(worker_proto::frame_type::conn_handoff, "x", p[0]) != shard_link::fd_send::gone);
+        }
+        want.push_back(n);
+        REQUIRE(a.send_note(worker_proto::frame_type::shard_note, n));
+    }
+    // The far end reads its socket before it looks at its ring, as a worker's turn does: the connection, the first
+    // frame on the socket, still comes after the notes the ring took before it.
+    for (int i = 0; i < 4; i++)
+    {
+        a.pump();
+        loop.poll_completions(1);
+    }
+    for (int i = 0; i < 64 && got.seen.size() < want.size(); i++)
+        turn(loop, a, b);
+    CHECK(got.seen.size() == want.size());
+    CHECK(got.seen == want);
+    const uint64_t by_ring = a.ring_frames() - before;
+    CHECK(by_ring > 0);
+    CHECK(by_ring < 400);
+    REQUIRE(got.fds.size() == 1);
+    CHECK(inode_of(got.fds[0]) == inode_of(p[0]));
+    ::close(got.fds[0]);
+
+    // The far end said it sleeps: one frame wakes it through its eventfd.
+    turn(loop, a, b, 2);
+    const uint64_t wakes = wb.wakes();
+    REQUIRE(b.ring_sleep());
+    got.seen.clear();
+    REQUIRE(a.send_note(worker_proto::frame_type::shard_note, "wake"));
+    a.pump();
+    for (int i = 0; i < 8 && wb.wakes() == wakes; i++)
+        loop.poll_completions(1);
+    CHECK(wb.wakes() == wakes + 1);
+    b.ring_woke();
+    b.pump();
+    CHECK(got.seen == std::vector<std::string>{"wake"});
+
+    // And the other way.
+    REQUIRE(b.send_note(worker_proto::frame_type::shard_note, "back"));
+    turn(loop, a, b, 4);
+    CHECK(back.seen == std::vector<std::string>{"back"});
+
+    ::close(p[0]);
+    ::close(p[1]);
     loop.shutdown_ring();
 }

@@ -743,6 +743,10 @@ public:
     handoff_send hand_off(uint32_t shard, std::string_view payload, int fd)
     { return m_handoff_sink ? m_handoff_sink(shard, payload, fd) : handoff_send::gone; }
     bool handoff_link_alive(uint32_t shard) const { return m_handoff_probe && m_handoff_probe(shard); }
+    // What sibling `shard` reads beyond every build (worker_proto::mesh_level), 0 with no link standing to it.
+    using sibling_level_probe = std::function<uint32_t(uint32_t shard)>;
+    void set_sibling_level_probe(sibling_level_probe p) { m_sibling_level_probe = std::move(p); }
+    uint32_t sibling_level(uint32_t shard) const { return m_sibling_level_probe ? m_sibling_level_probe(shard) : 0; }
     // A sibling's connection arriving, which the runtime owns from here, `fd` included; false means refused and closed.
     virtual bool adopt_handoff(uint32_t /*from*/, std::string_view /*payload*/, int fd)
     { if (fd >= 0) ::close(fd); return false; }
@@ -1294,6 +1298,7 @@ private:
     shard_note_sink m_shard_note_sink;
     siblings_probe m_siblings_probe;
     handoff_probe m_handoff_probe;
+    sibling_level_probe m_sibling_level_probe;
 
     // See set_daemon_sink.
     daemon_sink m_daemon_sink;

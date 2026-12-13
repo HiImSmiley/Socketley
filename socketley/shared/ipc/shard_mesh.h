@@ -17,18 +17,92 @@
 #include <utility>
 #include <vector>
 
+#include <optional>
+
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "../loop/event_loop.h"
 #include "../loop/event_loop_definitions.h"
+#include "../loop/eventfd_wake.h"
 #include "../loop/frame_writer.h"
 #include "../util/logging.h"
 #include "request_channel.h"
+#include "shard_ring.h"
 #include "worker_protocol.h"
 
 class shard_link;
+
+// The eventfd a worker's siblings write when they put a frame into a ring of this worker's that said it sleeps,
+// read through the ring so the write ends the loop's wait; one for all of the worker's links.
+class mesh_waker : public io_handler
+{
+public:
+    mesh_waker() = default;
+    mesh_waker(const mesh_waker&) = delete;
+    mesh_waker& operator=(const mesh_waker&) = delete;
+    ~mesh_waker() override
+    {
+        if (m_loop)
+            m_loop->deregister_owner(this);
+        if (m_fd >= 0)
+        {
+            if (m_loop)
+                m_loop->close_fd(m_fd);
+            else
+                ::close(m_fd);
+        }
+    }
+
+    bool open()
+    {
+        m_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        return m_fd >= 0;
+    }
+    int fd() const { return m_fd; }
+
+    void attach(event_loop& loop)
+    {
+        m_loop = &loop;
+        loop.register_owner(this);
+        arm();
+    }
+
+    void on_cqe(struct io_uring_cqe* cqe) override
+    {
+        m_armed = false;
+        // Withdrawn because the ring is going, which is no wake to read again.
+        if (cqe->res == -ECANCELED)
+            return;
+        if (cqe->res > 0)
+            ++m_wakes;
+        // Anything else is armed again by the loop's next turn, not here, so a read that fails cannot spin.
+        if (cqe->res > 0 || cqe->res == -EINTR)
+            arm();
+    }
+
+    // A read the ring refused, which the owner's loop clamps its wait for and arms again.
+    bool needs_wake() const { return m_fd >= 0 && m_loop && !m_armed; }
+    void arm()
+    {
+        if (m_armed || m_fd < 0 || !m_loop || !m_loop->ring_open())
+            return;
+        // A read and not submit_read()'s recv, which an eventfd answers with -ENOTSOCK.
+        m_req   = { this, nullptr, m_fd, sizeof m_buf, op_read };
+        m_armed = m_loop->submit_file_read(m_fd, m_buf, sizeof m_buf, 0, &m_req);
+    }
+    uint64_t wakes() const { return m_wakes; }
+
+private:
+    event_loop* m_loop{nullptr};
+    io_request  m_req{};
+    char        m_buf[8]{};
+    int         m_fd{-1};
+    bool        m_armed{false};
+    uint64_t    m_wakes{0};
+};
 
 // What a served request came to: `deferred` means the answer is written later
 // through shard_link::send_reply() on the link it arrived on.
@@ -89,6 +163,8 @@ public:
         if (m_loop)
             m_loop->deregister_owner(this);
         drop_passed_fds();
+        if (m_peer_waker >= 0)
+            ::close(m_peer_waker);
         // A link retired before its grace ran out still says it ended unexplained.
         if (!m_held_warning.empty())
             LOG_WARN(m_held_warning.c_str());
@@ -120,12 +196,21 @@ public:
         // ring.
         m_writer.use_ring(&loop, this);
 
+        // First on the link, and skipped by a build that does not know it.
+        std::string hello;
+        append_header(hello, worker_proto::frame_type::mesh_hello, 8);
+        socketley::bytes::append32(hello, worker_proto::mesh_level);
+        socketley::bytes::append32(hello, m_ring_cap ? worker_proto::mesh_ring_ok : 0u);
+        if (!m_writer.write(hello, BACKLOG)) {}
+
         arm();
         return m_armed;
     }
 
     bool alive() const { return !m_dead && m_fd >= 0 && !m_writer.dead(); }
     uint32_t peer() const { return m_peer; }
+    // The far end's mesh_level, 0 until its hello arrives and from a build that sends none.
+    uint32_t peer_level() const { return alive() ? m_peer_level : 0; }
 
     // A number no other link in this process has had, so a deferred answer
     // can name the link it belongs on without holding a pointer to it.
@@ -220,6 +305,29 @@ public:
         m_handoff  = cb;
     }
 
+    // Frames to this sibling through a ring of `capacity` bytes in shared memory once it offers one, and one of
+    // that size offered to it, before attach(); the socket stays for descriptors, a frame too long for the ring or
+    // one that finds it full, and for telling that the sibling is gone.
+    void enable_ring(mesh_waker* waker, size_t capacity)
+    {
+        m_pass_fds = true;
+        m_waker    = waker;
+        m_ring_cap = capacity;
+    }
+
+    // A ring frame waiting, asked by the loop before it sleeps and while it spins.
+    bool ring_ready() const { return m_rx && m_rx->ready(); }
+    // Said before the loop sleeps: false when a frame came in meanwhile.
+    bool ring_sleep() { return !m_rx || m_dead || m_rx->sleep(); }
+    void ring_woke()
+    {
+        if (m_rx)
+            m_rx->woke();
+    }
+    // Frames this side sent through the ring, and whether it reads one.
+    uint64_t ring_frames() const { return m_ring_frames; }
+    bool     ring_up()     const { return m_tx.has_value() && m_rx.has_value(); }
+
     enum class fd_send : uint8_t { sent, busy, gone };
 
     // One frame and one descriptor in a single sendmsg while the writer owes nothing, since the frame must not land
@@ -234,6 +342,8 @@ public:
         frame.reserve(worker_proto::header_size + payload.size());
         append_header(frame, type, payload.size());
         frame.append(payload);
+        // Behind every frame already in the ring, which the far end reads before this one.
+        publish_ring();
 
         if (m_writer.pending() != 0 || m_writer.send_in_flight())
         {
@@ -265,6 +375,7 @@ public:
             die("passing a connection to a sibling failed");
             return fd_send::gone;
         }
+        m_sock_direct += static_cast<uint64_t>(n);
         if (static_cast<size_t>(n) < frame.size() &&
             !m_writer.write(std::string_view(frame).substr(static_cast<size_t>(n)), BACKLOG))
         {
@@ -284,6 +395,7 @@ public:
         if (!alive())
             return false;
 
+        publish_ring();
         if (!m_writer.write(worker_proto::frame(
                 worker_proto::frame_type::route_down, payload), BACKLOG))
         {
@@ -457,6 +569,12 @@ public:
         if (m_dead)
             return;
 
+        drain_ring();
+        if (m_dead)
+            return;
+        if (m_offer != offer_step::none || m_offer_fd >= 0)
+            offer_ring();
+        publish_ring();
         m_writer.flush();
         if (m_writer.dead())
         {
@@ -471,7 +589,8 @@ public:
     // sleeps.
     bool needs_wake() const
     {
-        return (!m_dead && (!m_armed || m_writer.needs_retry())) || !m_held_warning.empty();
+        return (!m_dead && (!m_armed || m_writer.needs_retry() || m_offer != offer_step::none || m_offer_fd >= 0))
+            || !m_held_warning.empty();
     }
 
     // The one function that ends a link, ordered flag then tickets then
@@ -492,6 +611,7 @@ public:
         const size_t swept = m_owed.size();
         m_owed.clear();
         drop_passed_fds();
+        drop_rings();
 
         if (m_fd >= 0)
         {
@@ -604,10 +724,126 @@ private:
         m_fds.clear();
     }
 
+    // A larger frame goes by the socket, since writing it into lines the reader's core holds costs more than the
+    // syscalls it saves.
+    static constexpr size_t ring_frame_max = 64 * 1024;
+
     template <class Fill>
     bool put(size_t size, Fill&& fill)
     {
+        // Into the ring while every socket frame sent before has been read, so none of them is overtaken.
+        if (m_tx && size <= ring_frame_max && size <= m_tx->max_frame())
+        {
+            const uint64_t sent = m_writer.total() + m_sock_direct;
+            if (m_done_seen != sent)
+                m_done_seen = m_tx->sock_done();
+            if (m_done_seen == sent)
+            {
+                m_scratch.clear();
+                fill(m_scratch);
+                if (char* at = m_tx->reserve(m_scratch.size()))
+                {
+                    std::memcpy(at, m_scratch.data(), m_scratch.size());
+                    m_tx->commit();
+                    ++m_ring_frames;
+                    return true;
+                }
+                publish_ring();
+                return m_writer.write(m_scratch, BACKLOG);
+            }
+        }
+        publish_ring();
         return worker_proto::write_wire(m_writer, size, std::forward<Fill>(fill), BACKLOG);
+    }
+
+    // What this turn put into the ring made visible, and the far end woken if it said it sleeps.
+    void publish_ring()
+    {
+        if (m_tx && m_tx->publish() && m_peer_waker >= 0)
+            socketley::eventfd_bump(m_peer_waker);
+    }
+
+    // Every frame the sibling has put into this side's ring, handled in place and in order.
+    void drain_ring()
+    {
+        if (!m_rx || m_draining || m_dead)
+            return;
+        m_draining = true;
+        bool broken = false;
+        const size_t n = m_rx->drain([&](std::string_view frame) {
+            size_t off = 0;
+            worker_proto::frame_type type{};
+            uint16_t ver = 0;
+            std::string_view view;
+            bool fatal = false;
+            if (!worker_proto::peek_frame(frame, off, type, ver, view, fatal) || off != frame.size())
+            {
+                broken = true;
+                return false;
+            }
+            handle(type, view);
+            return !m_dead;
+        });
+        m_draining = false;
+        if (n)
+            ++m_activity;
+        if (broken || m_rx->broken())
+            die("a sibling's ring holds a frame this build cannot read");
+    }
+
+    // The ring this side reads, made for a sibling that takes one, and offered to it over the socket.
+    void open_rx_ring()
+    {
+        if (m_rx || !m_ring_cap || !m_waker || m_waker->fd() < 0 || !m_rx_region.create(m_ring_cap))
+            return;
+        m_rx.emplace(m_rx_region);
+        m_rx->sock_done(m_sock_handled);
+        m_offer = offer_step::ring;
+    }
+
+    // The region's descriptor, then the waker's, each riding a frame of its own as a handed-off connection does,
+    // the region's kept open until the writer has sent it.
+    void offer_ring()
+    {
+        for (;;)
+        {
+            if (m_offer_fd >= 0 && m_offer != offer_step::ring && !m_writer.fd_waiting())
+                ::close(std::exchange(m_offer_fd, -1));
+            if (m_offer == offer_step::ring)
+            {
+                if (m_offer_fd < 0)
+                    m_offer_fd = m_rx_region.release_fd();
+                std::string cap;
+                socketley::bytes::append64(cap, m_rx_region.capacity());
+                const fd_send r = send_with_fd(worker_proto::frame_type::mesh_ring, cap, m_offer_fd);
+                if (r == fd_send::busy)
+                    return;
+                m_offer = r == fd_send::sent ? offer_step::wake : offer_step::none;
+                continue;
+            }
+            if (m_offer == offer_step::wake)
+            {
+                const fd_send r = send_with_fd(worker_proto::frame_type::mesh_wake, {}, m_waker->fd());
+                if (r == fd_send::busy)
+                    return;
+                m_offer = offer_step::none;
+                continue;
+            }
+            return;
+        }
+    }
+
+    void drop_rings()
+    {
+        m_tx.reset();
+        m_rx.reset();
+        m_tx_region.reset();
+        m_rx_region.reset();
+        if (m_offer_fd >= 0)
+            ::close(std::exchange(m_offer_fd, -1));
+        if (m_peer_waker >= 0)
+            ::close(std::exchange(m_peer_waker, -1));
+        m_offer = offer_step::none;
     }
 
     void arm()
@@ -655,15 +891,21 @@ private:
             m_walk.clear();
             m_walk.swap(m_in);
             size_t off = 0;
-            while (worker_proto::peek_frame(m_walk, off, type, ver, view, fatal))
+            for (size_t at = 0; worker_proto::peek_frame(m_walk, off, type, ver, view, fatal); at = off)
             {
-                handle(type, view);
+                // What the sibling put into the ring before it wrote this frame comes first.
+                drain_ring();
+                if (!m_dead)
+                    handle(type, view);
                 if (m_dead)
                 {
                     m_taking = false;
                     return;    // handle() gave up on the link; m_in goes with it
                 }
+                m_sock_handled += off - at;
             }
+            if (m_rx)
+                m_rx->sock_done(m_sock_handled);
             m_walk.erase(0, off);
             // Nothing came in during the walk, so what is left is the start of a frame still on its way.
             if (m_in.empty())
@@ -770,6 +1012,52 @@ private:
                 m_noter(m_ctx, type, payload);
             return;
         }
+        if (type == worker_proto::frame_type::mesh_hello)
+        {
+            worker_proto::reader r(payload.data(), payload.size());
+            const uint32_t level = r.u32();
+            if (!r.ok)
+                return;
+            m_peer_level = level;
+            const uint32_t flags = r.u32();
+            if (r.ok && (flags & worker_proto::mesh_ring_ok))
+                open_rx_ring();
+            return;
+        }
+        if (type == worker_proto::frame_type::mesh_ring || type == worker_proto::frame_type::mesh_wake)
+        {
+            int fd = -1;
+            if (!m_fds.empty())
+            {
+                fd = m_fds.front();
+                m_fds.pop_front();
+            }
+            if (fd < 0)
+                return;
+            if (!m_ring_cap || m_tx)
+            {
+                ::close(fd);
+                return;
+            }
+            if (type == worker_proto::frame_type::mesh_ring)
+            {
+                if (!m_tx_region.adopt(fd))
+                    LOG_WARN(("shard mesh: the ring " + m_label + " offered could not be mapped; its frames go by "
+                              "the socket").c_str());
+                return;
+            }
+            // The waker comes second, and with it the ring is written to.
+            if (!m_tx_region.mapped())
+            {
+                ::close(fd);
+                return;
+            }
+            if (m_peer_waker >= 0)
+                ::close(m_peer_waker);
+            m_peer_waker = fd;
+            m_tx.emplace(m_tx_region);
+            return;
+        }
         if (type == worker_proto::frame_type::route_down)
         {
             // Applied by the far side with the same function the daemon's leg
@@ -787,6 +1075,7 @@ private:
     frame_writer m_writer;
     int          m_fd{-1};
     uint32_t     m_peer{0};
+    uint32_t     m_peer_level{0};
     std::string  m_label;
     // The runtime at the far end of a link to another runtime (empty: a sibling shard of this one).
     std::string  m_peer_runtime;
@@ -810,6 +1099,24 @@ private:
     struct msghdr     m_msg{};
     alignas(struct cmsghdr) char m_ctl[CMSG_SPACE(4 * sizeof(int))]{};
     std::deque<int>   m_fds;
+    // The rings, each way: this side's to read (made here) and its sibling's to write (offered by it).
+    mesh_waker*       m_waker{nullptr};
+    size_t            m_ring_cap{0};
+    shard_ring::region m_rx_region, m_tx_region;
+    std::optional<shard_ring::consumer> m_rx;
+    std::optional<shard_ring::producer> m_tx;
+    int               m_peer_waker{-1};
+    enum class offer_step : uint8_t { none, ring, wake };
+    offer_step        m_offer{offer_step::none};
+    int               m_offer_fd{-1};
+    bool              m_draining{false};
+    // Socket bytes sent past the writer, socket bytes handled, the far end's figure for the latter last read, and
+    // the frames sent through the ring.
+    uint64_t          m_sock_direct{0};
+    uint64_t          m_sock_handled{0};
+    uint64_t          m_done_seen{0};
+    uint64_t          m_ring_frames{0};
+    std::string       m_scratch;
     // What has come of a frame sent in pieces, until its last.
     worker_proto::part_joiner m_part;
 

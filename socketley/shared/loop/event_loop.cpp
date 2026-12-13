@@ -1625,6 +1625,12 @@ bool event_loop::spin_on_flag(uint64_t from, uint64_t ns, struct io_uring_cqe*& 
             end = socketley::turn_clock::read_ns();
             return true;
         }
+        // Work in shared memory is a catch as well, with no completion to dispatch.
+        if (m_idle && m_idle->ready())
+        {
+            end = socketley::turn_clock::read_ns();
+            return true;
+        }
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #elif defined(__aarch64__)
@@ -1656,7 +1662,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
         if (m_pending_submissions > 0)
             enter_get_events();
     }
-    else if (timeout_ms <= 0)
+    else if (timeout_ms <= 0 || (m_idle && m_idle->ready()))
     {
         // Peeking is not enough on its own, because with DEFER_TASKRUN the
         // kernel only runs the task work that posts completions when the
@@ -1696,6 +1702,14 @@ uint32_t event_loop::poll_completions(int timeout_ms)
             stamped = spin_end;
         }
 
+        // Work a spin found in shared memory is taken now, without a sleep; so is work that comes as the loop says
+        // it sleeps, with the queued submissions sent on the way.
+        if (!cqe && m_idle && ((spin_end && m_idle->ready()) || !m_idle->sleep()))
+        {
+            m_idle->woke();
+            if (enter_get_events() < 0 || !look_cqe(cqe))
+                return 0;
+        }
         if (!cqe)
         {
             struct __kernel_timespec ts{
@@ -1706,6 +1720,8 @@ uint32_t event_loop::poll_completions(int timeout_ms)
             const uint64_t slept_from = spin_end ? spin_end
                                         : ++m_sleeps % SLEEP_SAMPLE == 0 ? socketley::turn_clock::read_ns() : 0;
             const int rc = enter_wait_timeout(&cqe, &ts);
+            if (m_idle)
+                m_idle->woke();
             stamped = socketley::turn_clock::read_ns();
             const uint64_t slept = slept_from ? stamped - slept_from : 0;
             m_slept_ns += spin_end ? slept : slept * SLEEP_SAMPLE;
