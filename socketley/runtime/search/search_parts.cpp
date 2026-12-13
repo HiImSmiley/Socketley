@@ -86,7 +86,7 @@ void search_run::apply_part(const std::string& uid, uint32_t k, std::vector<writ
     auto built = std::make_shared<built_batch>();
     auto merge = std::make_shared<std::optional<built_batch>>();
     const std::string dir = part_dir(uid, k, ix->partitions);
-    m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged); },
+    m_lane.submit(0, [lib, staged, built, lanes = m_cut_lanes.get()] { *built = lib->build(*staged, false, lanes); },
                   [this, uid, k, lib, staged, built, merge, dir, done]() mutable {
         api_index* still = find_index(uid);
         if (!still || k >= still->parts.size() || still->parts[k].get() != lib)

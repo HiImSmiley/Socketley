@@ -5,6 +5,7 @@
 #include "index.h"
 #include "stem.h"
 #include "decompound.h"
+#include "../loop/parallel_batch.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -872,12 +873,138 @@ bool coordinate(const jvalue* v, double& out)
     return false;
 }
 
+// The per-document rows of a segment being made: its own, or a run's until it is joined to them.
+struct doc_rows
+{
+    std::vector<ordinal>& ordinals;
+    std::vector<std::string>& keys;
+    std::vector<std::string>& docs;
+    std::vector<uint32_t>& doc_fields;
+    std::vector<uint32_t>& field_words;
+    segment::geo_set& geo;
+};
+
+// What one lane made of its run of a batch's documents.
+struct doc_run
+{
+    builder b;
+    field_map fields;
+    std::unique_ptr<stemmer> stems;
+    std::vector<ordinal> ordinals;
+    std::vector<std::string> keys, docs;
+    std::vector<uint32_t> doc_fields, field_words;
+    segment::geo_set geo;
+};
+
+// Run `r` added after what `b` and `rows` hold, its words, fields and runs numbered as one pass in document order
+// numbers them; `known` is how many fields the index had before the batch.
+void join_run(builder& b, doc_rows& rows, field_map& fields, size_t known, doc_run& r)
+{
+    std::vector<uint16_t> fid(r.fields.size());
+    bool renumbered = false;
+    for (size_t i = 0; i < fid.size(); ++i)
+    {
+        fid[i] = i < known ? static_cast<uint16_t>(i) : fields.id(r.fields.name(static_cast<uint16_t>(i)));
+        renumbered = renumbered || fid[i] != i;
+    }
+    if (renumbered)
+    {
+        for (auto& x : r.b.occ)
+            x.pos = make_pos(fid[pos_fid(x.pos)], pos_at(x.pos));
+        for (size_t d = 0; d < r.doc_fields.size(); ++d)
+        {
+            const auto from = r.field_words.begin() + r.doc_fields[d];
+            const auto to = d + 1 < r.doc_fields.size() ? r.field_words.begin() + r.doc_fields[d + 1] : r.field_words.end();
+            for (auto at = from; at != to; ++at)
+                *at = uint32_t{fid[*at >> 16]} << 16 | (*at & 0xffff);
+            std::sort(from, to);
+        }
+        for (std::string& name : r.b.run_names)
+        {
+            const uint16_t f = fid[static_cast<uint16_t>(static_cast<unsigned char>(name[0]) << 8 |
+                                                         static_cast<unsigned char>(name[1]))];
+            name[0] = static_cast<char>(f >> 8);
+            name[1] = static_cast<char>(f & 0xff);
+        }
+    }
+    if (b.word_names.empty() && b.occ.empty() && b.facets.empty() && b.run_names.empty() && b.grams.empty() &&
+        b.cut.empty() && b.field_docs.empty())
+    {
+        // The first run is taken whole; its word and run numbers are the batch's first.
+        auto facets = std::move(r.b.facets);
+        auto field_docs = std::move(r.b.field_docs);
+        b = std::move(r.b);
+        b.facets.clear();
+        b.field_docs.clear();
+        for (auto& [f, x] : facets)
+            b.facets.emplace(fid[f], std::move(x));
+        for (const auto& [f, n] : field_docs)
+            b.field_docs[fid[f]] += n;
+        b.run_ids.clear();
+        for (uint32_t i = 0; i < b.run_names.size(); ++i)
+            b.run_ids.emplace(b.run_names[i], i);
+    }
+    else
+    {
+        std::vector<uint32_t> word(r.b.word_names.size());
+        for (size_t w = 0; w < word.size(); ++w)
+        {
+            const auto [it, made] = b.word_ids.try_emplace(r.b.word_names[w], static_cast<uint32_t>(b.word_names.size()));
+            if (made)
+                b.word_names.push_back(std::move(r.b.word_names[w]));
+            word[w] = it->second;
+        }
+        b.occ.reserve(b.occ.size() + r.b.occ.size());
+        for (const auto& x : r.b.occ)
+            b.occ.push_back({word[x.word], x.o, x.pos});
+        for (auto& [f, x] : r.b.facets)
+        {
+            builder::facet_build& to = b.facets[fid[f]];
+            for (auto& [norm, slot] : x.strings)
+                if (const auto [it, made] = to.strings.try_emplace(norm, std::move(slot)); !made)
+                    it->second.second.insert(it->second.second.end(), slot.second.begin(), slot.second.end());
+            for (auto& [value, list] : x.numbers)
+                if (const auto [it, made] = to.numbers.try_emplace(value, std::move(list)); !made)
+                    it->second.insert(it->second.end(), list.begin(), list.end());
+            to.exists.insert(to.exists.end(), x.exists.begin(), x.exists.end());
+            to.nulls.insert(to.nulls.end(), x.nulls.begin(), x.nulls.end());
+            to.empties.insert(to.empties.end(), x.empties.begin(), x.empties.end());
+        }
+        for (const auto& [f, n] : r.b.field_docs)
+            b.field_docs[fid[f]] += n;
+        b.grams.insert(b.grams.end(), r.b.grams.begin(), r.b.grams.end());
+        std::vector<uint32_t> run(r.b.run_names.size());
+        for (size_t k = 0; k < run.size(); ++k)
+        {
+            const auto [it, made] = b.run_ids.try_emplace(r.b.run_names[k], static_cast<uint32_t>(b.run_names.size()));
+            if (made)
+                b.run_names.push_back(std::move(r.b.run_names[k]));
+            run[k] = it->second;
+        }
+        for (const auto& [k, o] : r.b.runs)
+            b.runs.emplace_back(run[k], o);
+        b.cut.insert(b.cut.end(), r.b.cut.begin(), r.b.cut.end());
+    }
+    const auto base = static_cast<uint32_t>(rows.field_words.size());
+    rows.ordinals.insert(rows.ordinals.end(), r.ordinals.begin(), r.ordinals.end());
+    for (std::string& k : r.keys)
+        rows.keys.push_back(std::move(k));
+    for (std::string& d : r.docs)
+        rows.docs.push_back(std::move(d));
+    for (const uint32_t at : r.doc_fields)
+        rows.doc_fields.push_back(base + at);
+    rows.field_words.insert(rows.field_words.end(), r.field_words.begin(), r.field_words.end());
+    rows.geo.geo_doc.insert(rows.geo.geo_doc.end(), r.geo.geo_doc.begin(), r.geo.geo_doc.end());
+    rows.geo.geo_lat.insert(rows.geo.geo_lat.end(), r.geo.geo_lat.begin(), r.geo.geo_lat.end());
+    rows.geo.geo_lng.insert(rows.geo.geo_lng.end(), r.geo.geo_lng.begin(), r.geo.geo_lng.end());
+}
+
 }   // namespace
 
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter, const field_roles* roles,
                                        const std::function<uint64_t(std::string_view)>& vocabulary,
-                                       std::string_view primary_key)
+                                       std::string_view primary_key, socketley::parallel_batch* lanes)
 {
     std::sort(docs.begin(), docs.end(), [](const staged_doc& a, const staged_doc& b) { return a.o < b.o; });
     auto seg = std::make_shared<segment>();
@@ -933,10 +1060,13 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                               roles->decompound_longest);
         }
     }
-    for (staged_doc& d : docs)
+    // Documents [from, to) flattened into `bb` with the field numbers of `fm`, their rows put in `out`.
+    const auto add_docs = [&](size_t from, size_t to, builder& bb, doc_rows& out, field_map& fm, const stemmer* st) {
+    for (size_t i = from; i < to; ++i)
     {
-        seg->ordinals.push_back(d.o);
-        seg->keys.push_back(d.key);
+        staged_doc& d = docs[i];
+        out.ordinals.push_back(d.o);
+        out.keys.push_back(d.key);
         std::string text;
         if (roles && !roles->stores_all() && d.doc.k == jvalue::kind::object)
         {
@@ -958,19 +1088,19 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             write_json(text, d.doc);
         if (roles && roles->doc_limit && text.size() > roles->doc_limit)
             text = "{\"_cut\":true}";
-        seg->docs.push_back(std::move(text));
-        flattener f(b, fields, cutter, d.o, roles, stems.get(), parts.get());
+        out.docs.push_back(std::move(text));
+        flattener f(bb, fm, cutter, d.o, roles, st, parts.get());
         f.document(d.doc);
-        seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
-        seg->field_words.mem.insert(seg->field_words.mem.end(), f.m_field_words.begin(), f.m_field_words.end());
+        out.doc_fields.push_back(static_cast<uint32_t>(out.field_words.size()));
+        out.field_words.insert(out.field_words.end(), f.m_field_words.begin(), f.m_field_words.end());
         if (roles && !roles->geo_field.empty())
         {
             double lat = 0, lng = 0;
             if (const jvalue* g = value_at(d.doc, roles->geo_field); g && es_point(*g, lat, lng))
             {
-                seg->geo.geo_doc.push_back(d.o);
-                seg->geo.geo_lat.push_back(lat);
-                seg->geo.geo_lng.push_back(lng);
+                out.geo.geo_doc.push_back(d.o);
+                out.geo.geo_lat.push_back(lat);
+                out.geo.geo_lng.push_back(lng);
             }
         }
         else if (const jvalue* g = value_at(d.doc, "_geo"); g && g->k == jvalue::kind::object)
@@ -978,11 +1108,41 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             double lat = 0, lng = 0;
             if (coordinate(value_at(*g, "lat"), lat) && coordinate(value_at(*g, "lng"), lng))
             {
-                seg->geo.geo_doc.push_back(d.o);
-                seg->geo.geo_lat.push_back(lat);
-                seg->geo.geo_lng.push_back(lng);
+                out.geo.geo_doc.push_back(d.o);
+                out.geo.geo_lat.push_back(lat);
+                out.geo.geo_lng.push_back(lng);
             }
         }
+    }
+    };
+    // A run of documents per lane, of at least run_docs each, as a lane's wake costs about what one document does.
+    constexpr size_t run_docs = 32;
+    const size_t runs = lanes ? std::min<size_t>(lanes->lanes(), docs.size() / run_docs) : 1;
+    doc_rows rows{seg->ordinals, seg->keys, seg->docs, seg->doc_fields.mem, seg->field_words.mem, seg->geo};
+    if (runs < 2)
+        add_docs(0, docs.size(), b, rows, fields, stems.get());
+    else
+    {
+        // Each run numbers the fields it is first to meet on its own; the joins in order then number them as one
+        // pass over every document would.
+        const size_t known = fields.size();
+        std::vector<doc_run> each(runs);
+        for (doc_run& r : each)
+        {
+            r.fields = fields;
+            if (roles && !roles->stem.empty())
+                r.stems = stemmer_for(roles->stem);
+        }
+        lanes->run(
+            runs,
+            [&](size_t i, unsigned) {
+                doc_run& r = each[i];
+                doc_rows mine{r.ordinals, r.keys, r.docs, r.doc_fields, r.field_words, r.geo};
+                add_docs(docs.size() * i / runs, docs.size() * (i + 1) / runs, r.b, mine, r.fields, r.stems.get());
+            },
+            2);
+        for (doc_run& r : each)
+            join_run(b, rows, fields, known, r);
     }
     seg->doc_fields.mem.push_back(static_cast<uint32_t>(seg->field_words.mem.size()));
     std::sort(tombstones.begin(), tombstones.end());

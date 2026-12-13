@@ -24,6 +24,11 @@
 #include "text.h"
 #include "../json/json_doc.h"
 
+namespace socketley
+{
+class parallel_batch;
+}
+
 namespace socketley::search
 {
 
@@ -375,12 +380,13 @@ struct staged_doc
     std::string key;
     jvalue doc;
 };
-// `vocabulary` gives how many documents of the index already hold a word, for decompounding.
+// `vocabulary` gives how many documents of the index already hold a word, for decompounding; with `lanes` the documents
+// are cut on its threads a run each, the segment the same as one made on the caller alone.
 std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vector<ordinal> tombstones,
                                        field_map& fields, const text_cutter& cutter,
                                        const field_roles* roles = nullptr,
                                        const std::function<uint64_t(std::string_view)>& vocabulary = {},
-                                       std::string_view primary_key = {});
+                                       std::string_view primary_key = {}, socketley::parallel_batch* lanes = nullptr);
 // Several segments made into one, in order, the documents in `drop` and those each later one deletes left out; their
 // text written to `sink` where given, else held in the segment.  With `spill` (a path to put files beside, every
 // part on disk) the parts' postings are read a page at a time and the merged ones written to spill files as they are

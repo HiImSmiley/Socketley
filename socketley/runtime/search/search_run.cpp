@@ -678,6 +678,8 @@ bool search_run::start(std::string& why)
     if (m_nshards > 1)
         if (auto* mgr = m_owner.get_runtime_manager())
             m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
+    // A batch's documents cut on up to 8 of the helpers' CPUs, as Tantivy and Meilisearch index on several threads.
+    m_cut_lanes = std::make_unique<socketley::parallel_batch>(std::clamp(event_loop::helper_cpu_count(), 1u, 8u));
     // As many as the CPUs the shard's helpers may run on, as Meilisearch searches on every core it is given.
     if (const auto n = socketley::settings::number<int64_t>("SOCKETLEY_SEARCH_THREADS")
                            .value_or(static_cast<int64_t>(std::min(64u, event_loop::helper_cpu_count())));

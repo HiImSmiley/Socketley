@@ -399,8 +399,9 @@ public:
     // Settings and the text they are kept as, made current without writing (at open, before the first search).
     void adopt_settings(std::shared_ptr<const index_settings> settings);
     // The segment, its file and the manifest after it, blocking where the index is on disk, or with `ram` the segment
-    // in memory until flush(), its batch durable in the owner's journal meanwhile.
-    built_batch build(staged_batch& staged, bool ram = false) const;
+    // in memory until flush(), its batch durable in the owner's journal meanwhile; its documents cut on the threads of
+    // `lanes` where given, which one build at a time may use.
+    built_batch build(staged_batch& staged, bool ram = false, socketley::parallel_batch* lanes = nullptr) const;
     // Every RAM segment written, blocking as build() is, as one segment file and the manifest after it, which names
     // `journal_from`, the first journal generation a start must replay; nothing where there is no RAM segment.
     std::optional<built_batch> flush(uint64_t journal_from) const;

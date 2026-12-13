@@ -1396,7 +1396,7 @@ void search_run::run_batch(std::vector<task*> batch)
         index* lib = ix->parts[0].get();
         auto built = std::make_shared<built_batch>();
         auto b = std::make_shared<std::vector<task*>>(batch);
-        m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged, true); },
+        m_lane.submit(0, [lib, staged, built, lanes = m_cut_lanes.get()] { *built = lib->build(*staged, true, lanes); },
                       [this, b, staged, built, uid, lib, done_all, fail_all]() mutable {
             api_index* ix = find_index(uid);
             if (!ix || ix->parts.empty() || ix->parts[0].get() != lib || !ix->journal)
@@ -1479,7 +1479,7 @@ void search_run::run_batch(std::vector<task*> batch)
     auto merge = std::make_shared<std::optional<built_batch>>();
     index* lib = ix->parts[0].get();
     auto b = std::make_shared<std::vector<task*>>(batch);
-    m_lane.submit(0, [lib, staged, built] { *built = lib->build(*staged); },
+    m_lane.submit(0, [lib, staged, built, lanes = m_cut_lanes.get()] { *built = lib->build(*staged, false, lanes); },
                   [this, b, staged, built, merge, uid, indexed, settings, new_settings, rename_to, lib, done_all, fail_all]() mutable {
         api_index* ix = find_index(uid);
         if (!ix || ix->parts.empty() || ix->parts[0].get() != lib)

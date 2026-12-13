@@ -34,6 +34,7 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/loop/parallel_batch.h"
 #include "../../shared/persist/watched_file.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/search/index.h"
@@ -1147,6 +1148,9 @@ private:
     event_loop& m_loop;
     socketley::file_io m_io;
     socketley::http::conn_server m_http;
+    // The threads a batch's documents are cut on while the lane builds its segment, which only the lane hands work;
+    // made at the start, and above the lane so they outlive it.
+    std::unique_ptr<socketley::parallel_batch> m_cut_lanes;
     // The lane that writes: segments, manifests, the task log; one thread, so writes stay in order.
     socketley::hash_pool m_lane{1};
     // The lane of tasks.log and of what is written behind its lines (a replica's place, a node's place in the log): one

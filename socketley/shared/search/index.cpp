@@ -1546,7 +1546,7 @@ staged_batch index::stage(std::vector<write_op>& ops, std::optional<std::string>
     return out;
 }
 
-built_batch index::build(staged_batch& staged, bool ram) const
+built_batch index::build(staged_batch& staged, bool ram, socketley::parallel_batch* lanes) const
 {
     built_batch b;
     b.ram = ram && !m_opts.dir.empty() && !staged.rebuild;
@@ -1569,7 +1569,8 @@ built_batch index::build(staged_batch& staged, bool ram) const
         return n;
     };
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
-                             *cutter, &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()));
+                             *cutter, &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()),
+                             lanes);
     seg->index_keys();
     b.seg_id = m_next_seg.fetch_add(1);
     std::vector<uint64_t> ids = staged.rebuild ? std::vector<uint64_t>{} : m_seg_ids;

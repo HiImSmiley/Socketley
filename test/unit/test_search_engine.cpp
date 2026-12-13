@@ -6,6 +6,7 @@
 #include "../../socketley/shared/search/query.h"
 #include "../../socketley/shared/search/segment.h"
 #include "../../socketley/shared/search/search.h"
+#include "../../socketley/shared/loop/parallel_batch.h"
 
 #include <filesystem>
 #include <fstream>
@@ -843,6 +844,62 @@ TEST_CASE("a damaged segment file is refused, never read past its end")
     std::string bad = bytes;
     bad[bad.size() / 2] ^= 1;
     CHECK_FALSE(segment::read(bad, back));
+}
+
+TEST_CASE("a batch cut on several lanes makes the very segment one lane makes")
+{
+    // Fields that first come late (so a later run meets them first), facet values a run spells differently, nested
+    // and array values, points, and roles that stem, split compounds, keep grams and runs.
+    std::vector<staged_doc> docs;
+    for (uint32_t i = 0; i < 700; ++i)
+    {
+        std::string d = R"({"id":")" + std::to_string(i) + R"(","t":"Hausboot number )" + std::to_string(i % 37) +
+                        R"( running quickly over the Bootshaus","n":)" + std::to_string(i % 11) + R"(,"c":")" +
+                        (i % 2 ? "Red" : "red") + R"(","tags":["a)" + std::to_string(i % 5) + R"(","b"])";
+        if (i > 250)
+            d += R"(,"late)" + std::to_string(i % 7) + R"(":"word)" + std::to_string(i % 13) + R"(")";
+        if (i > 500)
+            d += R"(,"nest":{"x":)" + std::to_string(i) + R"(,"y":"deep text"})";
+        if (i % 3 == 0)
+            d += R"(,"_geo":{"lat":1.5,"lng":)" + std::to_string(i % 90) + "}";
+        d += "}";
+        staged_doc sd;
+        sd.o = 699 - i;
+        sd.key = std::to_string(i);
+        sd.doc = parse(d);
+        docs.push_back(std::move(sd));
+    }
+    for (const bool rich : {false, true})
+    {
+        field_roles roles;
+        if (rich)
+        {
+            roles.grams = {"t"};
+            roles.runs = {"t", "late3"};
+            roles.stem = "english";
+            roles.decompound = true;
+        }
+        text_cutter c;
+        auto one_docs = docs, many_docs = docs;
+        field_map one_fields, many_fields;
+        // An index that holds some fields already, others new to it.
+        for (field_map* f : {&one_fields, &many_fields})
+        {
+            f->id("id");
+            f->id("n");
+        }
+        auto one = build_segment(one_docs, {3, 1}, one_fields, c, &roles, {}, "id");
+        socketley::parallel_batch lanes(4);
+        auto many = build_segment(many_docs, {3, 1}, many_fields, c, &roles, {}, "id", &lanes);
+        CHECK(one_fields.names() == many_fields.names());
+        std::string a, b;
+        one->write(a);
+        many->write(b);
+        CHECK_MESSAGE(a == b, "rich " << rich);
+        CHECK(one->docs == many->docs);
+        CHECK(one->keys == many->keys);
+        CHECK(one->ordinals == many->ordinals);
+    }
 }
 
 // The words and phrase nodes of run_query as they were before they merged sorted lists: every match a hash map
