@@ -23271,6 +23271,65 @@ A series is taken only as a scraped line would be: at most 64 labels, a name of 
 A Prometheus, a Grafana Agent or another metrics runtime behind a firewall can
 then send what it has, instead of being scraped.
 .TP
+.BI \-\-statsd " port"
+Takes StatsD and DogStatsD lines on this UDP port, on the address of
+.B \-\-bind
+(127.0.0.1 unless given), as statsd_exporter and Telegraf's statsd input take them:
+.BI name: value | type\fR[\fB|@\fIrate\fR][\fB|#\fItag\fB:\fIvalue\fB,\fR...]\fR,
+several to a datagram, a newline between.
+What comes is added up in memory and stored at every
+.BR \-\-every ,
+with the time of that tick:
+.RS
+.IP \(bu 2
+.B c
+a counter: its running total, a sample rate
+.B @0.1
+counting each as ten.
+.IP \(bu 2
+.B g
+a gauge: its value, which
+.BR +5 " or " \-5
+changes rather than sets.
+.IP \(bu 2
+.BR ms ", " h " and " d
+(timer, histogram, DogStatsD's distribution): a Prometheus histogram,
+.IB name _bucket{le}\fR,\fP
+.IB name _sum
+and
+.IB name _count
+over Prometheus's default buckets, 5ms to 10s;
+.B ms
+in seconds, as statsd_exporter writes them.
+.B name:1:2:3|ms
+is three values.
+.IP \(bu 2
+.B s
+a set: how many distinct values the last interval saw.
+.RE
+.IP
+Names and tag names are made Prometheus names as statsd_exporter makes them
+.RB ( api.requests " becomes " api_requests ).
+DogStatsD's tags
+.B |#k:v,k2:v2
+become labels, and
+.B |c:id
+the label
+.BR container_id ;
+a tag without a value is dropped.
+A line that is no StatsD, a value that is no number, a negative count or a type
+other than the series already has is dropped and counted
+.RB ( statsd_refused
+in
+.BR stats ),
+never more than that line.
+.B \-\-rate\-limit
+holds each sender to that many datagrams a second.
+A series not sent for an hour ends.
+.B socketley create metrics m \-\-statsd 8125 \-s
+then takes
+.BR "echo 'api.hits:1|c|#route:/a' | nc \-u \-w0 127.0.0.1 8125" .
+.TP
 .BR \-\-logs ", " \-\-no\-logs
 Also keeps every line the daemon and its runtimes write, and answers queries for
 them with LogQL over Loki's API.

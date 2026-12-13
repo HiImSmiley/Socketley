@@ -3469,6 +3469,19 @@ int parse_metrics_flags(metrics_instance* mt, const parsed_args& pa, size_t& i, 
         case fnv1a("--receive"):
             mt->set_receive(true);
             return 0;
+        // StatsD and DogStatsD on this UDP port, as statsd_exporter and Telegraf take them.
+        case fnv1a("--statsd"):
+        {
+            uint32_t port = 0;
+            if (next.empty() || !socketley::parse_whole(next, port) || port == 0 || port > 65535)
+            {
+                flag_out() << "--statsd requires a port from 1 to 65535, such as 8125\n";
+                return 1;
+            }
+            ++i;
+            mt->set_statsd(static_cast<uint16_t>(port));
+            return 0;
+        }
         case fnv1a("--archive"):
         {
             socketley::http_target t;

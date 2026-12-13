@@ -743,6 +743,8 @@ constexpr field metrics_fields[] = {
     counter("scrape_failures", "socketley_metrics_scrape_failures_total", "Scrapes that got no answer to store."),
     counter("queries", "socketley_metrics_queries_total", "PromQL queries a metrics runtime answered."),
     gauge("local_series", "socketley_metrics_local_series", "This daemon's own series the local feed holds."),
+    counter("statsd_lines", "socketley_metrics_statsd_lines_total", "StatsD lines a metrics runtime took on --statsd."),
+    counter("statsd_refused", "socketley_metrics_statsd_refused_total", "StatsD lines or samples dropped as no StatsD."),
 };
 
 constexpr field mcp_fields[] = {

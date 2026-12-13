@@ -25,6 +25,10 @@ struct udp_port
     // Who sent the datagram `got` is given.
     sockaddr_storage from{};
     std::vector<char> buf;
+    // Room for the control messages a receive brings, as UDP_GRO's segment size; none when empty.
+    std::vector<char> ctrl;
+    // The receive waits for a datagram before it tries, for an owner that has just drained the socket itself.
+    bool poll_first{false};
     bool pending{false};
     bool dying{false};
     std::function<void(udp_port&, std::string_view)> got;

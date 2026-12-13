@@ -1182,6 +1182,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.metrics_rules = std::string(mt->get_rules_path());
             cfg.metrics_notify = std::string(mt->get_notify());
             cfg.metrics_receive = mt->get_receive();
+            cfg.metrics_statsd = mt->get_statsd();
             break;
         }
         case runtime_mqtt:
@@ -2044,6 +2045,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             if (!cfg.metrics_notify.empty())
                 append_str_field("notify", cfg.metrics_notify);
             append_bool_field("receive", cfg.metrics_receive);
+            if (cfg.metrics_statsd)
+                append_int_field("statsd", cfg.metrics_statsd);
             break;
         case runtime_mqtt:
             if (!cfg.mqtt_users.empty())
@@ -2650,6 +2653,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.metrics_rules = json_get_string(d, "rules");
             cfg.metrics_notify = json_get_string(d, "notify");
             cfg.metrics_receive = json_get_bool(d, "receive");
+            cfg.metrics_statsd = static_cast<uint16_t>(json_get_uint32(d, "statsd", 0, 65535));
             break;
         case runtime_mqtt:
             cfg.mqtt_users = json_get_string(d, "users");

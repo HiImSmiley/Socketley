@@ -415,6 +415,7 @@ struct runtime_config
     std::string metrics_rules;
     std::string metrics_notify;
     bool metrics_receive = false;
+    uint16_t metrics_statsd = 0;
 
     // Mqtt; its snapshot is persistent_path and persistent_interval, as a cache's file is.
     std::string mqtt_users;

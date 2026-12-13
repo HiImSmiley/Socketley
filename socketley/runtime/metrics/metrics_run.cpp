@@ -19,6 +19,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/net/udp_gso.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -43,6 +44,14 @@ constexpr int64_t watch_ms = 1000;
 constexpr int64_t conn_watch_ms = 5000;
 // How often --rules is looked at for a change.
 constexpr int64_t rules_check_ms = 10'000;
+
+// StatsD's datagrams taken in one recvmmsg past the armed receive, each up to the 64 KiB GRO may join, and how many
+// such batches a wakeup takes before the loop has its turn.
+constexpr unsigned statsd_batch_n = 32;
+constexpr size_t   statsd_buf = 65536;
+constexpr int      statsd_rounds = 32;
+// What the kernel may queue for StatsD's port before it drops, where net.core.rmem_max lets it.
+constexpr int      statsd_rcvbuf = 4 << 20;
 
 // The first time after `now` that is a whole multiple of `every`.
 int64_t aligned_after(int64_t now, int64_t every)
@@ -91,6 +100,32 @@ metrics_run::metrics_run(metrics_instance& owner, event_loop& loop)
       m_archive(loop, m_io, m_resolver, std::string(owner.get_name()))
 {
 }
+
+// recvmmsg's headers point at the same buffers for good; a receive rewrites only the lengths and flags of those it
+// filled, which are put back before the next.
+struct metrics_run::statsd_batch
+{
+    mmsghdr hdr[statsd_batch_n]{};
+    iovec iov[statsd_batch_n]{};
+    sockaddr_storage from[statsd_batch_n]{};
+    alignas(cmsghdr) char ctrl[statsd_batch_n][socketley::net::udp_gso::segment_space]{};
+    // Not zeroed, so the pages a quiet port never fills are never resident.
+    std::unique_ptr<uint8_t[]> bufs{std::make_unique_for_overwrite<uint8_t[]>(statsd_batch_n * statsd_buf)};
+    unsigned used{statsd_batch_n};
+
+    statsd_batch()
+    {
+        for (unsigned i = 0; i < statsd_batch_n; ++i)
+        {
+            iov[i] = {bufs.get() + i * statsd_buf, statsd_buf};
+            msghdr& h = hdr[i].msg_hdr;
+            h.msg_name = &from[i];
+            h.msg_iov = &iov[i];
+            h.msg_iovlen = 1;
+            h.msg_control = ctrl[i];
+        }
+    }
+};
 
 metrics_run::~metrics_run()
 {
@@ -176,8 +211,12 @@ bool metrics_run::start(std::string& why)
     m_http.bound_requests();
     if (!m_http.listen_tcp(m_owner.get_bind_address(), m_owner.effective_port(), false, /*loopback=*/true, why))
         return false;
+    if (m_owner.get_statsd() != 0 && !start_statsd(why))
+        return false;
     m_loop.register_owner(this);
     m_http.start_accepting();
+    if (m_statsd_port && !m_udp.arm(*m_statsd_port))
+        return why = "the ring took no receive for --statsd's port", false;
 
     const int64_t now = wall::now_ms_coarse();
     m_started_ms = now;
@@ -190,13 +229,89 @@ bool metrics_run::start(std::string& why)
     }
     else
         m_local_next = INT64_MAX;
+    if (m_statsd)
+        m_statsd_next = aligned_after(now, m_every_ms);
     arm_tick();
     LOG_INFO(("metrics " + std::string(m_owner.get_name()) + ": " + std::to_string(m_store.stats().series) +
               " series, " + (m_owner.get_local() ? "this daemon every " + std::to_string(m_owner.get_every()) + "s"
                                                  : std::string("no local feed")) +
-              ", " + std::to_string(m_scrape.size()) + " target(s)")
+              ", " + std::to_string(m_scrape.size()) + " target(s)" +
+              (m_statsd ? ", StatsD on udp " + std::to_string(m_owner.get_statsd()) : std::string()))
                  .c_str());
     return true;
+}
+
+bool metrics_run::start_statsd(std::string& why)
+{
+    // On the API's address, loopback unless --bind names another, which a sender of StatsD reaches without a key.
+    sockaddr_storage on{};
+    auto& in = reinterpret_cast<sockaddr_in&>(on);
+    in.sin_family = AF_INET;
+    in.sin_port = htons(m_owner.get_statsd());
+    const std::string bind(m_owner.get_bind_address().empty() ? "127.0.0.1" : m_owner.get_bind_address());
+    if (::inet_pton(AF_INET, bind.c_str(), &in.sin_addr) != 1)
+        return why = "--statsd listens on an IPv4 address, and --bind is " + bind, false;
+    std::string err;
+    m_statsd_port = socketley::net::open_udp(on, sizeof(sockaddr_in), false, statsd_buf, err);
+    if (!m_statsd_port)
+        return why = "--statsd " + std::to_string(m_owner.get_statsd()) + ": " + err, false;
+    const int fd = m_statsd_port->fd;
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &statsd_rcvbuf, sizeof statsd_rcvbuf) != 0) {}
+    // Datagrams of one size from one sender come joined where the card can, and are cut apart again here.
+    socketley::net::udp_gso::enable_gro(fd);
+    m_statsd_port->ctrl.resize(socketley::net::udp_gso::segment_space);
+    m_statsd_port->poll_first = true;
+    m_statsd_port->got = [this](socketley::net::udp_port& p, std::string_view d) { statsd_got(p, d); };
+    m_statsd = std::make_unique<statsd_agg>(m_statsd_store);
+    m_statsd_rx = std::make_unique<statsd_batch>();
+    return true;
+}
+
+void metrics_run::statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n)
+{
+    statsd_figures& fig = m_statsd->figures();
+    if (const double rate = m_owner.get_rate_limit(); rate > 0)
+        if (!m_statsd_rates.take(socketley::client_key::of(from), rate, std::max(rate, 1.0), socketley::rate_clock_ms()))
+        {
+            ++fig.limited;
+            return;
+        }
+    socketley::net::udp_gso::each_datagram(m, data, n, [&](uint8_t* d, size_t len) {
+        m_statsd->datagram(std::string_view(reinterpret_cast<const char*>(d), len));
+    });
+}
+
+void metrics_run::statsd_got(socketley::net::udp_port& p, std::string_view first)
+{
+    statsd_take(p.from, p.msg, reinterpret_cast<uint8_t*>(p.buf.data()), first.size());
+    // What else has come is taken now, many at a time, without the ring, as a dns runtime takes its queries.
+    statsd_batch& b = *m_statsd_rx;
+    for (int round = 0; round < statsd_rounds; ++round)
+    {
+        for (unsigned i = 0; i < b.used; ++i)
+        {
+            msghdr& h = b.hdr[i].msg_hdr;
+            h.msg_namelen = sizeof b.from[i];
+            h.msg_controllen = sizeof b.ctrl[i];
+            h.msg_flags = 0;
+        }
+        b.used = 0;
+        const int n = ::recvmmsg(p.fd, b.hdr, statsd_batch_n, MSG_DONTWAIT, nullptr);
+        if (n <= 0)
+            break;
+        b.used = static_cast<unsigned>(n);
+        for (int i = 0; i < n; ++i)
+        {
+            if (b.hdr[i].msg_hdr.msg_flags & MSG_TRUNC)
+                ++m_statsd->figures().cut;
+            else
+                statsd_take(b.from[i], b.hdr[i].msg_hdr, b.bufs.get() + static_cast<size_t>(i) * statsd_buf,
+                            b.hdr[i].msg_len);
+        }
+        // A batch that came short says the queue is drained for now; the armed receive brings the next.
+        if (static_cast<unsigned>(n) < statsd_batch_n)
+            break;
+    }
 }
 
 void metrics_run::stop()
@@ -208,6 +323,10 @@ void metrics_run::stop()
     m_scrape.stop();
     m_archive.stop();
     m_http.stop();
+    // What StatsD added up since the last flush is written, so a stop loses none of it.
+    if (m_statsd && m_opened)
+        m_statsd->flush(std::max(wall::now_ms_coarse(), m_statsd_next - m_every_ms + 1));
+    m_udp.retire(std::move(m_statsd_port));
     if (m_rules)
         m_rules->flush(wall::now_ms_coarse());
     m_logs.close();
@@ -220,7 +339,7 @@ void metrics_run::stop()
 
 bool metrics_run::drained() const
 {
-    return m_loop.owner_drained(this) && m_scrape.drained();
+    return m_loop.owner_drained(this) && m_scrape.drained() && m_udp.drained();
 }
 
 void metrics_run::on_loop_turn()
@@ -240,6 +359,8 @@ void metrics_run::on_cqe(struct io_uring_cqe* cqe)
         m_io.on_cqe(cqe);
         return;
     }
+    if (m_udp.on_cqe(req, cqe->res, m_stopped))
+        return;
     if (req == &m_tick_req)
     {
         m_tick_armed = false;
@@ -257,8 +378,8 @@ void metrics_run::arm_tick()
     if (m_tick_armed || m_stopped)
         return;
     const int64_t now = wall::now_ms_coarse();
-    int64_t at = std::min({m_local_next, m_scrape.next_due(), m_store_due, m_rules_due, m_archive_due,
-                           now + max_sleep_ms});
+    int64_t at = std::min({m_local_next, m_statsd_next, m_scrape.next_due(), m_store_due, m_rules_due,
+                           m_archive_due, now + max_sleep_ms});
     if (m_scrape.busy() || m_store.busy())
         at = std::min(at, now + watch_ms);
     if (!m_http.empty())
@@ -282,6 +403,12 @@ void metrics_run::tick()
         const int64_t stamp = m_local_next;
         m_local_next = aligned_after(std::max(now, stamp), m_every_ms);
         pull_local(stamp, false, now);
+    }
+    if (m_statsd_next <= now + 2)
+    {
+        const int64_t stamp = m_statsd_next;
+        m_statsd_next = aligned_after(std::max(now, stamp), m_every_ms);
+        m_statsd->flush(stamp);
     }
     m_scrape.refresh(m_every_ms);
     m_scrape.run_due(now);
@@ -867,7 +994,42 @@ std::string metrics_run::stats() const
            "\nalerts_active:" + std::to_string(m_rules ? m_rules->active_alerts() : 0) +
            "\narchived_blocks:" + std::to_string(m_archive.figures().blocks) +
            "\narchived_bytes:" + std::to_string(m_archive.figures().bytes) +
-           "\narchive_failures:" + std::to_string(m_archive.figures().failures) + "\n";
+           "\narchive_failures:" + std::to_string(m_archive.figures().failures) + "\n" + statsd_stats();
+}
+
+std::string metrics_run::statsd_stats() const
+{
+    if (!m_statsd)
+        return {};
+    const statsd_figures& f = m_statsd->figures();
+    return "statsd_datagrams:" + std::to_string(f.datagrams) + "\nstatsd_lines:" + std::to_string(f.lines) +
+           "\nstatsd_samples:" + std::to_string(f.samples) + "\nstatsd_refused:" + std::to_string(f.refused) +
+           "\nstatsd_tags_dropped:" + std::to_string(f.tags_dropped) +
+           "\nstatsd_series_refused:" + std::to_string(f.series_refused) +
+           "\nstatsd_limited:" + std::to_string(f.limited) +
+           "\nstatsd_cut:" + std::to_string(f.cut + m_udp.cut) + "\nstatsd_series:" + std::to_string(f.series) +
+           "\nstatsd_expired:" + std::to_string(f.expired) + "\n";
+}
+
+// Here rather than beside statsd_agg, so the StatsD parser and its fuzzer link without a store.
+uint32_t statsd_into_store::series(const label_set& ls)
+{
+    return m_store.get_or_create(ls);
+}
+
+void statsd_into_store::meta(std::string_view metric, metric_type type, std::string_view help)
+{
+    m_store.set_meta(metric, type, help);
+}
+
+void statsd_into_store::append(uint32_t id, int64_t t, double v)
+{
+    if (!m_store.append(id, t, v)) {}
+}
+
+void statsd_into_store::stale(uint32_t id, int64_t t)
+{
+    if (!m_store.mark_stale(id, t)) {}
 }
 
 }   // namespace socketley::metrics

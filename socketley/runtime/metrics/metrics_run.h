@@ -22,6 +22,7 @@
 #include "metrics_remote.h"
 #include "metrics_rules.h"
 #include "metrics_scrape.h"
+#include "metrics_statsd.h"
 #include "metrics_store.h"
 #include "../../shared/crypto/service_keys.h"
 #include "../../shared/http/session_verifier.h"
@@ -31,6 +32,8 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/net/rate_bucket.h"
+#include "../../shared/net/udp_port.h"
 #include "../../shared/persist/watched_file.h"
 
 class metrics_instance;
@@ -72,6 +75,7 @@ public:
     void on_cqe(struct io_uring_cqe* cqe) override;
     size_t conn_count() const { return m_http.size(); }
     std::string stats() const;
+    std::string statsd_stats() const;
 
     void on_series_feed(std::string_view payload);
     void on_runtime_map(std::string_view payload);
@@ -115,6 +119,10 @@ private:
     void arm_tick();
     void tick();
     void pull_local(int64_t stamp, bool extra, int64_t now);
+    // StatsD's port (--statsd), its datagrams taken many at a time, and what they add up to written at each flush.
+    bool start_statsd(std::string& why);
+    void statsd_got(socketley::net::udp_port& p, std::string_view first);
+    void statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n);
     // The built-in rules and --rules read again when the file changed; false with `why` when they do not read.
     bool load_rules(std::string& why);
     void on_alert(const alert_event& e);
@@ -198,6 +206,15 @@ private:
     socketley::watched<std::vector<socketley::service_key>> m_keys;
     int64_t m_keys_checked{0};
     socketley::http::key_bar m_wrong_keys;
+
+    socketley::net::udp_ports m_udp{m_loop, *this};
+    std::unique_ptr<socketley::net::udp_port> m_statsd_port;
+    statsd_into_store m_statsd_store{m_store};
+    std::unique_ptr<statsd_agg> m_statsd;
+    struct statsd_batch;
+    std::unique_ptr<statsd_batch> m_statsd_rx;
+    socketley::rate_table m_statsd_rates{4096};
+    int64_t m_statsd_next{INT64_MAX};
 
     int64_t m_every_ms{10'000};
     int64_t m_local_next{0};

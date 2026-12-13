@@ -35,8 +35,13 @@ bool udp_ports::arm(udp_port& p)
     p.msg.msg_namelen = sizeof p.from;
     p.msg.msg_iov = &p.iov;
     p.msg.msg_iovlen = 1;
+    if (!p.ctrl.empty())
+    {
+        p.msg.msg_control = p.ctrl.data();
+        p.msg.msg_controllen = p.ctrl.size();
+    }
     p.req = io_request{&m_owner, reinterpret_cast<char*>(&p), p.fd, 0, op_recvmsg};
-    p.pending = m_loop.submit_recvmsg(p.fd, &p.msg, &p.req);
+    p.pending = m_loop.submit_recvmsg(p.fd, &p.msg, &p.req, p.poll_first);
     return p.pending;
 }
 

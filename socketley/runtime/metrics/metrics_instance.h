@@ -87,6 +87,9 @@ public:
     std::string_view get_notify() const { return m_c.notify; }
     void set_receive(bool on) { m_c.receive = on; }
     bool get_receive() const { return m_c.receive; }
+    // The UDP port StatsD and DogStatsD lines are taken on (--statsd), 0 for none.
+    void set_statsd(uint16_t port) { m_c.statsd = port; }
+    uint16_t get_statsd() const { return m_c.statsd; }
     // The daemon's log lines kept too (--logs), and for how many seconds (--logs-keep).
     void set_logs(bool on) { m_c.logs = on; }
     bool get_logs() const { return m_c.logs; }
@@ -118,6 +121,7 @@ public:
         std::string rules;
         std::string notify;
         bool receive{false};
+        uint16_t statsd{0};
         std::string archive;
         std::string archive_credentials;
         bool logs{false};

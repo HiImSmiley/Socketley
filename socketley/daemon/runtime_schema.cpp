@@ -47,7 +47,7 @@ constexpr row rows[] = {
 
     // ── limits ──────────────────────────────────────────────────────────────
     {"--max-connections", "SPKTIBMEXWLHNQ", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
-    {"--rate-limit", "SPKDWIBRXHQ", "int", "Rate limit", "Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429.", "Limits", {}, "100"},
+    {"--rate-limit", "SPKDWIBRXHQ", "int", "Rate limit", "Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender.", "Limits", {}, "100"},
     {"--global-rate-limit", "SPKWIBRXH", "int", "Global rate limit", "Messages a second over all connections; an HTTP runtime's requests.", "Limits", {}, "10000"},
     {"--memory", "SCPKTDIBMEURXWLHN", "size", "Memory limit", "The most memory its processes may hold, held by its cgroup; max for none.", "Limits", {}, "256M"},
     {"--cpu", "SCPKTDIBMEURXWLHN", "text", "CPU limit", "The cores its processes may use, held by its cgroup, as 0.5; max for none.", "Limits", {}, "0.5"},
@@ -339,6 +339,7 @@ constexpr row rows[] = {
     {"--no-logs", "RD", "switch", "No logs", "Keep no log lines; a metrics runtime's default.", "Logs", {}, {}, {}, true},
     {"--logs-keep", "RD", "duration", "Keep logs", "How long the log lines are kept (a resolver's: 7d).", "Logs", {}, "14d"},
     {"--receive", "R", "switch", "Take remote_write", "Store what a Prometheus or agent sends to /api/v1/write, with a key or an admin's token when guarded.", "Metrics"},
+    {"--statsd", "R", "int", "StatsD port", "StatsD and DogStatsD lines on this UDP port, added up as statsd_exporter does and stored at every --every.", "Metrics", {}, "8125"},
     {"--archive", "R", "text", "Archive", "An S3 bucket every finished block is copied to, so it outlives --keep.", "Archive", {}, "https://s3.example.com/metrics/home"},
     {"--archive-credentials", "R", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/metrics.s3"},
 
@@ -456,6 +457,7 @@ constexpr state_key_row state_keys[] = {
     {"--logs-keep", "logs_keep"},
     {"--archive-credentials", "archive_credentials"},
     {"--receive", "receive"},
+    {"--statsd", "statsd"},
     {"-g", "group"},
     {"--lua", "lua_script"},
     {"--lua-ffi", "lua_ffi"},

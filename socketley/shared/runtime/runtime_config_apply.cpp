@@ -294,6 +294,8 @@ void apply_metrics_config(metrics_instance& mt, const runtime_config& cfg, bool 
         mt.set_notify(cfg.metrics_notify);
     if (asked("receive", true))
         mt.set_receive(cfg.metrics_receive);
+    if (asked("statsd", cfg.metrics_statsd != 0))
+        mt.set_statsd(cfg.metrics_statsd);
 }
 
 void apply_mcp_config(mcp_instance& mc, const runtime_config& cfg, bool by_presence)

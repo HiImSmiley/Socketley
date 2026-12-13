@@ -4672,6 +4672,23 @@ project "fuzz_metrics_chunk"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the metrics runtime's StatsD and DogStatsD lines, what any sender on --statsd's port writes ───
+
+project "fuzz_metrics_statsd"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_metrics_statsd.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the metrics runtime's reader of the Prometheus text format ───
 
 project "fuzz_metrics_text"
@@ -8800,6 +8817,41 @@ project "test_metrics_text"
     }
 
     files { "test/unit/test_metrics_text.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- The metrics runtime's StatsD lines: the parser, the names, and what a flush writes into a real store.
+project "test_metrics_statsd"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    links_core()
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files { "test/unit/test_metrics_statsd.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

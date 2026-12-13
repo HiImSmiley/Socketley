@@ -171,6 +171,8 @@ bool metrics_instance::serve_deferred(uint64_t ticket, std::string_view, std::st
 void metrics_instance::listen_addresses(std::vector<std::string>& out) const
 {
     out.push_back("tcp:" + std::to_string(effective_port()));
+    if (m_c.statsd)
+        out.push_back("udp:" + std::to_string(m_c.statsd));
 }
 
 uint16_t metrics_instance::effective_port() const
