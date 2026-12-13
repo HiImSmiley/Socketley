@@ -887,3 +887,89 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
     route_part(conn, owner, slot, 0, raw, true);
     return true;
 }
+
+// ─── blocking ──────────────────────────────────────────────────────────────
+
+bool cache_instance::wake_rerun(uint64_t seq, client_connection* c)
+{
+    const std::vector<std::string> args = m_blocked[seq].rerun;
+    std::vector<std::string_view> v(args.begin(), args.end());
+    const size_t mark = c->response_buf.size();
+    m_ext_waking = true;
+    process_resp_command_local(c, v.data(), static_cast<int>(v.size()), fnv1a_lower(v[0]));
+    m_ext_waking = false;
+    // Still nothing for it: it keeps its place, and the key's elements are left for nobody behind it either.
+    if (c->response_buf.size() == mark) return false;
+    forget_waiter(seq);
+    c->blocked = false;
+    pump(c);
+    if (SOCKETLEY_UNLIKELY(!flush_responses(c))) c->closing = true;
+    return true;
+}
+
+bool ext_ctx::waking() const { return ci.m_ext_waking; }
+
+bool ext_ctx::block(const std::vector<std::string_view>& keys, double secs)
+{
+    if (ci.m_ext_waking) return true;
+    if (conn->fd < 0)
+    {
+        out.err("ERR a blocking command waits on the shard that owns its keys -- connect to that shard's own "
+                "cluster port to block on them");
+        return false;
+    }
+    if (in_multi() || in_script() || conn->blocked)
+    {
+        out.null_array();
+        return false;
+    }
+    cache_instance::blocked_pop w;
+    w.fd = conn->fd;
+    w.resp = true;
+    w.seq = ++ci.m_block_seq;
+    for (auto k : keys) w.keys.emplace_back(k);
+    for (int i = 0; i < n; ++i) w.rerun.emplace_back(a[i]);
+    rw t{ w.timeout_reply, out.r3 };
+    t.null_array();
+    if (secs > 0 && secs < 1e9)
+        w.deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<int64_t>(secs * 1e6));
+    const uint64_t seq = w.seq;
+    auto [it, fresh] = ci.m_blocked.emplace(seq, std::move(w));
+    (void)fresh;
+    auto& parked = it->second;
+    if (parked.needs_tick()) ++ci.m_ticking_waiters;
+    parked.slots.reserve(parked.keys.size());
+    for (const auto& k : parked.keys)
+    {
+        auto& q = ci.m_wait_key[k];
+        parked.slots.push_back(q.insert(q.end(), seq));
+    }
+    ci.m_wait_fd[conn->fd] = seq;
+    conn->blocked = true;
+    ci.arm_block_timer();
+    return true;
+}
+
+void ext_ctx::block_timeout_reply(std::string_view r)
+{
+    if (ci.m_ext_waking || !conn || conn->fd < 0) return;
+    auto it = ci.m_wait_fd.find(conn->fd);
+    if (it == ci.m_wait_fd.end()) return;
+    auto b = ci.m_blocked.find(it->second);
+    if (b != ci.m_blocked.end()) b->second.timeout_reply.assign(r);
+}
+
+void cache_instance::ext_note_ready(std::string_view* args, int argc)
+{
+    thread_local std::vector<std::string_view> keys;
+    keys.clear();
+    cache_spec_keys(args, argc, keys, true);
+    for (auto k : keys)
+    {
+        auto it = m_wait_key.find(k);
+        if (it == m_wait_key.end() || it->second.empty()) continue;
+        // Only parked commands of these families are run again; a BLPOP is handed its element where it is pushed.
+        auto b = m_blocked.find(it->second.front());
+        if (b != m_blocked.end() && !b->second.rerun.empty()) m_ext_ready.emplace_back(k);
+    }
+}

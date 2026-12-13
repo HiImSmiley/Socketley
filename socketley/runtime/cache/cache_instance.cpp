@@ -1979,6 +1979,13 @@ void cache_instance::on_loop_turn()
     // Readers an XADD has woken this turn, served now the commands are done.
     if (SOCKETLEY_UNLIKELY(!m_stream_ready.empty()))
         serve_stream_ready();
+    // Keys a write gave to parked commands of Redis 8's families (BZPOPMIN, BLMPOP ...), served the same way.
+    if (SOCKETLEY_UNLIKELY(!m_ext_ready.empty()))
+    {
+        std::vector<std::string> ready;
+        ready.swap(m_ext_ready);
+        for (const std::string& k : ready) key_ready(k);
+    }
     // A direct send has no completion, so what one would have run runs here,
     // once the turn has settled what the connection wants.
     if (m_direct_fd >= 0)
@@ -11329,6 +11336,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         tracking_note_write(cmd_hash, args, argc);
 
     // Redis 8's newer commands, and the older ones answered there whole (COMMAND, CONFIG...): cache_ext.cpp.
+    if (SOCKETLEY_UNLIKELY(!m_blocked.empty()) && !m_ext_waking)
+        ext_note_ready(args, argc);
     if (SOCKETLEY_UNLIKELY(ext_owns(cmd_hash)))
     {
         ext_command(conn, cmd_hash, args, argc);
@@ -14015,6 +14024,8 @@ bool cache_instance::wake_one_waiter(std::string_view key)
         forget_waiter(seq);
         return true;
     }
+    if (SOCKETLEY_UNLIKELY(!w.rerun.empty()))
+        return wake_rerun(seq, c);
 
     // Taken BEFORE the waiter is removed from the list.  The other order lost
     // a waiter every time: the caller loops while this returns true, the
@@ -14090,7 +14101,10 @@ void cache_instance::sweep_blocked()
         client_connection* c =
             (done.fd >= 0 && done.fd < MAX_FDS) ? m_conn_idx[done.fd] : nullptr;
         if (!c || c->closing) continue;
-        deliver_pop(c, {}, nullptr);
+        if (!done.rerun.empty())
+            c->write_queue.push_coalesced(done.timeout_reply, client_connection::WRITE_COALESCE_LIMIT);
+        else
+            deliver_pop(c, {}, nullptr);
         c->blocked = false;
         if (!c->write_pending && SOCKETLEY_UNLIKELY(!flush_write_queue(c)))
         { c->closing = true; continue; }

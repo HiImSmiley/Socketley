@@ -66,6 +66,12 @@ struct ext_ctx
     void ttl_marked();
     // A core command run in this one's place, as the client's: its reply, replication and side effects are its own.
     void core(const std::vector<std::string_view>& args);
+    // Parks the command on `keys` for `secs` (0 for ever), to be run again when one is ready: true when parked or
+    // being run again (then an empty-handed command writes nothing), false when it cannot wait here (a transaction,
+    // a script), its null answered.  The timeout answers a null array unless block_timeout_reply says otherwise.
+    bool block(const std::vector<std::string_view>& keys, double secs);
+    void block_timeout_reply(std::string_view r);
+    bool waking() const;
 };
 
 struct ext_cmd

@@ -1238,6 +1238,10 @@ private:
         std::string              consumer;
         uint64_t                 count{0};
         bool                     noack{false};
+        // A command of Redis 8's families waiting (BZPOPMIN, BLMPOP, BLMOVE ...): run again as it came when a key
+        // it waits on is ready, served when it answers; `timeout_reply` is its answer when the time runs out.
+        std::vector<std::string> rerun;
+        std::string              timeout_reply;
 
         // What sweep_blocked() can end: a deadline, or a group its stream may lose.
         bool needs_tick() const
@@ -1301,6 +1305,12 @@ private:
     // Whether a command is watched as it runs, by MONITOR, the slow log or LATENCY; one test on the path when not.
     bool m_ext_hooks{false};
     bool m_in_hook{false};
+    // Set while a parked command is run again: one that would park answers nothing instead.
+    bool m_ext_waking{false};
+    bool wake_rerun(uint64_t seq, client_connection* c);
+    // The keys a write names that parked commands wait on, served once the turn's commands are done.
+    std::vector<std::string> m_ext_ready;
+    void ext_note_ready(std::string_view* args, int argc);
     // Set while hooks or keyspace notifications are on: the GET and SET fast lane stands aside for the general path.
     bool m_ext_nofast{false};
 public:
