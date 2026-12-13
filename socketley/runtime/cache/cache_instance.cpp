@@ -171,6 +171,90 @@ static void shard_frame_append(std::string& out, std::string_view bytes)
     out.append(bytes);
 }
 
+// A command of a parsed run: its verb's hash, its argument count, each argument's length, then the arguments back
+// to back, so the owner neither parses RESP nor reads a decimal length again.
+static void parsed_append(std::string& out, uint32_t h, const std::string_view* args, int argc)
+{
+    size_t bytes = 0;
+    for (int i = 0; i < argc; ++i)
+        bytes += args[i].size();
+    const size_t at = out.size();
+    const size_t n  = static_cast<size_t>(argc);
+    out.resize_and_overwrite(at + 8 + 4 * n + bytes, [&](char* p, size_t len) {
+        char* w = p + at;
+        const uint32_t c = static_cast<uint32_t>(argc);
+        std::memcpy(w, &h, 4);
+        std::memcpy(w + 4, &c, 4);
+        w += 8;
+        for (size_t i = 0; i < n; ++i, w += 4)
+        {
+            const uint32_t l = static_cast<uint32_t>(args[i].size());
+            std::memcpy(w, &l, 4);
+        }
+        for (size_t i = 0; i < n; ++i)
+        {
+            std::memcpy(w, args[i].data(), args[i].size());
+            w += args[i].size();
+        }
+        return len;
+    });
+}
+
+// One command of a parsed run off the front, its arguments viewed in place; false on a record cut short or past
+// `max` arguments, which ends the run there.
+static bool parsed_take(const char*& p, const char* e, uint32_t& h, std::string_view* args, int max, int& argc)
+{
+    if (e - p < 8)
+        return false;
+    uint32_t n = 0;
+    std::memcpy(&h, p, 4);
+    std::memcpy(&n, p + 4, 4);
+    if (n == 0 || n > static_cast<uint32_t>(max) || static_cast<size_t>(e - p - 8) / 4 < n)
+        return false;
+    const char* lens = p + 8;
+    const char* a    = lens + 4 * static_cast<size_t>(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t l = 0;
+        std::memcpy(&l, lens + 4 * static_cast<size_t>(i), 4);
+        if (static_cast<size_t>(e - a) < l)
+            return false;
+        args[i] = std::string_view(a, l);
+        a += l;
+    }
+    argc = static_cast<int>(n);
+    p    = a;
+    return true;
+}
+
+// The key of the next parsed command and where the one after it starts, for a look ahead that prefetches.
+static bool parsed_key(const char*& p, const char* e, std::string_view& key)
+{
+    if (e - p < 8)
+        return false;
+    uint32_t n = 0;
+    std::memcpy(&n, p + 4, 4);
+    if (n == 0 || static_cast<size_t>(e - p - 8) / 4 < n)
+        return false;
+    const char* lens = p + 8;
+    const char* a    = lens + 4 * static_cast<size_t>(n);
+    size_t total = 0;
+    uint32_t l0 = 0, l1 = 0;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t l = 0;
+        std::memcpy(&l, lens + 4 * static_cast<size_t>(i), 4);
+        if (i == 0) l0 = l;
+        if (i == 1) l1 = l;
+        total += l;
+    }
+    if (static_cast<size_t>(e - a) < total)
+        return false;
+    key = n >= 2 ? std::string_view(a + l0, l1) : std::string_view{};
+    p   = a + total;
+    return true;
+}
+
 // Take one frame off the front, leaving `p` where it was on false, which is
 // what makes a truncated or foreign reply detectable rather than
 // half-consumed.
@@ -1249,6 +1333,7 @@ void cache_instance::teardown(event_loop& /*loop*/)
 
     m_batches.clear();
     m_posts.clear();
+    run_close();
     m_collect.reset();
     m_collect_fd = -1;
     for (turn_crossing& tc : m_turn_cross)
@@ -3676,6 +3761,8 @@ void cache_instance::open_collect(client_connection* conn, bool resp)
 uint32_t cache_instance::slot_open(client_connection* conn, bool resp,
                                    cache_merge merge, uint32_t parts)
 {
+    // A slot of its own after a run, which a reply spliced into the run would otherwise overtake.
+    run_close();
     if (!m_collect)
         open_collect(conn, resp);
 
@@ -4970,6 +5057,7 @@ void cache_instance::route_flush(client_connection* conn)
 {
     if (SOCKETLEY_LIKELY(!m_collect))
         return;
+    run_close();
 
     // A connection that has given up on the answer is not worth crossing for,
     // and the slots go with it.
@@ -5519,6 +5607,65 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
             o.append("0000000000\n", 11);
             int    argc     = 0;
             size_t consumed = 0;
+            // A sibling's parsed run: each command served from its arguments as they came, each reply behind its
+            // length, the slots of the commands ahead prefetched as the client's own loop does.
+            if (!one.empty() && one[0] == '\x03')
+            {
+                o.push_back('\x02');
+                const char* rp = one.data() + 1;
+                const char* const re = one.data() + one.size();
+                const char* ap = rp;
+                const bool ahead = m_store.keyspace_outgrows_cache();
+                uint64_t ring[8];
+                int rh = 0, rn = 0;
+                uint32_t vh = 0;
+                for (;;)
+                {
+                    while (ahead && rn < 8)
+                    {
+                        std::string_view key;
+                        if (!parsed_key(ap, re, key))
+                            break;
+                        const uint64_t kh = cache_store::key_hash(key);
+                        m_store.prefetch_slot(kh);
+                        ring[(rh + rn++) & 7] = kh;
+                    }
+                    if (!parsed_take(rp, re, vh, args, MAX_RESP_ARGS, argc))
+                        break;
+                    uint64_t kh = 0;
+                    if (rn > 0)
+                    {
+                        kh = ring[rh];
+                        rh = (rh + 1) & 7;
+                        --rn;
+                        if (rn >= 2)
+                            m_store.prefetch_entry(ring[(rh + 1) & 7]);
+                    }
+                    const size_t la = o.size();
+                    o.append(4, '\0');
+                    bool served = false;
+                    if (lane && ((vh == fnv1a("get") && argc == 2) || (vh == fnv1a("set") && argc == 3)))
+                    {
+                        fc.key = args[1];
+                        fc.set = argc == 3;
+                        fc.val = fc.set ? args[2] : std::string_view{};
+                        fc.h   = ahead ? kh : cache_store::key_hash(fc.key);
+                        served = resp_fast_serve(fc, o);
+                    }
+                    if (!served)
+                    {
+                        process_resp_command_local(conn, args, argc, vh);
+                        lane = resp_fast_store_ok();
+                    }
+                    const uint32_t rl = static_cast<uint32_t>(o.size() - la - 4);
+                    std::memcpy(o.data() + la, &rl, 4);
+                }
+                size_t n = o.size() - at - 11;
+                char* d = o.data() + at + 10;
+                for (int i = 0; i < 10; ++i, n /= 10)
+                    *--d = static_cast<char>('0' + n % 10);
+                continue;
+            }
             // A sibling's fast lane run: its commands back to back, each reply answered behind its length.
             if (!one.empty() && one[0] == '\x02')
             {
@@ -9546,6 +9693,7 @@ std::string& cache_instance::run_open(client_connection* conn)
     {
         m_run_part.assign(m_shard_n, 0);
         m_run_hdr.assign(m_shard_n, 0);
+        m_run_kind.assign(m_shard_n, '\x02');
     }
     slot_tag tag{cache_merge::run, false, false, nullptr};
     tag.run_first = static_cast<uint32_t>(m_collect->run_marks.size());
@@ -9553,35 +9701,73 @@ std::string& cache_instance::run_open(client_connection* conn)
     return m_collect->slots[m_run_slot].parts[0];
 }
 
+uint32_t cache_instance::run_piece(uint32_t owner, char kind)
+{
+    uint32_t& part = m_run_part[owner];
+    if (part != 0)
+        return part;
+    turn_crossing& tc = m_turn_cross[static_cast<size_t>(owner) * 2 + 1];
+    cross_mark& mk = m_route_mark[owner];
+    if (mk.bytes == SIZE_MAX)
+    {
+        mk.bytes   = tc.payload.size();
+        mk.targets = tc.targets.size();
+    }
+    if (tc.payload.empty())
+        tc.payload.append(shard_batch_resp);
+    // One frame for every command of the run this sibling owns, its length written when the run closes.
+    m_run_hdr[owner] = tc.payload.size();
+    tc.payload.append("0000000000\n", 11);
+    tc.payload.push_back(kind);
+    m_run_kind[owner] = kind;
+    auto& sl = m_collect->slots[m_run_slot];
+    part = static_cast<uint32_t>(sl.parts.size());
+    sl.parts.push_back(std::string{});
+    sl.state.push_back(reply_call::part_owed);
+    ++sl.left;
+    tc.targets.push_back(post_target{m_collect->id, m_run_slot, part});
+    return part;
+}
+
 void cache_instance::run_route(client_connection* conn, const cache_fast_cmd& c, std::string_view raw, size_t pos)
 {
-    uint32_t& part = m_run_part[c.owner];
-    turn_crossing& tc = m_turn_cross[static_cast<size_t>(c.owner) * 2 + 1];
-    if (part == 0)
+    // The client's own bytes, which the owner's lane matches as cheaply as it reads parsed ones, unless the run
+    // already sends this sibling parsed commands.
+    const uint32_t part = m_run_part[c.owner] != 0 ? m_run_part[c.owner] : run_piece(c.owner, '\x02');
+    std::string& pl = m_turn_cross[static_cast<size_t>(c.owner) * 2 + 1].payload;
+    if (m_run_kind[c.owner] == '\x03')
     {
-        cross_mark& mk = m_route_mark[c.owner];
-        if (mk.bytes == SIZE_MAX)
-        {
-            mk.bytes   = tc.payload.size();
-            mk.targets = tc.targets.size();
-        }
-        if (tc.payload.empty())
-            tc.payload.append(shard_batch_resp);
-        // One frame for every command of the run this sibling owns, its length written when the run closes.
-        m_run_hdr[c.owner] = tc.payload.size();
-        tc.payload.append("0000000000\n\x02", 12);
-        auto& sl = m_collect->slots[m_run_slot];
-        part = static_cast<uint32_t>(sl.parts.size());
-        sl.parts.push_back(std::string{});
-        sl.state.push_back(reply_call::part_owed);
-        ++sl.left;
-        tc.targets.push_back(post_target{m_collect->id, m_run_slot, part});
+        const std::string_view a[3] = {c.set ? std::string_view("SET") : std::string_view("GET"), c.key, c.val};
+        parsed_append(pl, c.set ? fnv1a("set") : fnv1a("get"), a, c.set ? 3 : 2);
     }
-    tc.payload.append(raw);
+    else
+        pl.append(raw);
     m_collect->run_marks.push_back(shard_batch::run_mark{static_cast<uint32_t>(pos), part});
     note_key_owner(conn, c.owner);
     ++m_stat_shared_cmds;
     ++m_stat_relayed_cmds;
+}
+
+bool cache_instance::run_route_args(client_connection* conn, uint32_t owner, uint32_t h, std::string_view* args,
+                                    int argc)
+{
+    if (conn->fd < 0 || !conn->resp_mode || (m_collect && !m_collect->resp))
+        return false;
+    if (m_run_slot != NO_RUN && m_run_part[owner] != 0)
+    {
+        if (m_run_kind[owner] != '\x03')
+            return false;
+    }
+    else if (sibling_level(owner) < 1)
+        return false;
+    if (m_run_slot == NO_RUN)
+        run_open(conn);
+    const uint32_t pos  = static_cast<uint32_t>(m_collect->slots[m_run_slot].parts[0].size());
+    const uint32_t part = run_piece(owner, '\x03');
+    parsed_append(m_turn_cross[static_cast<size_t>(owner) * 2 + 1].payload, h, args, argc);
+    m_collect->run_marks.push_back(shard_batch::run_mark{pos, part});
+    ++m_stat_relayed_cmds;
+    return true;
 }
 
 void cache_instance::run_close()
@@ -10454,6 +10640,9 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
                     // is a second fact to disagree about.  Into a kept string, since a foreign key's route_part()
                     // only appends it and nothing in between can reach here again.
                     // The client's own bytes when they are this command's, which they are unless a script asked.
+                    // Into the run of this read's crossings, where the sibling reads the arguments as parsed here.
+                    if (!m_r3_active && run_route_args(conn, owner, h, args, argc))
+                        return;
                     const std::string_view own = client_bytes(conn->partial, args, argc);
                     if (own.empty())
                         rebuild_resp(m_cross_scratch, args, argc);
@@ -15475,6 +15664,13 @@ void cache_instance::load_tick()
     m_shed_left  = 0;
     m_shed_n     = 0;
     if (m_load < HO_SHED_FROM)
+    {
+        m_hot_ticks = 0;
+        return;
+    }
+    if (m_hot_ticks < HO_SHED_TICKS)
+        ++m_hot_ticks;
+    if (m_hot_ticks < HO_SHED_TICKS)
         return;
     for (uint32_t i = 0; i < m_shard_n && i < max_shards; ++i)
         if (i != m_shard_i && sibling_load(i) + HO_SHED_GAP <= m_load)
@@ -15664,13 +15860,6 @@ std::string cache_instance::stats_lines() const
         << "memory_used:" << m_store.get_memory_used() << "\n"
         << "eviction:" << static_cast<int>(m_store.get_eviction()) << "\n"
         << "channels:" << m_store.channel_count() << "\n"
-    {
-        m_hot_ticks = 0;
-        return;
-    }
-    if (m_hot_ticks < HO_SHED_TICKS)
-        ++m_hot_ticks;
-    if (m_hot_ticks < HO_SHED_TICKS)
         << "repl_role:" << static_cast<int>(m_repl_role) << "\n"
         // The one thing repl_role cannot say: a follower with no link is a
         // follower all the same, and reads as one here until this line.

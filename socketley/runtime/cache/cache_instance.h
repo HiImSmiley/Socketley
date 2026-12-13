@@ -800,8 +800,12 @@ private:
     uint32_t              m_run_slot{NO_RUN};
     std::vector<uint32_t> m_run_part;   // by sibling: the run's part for it, 0 while it has none
     std::vector<size_t>   m_run_hdr;    // by sibling: where the run's frame length stands in its turn frame
+    std::vector<char>     m_run_kind;   // by sibling: its frame's commands as the client's bytes, or parsed
     std::string& run_open(client_connection* conn);
+    uint32_t     run_piece(uint32_t owner, char kind);
     void         run_route(client_connection* conn, const cache_fast_cmd& c, std::string_view raw, size_t pos);
+    // Any single-key command for sibling `owner` into the run, parsed; false where that sibling cannot read it.
+    bool         run_route_args(client_connection* conn, uint32_t owner, uint32_t h, std::string_view* args, int argc);
     void         run_close();
     void process_resp_command(client_connection* conn, std::string_view* args, int argc);
     // The command routed and run as RESP2; process_resp_command makes its reply RESP3 for a HELLO 3 connection.
@@ -1054,6 +1058,15 @@ private:
         if (SOCKETLEY_LIKELY(!m_collect && conn->batches.empty()))
         {
             fn();
+            return;
+        }
+        // Inside a run the reply joins the run's own, where its crossings' replies are spliced in around it.
+        if (m_run_slot != NO_RUN)
+        {
+            const uint32_t rs = m_run_slot;
+            conn->response_buf.swap(m_collect->slots[rs].parts[0]);
+            fn();
+            conn->response_buf.swap(m_collect->slots[rs].parts[0]);
             return;
         }
         // Behind an older crossing the reply takes a slot even with nothing
