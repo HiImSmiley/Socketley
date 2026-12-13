@@ -90,6 +90,7 @@ struct test_access<socketley::mqtt::mqtt_run>
     static auto& m_broker(auto& o) { return o.m_broker; }
     static auto& m_close_soon(auto& o) { return o.m_close_soon; }
     static auto& m_closing(auto& o) { return o.m_closing; }
+    static auto& m_conn_index(auto& o) { return o.m_conn_index; }
     static auto& m_conns(auto& o) { return o.m_conns; }
     static auto& m_last_conn(auto& o) { return o.m_last_conn; }
     static decltype(auto) plain_in(auto& o, auto&&... a) { return o.plain_in(static_cast<decltype(a)&&>(a)...); }
@@ -528,6 +529,8 @@ int mqtt_case(reader& r, size_t chunk, uint8_t cap_byte, event_loop* loop)
     // A write in flight, so what is queued stays queued and is read back below.
     c.wr_pending = true;
     in_mqtt_run::m_conns(*run).emplace(c.id, std::move(owned));
+    // Indexed as an accepted connection is, or find(id) misses it and neither a Close nor the broker's answer lands.
+    in_mqtt_run::m_conn_index(*run).set(c.id, &c);
 
     bool overflowed = false;
     for (size_t at = 0; at < wire.size() && !c.dead; at += chunk)
