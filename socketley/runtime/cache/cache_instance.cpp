@@ -15664,6 +15664,13 @@ std::string cache_instance::stats_lines() const
         << "memory_used:" << m_store.get_memory_used() << "\n"
         << "eviction:" << static_cast<int>(m_store.get_eviction()) << "\n"
         << "channels:" << m_store.channel_count() << "\n"
+    {
+        m_hot_ticks = 0;
+        return;
+    }
+    if (m_hot_ticks < HO_SHED_TICKS)
+        ++m_hot_ticks;
+    if (m_hot_ticks < HO_SHED_TICKS)
         << "repl_role:" << static_cast<int>(m_repl_role) << "\n"
         // The one thing repl_role cannot say: a follower with no link is a
         // follower all the same, and reads as one here until this line.

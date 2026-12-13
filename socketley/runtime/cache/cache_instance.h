@@ -707,6 +707,8 @@ private:
     // A shard at least this busy sheds to siblings at least this much less busy.
     static constexpr uint32_t HO_SHED_FROM     = 900;
     static constexpr uint32_t HO_SHED_GAP      = 300;
+    // Ticks in a row a shard must stay that busy before it sheds, so a burst that passes moves nobody.
+    static constexpr uint8_t  HO_SHED_TICKS    = 3;
     // Connections a busy shard gives away per tick, so the loads the next tick reads have followed the ones before.
     static constexpr uint8_t  HO_SHEDS_PER_TICK = 32;
     // How long a refused move waits before it is asked again.
@@ -718,6 +720,7 @@ private:
     uint8_t  m_shed_left{0};
     uint8_t  m_shed_n{0};
     uint8_t  m_shed_rr{0};
+    uint8_t  m_hot_ticks{0};
     std::array<uint8_t, max_shards> m_shed_to{};
     void     load_tick();
     uint32_t sibling_load(uint32_t i) const;
