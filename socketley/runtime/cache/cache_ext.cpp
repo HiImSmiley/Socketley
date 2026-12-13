@@ -807,9 +807,13 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
             name = std::string(sub->name);
         }
     const bool admin = info && has_flag(info->flags, "admin");
+    // What Redis refuses before running it -- an unknown command or subcommand, a wrong count -- MONITOR never sees.
+    const bool known = info && (info->help3.empty() || argc < 2 || info->name.find('|') != std::string_view::npos ||
+                                fnv1a_lower(args[1]) == fnv1a("help"));
+    const bool fits = info && (info->arity >= 0 ? argc == info->arity : argc >= -info->arity);
     // The line MONITOR shows, taken before the command runs because it may consume its arguments' buffer.
     std::string line;
-    if (!x.monitors.empty() && !admin && conn->fd >= 0)
+    if (!x.monitors.empty() && !admin && known && fits && conn->fd >= 0)
     {
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
@@ -819,18 +823,29 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         line = ts;
         line += cache_peer_addr(conn->fd, false);
         line.push_back(']');
-        const bool redact = fnv1a_lower(args[0]) == fnv1a("auth") || fnv1a_lower(args[0]) == fnv1a("hello");
+        // AUTH hides all it was given, HELLO the user and password after its AUTH.
+        const bool auth = fnv1a_lower(args[0]) == fnv1a("auth");
+        const bool hello = fnv1a_lower(args[0]) == fnv1a("hello");
+        int hide_from = auth ? 1 : argc, hide_to = argc;
+        if (hello)
+            for (int i = 2; i + 2 < argc; ++i)
+                if (fnv1a_lower(args[i]) == fnv1a("auth"))
+                {
+                    hide_from = i + 1;
+                    hide_to = i + 3;
+                    break;
+                }
         for (int i = 0; i < argc; ++i)
         {
             line.push_back(' ');
-            if (redact && i > 0) line.append("\"(redacted)\"");
+            if (i >= hide_from && i < hide_to) line.append("\"(redacted)\"");
             else quote_arg(line, args[i]);
         }
         line.append("\r\n");
     }
     // The slow log's copy of the arguments, taken for the same reason, and only when the log could take it.
     const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec") || fnv1a_lower(args[0]) == fnv1a("slowlog");
-    const bool may_log = x.timing && x.slower_than_us >= 0 && x.slow_max > 0 && !skip_slow;
+    const bool may_log = x.timing && x.slower_than_us >= 0 && x.slow_max > 0 && !skip_slow && known && fits;
     std::vector<std::string> shown;
     if (may_log)
     {
@@ -867,7 +882,7 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
             m->write_queue.push_coalesced(line, 16384);
             if (!m->write_pending && !flush_write_queue(m)) m->closing = true;
         }
-    if (!x.timing) return;
+    if (!x.timing || !known) return;
     auto& st = x.cmd_stats[name];
     ++st.calls;
     st.usec += static_cast<uint64_t>(us);
