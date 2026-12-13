@@ -1689,6 +1689,7 @@ uint32_t event_loop::poll_completions(int timeout_ms)
             const bool found = spin_on_flag(spin_from, SPIN_NS, cqe, spin_end);
             const uint64_t spun = spin_end - spin_from;
             m_spun_ns += spun;
+            m_spun_total_ns += spun;
             if (!found)
                 m_spin_ns += (static_cast<int64_t>(spun) - static_cast<int64_t>(m_spin_ns)) / 8;
             m_spin_score = std::clamp(m_spin_score + (found ? 1 : -SPIN_MISS), -SPIN_SCORE_MAX, SPIN_SCORE_MAX);

@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <array>
 #include <vector>
 #include <unordered_set>
 #include <chrono>
@@ -212,6 +213,8 @@ struct client_connection
     handoff  ho_state{handoff::none};
     // The last window of single-key commands named ho_target often enough, which the next quiet moment acts on.
     bool     ho_want{false};
+    // The wish is to leave a shard too busy to serve this connection's own keys, which no dwell or pace holds back.
+    bool     ho_shed{false};
     // Accepted off a unix socket, which is not handed on.
     bool     unix_peer{false};
     uint8_t  ho_hops{0};
@@ -329,6 +332,7 @@ struct client_connection
         sub_count = 0;
         ho_state = handoff::none;
         ho_want = false;
+        ho_shed = false;
         unix_peer = false;
         ho_hops = 0;
         ho_tries = 0;
@@ -682,6 +686,45 @@ private:
     uint64_t m_stat_ho_in{0};
     uint64_t m_stat_ho_aborted{0};
     uint64_t m_stat_ho_busy{0};
+    uint64_t m_stat_ho_refused{0};
+    uint64_t m_stat_ho_shed{0};
+
+    // ── the load each shard works under, which decides whether a move pays ──
+    // A move saves the crossing's cost, but where many connections' keys meet on one shard it puts all their work on
+    // that one core: a connection does not move to a shard much busier than its own, and a shard too busy to keep up
+    // gives connections of its own keys to an idle sibling, which then crosses for them and leaves it only the commands.
+    // Each shard's CPU time less its spin over a tick, in per mille, published with the millisecond it was taken.
+    static constexpr uint64_t HO_TICK_NS       = 20'000'000ull;
+    // A sibling whose word is older than this is in a long turn or idle, which it cannot tell: no move goes to it.
+    static constexpr uint64_t HO_LOAD_STALE_MS = 100;
+    // One silent this long has had no turn at all, and is idle.
+    static constexpr uint64_t HO_LOAD_IDLE_MS  = 1000;
+    // What sibling_load() answers for a sibling it cannot judge, above every threshold.
+    static constexpr uint32_t HO_LOAD_UNKNOWN  = 0xffff;
+    // A move is refused into a shard at least this busy and this much busier than the one it leaves.
+    static constexpr uint32_t HO_LOAD_BUSY     = 900;
+    static constexpr uint32_t HO_LOAD_GAP      = 100;
+    // A shard at least this busy sheds to siblings at least this much less busy.
+    static constexpr uint32_t HO_SHED_FROM     = 900;
+    static constexpr uint32_t HO_SHED_GAP      = 300;
+    // Connections a busy shard gives away per tick, so the loads the next tick reads have followed the ones before.
+    static constexpr uint8_t  HO_SHEDS_PER_TICK = 32;
+    // How long a refused move waits before it is asked again.
+    static constexpr uint64_t HO_RECHECK_NS    = 100'000'000ull;
+    uint64_t m_load_at_ns{0};
+    uint64_t m_load_cpu_ns{0};
+    uint64_t m_load_spun_ns{0};
+    uint32_t m_load{0};
+    uint8_t  m_shed_left{0};
+    uint8_t  m_shed_n{0};
+    uint8_t  m_shed_rr{0};
+    std::array<uint8_t, max_shards> m_shed_to{};
+    void     load_tick();
+    uint32_t sibling_load(uint32_t i) const;
+    // Shard i's load word among the region's common words, a cache line apart so one shard's store costs no other a miss.
+    static constexpr uint32_t load_word(uint32_t i) { return i * 8; }
+    static_assert(max_shards * 8 <= shard_stats::common_words);
+    void     shed_wish(client_connection* c);
 
     // One single-key command's owner into the connection's window, at the one place each interpreter asks it.
     void note_key_owner(client_connection* c, uint32_t owner)
@@ -693,10 +736,21 @@ private:
         c->ho_win_hits = static_cast<uint8_t>(c->ho_win_hits + (owner == c->ho_cand));
         if (++c->ho_win_n < HO_WINDOW)
             return;
-        c->ho_want   = c->ho_win_hits >= HO_NEED && c->ho_cand != m_shard_i;
+        // A shed wish stands until the connection is quiet enough to act on it.
+        if (SOCKETLEY_UNLIKELY(c->ho_shed) && c->ho_want)
+        {
+            c->ho_win_n = 0;
+            c->ho_win_hits = 0;
+            return;
+        }
+        const bool settled = c->ho_win_hits >= HO_NEED;
+        c->ho_want   = settled && c->ho_cand != m_shard_i;
+        c->ho_shed   = false;
         c->ho_target = c->ho_cand;
         c->ho_win_n = 0;
         c->ho_win_hits = 0;
+        if (SOCKETLEY_UNLIKELY(m_shed_left != 0) && settled && c->ho_cand == m_shard_i)
+            shed_wish(c);
     }
     void try_handoff(client_connection* conn, int fd);
     void handoff_read(client_connection* conn, int fd, struct io_uring_cqe* cqe, io_request* req);

@@ -423,6 +423,9 @@ public:
     // immediately until then.
     bool ring_open() const { return m_ring_open; }
 
+    // Every nanosecond this loop has spun waiting for work, so a load read off the thread's CPU time can leave it out.
+    uint64_t spun_total_ns() const { return m_spun_total_ns; }
+
     // The CPU set this loop was configured with.
     const cpu_set_spec& cpus() const { return m_cpus; }
 
@@ -513,6 +516,7 @@ private:
     // Time spun and slept since m_window_at; the rest of the window is work.
     uint64_t m_spun_ns{0};
     uint64_t m_slept_ns{0};
+    uint64_t m_spun_total_ns{0};
     bool     m_cpu_contended{false};
     bool     m_spin_over_budget{false};
     // Closes the window at `now`: the core is contended when this thread waited for it more than a 32nd of the

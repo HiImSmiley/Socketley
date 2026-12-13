@@ -1905,6 +1905,8 @@ void cache_instance::on_loop_turn()
         m_companion->pump();
     if (SOCKETLEY_UNLIKELY(!m_ho_waiting.empty() || !m_ho_sent.empty()))
         handoff_turn();
+    if (m_handoff_on && socketley::turn_clock::now_ns() - m_load_at_ns >= HO_TICK_NS)
+        load_tick();
 }
 
 // Said once, by shard 0, when two windows in a row under load relayed at least half of what arrived on the shared
@@ -15329,8 +15331,29 @@ void cache_instance::try_handoff(client_connection* conn, int fd)
     if (!conn->batches.empty() || conn->crossing_bytes != 0 || conn->write_pending || conn_has_output(conn) ||
         !conn->response_buf.empty() || conn->read_paused || conn->partial.size() > HO_MAX_BACKLOG)
         return;
-    if (socketley::turn_clock::now_ns() < conn->ho_not_before_ns)
+    if (!conn->ho_shed)
+    {
+        const uint64_t now = socketley::turn_clock::now_ns();
+        if (now < conn->ho_not_before_ns)
+            return;
+        const uint32_t there = sibling_load(conn->ho_target);
+        if (there >= HO_LOAD_BUSY && there > m_load + HO_LOAD_GAP)
+        {
+            conn->ho_want = false;
+            conn->ho_not_before_ns = now + HO_RECHECK_NS;
+            ++m_stat_ho_refused;
+            return;
+        }
+    }
+    else if (m_load < HO_SHED_FROM || sibling_load(conn->ho_target) + HO_SHED_GAP > m_load)
+    {
+        // The shard it was to relieve caught up, or the sibling it was to go to filled, since the wish.
+        conn->ho_want = false;
+        conn->ho_shed = false;
         return;
+    }
+    else
+        ++m_stat_ho_shed;
 
     conn->ho_want  = false;
     conn->ho_tries = 0;
@@ -15416,6 +15439,62 @@ void cache_instance::handoff_send_now(client_connection* conn, int fd)
             handoff_abort(conn, fd);
             return;
     }
+}
+
+// This shard's load over the tick that ended, its moves and sheds for the next one, and the siblings it may shed to.
+void cache_instance::load_tick()
+{
+    // Read now rather than the turn's stamp, which is the turn's start, so the span is the one the CPU time covers.
+    const uint64_t now = socketley::turn_clock::read_ns();
+    struct timespec ts{};
+    if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        return;
+    const uint64_t cpu  = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+    const uint64_t spun = m_loop ? m_loop->spun_total_ns() : 0;
+    if (m_load_at_ns != 0 && now > m_load_at_ns)
+    {
+        const uint64_t ran    = cpu - m_load_cpu_ns;
+        const uint64_t worked = ran - std::min(ran, spun - m_load_spun_ns);
+        const uint64_t pm     = std::min<uint64_t>(1000, worked * 1000 / (now - m_load_at_ns));
+        m_load = static_cast<uint32_t>((m_load + pm + 1) / 2);
+    }
+    m_load_at_ns   = now;
+    m_load_cpu_ns  = cpu;
+    m_load_spun_ns = spun;
+    if (auto* w = shard_stats_table().common_word(load_word(m_shard_i)))
+        w->store((now / 1'000'000) << 16 | m_load, std::memory_order_release);
+
+    m_shed_left  = 0;
+    m_shed_n     = 0;
+    if (m_load < HO_SHED_FROM)
+        return;
+    for (uint32_t i = 0; i < m_shard_n && i < max_shards; ++i)
+        if (i != m_shard_i && sibling_load(i) + HO_SHED_GAP <= m_load)
+            m_shed_to[m_shed_n++] = static_cast<uint8_t>(i);
+    if (m_shed_n != 0)
+        m_shed_left = HO_SHEDS_PER_TICK;
+}
+
+// A sibling's load as it last published it: unknown a while after its last word, since a long turn publishes none,
+// and idle once it has been silent for longer than any turn lasts.
+uint32_t cache_instance::sibling_load(uint32_t i) const
+{
+    const uint64_t w = shard_stats_table().common_at(load_word(i));
+    const uint64_t now_ms = socketley::turn_clock::now_ns() / 1'000'000;
+    if (w == 0 || now_ms > (w >> 16) + HO_LOAD_IDLE_MS)
+        return 0;
+    if (now_ms > (w >> 16) + HO_LOAD_STALE_MS)
+        return HO_LOAD_UNKNOWN;
+    return static_cast<uint32_t>(w & 0xffff);
+}
+
+// A connection of this shard's own keys, given to the next sibling with room while this shard cannot keep up.
+void cache_instance::shed_wish(client_connection* c)
+{
+    --m_shed_left;
+    c->ho_want   = true;
+    c->ho_shed   = true;
+    c->ho_target = m_shed_to[m_shed_rr++ % m_shed_n];
 }
 
 // The connection stays: what was read for the sibling is served here, the read comes back, and the next attempt
@@ -15597,7 +15676,10 @@ std::string cache_instance::stats_lines() const
         out << "handoff_out:" << m_stat_ho_out << "\n"
             << "handoff_in:" << m_stat_ho_in << "\n"
             << "handoff_aborted:" << m_stat_ho_aborted << "\n"
-            << "handoff_busy:" << m_stat_ho_busy << "\n";
+            << "handoff_busy:" << m_stat_ho_busy << "\n"
+            << "handoff_refused:" << m_stat_ho_refused << "\n"
+            << "handoff_shed:" << m_stat_ho_shed << "\n"
+            << "load_permille:" << m_load << "\n";
     {
         std::string line;
         m_lat_batch.put(line, "batch_latency");
