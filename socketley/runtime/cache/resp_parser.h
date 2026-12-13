@@ -127,11 +127,13 @@ inline void encode_integer_into(std::string& buf, int64_t n)
             case -2: buf.append(RESP_NEG2, 5); return;
         }
     }
+    // Built whole and appended once, since each append is a capacity check and a call.
     char tmp[24];
-    auto [end, ec] = std::to_chars(tmp, tmp + sizeof(tmp), n);
-    buf += ':';
-    buf.append(tmp, static_cast<size_t>(end - tmp));
-    buf.append("\r\n", 2);
+    tmp[0] = ':';
+    char* end = std::to_chars(tmp + 1, tmp + sizeof(tmp) - 2, n).ptr;
+    end[0] = '\r';
+    end[1] = '\n';
+    buf.append(tmp, static_cast<size_t>(end + 2 - tmp));
 }
 
 inline void encode_bulk_into(std::string& buf, std::string_view str)

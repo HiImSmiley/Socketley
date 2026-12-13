@@ -183,6 +183,8 @@ public:
     // --- Lists ---
     bool lpush(std::string_view key, std::string_view val);
     bool rpush(std::string_view key, std::string_view val);
+    // The same, answering the list's length after the push, or 0 where it was refused, which saves LPUSH's reply a lookup.
+    size_t push_len(std::string_view key, std::string_view val, bool front) { return push(key, val, front); }
     bool lpop(std::string_view key, std::string& out);
     bool rpop(std::string_view key, std::string& out);
     // The end element handed to `take` as a view before it is removed, so a
@@ -755,7 +757,7 @@ private:
     void drop_expiry(std::string_view key);
 
     // LPUSH and RPUSH, which differ only in the end they write.
-    bool push(std::string_view key, std::string_view val, bool front);
+    size_t push(std::string_view key, std::string_view val, bool front);
 
     // The accounting of one element gone from the front or back of a list,
     // and the key with it once the list is empty.

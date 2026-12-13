@@ -11548,12 +11548,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
+            size_t len = 0;
             for (int i = 2; i < argc; i++)
             {
-                if (!m_store.lpush(args[1], args[i]))
+                if (!(len = m_store.push_len(args[1], args[i], true)))
                 {
                     m_store.check_expiry(args[1]);
-                    if (!m_store.lpush(args[1], args[i]))
+                    if (!(len = m_store.push_len(args[1], args[i], true)))
                     {
                         // A refusal after the first element is the store out of
                         // room, and what has been logged stands rather than
@@ -11570,7 +11571,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // waiters: a client blocked on this key takes an element, and a
             // reply counted after that would report a queue shorter than the
             // one the caller filled.
-            resp::encode_integer_into(rb, m_store.llen(args[1]));
+            resp::encode_integer_into(rb, static_cast<int64_t>(len));
             // N elements can free N waiters, so this runs until nobody is left
             // for this key or the list is empty again.
             while (wake_one_waiter(args[1])) {}
@@ -11580,12 +11581,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
+            size_t len = 0;
             for (int i = 2; i < argc; i++)
             {
-                if (!m_store.rpush(args[1], args[i]))
+                if (!(len = m_store.push_len(args[1], args[i], false)))
                 {
                     m_store.check_expiry(args[1]);
-                    if (!m_store.rpush(args[1], args[i]))
+                    if (!(len = m_store.push_len(args[1], args[i], false)))
                     {
                         // A refusal after the first element is the store out of
                         // room, and what has been logged stands rather than
@@ -11602,7 +11604,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // waiters: a client blocked on this key takes an element, and a
             // reply counted after that would report a queue shorter than the
             // one the caller filled.
-            resp::encode_integer_into(rb, m_store.llen(args[1]));
+            resp::encode_integer_into(rb, static_cast<int64_t>(len));
             // N elements can free N waiters, so this runs until nobody is left
             // for this key or the list is empty again.
             while (wake_one_waiter(args[1])) {}

@@ -516,15 +516,15 @@ bool cache_store::set_hashed(std::string_view key, uint64_t h, std::string_view 
 
 bool cache_store::lpush(std::string_view key, std::string_view val)
 {
-    return push(key, val, true);
+    return push(key, val, true) != 0;
 }
 
 bool cache_store::rpush(std::string_view key, std::string_view val)
 {
-    return push(key, val, false);
+    return push(key, val, false) != 0;
 }
 
-bool cache_store::push(std::string_view key, std::string_view val, bool front)
+size_t cache_store::push(std::string_view key, std::string_view val, bool front)
 {
     // A key past its deadline but not yet swept would take the element and lose it with the sweep.
     check_expiry(key);
@@ -536,29 +536,29 @@ bool cache_store::push(std::string_view key, std::string_view val, bool front)
         // through a freed node.
         if (!check_memory(stored_string(val.size()) + list_elem_overhead
                           + push_growth(&it->second, val.size(), front), key))
-            return false;
+            return 0;
         const size_t shape = shape_cost(it->second);
         if (front) it->second.push_front(val); else it->second.push_back(val);
         ++m_list_elems;
         track_add(stored_string(val.size()));
         reshape(shape, shape_cost(it->second));
         touch_lru(key);
-        return true;
+        return it->second.size();
     }
 
     if (has_type_conflict_for_list(key))
-        return false;
+        return 0;
 
     if (!check_memory(stored_string(val.size()) + new_key_cost(key.size()) + list_elem_overhead
                       + push_growth(nullptr, val.size(), front), key))
-        return false;
+        return 0;
 
     auto nit = m_lists.emplace(std::string(key), list_inner{}).first;
     if (front) nit->second.push_front(val); else nit->second.push_back(val);
     ++m_list_elems;
     track_add(entry_cost(nit->first, nit->second));
     touch_lru(key);
-    return true;
+    return 1;
 }
 
 bool cache_store::lpop(std::string_view key, std::string& out)
