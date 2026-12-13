@@ -10,6 +10,7 @@
 #   * a page mode, a multi-search or a facet search answered differently over shards
 #   * a deletion by id or by filter, or a settings change, not seen on every shard
 #   * a key made through /keys not known to the other shards
+#   * a document read sent to shard 0 instead of answered where it landed, or one that misses a finished deletion
 #   * a repartition changing an answer, or leaving its temporary directories
 set -uo pipefail
 
@@ -88,6 +89,16 @@ key=$(api "$P4" POST /keys --data '{"actions":["search"],"indexes":["m"],"expire
 codes=""; for _ in $(seq 1 12); do codes="$codes$(curl -s -o /dev/null -w '%{http_code} ' -H "Authorization: Bearer $key" -X POST -H 'Content-Type: application/json' "http://127.0.0.1:$P4/indexes/m/search" --data '{"q":"red"}')"; done
 same "a key made on shard 0 works on every shard" "$(echo "$codes" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " 200 "
 
+# Document reads on new connections, so reuseport spreads them over the shards, each answered where it landed.
+mesh() { "$BIN" stats four 2>/dev/null | awk -F: '$1=="mesh_direct" {n+=$2} END {print n+0}'; }
+m0=$(mesh); got=""
+for _ in $(seq 1 24); do got="$got$(api "$P4" GET /indexes/m/documents/3 | jq_py 'print(d.get("id"))') "; done
+for _ in $(seq 1 8); do got="$got$(api "$P4" POST /indexes/m/documents/fetch --data '{"ids":["3"]}' | jq_py 'print(d["results"][0]["id"])') "; done
+same "a document read answers on every shard" "$(echo "$got" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " 3 "
+same "and none crosses to shard 0" "$(( $(mesh) - m0 < 4 ))" "1"
+gone=""; for _ in $(seq 1 16); do gone="$gone$(api "$P4" GET /indexes/m/documents/7 | jq_py 'print(d.get("code"))') "; done
+same "a document deleted by a finished task is gone on every shard" "$(echo "$gone" | tr ' ' '\n' | sort -u | tr '\n' ' ')" " document_not_found "
+
 Q='{"q":"blue","filter":"price < 300","sort":["price:asc"],"facets":["tags"],"limit":2000,"showRankingScoreDetails":true}'
 before=$(answer "$P2" /indexes/m/search "$Q")
 "$BIN" search-repartition two m 3 >/dev/null 2>&1; rc=$?
@@ -98,4 +109,4 @@ same "back to one partition: the plain directory, nothing left behind" "$(ls "$T
 same "and the same answers" "$(answer "$P2" /indexes/m/search "$Q")" "$before"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 17 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 20 ] || exit 1

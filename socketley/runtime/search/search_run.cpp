@@ -415,7 +415,11 @@ bool search_run::answered_here(const request& r)
     // A task stream is held on the shard its client reached, which shard 0 tells of every task's end.
     if (p.size() == 2 && p[0] == "tasks" && p[1] == "events")
         return r.method == "GET";
-    return p.size() == 3 && p[0] == "indexes" && (p[2] == "search" || p[2] == "facet-search");
+    if (p.size() == 3 && p[0] == "indexes" && (p[2] == "search" || p[2] == "facet-search"))
+        return true;
+    // A document read sees what a search here sees, as shard 0 answers a task only once every shard has refreshed.
+    return p.size() >= 3 && p.size() <= 4 && p[0] == "indexes" && p[2] == "documents" &&
+           (r.method == "GET" || (r.method == "POST" && p.size() == 4 && p[3] == "fetch"));
 }
 
 void search_run::forward_to_leader(const std::shared_ptr<socketley::http::server_conn>& c, const request& r,
