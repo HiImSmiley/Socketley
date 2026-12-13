@@ -7,6 +7,8 @@
 #include "../../socketley/shared/ipc/worker_protocol.h"
 
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 // A request that cannot be answered on this thread.
@@ -871,4 +873,74 @@ TEST_CASE("a truncated frame is refused rather than read past")
         chan_request_wire q;
         CHECK_FALSE(decode_chan_request(std::string_view(f).substr(0, cut), q));
     }
+}
+
+namespace {
+
+struct handed
+{
+    std::vector<std::string> payloads;
+    std::vector<int>         fds;
+};
+
+void record_handoff(void* ctx, shard_link*, worker_proto::frame_type type, std::string_view payload, int fd)
+{
+    if (type != worker_proto::frame_type::conn_handoff)
+        return;
+    auto* h = static_cast<handed*>(ctx);
+    h->payloads.emplace_back(payload);
+    h->fds.push_back(fd);
+}
+
+ino_t inode_of(int fd)
+{
+    struct stat st{};
+    return ::fstat(fd, &st) == 0 ? st.st_ino : 0;
+}
+
+}   // namespace
+
+TEST_CASE("a descriptor handed off behind a busy link rides on its next send, each with its own frame")
+{
+    event_loop loop;
+    REQUIRE(loop.init());
+    int sv[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    handed got;
+    shard_link from(sv[0], 1, nullptr, nullptr, nullptr);
+    shard_link to(sv[1], 0, nullptr, nullptr, &got);
+    to.enable_fd_passing(record_handoff);
+    REQUIRE(from.attach(loop));
+    REQUIRE(to.attach(loop));
+
+    int p1[2], p2[2];
+    REQUIRE(::pipe(p1) == 0);
+    REQUIRE(::pipe(p2) == 0);
+
+    // An idle link sends frame and descriptor at once; a note queued after it leaves the link owing.
+    CHECK(from.send_with_fd(worker_proto::frame_type::conn_handoff, "one", p1[0]) == shard_link::fd_send::sent);
+    REQUIRE(from.send_note(worker_proto::frame_type::shard_note, "busy"));
+    CHECK(from.send_with_fd(worker_proto::frame_type::conn_handoff, "two", p2[0]) == shard_link::fd_send::sent);
+    // A second while one still waits is turned away, since the far end would hand it to the wrong frame.
+    CHECK(from.send_with_fd(worker_proto::frame_type::conn_handoff, "three", p2[1]) == shard_link::fd_send::busy);
+
+    for (int i = 0; i < 32 && got.fds.size() < 2; i++)
+    {
+        from.pump();
+        to.pump();
+        loop.poll_completions(1);
+    }
+    REQUIRE(got.payloads.size() == 2);
+    CHECK(got.payloads[0] == "one");
+    CHECK(got.payloads[1] == "two");
+    REQUIRE(got.fds[0] >= 0);
+    REQUIRE(got.fds[1] >= 0);
+    CHECK(inode_of(got.fds[0]) == inode_of(p1[0]));
+    CHECK(inode_of(got.fds[1]) == inode_of(p2[0]));
+
+    for (int fd : got.fds)
+        ::close(fd);
+    for (int fd : { p1[0], p1[1], p2[0], p2[1] })
+        ::close(fd);
+    loop.shutdown_ring();
 }
