@@ -3,7 +3,9 @@
 #include "runtime_instance.h"
 #include "process_identity.h"
 #include "stats_text.h"
+#include "../net/bind_address.h"
 #include "../net/dns_cache_reads.h"
+#include "../net/endpoint.h"
 #include "../net/mesh_whois.h"
 #include "../ipc/worker_env.h"
 #include "../lua/lua_suspend.h"
@@ -581,13 +583,21 @@ std::string runtime_instance::bind_refusal() const
            "it join, then start this runtime\n";
 }
 
-uint32_t runtime_instance::bind_in_addr() const
+socklen_t runtime_instance::bind_sockaddr(uint16_t port, sockaddr_storage& out) const
 {
-    if (m_bind_address.empty())
-        return htonl(INADDR_ANY);
-    in_addr a{};
+    out = {};
+    socketley::endpoint e;
+    if (!socketley::net::bind_every(m_bind_address) && socketley::literal_endpoint(std::string(get_bind_address()), port, e))
+    {
+        out = e.addr;
+        return e.len;
+    }
+    auto& a = reinterpret_cast<sockaddr_in&>(out);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
     // One that does not parse, from a state file edited by hand, fails the bind rather than opening every address.
-    return ::inet_pton(AF_INET, std::string(get_bind_address()).c_str(), &a) == 1 ? a.s_addr : htonl(INADDR_NONE);
+    a.sin_addr.s_addr = socketley::net::bind_every(m_bind_address) ? htonl(INADDR_ANY) : htonl(INADDR_NONE);
+    return sizeof a;
 }
 
 void runtime_instance::set_companion_path(std::string_view path)

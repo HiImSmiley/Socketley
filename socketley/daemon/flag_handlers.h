@@ -130,6 +130,10 @@ std::string validate_listen_value(std::string_view value, std::string& out);
 // --acme or --acme-email's value checked and applied, for a flag and an imported document alike: "" or the refusal.
 // The check alone, so `import` can refuse a document before it has applied any of it.
 std::string acme_refusal(runtime_type type, std::string_view value, bool email);
+// `--bind address`, the IPv4 or IPv6 address the port is bound on alone (an IPv6 one in brackets or not), 0.0.0.0 or ::
+// for every address again, or mesh:<node>, the address a mesh node of this machine has in its network; one decision for
+// the flag, -p address:port and an import. `kept` is what the runtime keeps, "" returned when it is taken.
+std::string bind_address_refusal(runtime_type type, std::string_view address, std::string& kept);
 std::string apply_acme(runtime_instance* instance, std::string_view value, bool email);
 
 // What a value must be, said once for the flag and for the field of an `import` document that means the same.

@@ -1,4 +1,5 @@
 #include "runtime_names.h"
+#include "../net/bind_address.h"
 #include "runtime_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 #include "../../runtime/proxy/proxy_instance.h"
@@ -180,12 +181,7 @@ std::string http_address(const runtime_instance& r)
         return {};
     if (!r.get_listen_path().empty())
         return "unix:" + std::string(r.get_listen_path());
-    const std::string_view bind = r.get_bind_address();
-    // An IPv6 address (a metrics runtime's --bind) in brackets, so its port is told from it.
-    if (bind.find(':') != std::string_view::npos)
-        return "[" + std::string(bind) + "]:" + std::to_string(r.effective_port());
-    return (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : std::string(bind)) + ":" +
-           std::to_string(r.effective_port());
+    return socketley::net::bind_authority(r.get_bind_address(), r.effective_port());
 }
 
 // Where the entrance passes a runtime's connections through as they came, empty for none: a runtime that ends its own
@@ -194,11 +190,10 @@ std::string pass_address(const runtime_instance& r)
 {
     if (!r.get_tls() || r.get_type() == runtime_dns || r.web_port() != 0 || !r.get_listen_path().empty())
         return {};
-    const std::string_view bind = r.get_bind_address();
     const uint16_t port = r.effective_port() != 0 ? r.effective_port() : r.get_port();
     if (port == 0)
         return {};
-    return (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : std::string(bind)) + ":" + std::to_string(port);
+    return socketley::net::bind_authority(r.get_bind_address(), port);
 }
 
 // Where the entrance passes a Postgres client's direct TLS (ALPN postgresql) for a sql runtime that ends its own TLS:
@@ -208,12 +203,10 @@ std::string postgres_address(const runtime_instance& r)
     if (r.get_type() != runtime_sql || !r.get_tls() || !r.get_listen_path().empty() ||
         static_cast<const sql_instance&>(r).get_protocol() != sql_instance::protocol::postgres)
         return {};
-    const std::string_view bind = r.get_bind_address();
     const uint16_t port = r.effective_port() != 0 ? r.effective_port() : r.get_port();
     if (port == 0)
         return {};
-    return (bind.empty() || bind == "0.0.0.0" || bind == "::" ? std::string("127.0.0.1") : std::string(bind)) + ":" +
-           std::to_string(port);
+    return socketley::net::bind_authority(r.get_bind_address(), port);
 }
 
 }   // namespace

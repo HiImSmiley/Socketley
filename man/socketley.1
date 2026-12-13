@@ -3906,14 +3906,36 @@ Sets the listener port of a server, proxy, cache, storage or dns runtime, or
 the target port of a client. The form
 .BI "\-p " address : port
 also sets
-.BR \-\-bind .
+.BR \-\-bind ;
+an IPv6 address goes in brackets there, as in
+.BR "\-p [2001:db8::1]:8080" .
 .TP
 .BI "\-\-bind " address
-The IPv4 address that the listener port binds to. Default: every address, which
+The IPv4 or IPv6 address that the listener port binds to, on every runtime
+type that listens. Default: every address, which
 .B 0.0.0.0
-also means. For example,
+and
+.B ::
+also mean. For example,
 .B 127.0.0.1
-limits a runtime to clients on the same host, such as a reverse proxy there.
+or
+.B ::1
+limits a runtime to clients on the same host, such as a reverse proxy there,
+and counts as loopback wherever a runtime asks for one, as a metrics runtime
+without
+.B \-\-keys
+does. An IPv6 address may be written in brackets, and is bound on an IPv6
+socket of its own, so the runtime answers there and not on any IPv4 address.
+Its UDP and QUIC ports (a dns runtime's, a server's
+.BR \-\-udp ,
+HTTP/3 of a proxy or storage runtime, a metrics runtime's
+.BR \-\-statsd )
+bind the same address as its TCP port.
+A metrics or sql runtime, which listens on loopback alone without it, keeps
+.B 0.0.0.0
+or
+.B ::
+as given, for every address of both families.
 The address can be changed while the runtime is stopped, with
 .B edit
 or with the
@@ -3922,17 +3944,15 @@ field of
 .BR import ,
 and
 .B "ls \-\-json"
-shows it. A value that is not an IPv4 address is refused when it is given,
-except that a metrics runtime also takes an IPv6 address, such as
-.BR ::1 ,
-for its API and its
-.B \-\-statsd
-port. An address the host does not have makes the start fail.
+shows it. A value that is not an IP address is refused when it is given. An
+address the host does not have makes the start fail.
 .IP
 Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP
 services, listen on every IPv6 address as well, on a socket of their own; a
 web or metrics runtime and a tunnel edge's front, which listen on 127.0.0.1
-unless given an address, listen on ::1 beside it. A host without IPv6 is served
+unless given an address, listen on ::1 beside it. A server, cache, proxy,
+storage or mqtt runtime listens on every IPv4 address alone, and a mail runtime
+on one socket for both families. A host without IPv6 is served
 over IPv4 alone, with a warning in the log. Given an address, a runtime listens
 on that one alone.
 .TP

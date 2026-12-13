@@ -2261,7 +2261,9 @@ bool proxy_instance::setup(event_loop& loop)
 
         // SOCK_CLOEXEC, because in the daemon this listener must not reach a
         // worker forked for another runtime and in a worker it costs nothing.
-        m_listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        sockaddr_storage addr{};
+        const socklen_t addr_len = bind_sockaddr(port, addr);
+        m_listen_fd = socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (m_listen_fd < 0)
             return false;
 
@@ -2288,13 +2290,8 @@ bool proxy_instance::setup(event_loop& loop)
         // when the listener closes, and is in no count, no stat and no hook --
         // and measured on this listener's own workload it is worth nothing
         // this instrument can tell from zero.
-        struct sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = bind_in_addr();
-        addr.sin_port = htons(port);
-
         prepare_bind(m_listen_fd);
-        if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+        if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), addr_len) < 0)
         {
             LOG_ERROR(("proxy: port " + std::to_string(port) + " could not be bound: " +
                        std::string(std::strerror(errno))).c_str());

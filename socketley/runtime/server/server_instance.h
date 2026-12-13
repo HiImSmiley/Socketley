@@ -4,6 +4,8 @@
 #include "../../shared/net/async_resolver.h"
 #include "../../shared/net/conn_reachability.h"
 #include "../../shared/http/http_framing.h"
+#include <cstring>
+#include <netinet/in.h>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -658,6 +660,23 @@ struct upstream_connection
 class callback_conn_scope;
 #endif
 
+// A UDP server's datagram peer of either family, sin_family saying which; an IPv4 one fills the front of it.
+union udp_peer_addr
+{
+    struct sockaddr_in  v4;
+    struct sockaddr_in6 v6;
+};
+
+// Whether two peers are one: family, address and port.
+inline bool same_udp_peer(const udp_peer_addr& a, const udp_peer_addr& b)
+{
+    if (a.v4.sin_family != b.v4.sin_family)
+        return false;
+    if (a.v4.sin_family == AF_INET6)
+        return a.v6.sin6_port == b.v6.sin6_port && std::memcmp(&a.v6.sin6_addr, &b.v6.sin6_addr, 16) == 0;
+    return a.v4.sin_port == b.v4.sin_port && a.v4.sin_addr.s_addr == b.v4.sin_addr.s_addr;
+}
+
 class server_instance : public runtime_instance, public request_origin
 {
 public:
@@ -1299,11 +1318,11 @@ private:
     void handle_udp_read(struct io_uring_cqe* cqe);
     // Every datagram this server sends leaves through here, so the byte count
     // is taken once instead of at each call site.
-    bool udp_send_one(std::string_view msg, const struct sockaddr_in& to);
+    bool udp_send_one(std::string_view msg, const udp_peer_addr& to);
     // What it reached and what the socket refused, in the same two numbers a
     // TCP fan-out answers with.
-    fanout_count udp_broadcast(std::string_view msg, const struct sockaddr_in* exclude);
-    int find_or_add_peer(const struct sockaddr_in& addr);
+    fanout_count udp_broadcast(std::string_view msg, const udp_peer_addr* exclude);
+    int find_or_add_peer(const udp_peer_addr& addr);
     // A datagram to the peer a script was handed in on_client_message; false once that peer has been forgotten.
     bool udp_send_to_peer(int peer_id, std::string_view msg);
 
@@ -1556,7 +1575,7 @@ private:
     // every restart of every UDP client left one behind for ever.
     struct udp_peer
     {
-        struct sockaddr_in                    addr;
+        udp_peer_addr                              addr;
         std::chrono::steady_clock::time_point last_seen{};
         // What a script calls this peer: an index moves under swap-and-pop, so the name is minted once and kept.
         int                                   id{0};
@@ -1570,13 +1589,13 @@ private:
         io_request         req{};
         struct msghdr      msg{};
         struct iovec       iov{};
-        struct sockaddr_in addr{};
+        udp_peer_addr           addr{};
         char               buf[65536];
     };
     std::unique_ptr<udp_recv_state> m_udp_recv;
     std::vector<std::unique_ptr<udp_recv_state>> m_udp_recv_spent;
     std::vector<udp_peer> m_udp_peers;
-    std::unordered_map<uint64_t, int> m_udp_peer_idx;  // packed IP+port → index in m_udp_peers
+    std::unordered_map<uint64_t, int> m_udp_peer_idx;  // packed IPv4+port, or keyed hash of IPv6+port → index
     std::unordered_map<int, int> m_udp_peer_by_id;     // peer id → index in m_udp_peers
     int m_udp_next_peer_id{1};
     // The peer the datagram being dispatched came from, so on_client_message can name it.

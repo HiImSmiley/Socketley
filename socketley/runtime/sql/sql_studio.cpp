@@ -1,4 +1,5 @@
 #include "sql_studio.h"
+#include "../../shared/net/bind_address.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -435,12 +436,7 @@ std::unique_ptr<sql_client> studio::dial(const std::string& user, const std::str
     {
         // The runtime's own port on this machine: its loopback unless --bind names one address alone.
         const std::string bind(o.get_bind_address());
-        if (bind.empty() || bind == "0.0.0.0")
-            t.host_or_path = "127.0.0.1";
-        else if (bind == "::")
-            t.host_or_path = "::1";
-        else
-            t.host_or_path = bind;
+        t.host_or_path = socketley::net::bind_every(bind) ? std::string("127.0.0.1") : bind;
         t.tls = o.get_tls() ? tls_mode::prefer : tls_mode::off;
     }
     return std::make_unique<sql_client>(m_run.loop(), std::move(t));

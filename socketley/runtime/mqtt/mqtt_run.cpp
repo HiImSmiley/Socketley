@@ -24,6 +24,7 @@
 #include "../../shared/http/ws_protocol.h"
 #include "../../shared/ipc/route_relay.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -50,12 +51,28 @@ constexpr int64_t handshake_ms = 10000;
 constexpr size_t tap_limit = 10000;
 constexpr uint32_t snapshot_magic = 0x4E524D51;   // "QMRN"
 
-// The listener is IPv4, so its peers are.
-std::string peer_text(const sockaddr_in& a)
+// address:port, an IPv6 address in brackets.
+std::string peer_text(const sockaddr_storage& a)
 {
-    char host[INET_ADDRSTRLEN] = {};
-    ::inet_ntop(AF_INET, &a.sin_addr, host, sizeof host);
-    return std::string(host) + ":" + std::to_string(ntohs(a.sin_port));
+    char host[INET6_ADDRSTRLEN] = {};
+    if (a.ss_family == AF_INET6)
+    {
+        const auto& v6 = reinterpret_cast<const sockaddr_in6&>(a);
+        ::inet_ntop(AF_INET6, &v6.sin6_addr, host, sizeof host);
+        return "[" + std::string(host) + "]:" + std::to_string(ntohs(v6.sin6_port));
+    }
+    const auto& v4 = reinterpret_cast<const sockaddr_in&>(a);
+    ::inet_ntop(AF_INET, &v4.sin_addr, host, sizeof host);
+    return std::string(host) + ":" + std::to_string(ntohs(v4.sin_port));
+}
+
+// The address of peer_text's address:port, without its brackets.
+std::string peer_host(std::string_view peer)
+{
+    std::string_view h = peer.substr(0, peer.rfind(':'));
+    if (h.size() > 2 && h.front() == '[' && h.back() == ']')
+        h = h.substr(1, h.size() - 2);
+    return std::string(h);
 }
 
 // The common name a verified client certificate carries, empty without one.
@@ -91,9 +108,9 @@ std::string_view header_value(std::string_view head, std::string_view name)
 
 // The client a proxy on this machine heard from, as the last hop of the last X-Forwarded-For it wrote; empty for a
 // peer that is no such proxy or a head that names no address.
-std::string forwarded_peer(const sockaddr_in& peer, std::string_view head)
+std::string forwarded_peer(const sockaddr_storage& peer, std::string_view head)
 {
-    if (ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK)
+    if (!socketley::is_entrance_hop(peer))
         return {};
     std::string_view last;
     std::string_view rest = head;
@@ -325,7 +342,9 @@ bool mqtt_run::start(std::string& why)
 bool mqtt_run::open_listener(listener& l, uint16_t port, bool ws, std::string& why)
 {
     l.ws = ws;
-    l.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage a{};
+    const socklen_t a_len = m_owner.bind_sockaddr(port, a);
+    l.fd = ::socket(a.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (l.fd < 0)
     {
         why = std::string("no socket: ") + std::strerror(errno);
@@ -336,12 +355,8 @@ bool mqtt_run::open_listener(listener& l, uint16_t port, bool ws, std::string& w
     // Every shard binds the port, and the kernel spreads the connections over them.
     if (m_owner.get_shards() > 1)
         ::setsockopt(l.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-    sockaddr_in a{};
-    a.sin_family      = AF_INET;
-    a.sin_addr.s_addr = m_owner.bind_in_addr();
-    a.sin_port        = htons(port);
     m_owner.prepare_bind(l.fd);
-    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
+    if (::bind(l.fd, reinterpret_cast<sockaddr*>(&a), a_len) < 0 || ::listen(l.fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
         ::close(l.fd);
@@ -1480,10 +1495,10 @@ void mqtt_run::authenticate(const auth_ask& ask, std::function<void(auth_answer)
     }
     if (ask.password)
     {
-        // An address that keeps guessing is refused the right password too, so an answer tells it nothing; 127.0.0.1,
-        // which the entrance's every client comes from, is not counted.
-        std::string from = ask.peer.substr(0, ask.peer.rfind(':'));
-        if (from == "127.0.0.1")
+        // An address that keeps guessing is refused the right password too, so an answer tells it nothing; 127.0.0.1
+        // or ::1, which the entrance's every client comes from, is not counted.
+        std::string from = peer_host(ask.peer);
+        if (socketley::is_entrance_hop(std::string_view(from)))
             from.clear();
         if (!from.empty() && m_misses.barred_for(from, std::chrono::steady_clock::now()))
         {
@@ -1538,7 +1553,7 @@ void mqtt_run::authenticate(const auth_ask& ask, std::function<void(auth_answer)
     {
         socketley::ip_block at;
         const socketley::net::mesh_identity* who =
-            socketley::ip_block::parse(ask.peer.substr(0, ask.peer.rfind(':')), at) ? m_mesh->lookup(at) : nullptr;
+            socketley::ip_block::parse(peer_host(ask.peer), at) ? m_mesh->lookup(at) : nullptr;
         if (who && who->is(m_mesh_selector))
         {
             finish(true, reason::success, who->user.empty() ? who->name : who->user);

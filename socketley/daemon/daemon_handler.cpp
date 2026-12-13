@@ -8304,17 +8304,13 @@ int daemon_handler::cmd_import(ipc_connection* conn, const parsed_args& pa, bool
     // The address judged as --bind judges it, since a document is the other way in.
     if (cfg.has("bind") && !cfg.bind_address.empty())
     {
-        in_addr a{};
-        in6_addr a6{};
-        // A metrics runtime takes an IPv6 address as well, as its --bind does.
-        const bool v6 = instance->get_type() == runtime_metrics && ::inet_pton(AF_INET6, cfg.bind_address.c_str(), &a6) == 1;
-        if (!v6 && ::inet_pton(AF_INET, cfg.bind_address.c_str(), &a) != 1)
+        std::string kept;
+        if (const std::string why = bind_address_refusal(instance->get_type(), cfg.bind_address, kept); !why.empty())
         {
-            conn->write_buf = "bind: \"" + cfg.bind_address + "\" is not an IPv4 address such as 127.0.0.1\n";
+            conn->write_buf = "bind: " + why + "\n";
             return 1;
         }
-        if (!v6 && a.s_addr == htonl(INADDR_ANY))
-            cfg.bind_address.clear();
+        cfg.bind_address = kept;
     }
 
     bool is_running = instance->get_state() == runtime_running;

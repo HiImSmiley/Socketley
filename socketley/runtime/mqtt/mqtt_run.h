@@ -115,7 +115,7 @@ private:
     {
         uint64_t id{0};
         int fd{-1};
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
         socketley::ring_read rd;
         io_request wr{};
         bool wr_pending{false}, dead{false};

@@ -49,6 +49,7 @@
 #include "mail_feed.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/net/bind_address.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
@@ -1027,12 +1028,19 @@ bool mail_run::open_listener(listener& l, uint16_t port, port_kind kind, std::st
     // address binds that alone, and an IPv4 one, or a kernel without IPv6, IPv4.
     // The webmail port is the entrance's alone, which reaches it on 127.0.0.1 and takes its TLS.
     const bool local = kind == port_kind::web;
-    const std::string_view bind = local ? std::string_view("127.0.0.1") : m_owner.get_bind_address();
-    in6_addr v6{};
-    const bool v6_bind = bind.find(':') != std::string_view::npos &&
-                         ::inet_pton(AF_INET6, std::string(bind).c_str(), &v6) == 1;
-    const bool dual = bind.empty();
-    l.fd = dual || v6_bind ? ::socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) : -1;
+    sockaddr_storage st{};
+    socklen_t len = m_owner.bind_sockaddr(port, st);
+    if (local)
+    {
+        st = {};
+        auto& a = reinterpret_cast<sockaddr_in&>(st);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons(port);
+        len = sizeof a;
+    }
+    const bool dual = !local && socketley::net::bind_every(m_owner.get_bind_address());
+    l.fd = dual || st.ss_family == AF_INET6 ? ::socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) : -1;
     const bool six = l.fd >= 0;
     if (!six)
         l.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1046,24 +1054,18 @@ bool mail_run::open_listener(listener& l, uint16_t port, port_kind kind, std::st
     // Every shard binds the ports, and the kernel spreads the connections over them.
     if (m_owner.get_shards() > 1)
         ::setsockopt(l.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-    sockaddr_storage st{};
-    socklen_t len = 0;
     if (six)
     {
         ::setsockopt(l.fd, IPPROTO_IPV6, IPV6_V6ONLY, dual ? &zero : &one, sizeof one);
-        auto& a = reinterpret_cast<sockaddr_in6&>(st);
-        a.sin6_family = AF_INET6;
-        a.sin6_addr = dual ? in6addr_any : v6;
-        a.sin6_port = htons(port);
-        len = sizeof a;
-    }
-    else
-    {
-        auto& a = reinterpret_cast<sockaddr_in&>(st);
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = local ? htonl(INADDR_LOOPBACK) : m_owner.bind_in_addr();
-        a.sin_port = htons(port);
-        len = sizeof a;
+        if (dual)
+        {
+            st = {};
+            auto& a = reinterpret_cast<sockaddr_in6&>(st);
+            a.sin6_family = AF_INET6;
+            a.sin6_addr = in6addr_any;
+            a.sin6_port = htons(port);
+            len = sizeof a;
+        }
     }
     if (!local)
         m_owner.prepare_bind(l.fd);

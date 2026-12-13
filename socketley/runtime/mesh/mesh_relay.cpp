@@ -1,4 +1,5 @@
 #include "mesh_relay.h"
+#include "../../shared/net/bind_address.h"
 #include "mesh_instance.h"
 #include "mesh_registry.h"
 #include "mesh_relay_note.h"
@@ -103,12 +104,12 @@ std::string relay_run::url() const
 {
     // Under its first --domain on 443: through the entrance, which passes it through when it ends its own TLS, or on
     // its own port 443. With none, on --bind and its port, in TLS with --tls.
-    const std::string port = ":" + std::to_string(m_owner.get_port());
     std::string_view all = m_owner.get_domains();
     const std::string domain(trim_blanks(all.substr(0, all.find(','))));
     if (!domain.empty())
         return "https://" + domain;
-    return (m_owner.get_tls() ? "https://" : "http://") + std::string(m_owner.get_bind_address()) + port;
+    return (m_owner.get_tls() ? "https://" : "http://") +
+           socketley::net::bind_authority(m_owner.get_bind_address(), m_owner.get_port());
 }
 
 bool relay_run::start(std::string& why)

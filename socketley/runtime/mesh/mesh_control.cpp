@@ -1,4 +1,5 @@
 #include "mesh_control.h"
+#include "../../shared/net/bind_address.h"
 #include "mesh_instance.h"
 #include "mesh_join.h"
 #include "mesh_lua.h"
@@ -344,10 +345,9 @@ std::string control_run::own_url() const
         return "https://" + std::string(trim_blanks(all.substr(0, all.find(','))));
     }
     const std::string_view bind = m_owner.get_bind_address();
-    if (bind.empty() || bind.starts_with("127.") || bind == "::1" || bind == "0.0.0.0" || bind == "::")
+    if (socketley::net::bind_every(bind) || socketley::net::bind_loopback(bind))
         return {};
-    return "http://" + (bind.find(':') != std::string_view::npos ? "[" + std::string(bind) + "]" : std::string(bind)) + ":" +
-           std::to_string(m_owner.get_port());
+    return "http://" + socketley::net::bind_authority(bind, m_owner.get_port());
 }
 
 bool control_run::serving() const

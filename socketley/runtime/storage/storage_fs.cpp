@@ -6,6 +6,7 @@
 // a removal a DeleteObject. The user an SMB client names is an access key, and its secret is the password, as the
 // WebDAV drive signs in.
 #include "storage_fs.h"
+#include "../../shared/net/bind_address.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -8125,7 +8126,7 @@ bool storage_run::fs_start(std::string& err)
     // Told on the local link (mDNS/DNS-SD) by one shard, unless the drive listens on loopback alone: Finder, GNOME,
     // KDE and Android apps find it; a Time Machine share is offered as one.
     const std::string bound = host.empty() ? std::string(m_owner.get_bind_address()) : host;
-    if (m_store.shard() == 0 && bound != "127.0.0.1" && bound != "::1" && bound != "localhost")
+    if (m_store.shard() == 0 && !socketley::net::bind_loopback(bound) && bound != "localhost")
     {
         std::string name = cfg_name_for_mdns();
         std::vector<socketley::mdns::service> svcs;

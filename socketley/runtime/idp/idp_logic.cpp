@@ -249,7 +249,7 @@ std::string canonical_resource(std::string_view url)
     for (size_t i = 0; i < path_at; ++i)
         out += static_cast<char>(std::tolower(static_cast<unsigned char>(url[i])));
     const std::string host = url_host(out);
-    const bool local = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+    const bool local = local_host(host);
     if (host.empty() || !(out.starts_with("https://") || (out.starts_with("http://") && local)))
         return {};
     if (const std::string_view path = url.substr(path_at); path != "/")
@@ -303,7 +303,7 @@ bool parse_clients(std::string_view text, std::vector<client>& out, std::string&
             }
             // An http address only on this machine, where nobody can stand between the browser and the client.
             const std::string host = url_host(r);
-            const bool local = r.starts_with("http://") && (host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+            const bool local = r.starts_with("http://") && local_host(host);
             if (host.empty() || (!r.starts_with("https://") && !local) || r.find('#') != std::string_view::npos)
             {
                 why = where + "the redirect \"" + std::string(r) +

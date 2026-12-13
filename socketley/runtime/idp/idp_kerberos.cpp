@@ -1,4 +1,5 @@
 #include "idp_kerberos.h"
+#include "../../shared/net/bind_address.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -254,44 +255,16 @@ bool kdc_service::start(std::string_view runtime_name, std::string_view domains,
         us = static_cast<int32_t>((ms % 1000) * 1000);
     });
     // UDP on the address --bind names (or every address, IPv4 and IPv6), TCP beside it.
-    if (bind.empty())
+    socketley::net::bind_plan plan;
+    if (!socketley::net::plan_bind(bind, port, false, nullptr, plan))
+        return why = "--bind " + std::string(bind) + " is no IP address", false;
+    if (plan.v4 && !open_udp(AF_INET, reinterpret_cast<const sockaddr*>(&plan.a4), sizeof plan.a4, why))
+        return false;
+    if (std::string why6; plan.v6 && !open_udp(AF_INET6, reinterpret_cast<const sockaddr*>(&plan.a6), sizeof plan.a6, why6))
     {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(port);
-        if (!open_udp(AF_INET, reinterpret_cast<const sockaddr*>(&a), sizeof a, why))
-            return false;
-        sockaddr_in6 a6{};
-        a6.sin6_family = AF_INET6;
-        a6.sin6_port = htons(port);
-        std::string why6;
-        if (!open_udp(AF_INET6, reinterpret_cast<const sockaddr*>(&a6), sizeof a6, why6))
-            LOG_INFO(("idp: Kerberos over UDP on IPv4 only: " + why6).c_str());
-    }
-    else
-    {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons(port);
-        sockaddr_in6 a6{};
-        a6.sin6_family = AF_INET6;
-        a6.sin6_port = htons(port);
-        const std::string b(bind);
-        if (::inet_pton(AF_INET, b.c_str(), &a.sin_addr) == 1)
-        {
-            if (!open_udp(AF_INET, reinterpret_cast<const sockaddr*>(&a), sizeof a, why))
-                return false;
-        }
-        else if (::inet_pton(AF_INET6, b.c_str(), &a6.sin6_addr) == 1)
-        {
-            if (!open_udp(AF_INET6, reinterpret_cast<const sockaddr*>(&a6), sizeof a6, why))
-                return false;
-        }
-        else
-        {
-            why = "--bind " + b + " is no address";
-            return false;
-        }
+        if (!plan.v6_optional)
+            return why = why6, false;
+        LOG_INFO(("idp: Kerberos over UDP on IPv4 only: " + why6).c_str());
     }
     if (!m_tcp.listen_tcp(bind, port, false, false, why))
         return false;

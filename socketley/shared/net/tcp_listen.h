@@ -15,8 +15,8 @@ namespace socketley::net
 bool listen_one(runtime_instance& rt, int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared,
                 bool freebind, int& out, std::string& why);
 
-// The port on --bind's one address, or on both families' loopback or any address; an IPv6 that cannot be bound beside
-// IPv4 is logged and left out.
+// The port where plan_bind puts it: --bind's one address, or both families' loopback or any address; an IPv6 that
+// cannot be bound beside IPv4 is logged and left out.
 bool listen_dual(runtime_instance& rt, std::string_view bind, uint16_t port, bool shared, bool loopback, bool freebind,
                  int& fd4, int& fd6, std::string& why);
 

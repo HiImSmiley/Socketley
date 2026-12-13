@@ -104,7 +104,7 @@ public:
     void set_listen_path(std::string_view path);
     std::string_view get_listen_path() const;
 
-    // The IPv4 address a port listener binds, as `-p address:port` names it, empty for every address. Given as
+    // The IPv4 or IPv6 address a port listener binds, as `-p address:port` names it, empty for every address. Given as
     // mesh:<node>, it is that mesh node's own address in its network, read from the node's state each time it is
     // asked for; get_bind_spec() is the value as it was given.
     void set_bind_address(std::string_view address);
@@ -117,8 +117,9 @@ public:
     void prepare_bind(int fd) const;
     // Why --bind mesh:<node> cannot be had, empty when it can or the bind is no such.
     std::string bind_refusal() const;
-    // The address bind() is given in network order, INADDR_ANY for none.
-    uint32_t bind_in_addr() const;
+    // The one address bind() is given for a runtime with one listening socket: IPv4's any for every address, as
+    // before IPv6, and one that does not parse INADDR_NONE, which fails the bind rather than opening every address.
+    socklen_t bind_sockaddr(uint16_t port, sockaddr_storage& out) const;
 
     // The node this runtime also answers on, beside its port.  Set by the
     // daemon, empty for a runtime that has only one way in -- which is every

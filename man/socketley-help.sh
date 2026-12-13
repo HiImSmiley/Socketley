@@ -1374,7 +1374,7 @@ flags_options() {
     echo "│ Flag             │ Description                             │"
     echo "├──────────────────┼─────────────────────────────────────────┤"
     echo "│ -p [addr:]<port> │ Set port, and --bind with an address    │"
-    echo "│ --bind <addr>    │ Listen on one IPv4 address alone        │"
+    echo "│ --bind <addr>    │ Listen on one IPv4/IPv6 address alone   │"
     echo "│ -s               │ Start immediately                       │"
     echo "│ --test           │ Validate and keep nothing               │"
     echo "│ --log <file>     │ Log state transitions                   │"

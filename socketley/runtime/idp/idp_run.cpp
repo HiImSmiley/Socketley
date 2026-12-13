@@ -2115,7 +2115,7 @@ void idp_run::consent_page(const std::shared_ptr<conn>& c, const params& p, cons
             hidden += "<input type=\"hidden\" name=\"" + std::string(name) + "\" value=\"" + html_escape(v) + "\">";
     const std::string_view back = param(p, "redirect_uri");
     const std::string back_host = url_host(back);
-    const bool local = back.starts_with("http://") && (back_host == "localhost" || back_host == "127.0.0.1" || back_host == "[::1]");
+    const bool local = back.starts_with("http://") && socketley::idp::local_host(back_host);
     bool bad = false;
     const std::string resource = requested_resource(p, bad);
     // The name is the application's own word; the host of its address is the one thing about it that is checked.

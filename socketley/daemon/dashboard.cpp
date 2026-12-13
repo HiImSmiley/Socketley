@@ -1,4 +1,5 @@
 #include "dashboard.h"
+#include "../shared/net/bind_address.h"
 #include "../shared/util/deflate.h"
 #include "../shared/http/encoding.h"
 #include "../shared/ipc/ipc_framing.h"
@@ -612,10 +613,9 @@ void server::edge(int fd, const request& r)
             i.cert = served_cert(*rt);
             const auto held = rt->config_lock();
             i.acme = !rt->get_acme_domains().empty();
-            const std::string bind(rt->get_bind_spec());
+            const std::string bind(rt->get_bind_address());
             i.address = !rt->get_listen_path().empty() ? "unix:" + std::string(rt->get_listen_path())
-                        : (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : bind) + ":" +
-                              std::to_string(rt->effective_port());
+                                                         : socketley::net::bind_authority(bind, rt->effective_port());
             i.entrance = i.cert == cert_keeper::entrance_cert_path(name);
             if (rt->get_type() == runtime_dns)
             {

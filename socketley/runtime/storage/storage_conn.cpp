@@ -1,6 +1,7 @@
 // The wire side of a storage run: accepting, reading, writing, HTTP framing,
 // the streaming of a body into an object and of an object out to a socket.
 #include "storage_run.h"
+#include "../../shared/net/bind_address.h"
 #include <openssl/crypto.h>
 
 #include "../../shared/crypto/password_hash.h"
@@ -268,10 +269,7 @@ bool storage_run::open(std::string& err)
         if (!m_owner.get_listen_path().empty())
             why = "git needs the runtime on a TCP port; it listens on a unix socket";
         else
-            endpoint = (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1")
-                        : bind == "::" ? std::string("[::1]")
-                        : bind.find(':') != std::string::npos ? "[" + bind + "]" : bind) +
-                       ":" + std::to_string(m_owner.effective_port());
+            endpoint = socketley::net::bind_authority(bind, m_owner.effective_port());
         m_git_endpoint = endpoint;
         m_git.open(m_store.options().dir, m_store.shard(), endpoint, m_tls != nullptr, why,
                    std::string(m_owner.get_cert_path()));

@@ -895,15 +895,13 @@ bool sql_run::start(std::string& why)
     if (!m_search.attach(m_fio))
         m_search.stop();
     // Without TLS the port answers this machine alone unless --bind says otherwise, as data and passwords go in the
-    // clear; --bind 0.0.0.0 is kept as given for this, and means every address of both families.
+    // clear; --bind 0.0.0.0 or :: is kept as given for this, and means every address of both families (plan_bind).
     const std::string bind(m_owner.get_bind_address());
-    const bool any = bind == "0.0.0.0";
-    const bool lo = !m_owner.get_tls() && bind.empty();
+    const bool lo = !m_owner.get_tls();
     const uint16_t port = m_owner.get_port() ? m_owner.get_port() : default_port;
     // --listen unix: is the runtime's listener instead of the port, as on every runtime.
     if (!m_owner.get_listen_path().empty() ? !listen_unix(port, why)
-                                            : !m_front.listen_tcp(any ? std::string_view{} : std::string_view(bind), port,
-                                                                  true, lo, why))
+                                            : !m_front.listen_tcp(bind, port, true, lo, why))
         return false;
     if (const uint16_t web = m_owner.get_web_port())
     {

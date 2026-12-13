@@ -2,6 +2,7 @@
 // its type and the command it has always been run as. The older forms (`db-query <db>`, `mqtt-pub <mqtt>`,
 // `tunnel <edge> invite`, `metrics <metrics> query`, ...) stay, so a script and the dashboard keep working.
 #include <algorithm>
+#include "../shared/net/bind_address.h"
 #include "cli.h"
 
 #include <cctype>
@@ -792,7 +793,7 @@ bool sql_address_of(const socketley::json::jvalue& doc, sql_address& a, std::str
         }
         bind = text;
     }
-    a.host = bind.empty() || bind == "0.0.0.0" ? "127.0.0.1" : bind;
+    a.host = socketley::net::bind_every(bind) ? "127.0.0.1" : bind;
     return true;
 }
 

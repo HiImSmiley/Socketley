@@ -1,4 +1,5 @@
 #include "metrics_instance.h"
+#include "../../shared/net/bind_address.h"
 #include "metrics_otlp.h"
 
 #include "metrics_query.h"
@@ -88,7 +89,7 @@ std::string metrics_instance::config_refusal() const
     if (m_c.max_series < 1)
         return "metrics: --max-series is at least 1\n";
     // A port open to the network answers every query to anybody, so it is guarded or it is loopback alone.
-    if (!guarded() && !get_bind_address().empty() && get_bind_address() != "127.0.0.1" && get_bind_address() != "::1")
+    if (!guarded() && !get_bind_address().empty() && !socketley::net::bind_loopback(get_bind_address()))
         return "metrics: --bind " + std::string(get_bind_address()) +
                " opens the API to the network; give --keys or --idp to guard it\n";
     if (!m_c.scrape.empty() && m_c.scrape.front() != '/')

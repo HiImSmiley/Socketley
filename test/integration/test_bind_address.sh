@@ -103,7 +103,7 @@ check "and a daemon restart" "$(bound "$P_CACHE") $(bound "$P_STG")" "127.0.0.1:
 "$BIN" show ba_cache > "$T/cache.json"
 sed -i 's/"bind": "127.0.0.1"/"bind": "nope"/' "$T/cache.json"
 out=$("$BIN" import ba_cache < "$T/cache.json" 2>&1); rc=$?
-check "an import of an address that is no address is refused" "$rc:$(grep -c 'not an IPv4 address' <<<"$out")" "1:1"
+check "an import of an address that is no address is refused" "$rc:$(grep -c 'invalid listen address' <<<"$out")" "1:1"
 sed -i 's/"bind": "nope"/"bind": "127.0.0.2"/' "$T/cache.json"
 "$BIN" import ba_cache < "$T/cache.json" >/dev/null 2>&1
 "$BIN" start ba_cache >/dev/null 2>&1; wait_bound "$P_CACHE"

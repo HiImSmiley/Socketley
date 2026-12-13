@@ -1,6 +1,7 @@
 // `socketley stream dump <segment>`: a stream's segment file read without a daemon, a batch a line as kafka-dump-log.sh
 // prints it, and with --records each record of an uncompressed batch.
 #include "cli.h"
+#include "../shared/net/bind_address.h"
 
 #include <cstdio>
 #include <iostream>
@@ -153,7 +154,7 @@ int cli_stream_check(int argc, char** argv)
     host = host.substr(0, host.find(','));
     const std::string bind(socketley::json::string_of(v, "bind"));
     if (host.empty())
-        host = bind.empty() || bind == "0.0.0.0" ? "127.0.0.1" : bind;
+        host = socketley::net::bind_every(bind) ? "127.0.0.1" : bind;
     const bool tls = socketley::json::member(v, "tls") && socketley::json::member(v, "tls")->k == socketley::json::jvalue::kind::boolean
                          ? socketley::json::member(v, "tls")->b
                          : false;

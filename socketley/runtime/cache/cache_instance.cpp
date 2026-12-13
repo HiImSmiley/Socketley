@@ -487,7 +487,9 @@ bool cache_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     // SOCK_CLOEXEC, because a cache lives in the daemon and the daemon forks
     // workers with no use for this port and every opportunity to keep it
     // bound.
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage addr{};
+    const socklen_t addr_len = bind_sockaddr(port, addr);
+    const int fd = socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return false;
 
@@ -511,13 +513,8 @@ bool cache_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     // No SO_RCVBUF or SO_SNDBUF: either locks its buffer on every accepted socket against autotuning, and a
     // connection then carries at most the buffer per round trip (the proxy's and the server's measured cap).
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = bind_in_addr();
-    addr.sin_port = htons(port);
-
     prepare_bind(fd);
-    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), addr_len) < 0)
     {
         LOG_ERROR(("cache: port " + std::to_string(port) + " could not be bound: " +
                    std::string(std::strerror(errno))).c_str());
@@ -4551,15 +4548,20 @@ std::string cache_instance::cluster_host(const client_connection* conn) const
     // reachable by construction.
     if (conn && conn->fd >= 0)
     {
-        struct sockaddr_in local{};
+        sockaddr_storage local{};
         socklen_t len = sizeof(local);
-        if (getsockname(conn->fd, reinterpret_cast<struct sockaddr*>(&local),
-                        &len) == 0
-            && local.sin_family == AF_INET
-            && local.sin_addr.s_addr != htonl(INADDR_ANY))
+        char ip[INET6_ADDRSTRLEN]{};
+        if (getsockname(conn->fd, reinterpret_cast<struct sockaddr*>(&local), &len) == 0 && local.ss_family == AF_INET)
         {
-            char ip[INET_ADDRSTRLEN]{};
-            if (inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip)))
+            const auto& a = reinterpret_cast<const sockaddr_in&>(local);
+            if (a.sin_addr.s_addr != htonl(INADDR_ANY) && inet_ntop(AF_INET, &a.sin_addr, ip, sizeof(ip)))
+                return std::string(ip);
+        }
+        // An IPv6 one bare, as Redis Cluster writes it: a client takes the port after the last colon.
+        if (local.ss_family == AF_INET6)
+        {
+            const auto& a = reinterpret_cast<const sockaddr_in6&>(local);
+            if (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && inet_ntop(AF_INET6, &a.sin6_addr, ip, sizeof(ip)))
                 return std::string(ip);
         }
     }

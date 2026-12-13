@@ -1,4 +1,5 @@
 #include "dns_feed.h"
+#include "bind_address.h"
 #include "../persist/paths.h"
 #include "../persist/replaced_file.h"
 #include "../persist/read_file.h"
@@ -334,14 +335,11 @@ std::vector<zone_line> read_zones()
 
 std::string zone_address(std::string_view bind, uint16_t port)
 {
-    std::string host(bind);
-    if (host.empty() || host == "0.0.0.0" || host == "*")
-        host = "127.0.0.1";
-    else if (host == "::" || host == "[::]")
-        host = "::1";
-    if (host.find(':') != std::string::npos && !host.starts_with('['))
-        host = "[" + host + "]";
-    return host + ":" + std::to_string(port);
+    if (bind == "*" || bind == "[::]")
+        bind = {};
+    if (bind.size() > 2 && bind.front() == '[' && bind.back() == ']')
+        bind = bind.substr(1, bind.size() - 2);
+    return socketley::net::bind_authority(bind, port);
 }
 
 int64_t stamp_ns()

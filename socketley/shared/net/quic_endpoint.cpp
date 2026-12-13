@@ -22,6 +22,7 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include "../loop/event_loop.h"
+#include "bind_address.h"
 #include "socket_tuning.h"
 #include "../util/logging.h"
 #include "../crypto/tls_context.h"
@@ -386,31 +387,20 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
     this->port = port;
     this->shards = std::max<uint32_t>(shards, 1);
     // --bind's family alone, or both; IPv6 on a socket of its own (V6ONLY), so an IPv4 client is never a mapped address.
-    sockaddr_storage at4{}, at6{};
-    auto* a4 = reinterpret_cast<sockaddr_in*>(&at4);
-    auto* a6 = reinterpret_cast<sockaddr_in6*>(&at6);
-    a4->sin_family = AF_INET;
-    a4->sin_port = htons(port);
-    a6->sin6_family = AF_INET6;
-    a6->sin6_port = htons(port);
-    a6->sin6_addr = in6addr_any;
-    bool want4 = true, want6 = true;
-    if (!o.bind.empty() && o.bind != "0.0.0.0" && o.bind != "::")
+    // --bind's one address as the runtime's TCP port takes it, or every address of both families.
+    socketley::net::bind_plan plan;
+    if (!socketley::net::plan_bind(o.bind, port, false, nullptr, plan))
     {
-        want4 = ::inet_pton(AF_INET, o.bind.c_str(), &a4->sin_addr) == 1;
-        want6 = !want4 && ::inet_pton(AF_INET6, o.bind.c_str(), &a6->sin6_addr) == 1;
-        if (!want4 && !want6)
-        {
-            LOG_WARN((o.who + ": " + o.what + " not offered -- " + o.bind + " is no address to bind").c_str());
-            return false;
-        }
+        LOG_WARN((o.who + ": " + o.what + " not offered -- " + o.bind + " is no address to bind").c_str());
+        return false;
     }
-    else if (o.bind == "0.0.0.0")
-        want6 = false;
-    if (want4 && !open_socket(socks[0], AF_INET, at4, sizeof(sockaddr_in)))
+    sockaddr_storage at4{}, at6{};
+    std::memcpy(&at4, &plan.a4, sizeof plan.a4);
+    std::memcpy(&at6, &plan.a6, sizeof plan.a6);
+    if (plan.v4 && !open_socket(socks[0], AF_INET, at4, sizeof(sockaddr_in)))
         return false;
     // Where a machine has no IPv6 at all, the endpoint still serves IPv4; one bound to an IPv6 address needs it.
-    if (want6 && !open_socket(socks[1], AF_INET6, at6, sizeof(sockaddr_in6)) && !want4)
+    if (plan.v6 && !open_socket(socks[1], AF_INET6, at6, sizeof(sockaddr_in6)) && !plan.v6_optional)
         return false;
 
     take_settings();

@@ -1,4 +1,5 @@
 #include "runtime_manager.h"
+#include "../net/bind_address.h"
 #include "../ipc/route_relay.h"
 #include "runtime_name.h"
 #include <algorithm>
@@ -64,7 +65,7 @@ std::string address_conflict(
                 continue;
             // One port on two addresses of this machine is two sockets the kernel keeps apart, unless either side
             // takes every address.
-            const auto every = [](std::string_view b) { return b.empty() || b == "0.0.0.0" || b == "::"; };
+            const auto every = socketley::net::bind_every;
             if (!a.starts_with("unix:") && !every(want.get_bind_address()) && !every(inst->get_bind_address()) &&
                 want.get_bind_address() != inst->get_bind_address())
                 continue;

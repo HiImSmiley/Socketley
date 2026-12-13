@@ -1,5 +1,6 @@
 #include "metrics_run.h"
 #include "metrics_otlp.h"
+#include "../../shared/net/bind_address.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
 
@@ -249,33 +250,18 @@ bool metrics_run::start_statsd(std::string& why)
     // Where the API listens (listen_dual): IPv4 and IPv6 loopback, or --bind's address of either family, a mesh
     // node's IPv6 one beside its IPv4 one; a sender of StatsD reaches it without a key.
     const uint16_t port = m_owner.get_statsd();
-    const std::string bind(m_owner.get_bind_address());
-    sockaddr_in a4{};
-    a4.sin_family = AF_INET;
-    a4.sin_port = htons(port);
-    sockaddr_in6 a6{};
-    a6.sin6_family = AF_INET6;
-    a6.sin6_port = htons(port);
-    bool v4 = true, v6 = false, v6_beside = false;
-    if (bind.empty())
-    {
-        a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        a6.sin6_addr = in6addr_loopback;
-        v6 = v6_beside = true;
-    }
-    else if (::inet_pton(AF_INET, bind.c_str(), &a4.sin_addr) == 1)
-        v6 = v6_beside = m_owner.bind_mesh_v6(a6.sin6_addr);
-    else if (::inet_pton(AF_INET6, bind.c_str(), &a6.sin6_addr) == 1)
-        v4 = false, v6 = true;
-    else
-        return why = "--bind " + bind + " is no IP address", false;
+    in6_addr mesh{};
+    socketley::net::bind_plan plan;
+    if (!socketley::net::plan_bind(m_owner.get_bind_address(), port, /*loopback=*/true,
+                                   m_owner.bind_mesh_v6(mesh) ? &mesh : nullptr, plan))
+        return why = "--bind " + std::string(m_owner.get_bind_address()) + " is no IP address", false;
     const std::string what = "--statsd " + std::to_string(port) + ": ";
     std::string err;
-    if (v4 && !(m_statsd_port = statsd_socket(reinterpret_cast<const sockaddr*>(&a4), sizeof a4, err)))
+    if (plan.v4 && !(m_statsd_port = statsd_socket(reinterpret_cast<const sockaddr*>(&plan.a4), sizeof plan.a4, err)))
         return why = what + err, false;
-    if (v6 && !(m_statsd_port6 = statsd_socket(reinterpret_cast<const sockaddr*>(&a6), sizeof a6, err)))
+    if (plan.v6 && !(m_statsd_port6 = statsd_socket(reinterpret_cast<const sockaddr*>(&plan.a6), sizeof plan.a6, err)))
     {
-        if (!v6_beside)
+        if (!plan.v6_optional)
             return why = what + err, false;
         LOG_WARN(("metrics " + std::string(m_owner.get_name()) + ": " + what + "IPv6: " + err + "; StatsD over IPv4 alone")
                      .c_str());

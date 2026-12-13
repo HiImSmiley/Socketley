@@ -1,4 +1,5 @@
 #include "mesh_instance.h"
+#include "../../shared/net/bind_address.h"
 
 #include "mesh_control.h"
 #include "mesh_node.h"
@@ -136,7 +137,7 @@ std::string mesh_instance::config_refusal() const
             if (!m_to.starts_with("https://") && !m_to.starts_with("http://"))
                 return "mesh: --to takes the address of the coordination to join, https:// or http://\n";
             const std::string_view bind = get_bind_address();
-            if (get_domains().empty() && (bind.empty() || bind.starts_with("127.") || bind == "0.0.0.0"))
+            if (get_domains().empty() && (socketley::net::bind_every(bind) || socketley::net::bind_loopback(bind)))
                 return "mesh: a coordination that joins another needs --domain or --bind, the address the others reach "
                        "it at\n";
             if (!m_prefixes.empty())

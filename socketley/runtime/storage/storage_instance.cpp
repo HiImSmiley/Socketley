@@ -424,7 +424,9 @@ void storage_instance::on_cqe(struct io_uring_cqe*)
 
 bool storage_instance::open_listener(uint16_t port, int& out_fd)
 {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage addr{};
+    const socklen_t addr_len = bind_sockaddr(port, addr);
+    const int fd = ::socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return false;
 
@@ -443,12 +445,8 @@ bool storage_instance::open_listener(uint16_t port, int& out_fd)
         return false;
     }
 
-    struct sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = bind_in_addr();
-    addr.sin_port        = htons(port);
     prepare_bind(fd);
-    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), addr_len) < 0)
     {
         LOG_ERROR(("storage: port " + std::to_string(port) + " could not be bound: " +
                    std::string(std::strerror(errno)) + low_port_note(port)).c_str());

@@ -40,6 +40,7 @@
 #include "../runtime/metrics/metrics_query.h"
 #include "../runtime/metrics/metrics_scrape.h"
 #include "../runtime/idp/idp_logic.h"
+#include "../shared/net/bind_address.h"
 #include "../shared/net/ip_block.h"
 #include "../shared/net/dns_feed.h"
 #include "../shared/net/idna.h"
@@ -104,43 +105,38 @@ static bool refuse_client_flag_elsewhere(const runtime_instance* instance,
 // the common create and edit parsers dispatch to it.
 static int parse_listen_flag(runtime_instance* rt, const parsed_args& pa, size_t& i);
 
-// `--bind address`, the IPv4 address the port is bound on alone, 0.0.0.0 for every address again (a metrics runtime's
-// an IPv6 one too); or mesh:<node>, the address a mesh node of this machine has in its network.
-static int apply_bind_address(runtime_instance* instance, std::string_view address)
+std::string bind_address_refusal(runtime_type type, std::string_view address, std::string& kept)
 {
-    in_addr a{};
     const std::string text(address);
     if (address.starts_with("mesh:"))
     {
         const std::string_view node = address.substr(5);
-        if (node.empty() || instance->get_type() == runtime_mesh ||
+        if (node.empty() || type == runtime_mesh ||
             node.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string_view::npos ||
             node.find("..") != std::string_view::npos)
-        {
-            flag_out() << "invalid listen address \"" << text << "\": mesh:<node> names a mesh node of this machine, "
-                       << "and is another runtime's to bind, not a mesh runtime's own\n";
-            return 1;
-        }
-        instance->set_bind_address(text);
-        return 0;
+            return "invalid listen address \"" + text + "\": mesh:<node> names a mesh node of this machine, "
+                   "and is another runtime's to bind, not a mesh runtime's own";
+        kept = text;
+        return {};
     }
-    if (::inet_pton(AF_INET, text.c_str(), &a) != 1)
+    const std::string bare = socketley::net::bind_literal(address);
+    if (bare.empty())
+        return "invalid listen address \"" + text + "\": " + std::string(socketley::net::bind_address_forms);
+    // A metrics or sql runtime keeps 0.0.0.0 and :: as given, since its port unset is loopback alone.
+    const bool loopback_default = type == runtime_metrics || type == runtime_sql;
+    kept = socketley::net::bind_every(bare) && !loopback_default ? std::string() : bare;
+    return {};
+}
+
+static int apply_bind_address(runtime_instance* instance, std::string_view address)
+{
+    std::string kept;
+    if (const std::string why = bind_address_refusal(instance->get_type(), address, kept); !why.empty())
     {
-        // A metrics runtime listens through listen_dual and its StatsD port likewise, which take an IPv6 address too.
-        // In brackets too, as -p [::1]:9090 gives it.
-        const std::string bare = text.size() > 2 && text.front() == '[' && text.back() == ']' ? text.substr(1, text.size() - 2) : text;
-        if (in6_addr a6{}; instance->get_type() == runtime_metrics && ::inet_pton(AF_INET6, bare.c_str(), &a6) == 1)
-        {
-            instance->set_bind_address(bare);
-            return 0;
-        }
-        flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1, or mesh:<node>"
-                   << (instance->get_type() == runtime_metrics ? "; a metrics runtime's an IPv6 address as well" : "") << "\n";
+        flag_out() << why << "\n";
         return 1;
     }
-    // A metrics or sql runtime keeps 0.0.0.0 as given, since its port unset is loopback alone.
-    const bool loopback_default = instance->get_type() == runtime_metrics || instance->get_type() == runtime_sql;
-    instance->set_bind_address(a.s_addr == htonl(INADDR_ANY) && !loopback_default ? std::string() : text);
+    instance->set_bind_address(kept);
     return 0;
 }
 
@@ -154,8 +150,19 @@ static int parse_port_flag(runtime_instance* instance, std::string_view value)
         flag_out() << "invalid port number\n";
         return 1;
     }
-    if (colon != std::string_view::npos && apply_bind_address(instance, value.substr(0, colon)) != 0)
-        return 1;
+    if (colon != std::string_view::npos)
+    {
+        // An IPv6 address's own colons would be taken for the port's, so it comes in brackets.
+        const std::string_view host = value.substr(0, colon);
+        if (host.find(':') != std::string_view::npos && !host.starts_with('['))
+        {
+            flag_out() << "invalid listen address \"" << host << "\": an IPv6 address with a port goes in brackets, "
+                       << "such as [::1]:" << value.substr(colon + 1) << "\n";
+            return 1;
+        }
+        if (apply_bind_address(instance, host) != 0)
+            return 1;
+    }
     instance->set_port(port);
     return 0;
 }
@@ -2232,7 +2239,7 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
         {
             const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
             if (v.empty() || socketley::idp::url_host(v).empty() || v.find_first_of("?#") != std::string_view::npos ||
-                (!v.starts_with("https://") && !v.starts_with("http://localhost") && !v.starts_with("http://127.0.0.1")))
+                (!v.starts_with("https://") && !socketley::idp::local_host(socketley::idp::url_host(v))))
             {
                 flag_out() << "--issuer requires the https address the provider is reached at, "
                              "such as https://auth.example.com\n";

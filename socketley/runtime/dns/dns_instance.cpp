@@ -4,6 +4,7 @@
 #include "dns_doh.h"
 #include "../../shared/dns/doq.h"
 #include "dns_sign.h"
+#include "../../shared/net/bind_address.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/crypto/tls_context.h"
@@ -439,8 +440,10 @@ private:
         uint32_t slip{0};
     };
 
-    bool open_udp(int family, uint16_t port, uint32_t bind4);
-    bool open_tcp(int family, uint16_t port, uint32_t bind4, bool tls = false);
+    bool open_udp(const sockaddr* a, socklen_t len);
+    bool open_tcp(const sockaddr* a, socklen_t len, bool tls = false);
+    // The port where plan_bind puts it, over UDP as well unless `tcp_only`; false with `why` when it cannot be had.
+    bool open_port(uint16_t port, bool tcp_only, std::string& why);
     // DoT's listeners, once its certificate is there; false with why when they could not be opened.
     bool open_dot(std::string& why);
     // Whether the certificate is one the entrance has still to write, which is waited for.
@@ -751,24 +754,8 @@ bool dns_run::start(std::string& why)
     const uint32_t shards = std::max<uint32_t>(m_owner.get_shards(), 1);
     m_rrl_limit = m_owner.get_rrl() == 0 ? 0 : std::max<uint32_t>(1, (m_owner.get_rrl() + shards - 1) / shards);
 
-    const uint16_t port = m_owner.effective_port();
-    const uint32_t bind4 = m_owner.bind_in_addr();
-    const bool any = m_owner.get_bind_address().empty();
-    // IPv4, and IPv6 beside it when no address was given and the host has it; a host without IPv6 serves IPv4.
-    if (!open_udp(AF_INET, port, bind4) || !open_tcp(AF_INET, port, bind4))
-    {
-        why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno) +
-              (port < 1024 && ::geteuid() != 0 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+    if (!open_port(m_owner.effective_port(), false, why))
         return false;
-    }
-    if (any)
-    {
-        if (open_udp(AF_INET6, port, 0))
-        {
-            if (!open_tcp(AF_INET6, port, 0))
-                LOG_WARN("dns: IPv6 TCP could not be bound; IPv6 is served over UDP only");
-        }
-    }
     if (m_owner.get_dot_port())
     {
         if (certificate_to_come())
@@ -809,8 +796,9 @@ bool dns_run::start(std::string& why)
     return true;
 }
 
-bool dns_run::open_udp(int family, uint16_t port, uint32_t bind4)
+bool dns_run::open_udp(const sockaddr* at, socklen_t at_len)
 {
+    const int family = at->sa_family;
     const int fd = ::socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return false;
@@ -821,29 +809,20 @@ bool dns_run::open_udp(int family, uint16_t port, uint32_t bind4)
     // A burst of queries waits in the socket while a batch is answered, and the kernel's default holds a few hundred.
     socket_tuning::datagram_buffers(fd, udp_sock_buf, udp_sock_buf);
     bool pktinfo = false;
-    int rc = -1;
+    // Bound to every address, a reply has to leave from the one the query came to, or the asker drops it.
     if (family == AF_INET)
     {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = bind4;
-        a.sin_port = htons(port);
-        // Bound to every address, a reply has to leave from the one the query came to, or the asker drops it.
-        if (bind4 == htonl(INADDR_ANY))
+        if (reinterpret_cast<const sockaddr_in*>(at)->sin_addr.s_addr == htonl(INADDR_ANY))
             pktinfo = ::setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof one) == 0;
-        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
     }
     else
     {
         ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-        pktinfo = ::setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) == 0;
-        sockaddr_in6 a{};
-        a.sin6_family = AF_INET6;
-        a.sin6_addr = in6addr_any;
-        a.sin6_port = htons(port);
-        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
+        if (IN6_IS_ADDR_UNSPECIFIED(&reinterpret_cast<const sockaddr_in6*>(at)->sin6_addr))
+            pktinfo = ::setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) == 0;
     }
-    if (rc < 0)
+    m_owner.prepare_bind(fd);
+    if (::bind(fd, at, at_len) < 0)
     {
         const int e = errno;
         ::close(fd);
@@ -953,19 +932,46 @@ bool dns_run::open_dot(std::string& why)
     }
     tls->set_alpn({"dot"});
     m_tls = std::move(tls);
-    const uint16_t port = m_owner.get_dot_port();
-    if (!open_tcp(AF_INET, port, m_owner.bind_in_addr(), true))
-    {
-        why = "--dot: port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
-        return false;
-    }
-    if (m_owner.get_bind_address().empty() && !open_tcp(AF_INET6, port, 0, true))
-        LOG_WARN("dns: IPv6 DoT could not be bound; DoT is served over IPv4 only");
+    if (!open_port(m_owner.get_dot_port(), true, why))
+        return why = "--dot: " + why, false;
     return true;
 }
 
-bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4, bool tls)
+bool dns_run::open_port(uint16_t port, bool tcp_only, std::string& why)
 {
+    // IPv4 and IPv6 on every address when unset, a host without IPv6 served over IPv4 alone; --bind's one address.
+    in6_addr mesh{};
+    socketley::net::bind_plan plan;
+    if (!socketley::net::plan_bind(m_owner.get_bind_address(), port, false, m_owner.bind_mesh_v6(mesh) ? &mesh : nullptr,
+                                   plan))
+        return why = "--bind " + std::string(m_owner.get_bind_address()) + " is no IP address", false;
+    const auto refused = [&] {
+        why = "port " + std::to_string(port) + (plan.v4 ? "" : " over IPv6") + " could not be bound: " +
+              std::strerror(errno) +
+              (port < 1024 && ::geteuid() != 0 ? " (a port below 1024 needs root or CAP_NET_BIND_SERVICE)" : "");
+        return false;
+    };
+    const auto* a4 = reinterpret_cast<const sockaddr*>(&plan.a4);
+    if (plan.v4 && ((!tcp_only && !open_udp(a4, sizeof plan.a4)) || !open_tcp(a4, sizeof plan.a4, tcp_only)))
+        return refused();
+    if (!plan.v6)
+        return true;
+    const auto* a6 = reinterpret_cast<const sockaddr*>(&plan.a6);
+    if (!tcp_only && !open_udp(a6, sizeof plan.a6))
+        return plan.v6_optional || refused();
+    if (!open_tcp(a6, sizeof plan.a6, tcp_only))
+    {
+        if (!plan.v6_optional)
+            return refused();
+        LOG_WARN(tcp_only ? "dns: IPv6 DoT could not be bound; DoT is served over IPv4 only"
+                          : "dns: IPv6 TCP could not be bound; IPv6 is served over UDP only");
+    }
+    return true;
+}
+
+bool dns_run::open_tcp(const sockaddr* at, socklen_t at_len, bool tls)
+{
+    const int family = at->sa_family;
     const int fd = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return false;
@@ -974,25 +980,10 @@ bool dns_run::open_tcp(int family, uint16_t port, uint32_t bind4, bool tls)
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
     // Every accepted connection inherits nodelay and the keepalive that reaps a peer which vanished without a FIN.
     socket_tuning::tcp_listener_defaults(fd, 0, 0);
-    int rc = -1;
-    if (family == AF_INET)
-    {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = bind4;
-        a.sin_port = htons(port);
-        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    }
-    else
-    {
+    if (family == AF_INET6)
         ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
-        sockaddr_in6 a{};
-        a.sin6_family = AF_INET6;
-        a.sin6_addr = in6addr_any;
-        a.sin6_port = htons(port);
-        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
-    }
-    if (rc < 0 || ::listen(fd, socket_tuning::listen_backlog) < 0)
+    m_owner.prepare_bind(fd);
+    if (::bind(fd, at, at_len) < 0 || ::listen(fd, socket_tuning::listen_backlog) < 0)
     {
         const int e = errno;
         ::close(fd);

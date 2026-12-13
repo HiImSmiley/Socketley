@@ -1037,7 +1037,9 @@ TEST_CASE("dns feed: the zone list says where each zone is answered, and a line 
     CHECK(dns_feed::zone_address("", 53) == "127.0.0.1:53");
     CHECK(dns_feed::zone_address("0.0.0.0", 5353) == "127.0.0.1:5353");
     CHECK(dns_feed::zone_address("10.1.2.3", 53) == "10.1.2.3:53");
-    CHECK(dns_feed::zone_address("::", 53) == "[::1]:53");
+    // :: is every address as 0.0.0.0 is, IPv4 among them, which a kernel without IPv6 leaves the only one.
+    CHECK(dns_feed::zone_address("::", 53) == "127.0.0.1:53");
+    CHECK(dns_feed::zone_address("::1", 53) == "[::1]:53");
     CHECK(dns_feed::zone_address("fd00::5", 53) == "[fd00::5]:53");
     REQUIRE(dns_feed::write_zones("ns example.test. 127.0.0.1:5300\nold other.test.\n\nns b.test. [::1]:53\n"));
     const auto z = dns_feed::read_zones();

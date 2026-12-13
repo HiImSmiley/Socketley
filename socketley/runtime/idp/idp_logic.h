@@ -100,6 +100,11 @@ bool has_scope(std::string_view scope, std::string_view want);
 
 // `https://host/...` or `http://host/...`: the host, lower case and without a port, empty for anything else.
 std::string url_host(std::string_view url);
+// Whether a url_host is this machine's loopback, the only place an http:// address is taken: localhost, 127.0.0.1, [::1].
+inline bool local_host(std::string_view host)
+{
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
 
 // Whether a browser may be sent to `url` after signing in: an address on the issuer's own host, or on
 // `cookie_domain` or a name below it.

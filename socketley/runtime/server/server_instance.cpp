@@ -38,6 +38,7 @@
 #include "../../shared/crypto/mac.h"
 #include "../../shared/util/settings.h"
 #include "../../shared/util/text_list.h"
+#include "../../shared/util/keyed_hash.h"
 
 #include <unistd.h>
 #include <unordered_set>
@@ -2288,7 +2289,9 @@ size_t server_instance::total_queued_bytes() const
 // hold it after the daemon exits.
 bool server_instance::setup_tcp_listener(uint16_t port)
 {
-    m_listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage addr{};
+    const socklen_t addr_len = bind_sockaddr(port, addr);
+    m_listen_fd = socket(addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (m_listen_fd < 0)
     {
         LOG_ERROR(("server: socket() failed: " + std::string(std::strerror(errno))).c_str());
@@ -2318,13 +2321,8 @@ bool server_instance::setup_tcp_listener(uint16_t port)
     // about a sixth of the connection-establishment rate on a connection
     // storm.
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = bind_in_addr();
-    addr.sin_port = htons(port);
-
     prepare_bind(m_listen_fd);
-    if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+    if (bind(m_listen_fd, reinterpret_cast<struct sockaddr*>(&addr), addr_len) < 0)
     {
         // ─── Say which port and why ─────────────────────────────────────────
         // Said out loud, because this path reported nothing at all while its
@@ -2540,7 +2538,9 @@ bool server_instance::setup(event_loop& loop)
 
     if (m_udp)
     {
-        m_udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        sockaddr_storage addr{};
+        const socklen_t addr_len = bind_sockaddr(port, addr);
+        m_udp_fd = socket(addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (m_udp_fd < 0)
             return false;
 
@@ -2555,13 +2555,8 @@ bool server_instance::setup(event_loop& loop)
         // byte datagrams survived on the kernel default, 2,184 on this.
         socket_tuning::datagram_buffers(m_udp_fd, 1024 * 1024, 0);
 
-        struct sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = bind_in_addr();
-        addr.sin_port = htons(port);
-
         prepare_bind(m_udp_fd);
-        if (bind(m_udp_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+        if (bind(m_udp_fd, reinterpret_cast<struct sockaddr*>(&addr), addr_len) < 0)
         {
             LOG_ERROR(("server: UDP port " + std::to_string(port) + " could not be bound: " +
                        std::string(std::strerror(errno))).c_str());
@@ -5983,7 +5978,7 @@ void server_instance::process_message(server_connection* sender, std::string_vie
                 // process_message() is reached with a null sender from exactly
                 // one place, handle_udp_read(), so for a datagram the receive
                 // buffer's address is this datagram's own source.
-                const struct sockaddr_in* from =
+                const udp_peer_addr* from =
                     (!sender && m_udp_recv) ? &m_udp_recv->addr : nullptr;
 
                 // The comment this replaced said the exclusion was handled by
@@ -7716,10 +7711,10 @@ void server_instance::dispatch_datagram(size_t len)
 // The one door every outbound datagram leaves by, so what the socket did with
 // it is counted in one place: the return value was discarded at both call
 // sites and a UDP server reported bytes_out:0 for its whole life.
-bool server_instance::udp_send_one(std::string_view msg, const struct sockaddr_in& to)
+bool server_instance::udp_send_one(std::string_view msg, const udp_peer_addr& to)
 {
-    const ssize_t n = sendto(m_udp_fd, msg.data(), msg.size(), MSG_DONTWAIT,
-                             reinterpret_cast<const struct sockaddr*>(&to), sizeof(to));
+    const ssize_t n = sendto(m_udp_fd, msg.data(), msg.size(), MSG_DONTWAIT, reinterpret_cast<const struct sockaddr*>(&to),
+                             to.v4.sin_family == AF_INET6 ? sizeof(to.v6) : sizeof(to.v4));
     if (SOCKETLEY_LIKELY(n >= 0))
     {
         stat_add(m_stat_bytes_out, static_cast<uint64_t>(n));
@@ -7764,7 +7759,7 @@ bool server_instance::udp_send_one(std::string_view msg, const struct sockaddr_i
 // by not sending N datagrams -- multicast, or a relay the peers subscribe to --
 // and not by sending them differently.
 server_instance::fanout_count server_instance::udp_broadcast(std::string_view msg,
-                                                             const struct sockaddr_in* exclude)
+                                                             const udp_peer_addr* exclude)
 {
     fanout_count counted;
     if (m_udp_fd < 0)
@@ -7772,9 +7767,7 @@ server_instance::fanout_count server_instance::udp_broadcast(std::string_view ms
 
     for (auto& peer : m_udp_peers)
     {
-        if (exclude &&
-            peer.addr.sin_addr.s_addr == exclude->sin_addr.s_addr &&
-            peer.addr.sin_port == exclude->sin_port)
+        if (exclude && same_udp_peer(peer.addr, *exclude))
             continue;
 
         if (udp_send_one(msg, peer.addr))
@@ -8402,10 +8395,17 @@ bool server_instance::owner_broadcast(std::string_view msg)
     return route_relay::broadcast(mgr, owner_name, get_name(), msg);
 }
 
-static inline uint64_t udp_peer_key(const struct sockaddr_in& addr)
+// An IPv4 peer packed whole into 48 bits; an IPv6 one hashed under the process's key with the top bit set, so the two
+// never meet and no sender can choose addresses that land on another's key.
+static inline uint64_t udp_peer_key(const udp_peer_addr& addr)
 {
-    return (static_cast<uint64_t>(addr.sin_addr.s_addr) << 16) |
-            static_cast<uint64_t>(addr.sin_port);
+    if (SOCKETLEY_LIKELY(addr.v4.sin_family != AF_INET6))
+        return (static_cast<uint64_t>(addr.v4.sin_addr.s_addr) << 16) |
+                static_cast<uint64_t>(addr.v4.sin_port);
+    char k[18];
+    std::memcpy(k, &addr.v6.sin6_addr, 16);
+    std::memcpy(k + 16, &addr.v6.sin6_port, 2);
+    return socketley::keyed_hash(std::string_view(k, sizeof k)) | (uint64_t{1} << 63);
 }
 
 void server_instance::drop_udp_peer(int idx)
@@ -8511,7 +8511,7 @@ void server_instance::arm_idle_sweep()
     m_idle_sweep_armed = m_loop->submit_timeout(&m_idle_sweep_ts, &m_idle_sweep_req);
 }
 
-int server_instance::find_or_add_peer(const struct sockaddr_in& addr)
+int server_instance::find_or_add_peer(const udp_peer_addr& addr)
 {
     const uint64_t key = udp_peer_key(addr);
     const auto now = std::chrono::steady_clock::now();
@@ -8519,7 +8519,12 @@ int server_instance::find_or_add_peer(const struct sockaddr_in& addr)
     auto it = m_udp_peer_idx.find(key);
     if (it != m_udp_peer_idx.end())
     {
-        m_udp_peers[static_cast<size_t>(it->second)].last_seen = now;
+        udp_peer& p = m_udp_peers[static_cast<size_t>(it->second)];
+        // Two IPv6 peers on one key, a chance of one in 2^64, and the second's datagram is dropped, not given to the first;
+        // an IPv4 key is the address and port themselves.
+        if (SOCKETLEY_UNLIKELY(addr.v4.sin_family == AF_INET6 && !same_udp_peer(p.addr, addr)))
+            return -1;
+        p.last_seen = now;
         return it->second;
     }
 
