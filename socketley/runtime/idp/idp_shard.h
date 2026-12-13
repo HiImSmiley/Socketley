@@ -96,6 +96,7 @@ struct shard_call
         presence      = 10,  // a session of the account `key` given (fields on=1) or ended, its sid and expiry `at`
         kdc           = 11,  // a KDC message (field "req", hex) a KDC proxy took, answered by shard 0's KDC
         command       = 12,  // a command as idp-user sends it, a field "a" a word, run by shard 0 and answered with its text
+        ceremony_take = 13,  // the passkey ceremony `key`, taken from the shard that began it
     };
     op_t op{redeem};
     std::string key;

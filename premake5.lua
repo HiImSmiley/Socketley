@@ -3203,6 +3203,22 @@ project "fuzz_krb5"
 
     fuzz_target_settings()
 
+project "fuzz_webauthn"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_webauthn.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    links(tls_libs())
+
+    fuzz_target_settings()
+
 project "fuzz_nfs4"
     kind "ConsoleApp"
     language "C++"
@@ -8166,7 +8182,7 @@ project "test_idp"
     -- The account store syncs through the loop's file_io, which the test never opens a ring for.
     links { "crypto", "dl", "uring:static" }
 
-    files { "test/unit/test_idp.cpp" }
+    files { "test/unit/test_idp.cpp", "test/unit/test_idp_webauthn.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

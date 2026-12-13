@@ -66,6 +66,11 @@ struct alg_spec
 const alg_spec* find_alg(std::string_view name);
 std::string_view kty_of(const alg_spec& a);
 
+// An RSA public key of 2048 bits or more from its modulus and exponent, big-endian, and an EC key of "P-256" or
+// "P-384" from its coordinates, each checked as a public key; null for anything else.  Shared with WebAuthn's COSE keys.
+EVP_PKEY* rsa_public_key(std::string_view n, std::string_view e);
+EVP_PKEY* ec_public_key(std::string_view crv, std::string_view x, std::string_view y);
+
 // A JWK Set's RSA (2048 bits and up) and EC P-256/P-384 signing keys; false for a set with none of them.
 bool parse_jwks(std::string_view json, jwks_keys& out, std::string& why);
 

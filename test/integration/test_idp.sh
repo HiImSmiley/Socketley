@@ -196,7 +196,11 @@ def code_of(headers):
     loc = headers.get("Location", "")
     return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(loc).query)), loc
 def cookie_of(headers):
-    return (headers.get("Set-Cookie") or "").split(";")[0]
+    return (session_cookie(headers) or "").split(";")[0]
+# The session a response gives, if any: the sign-in page's passkey binder (skl_idp_pk) is no session.
+def session_cookie(headers):
+    got = [c for c in (headers.get_all("Set-Cookie") or []) if c.startswith(("skl_idp=", "__Host-skl_idp="))]
+    return got[0] if got else None
 def basic(i, s):
     return {"Authorization": "Basic " + base64.b64encode(("%s:%s" % (i, s)).encode()).decode()}
 def keys():
@@ -340,9 +344,11 @@ if phase == "main":
     check("the account page shows the signed-in account", (st, "alice" in body), (200, True))
     check("and sends one signed out to sign in", req("GET", "/account")[2].get("Location", "").startswith("/login"), True)
     st, body, h = req("GET", "/login")
-    check("the sign-in page wears the storage interface's look, its aurora let in and still no script",
+    check("the sign-in page wears the storage interface's look, its aurora let in and no script but the passkey's",
           (st, 'class="lcard"' in body and "--grad:" in body, "img-src data:" in (h.get("Content-Security-Policy") or ""),
-           "<script" in body), (200, True, True, False))
+           # Its one script the passkey's, let in by its hash alone.
+           (body.count("<script"), "'unsafe-inline'" in (h.get("Content-Security-Policy") or "").split("script-src")[-1].split(";")[0])),
+          (200, True, True, (1, False)))
     st, body, _ = req("POST", "/account/totp", dict(do="start"), cookie=cookie, headers={"X-Forwarded-For": "198.51.100.81"})
     check("a session alone does not turn two-step sign-in on, its password not given", (st, "otpauth://" in body), (401, False))
     st, body, _ = req("POST", "/account/totp", dict(do="start", password="alicepassword1"), cookie=cookie)
@@ -407,7 +413,7 @@ if phase == "main":
                      ("so is one whose page hid its origin", {"Origin": "null"}),
                      ("and one a Referer says came from another site", {"Referer": "https://evil.example/page"})):
         st, _, h = req("POST", "/login", df, headers=hd)
-        check(name, (st, h.get("Set-Cookie")), (403, None))
+        check(name, (st, session_cookie(h)), (403, None))
     st, _, h = req("POST", "/login", df, headers={"Origin": I, "Referer": "https://evil.example/"})
     check("one from the provider's own page is taken", (st, cookie_of(h).startswith("skl_idp=")), (302, True))
     st, _, h = req("POST", "/login", df, headers={"Referer": I + "/login"})
@@ -464,7 +470,7 @@ if phase == "main":
     st, body, h = req("GET", "/logout?post_logout_redirect_uri=" + urllib.parse.quote(I + "/x", safe=""), cookie=two,
                       headers={"Sec-Fetch-Site": "cross-site"})
     check("a sign-out another site sent a browser to is asked about, nothing ended yet",
-          (st, "Sign out?" in body, 'name="post_logout_redirect_uri"' in body, h.get("Set-Cookie")), (200, True, True, None))
+          (st, "Sign out?" in body, 'name="post_logout_redirect_uri"' in body, session_cookie(h)), (200, True, True, None))
     st, body, _ = req("POST", "/logout", {}, cookie=two, headers={"Origin": "https://evil.example"})
     check("so is one another site's form posts", (st, "Sign out?" in body), (200, True))
     check("and the session holds", req("GET", "/account", cookie=two)[0], 200)
@@ -536,15 +542,15 @@ elif phase == "after_cli":
     check("and its browser session is over too", (st, 'name="password"' in body), (200, True))
     # A password set with --reset lets the account in only after it is set again.
     st, body, h = req("POST", "/authorize", dict(auth, username="alice", password="tempPassword99"))
-    check("a password that must be reset is asked for again before anything else", (st, "Set a new password" in body, h.get("Set-Cookie")), (200, True, None))
+    check("a password that must be reset is asked for again before anything else", (st, "Set a new password" in body, session_cookie(h)), (200, True, None))
     reset_token = (re.search(r'name="reset_token" value="([0-9a-f]+)"', body) or [None, ""])[1]
     # Without the token a sign-in that passed every step left, a password alone sets nothing and signs nobody in.
     st, _, h = req("POST", "/account/password", dict(auth, username="alice", current="tempPassword99", new="Other-pass-2026y"))
-    check("a reset without the sign-in's token is refused", (st, h.get("Set-Cookie")), (401, None))
+    check("a reset without the sign-in's token is refused", (st, session_cookie(h)), (401, None))
     st, body, h = req("POST", "/account/password", dict(reset_token=reset_token, current="tempPassword99", new="Fresh-pass-2026x"))
     check("set again, the account goes on to its application", (st, bool(code_of(h)[0].get("code")), cookie_of(h).startswith("skl_idp=")), (302, True, True))
     st, _, h = req("POST", "/account/password", dict(reset_token=reset_token, current="Fresh-pass-2026x", new="Third-pass-2026z"))
-    check("and its token is spent", (st, h.get("Set-Cookie")), (401, None))
+    check("and its token is spent", (st, session_cookie(h)), (401, None))
     check("and the old password is no longer it", req("POST", "/authorize", dict(auth, username="alice", password="tempPassword99"))[0], 401)
     # An account with a second step and a reset: the code is asked for first, and only then is the password set.
     import hmac, struct
@@ -557,12 +563,12 @@ elif phase == "after_cli":
     erin_key = open(tmpd + "/erin.key").read().strip()
     st, body, h = req("POST", "/login", dict(rd="/", username="erin", password="erinTemp12345"), headers=E)
     pending = (re.search(r'name="pending" value="([0-9a-f]+)"', body) or [None, ""])[1]
-    check("a reset is asked for only after the code", (st, bool(pending), "reset_token" in body, h.get("Set-Cookie")), (200, True, False, None))
+    check("a reset is asked for only after the code", (st, bool(pending), "reset_token" in body, session_cookie(h)), (200, True, False, None))
     st, body, h = req("POST", "/login", dict(rd="/", pending=pending, code=totp_now(erin_key)), headers=E)
     erin_token = (re.search(r'name="reset_token" value="([0-9a-f]+)"', body) or [None, ""])[1]
-    check("and the code right, the password is asked for", (st, bool(erin_token), h.get("Set-Cookie")), (200, True, None))
+    check("and the code right, the password is asked for", (st, bool(erin_token), session_cookie(h)), (200, True, None))
     st, body, h = req("POST", "/login", dict(rd="/", pending=erin_token, code=totp_now(erin_key)), headers=E)
-    check("a reset's token is taken for no second step", (st, h.get("Set-Cookie")), (401, None))
+    check("a reset's token is taken for no second step", (st, session_cookie(h)), (401, None))
     st, body, h = req("POST", "/login", dict(rd="/", username="erin", password="erinTemp12345"), headers=E)
     pending = (re.search(r'name="pending" value="([0-9a-f]+)"', body) or [None, ""])[1]
     time.sleep(max(0.0, 30 - time.time() % 30 + 0.5))
@@ -572,7 +578,7 @@ elif phase == "after_cli":
     check("and set, it signs in where it was going", (st, h.get("Location"), cookie_of(h).startswith("skl_idp=")), (302, "/", True))
     # A return address with a line break writes no header of its own.
     st, body, h = req("POST", "/login", dict(rd="/x\r\nSet-Cookie: injected=1", username="dora", password="dorapassword1"), headers=E)
-    check("a return address with a line break sets no header", ("injected" in (h.get("Set-Cookie") or ""), st in (302, 400)), (False, True))
+    check("a return address with a line break sets no header", ("injected" in " ".join(h.get_all("Set-Cookie") or []), st in (302, 400)), (False, True))
     # Six failures from one address and the seventh try waits, right password or not.
     for _ in range(6):
         req("POST", "/authorize", dict(auth, username="dora", password="wrongpassword"), headers={"X-Forwarded-For": "198.51.100.7"})
@@ -684,14 +690,14 @@ elif phase == "limits":
     check("two wrong codes ask again, and the third ends the sign-in",
           [(st, "sign in again" in body) for st, body, _ in answers], [(401, False), (401, False), (401, True)])
     st, body, h = code(p1, totp_now(kim_key), "198.51.100.60")
-    check("whose right code then signs nobody in", (st, h.get("Set-Cookie")), (401, None))
+    check("whose right code then signs nobody in", (st, session_cookie(h)), (401, None))
     p2 = pending_of("198.51.100.61")
     code(p2, wrong, "198.51.100.61")
     code(p2, wrong, "198.51.100.61")
     p3 = pending_of("198.51.100.62")
     st, body, h = code(p3, totp_now(kim_key), "198.51.100.62")
     check("five wrong codes at an account hold up its next code, a right one too",
-          (st, "wrong codes" in body, h.get("Set-Cookie")), (429, True, None))
+          (st, "wrong codes" in body, session_cookie(h)), (429, True, None))
 
 elif phase == "replay":
     import hmac, struct, hashlib, time, re
@@ -734,7 +740,7 @@ elif phase == "restarted":
     body = req("POST", "/login", dict(rd="/", username="lea", password="leapassword123"), headers=E)[1]
     pending = (re.search(r'name="pending" value="([0-9a-f]+)"', body) or [None, ""])[1]
     st, _, h = req("POST", "/login", dict(rd="/", pending=pending, code=json.load(open(tmpd + "/lea.json"))["code"]), headers=E)
-    check("a code taken before a restart is not taken again after it", (st, h.get("Set-Cookie")), (401, None))
+    check("a code taken before a restart is not taken again after it", (st, session_cookie(h)), (401, None))
     s = json.load(open(state_file))
     k = json.loads(req("GET", "/jwks")[1])["keys"][0]
     check("the signing key survives a restart, so tokens given before still verify", k["kid"], s["kid"])

@@ -62,6 +62,10 @@ public:
     bool get_search_builtin() const { return m_search_builtin; }
     void set_search_runtime(std::string_view rt) { m_search_runtime = std::string(rt); }
     std::string_view get_search_runtime() const { return m_search_runtime; }
+    // Whether every passkey ceremony must verify the user -- a PIN, a fingerprint, a face -- rather than only see them
+    // present (--user-verification); read at each ceremony, so an edit is in force at the next.
+    void set_user_verification(bool on) { m_user_verification = on; }
+    bool get_user_verification() const { return m_user_verification; }
     // The port its Kerberos KDC answers on (--kerberos), UDP and TCP, 0 for none.
     void set_kerberos_port(uint16_t p) { m_kerberos_port = p; }
     uint16_t get_kerberos_port() const { return m_kerberos_port; }
@@ -98,6 +102,7 @@ private:
     bool m_search_builtin{false};
     std::string m_search_runtime;
     uint16_t m_kerberos_port{0};
+    bool m_user_verification{false};
 
     std::unique_ptr<socketley::idp::idp_run> m_run;
     // Runs stopped but still owed completions by the ring.

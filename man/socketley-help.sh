@@ -582,6 +582,14 @@ cli_commands() {
     echo -e "  ${CYAN}socketley idp-ssh auth revoke alice${NC}"
     echo ""
 
+    echo -e "${BOLD}idp-user <idp> passkey <user> list | remove <name> | remove-all${NC}"
+    echo "  The passkeys a person added on their account page: listed, or taken"
+    echo "  away by name, as for a lost phone; remove-all also ends the passkey as"
+    echo "  second step. --user-verification on the idp asks every passkey for a"
+    echo "  PIN, fingerprint or face."
+    echo -e "  ${CYAN}socketley idp-user auth passkey alice remove Phone${NC}"
+    echo ""
+
     echo -e "${BOLD}idp-user <idp> drive-password <user> add <label> | revoke <label> | list${NC}"
     echo "  A password for one device of a person's at the network drives of every"
     echo "  storage with --idp (SMB, SFTP, WebDAV), printed once (24 characters); revoked,"
@@ -1094,6 +1102,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Flags: --clients file (id secret|- redirect... a line),        ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --issuer url, --cookie-domain example.com               ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --ssh-ca hours (SSH certificates; client marked ssh)    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        --user-verification (passkeys need PIN or biometrics)   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        --resources url,... (tokens for an MCP server; apps     ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}         sign in by their metadata document, once allowed)      ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Devices: a client marked device; socketley login               ${CYAN}│${NC}"

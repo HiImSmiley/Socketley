@@ -75,7 +75,9 @@ EVP_PKEY* key_from(const char* type, OSSL_PARAM_BLD* bld)
     return key;
 }
 
-EVP_PKEY* rsa_key(std::string_view n, std::string_view e)
+}   // namespace
+
+EVP_PKEY* rsa_public_key(std::string_view n, std::string_view e)
 {
     std::unique_ptr<BIGNUM, bn_free> bn_n(BN_bin2bn(bytes(n), static_cast<int>(n.size()), nullptr));
     std::unique_ptr<BIGNUM, bn_free> bn_e(BN_bin2bn(bytes(e), static_cast<int>(e.size()), nullptr));
@@ -93,7 +95,7 @@ EVP_PKEY* rsa_key(std::string_view n, std::string_view e)
     return key;
 }
 
-EVP_PKEY* ec_key(std::string_view crv, std::string_view x, std::string_view y)
+EVP_PKEY* ec_public_key(std::string_view crv, std::string_view x, std::string_view y)
 {
     const char* group = crv == "P-256" ? "prime256v1" : "secp384r1";
     // The uncompressed point, 0x04 and the two coordinates.
@@ -108,6 +110,9 @@ EVP_PKEY* ec_key(std::string_view crv, std::string_view x, std::string_view y)
         return nullptr;
     return key_from("EC", bld.get());
 }
+
+namespace
+{
 
 // One member of a JWK Set as a key verified with here, false for one skipped.
 bool parse_jwk(const jvalue& v, jwk& out)
@@ -138,7 +143,7 @@ bool parse_jwk(const jvalue& v, jwk& out)
             !base64url::decode(e, raw_e) || raw_n.empty() || raw_e.empty() || raw_e.size() > 8 ||
             raw_n.size() > 2048)
             return false;
-        key = rsa_key(raw_n, raw_e);
+        key = rsa_public_key(raw_n, raw_e);
     }
     else if (out.kty == "EC")
     {
@@ -151,7 +156,7 @@ bool parse_jwk(const jvalue& v, jwk& out)
             return false;
         if (!out.alg.empty() && find_alg(out.alg)->crv != out.crv)
             return false;
-        key = ec_key(out.crv, rx, ry);
+        key = ec_public_key(out.crv, rx, ry);
     }
     if (!key)
         return false;

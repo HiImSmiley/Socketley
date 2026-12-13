@@ -3,6 +3,7 @@
 // it keeps, the keys it signs with, and the commands `socketley idp-user` sends it.
 #include <optional>
 #include <cstdint>
+#include <span>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "idp_ssh_certs.h"
 #include "idp_shard.h"
 #include "../../shared/http/conn_server.h"
+#include "../../shared/net/rate_bucket.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/runtime/latency_histogram.h"
 #include "../../shared/loop/event_loop_definitions.h"
@@ -56,6 +58,10 @@ std::string page(std::string_view title, std::string_view body);
 class idp_run : public io_handler, public request_origin, public socketley::http::conn_hooks
 {
 public:
+    // Failures at one account before each try waits, and wrong second steps one password step may be followed by.
+    static constexpr int account_free_count = 10;
+    static constexpr int code_tries_count = 3;
+
     idp_run(idp_instance& owner, event_loop& loop);
     ~idp_run() override;
 
@@ -223,7 +229,12 @@ private:
     // The resource server a request names, as tokens name it, empty for none; `bad` when it names one this provider
     // gives no tokens for, or more than one.
     std::string requested_resource(const params& p, bool& bad) const;
-    void login_page(const std::shared_ptr<conn>& c, const params& p, std::string_view error, int status);
+    // The sign-in form, with a passkey's where the request it answers is given, which its cookie binds to the browser.
+    void login_page(const std::shared_ptr<conn>& c, const params& p, std::string_view error, int status,
+                    const request* rq = nullptr);
+    // The authorize parameters a sign-in carries through its forms.
+    static std::span<const std::string_view> carried_params();
+
     void reset_page(const std::shared_ptr<conn>& c, const std::string& token, std::string_view error, int status);
     // A sign-in whose password, and code where the account has one, were right, sent to set its password again.
     void reset_after_sign_in(const std::shared_ptr<conn>& c, const account& a, const params& p, bool remember);
@@ -264,6 +275,8 @@ private:
         bool reset{false};
         // Wrong codes given for it, three of which end it.
         int misses{0};
+        // The challenge of the passkey the page last offered for it, taken by the first answer.
+        std::string challenge{};
     };
     std::unordered_map<std::string, pending_sign_in, string_hash, string_equal> m_pending;
     std::string pending_token() const;
@@ -290,7 +303,7 @@ private:
 
     // The signed-in account the request's cookie names, null when there is none, it does not verify, or the
     // account has since been disabled, removed or signed out everywhere.
-    const account* session_of(const request& rq, int64_t* auth_time = nullptr) const;
+    const account* session_of(const request& rq, int64_t* auth_time = nullptr, std::string* sid = nullptr) const;
     std::string session_cookie(const account& who, bool remember);
     std::string clear_cookie() const;
     std::string client_ip(const conn& c, const request& rq) const;
@@ -366,6 +379,82 @@ private:
     static std::string standing_doc(standing_lines& lines, standing_update u);
     // What shard 0 has written by now, read in; `then` runs once it is, which waits out a store being read whole.
     void catch_up(std::function<void()> then = {});
+
+    // ─── Passkeys (idp_passkeys.cpp) ───
+    // A WebAuthn ceremony waiting for the browser's answer: a sign-in's bound to the browser's cookie (`binder`), and
+    // by a username to that account where it has passkeys; a registration's to the session (its sid) and account.
+    struct ceremony
+    {
+        enum kind_t : uint8_t
+        {
+            sign_in = 1,
+            enroll  = 2,
+        };
+        kind_t kind{sign_in};
+        std::string challenge;
+        std::string binder;
+        std::string account;
+        std::string name;
+        // The address or IPv6 site that began it, whose ceremonies are counted.
+        std::string from;
+        int64_t until_s{0};
+        bool uv{false};
+        bool named{false};
+    };
+    // An assertion as a page's script posts it, decoded.
+    struct assertion_in
+    {
+        std::string cred_id, client, auth, sig, user;
+    };
+    std::unordered_map<std::string, ceremony, string_hash, string_equal> m_ceremonies;
+    std::unordered_map<std::string, std::deque<std::string>, string_hash, string_equal> m_ceremonies_from;
+    // Every ceremony's token as it was begun, the oldest first.
+    std::deque<std::string> m_ceremony_order;
+    socketley::rate_table m_ceremony_rate{4096};
+    // The RP ID (the issuer's host) and the origins a ceremony may run at.
+    std::string m_rp_id;
+    std::vector<std::string> m_origins;
+    void passkey_setup();
+    // A ceremony kept here under a new token and its challenge, the token empty when the address begins them too fast
+    // or no randomness came.
+    std::string begin_ceremony(const std::string& ip, ceremony c, std::string& challenge);
+    void forget_ceremony_order(const std::string& from, const std::string& token);
+    void expire_ceremonies(int64_t now);
+    bool take_local_ceremony(const std::string& token, ceremony& out);
+    // The ceremony `token` names taken, here or from the shard that keeps it, `then` told whether it still held; true
+    // when the answer waits on another shard.
+    bool take_ceremony(const std::string& token, std::function<void(bool, ceremony)> then);
+    static std::string encode_ceremony(const ceremony* c);
+    static bool decode_ceremony(std::string_view in, bool& found, ceremony& out);
+    // The browser's binder cookie, and in `set_cookie` the header that sets a new one where it had none.
+    std::string binder_cookie(std::string_view cookies, std::string& set_cookie) const;
+    // A passkey button, the hidden form its answer is posted with and the script, for `options`.
+    std::string passkey_form(std::string_view options, const params& carried, std::string_view action,
+                             std::string_view button, std::string_view extra_fields = {}) const;
+    std::string passkey_login_part(const std::string& ip, std::string_view cookies, const params& carried,
+                                   std::string& set_cookie);
+    // The passkeys of the username a person gave, offered by the browser.
+    void passkey_named_page(const std::shared_ptr<conn>& c, const request& rq, params p);
+    static bool read_assertion(const params& p, assertion_in& out);
+    // Whether the assertion is a passkey of `who` for `challenge`, with `update` the fields its counter and use move.
+    bool check_passkey(const account& who, const assertion_in& in, std::string_view challenge, bool require_uv,
+                       field_list& update, std::string& why);
+    void passkey_sign_in(const std::shared_ptr<conn>& c, const request& rq, params p);
+    void passkey_signed(const std::shared_ptr<conn>& c, const request& rq, params p, const assertion_in& in, bool found,
+                        ceremony cm);
+    // The sign-in a passkey finished, once its counter is kept.
+    void passkey_done(const std::shared_ptr<conn>& c, const request& rq, const std::string& id, const field_list& update,
+                      bool remember, const params& p, const std::string& ip, std::string_view how);
+    // The second step's passkey, on the code page: offered, and taken.
+    std::string passkey_step_part(pending_sign_in& e, const std::string& token);
+    void passkey_second(const std::shared_ptr<conn>& c, const request& rq, const std::string& token, const params& p);
+    std::string passkeys_html(const account& who) const;
+    void passkey_post(const std::shared_ptr<conn>& c, const request& rq);
+    void passkey_made(const std::shared_ptr<conn>& c, const request& rq, const std::string& id, const std::string& sid,
+                      const std::string& client, const std::string& att, const std::string& transports, bool found,
+                      ceremony cm);
+    // `passkey <user> list|remove <name>|remove-all`: the answer, with `change` the fields to write.
+    std::string passkey_command(const account& who, const std::vector<std::string>& args, field_list& change);
 
     void answer_command(uint64_t ticket, std::string_view text);
     // The same once every account change made so far is on the disk, and told to the other shards.
@@ -519,6 +608,7 @@ private:
     {
         uint64_t sign_ins{0}, refused{0}, barred{0}, codes{0}, tokens{0}, refreshes{0}, userinfo{0}, devices{0}, ssh_certs{0};
         uint64_t consents{0}, client_fetches{0}, client_fetch_failures{0};
+        uint64_t passkey_sign_ins{0}, passkey_refused{0}, passkeys_made{0};
         uint64_t crossed{0}, crossings_served{0}, reopened{0};
     } m_c;
     // A password sign-in from its form to its answer, the hash and a refusal's record included, in loop turns.

@@ -2294,6 +2294,10 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
             ++i;
             return 0;
         }
+        // Every passkey ceremony verifies the user (a PIN, a fingerprint), not only that someone is there.
+        case fnv1a("--user-verification"):
+            ip->set_user_verification(true);
+            return 0;
         // A Kerberos KDC of the realm of the first --domain, over UDP and TCP on this port.
         case fnv1a("--kerberos"):
         {

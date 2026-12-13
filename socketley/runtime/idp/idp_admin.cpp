@@ -11,6 +11,7 @@
 #include <algorithm>
 
 #include "idp_instance.h"
+#include "idp_passkeys.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/http/session_verifier.h"
 #include "../../shared/json/json_doc.h"
@@ -89,9 +90,9 @@ bool internal_field(std::string_view k)
     static constexpr std::string_view own[] = {"username", "name", "email", "groups", "disabled", "password",
                                                "password_set", "created", "reset", "totp", "totp_step",
                                                "app_passwords", "drive_keys", "revoked_before", "email_verified",
-                                               "people_hidden"};
+                                               "people_hidden", "passkey_second"};
     return std::find(std::begin(own), std::end(own), k) != std::end(own) || k.starts_with("rt.") ||
-           k.starts_with(signed_out_prefix);
+           k.starts_with(signed_out_prefix) || k.starts_with(passkey_prefix);
 }
 
 bool in_list(std::string_view list, std::string_view item)
@@ -410,7 +411,9 @@ void idp_run::admin_run(const std::shared_ptr<conn>& c, const request& rq, const
                          action == "enable" || action == "logout" || action == "remove" ||
                          (action == "totp" && sub == "off" && args.size() == 3) ||
                          (action == "app-password" && sub == "remove" && args.size() == 4) ||
-                         (action == "drive-password" && sub == "revoke" && args.size() == 4);
+                         (action == "drive-password" && sub == "revoke" && args.size() == 4) ||
+                         (action == "passkey" && ((sub == "remove" && args.size() == 4) ||
+                                                  (sub == "remove-all" && args.size() == 3)));
     if (!allowed)
     {
         respond(c, 400, "application/json", error_json("the admin page does not run " + action));

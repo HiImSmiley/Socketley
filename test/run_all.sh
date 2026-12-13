@@ -390,6 +390,7 @@ fuzz_corpus_of() {
         fuzz_ftp)            corpus=ftp ;;
         fuzz_ftp_session)    corpus=ftpsession ;;
         fuzz_krb5)           corpus=krb5 ;;
+        fuzz_webauthn)       corpus=webauthn ;;
         fuzz_mesh_policy)    corpus=meshpolicy ;;
         fuzz_mesh_relay_note) corpus=meshrelaynote ;;
         fuzz_mesh_ts2021)    corpus=meshts2021 ;;

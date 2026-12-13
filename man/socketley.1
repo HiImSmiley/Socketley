@@ -1322,6 +1322,8 @@ socketley daemon stats
 .TQ
 .B idp\-user \fIidp\fR totp \fIuser\fR on\fR|\fBoff
 .TQ
+.B idp\-user \fIidp\fR passkey \fIuser\fR list\fR|\fBremove \fIname\fR|\fBremove\-all
+.TQ
 .B idp\-user \fIidp\fR app\-password \fIuser\fR add \fIlabel\fR|\fBremove \fIlabel\fR|\fBlist
 .TQ
 .B idp\-user \fIidp\fR drive\-password \fIuser\fR add \fIlabel\fR|\fBrevoke \fIlabel\fR|\fBlist
@@ -1384,6 +1386,15 @@ A user can do all of this on their own account page,
 .BR /account .
 There, the second step is turned on only after a code proves that the app has
 the key.
+.IP
+.B passkey list
+prints the passkeys a user added on their account page: the name, the
+algorithm, whether it syncs, when it was made and last used.
+.B remove
+takes one away by its name, as for a lost phone;
+.B remove\-all
+takes every one, and the passkey as second step with them.
+A disabled account loses its passkeys.
 .IP
 .B drive\-password add
 creates a password for one device's network drives, 24 letters and digits in
@@ -20134,6 +20145,41 @@ The number of worker processes that serve the provider, 1 to 64. Shard 0 writes
 the accounts, and every shard signs in (see
 .B On several cores
 above). The number can change only while the runtime is stopped.
+.TP
+.B \-\-user\-verification
+Every passkey must verify its user, by a PIN, a fingerprint or a face, to be
+made or to sign in. A security key that only checks that someone touched it is
+then refused.
+Default: verification is asked for, but a passkey without it still signs in,
+except where it stands for both steps of an account with a second step.
+It takes effect at once on
+.BR edit ;
+it is turned off again by
+.B import
+of a configuration without it.
+.IP
+A passkey (WebAuthn) signs in without a password: a person adds one on their
+account page, after giving their password or their code again, and names it.
+The sign-in page offers it in the user field's suggestions, by a button, or
+for a name given with an empty password.
+With no code app set, a passkey can also be asked for after the password, as
+the second step.
+The passkey's RP ID is the host of
+.BR \-\-issuer ,
+and it is taken from that origin and from each
+.B \-\-domain
+at or below that host.
+Each challenge is random, taken by the first answer that names it, and lives
+five minutes; one for signing in is bound to the browser it was shown to.
+A counter that goes back, as a copied authenticator's does, is refused and
+logged.
+The attestation is not asked for, so any authenticator is taken.
+.B stats
+counts
+.BR passkey_sign_ins ,
+.B passkey_refused
+and
+.BR passkeys_made .
 .PP
 An address that failed to sign in five times in fifteen minutes is refused
 until the oldest of those failures is fifteen minutes old. When the request

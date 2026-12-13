@@ -1,0 +1,1 @@
+{"type": "webauthn.get", "challenge": "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M", "origin": "https://example.com", "crossOrigin": false, "topOrigin": "https://other.example", "extra": {"a": [1, 2]}}

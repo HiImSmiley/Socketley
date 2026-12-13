@@ -979,6 +979,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.idp_search_builtin = ip->get_search_builtin();
             cfg.idp_search_runtime = std::string(ip->get_search_runtime());
             cfg.idp_kerberos = ip->get_kerberos_port();
+            cfg.idp_user_verification = ip->get_user_verification();
             break;
         }
         case runtime_tunnel:
@@ -1743,6 +1744,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("search_runtime", cfg.idp_search_runtime);
             if (cfg.idp_kerberos)
                 append_int_field("kerberos", cfg.idp_kerberos);
+            if (cfg.idp_user_verification)
+                append_bool_field("user_verification", true);
             break;
         case runtime_tunnel:
             append_str_field("mode", cfg.tunnel_mode ? "agent" : "edge");
@@ -2456,6 +2459,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.idp_search_builtin = json_get_bool(d, "search_builtin");
             cfg.idp_search_runtime = json_get_string(d, "search_runtime");
             cfg.idp_kerberos = static_cast<uint16_t>(std::min<uint32_t>(json_get_uint32(d, "kerberos"), 65535));
+            cfg.idp_user_verification = json_get_bool(d, "user_verification");
             break;
         case runtime_tunnel:
             cfg.tunnel_mode = json_get_word(d, "mode", {"edge", "agent"}) == "agent" ? 1 : 0;

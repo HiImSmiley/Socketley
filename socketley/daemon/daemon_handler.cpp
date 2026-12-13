@@ -7690,8 +7690,16 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     }
                     result = -1;
                     break;
-                case runtime_sync:
                 case runtime_idp:
+                    // An idp reads at each passkey ceremony whether it must verify the user, so that one is edited.
+                    if (pa.hashes[i] == fnv1a("--user-verification"))
+                    {
+                        result = parse_idp_flags(static_cast<idp_instance*>(instance), pa, i, name);
+                        break;
+                    }
+                    result = -1;
+                    break;
+                case runtime_sync:
                 case runtime_db:
                 case runtime_mqtt:
                 case runtime_mail:

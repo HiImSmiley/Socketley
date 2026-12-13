@@ -230,6 +230,8 @@ void apply_idp_config(idp_instance& ip, const runtime_config& cfg, bool by_prese
         ip.set_search_runtime(cfg.idp_search_runtime);
     if (asked("kerberos", cfg.idp_kerberos != 0))
         ip.set_kerberos_port(cfg.idp_kerberos);
+    if (asked("user_verification", cfg.idp_user_verification))
+        ip.set_user_verification(cfg.idp_user_verification);
 }
 
 void apply_tunnel_config(tunnel_instance& tn, const runtime_config& cfg, bool by_presence)
@@ -991,6 +993,10 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         stg.set_max_bytes(cfg.storage_max_bytes);
         stg.set_shares(cfg.storage_shares);
     }
+
+    // An idp reads at each passkey ceremony whether it must verify the user, so an edit is in force at the next.
+    if (rt.get_type() == runtime_idp)
+        static_cast<idp_instance&>(rt).set_user_verification(cfg.idp_user_verification);
 
     // sql's disk bound is taken at the database's next tick, so an edit moves it under a serving runtime.
     if (rt.get_type() == runtime_sql)

@@ -2,6 +2,7 @@
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/loop/turn_clock.h"
 #include "idp_totp.h"
+#include "idp_passkeys.h"
 #include "../../shared/util/qr_code.h"
 
 #include "../../shared/util/ascii.h"
@@ -85,11 +86,11 @@ constexpr int     miss_limit    = 5;
 // Failures at one IPv6 /48 before all of it is refused, sixteen /64s' worth, as a site is given 65536 of them.
 constexpr int     network_limit = 16 * miss_limit;
 // Failures at one account before each try waits, from 30 seconds to 5 minutes, and wrong codes likewise.
-constexpr int     account_free  = 10;
+constexpr int     account_free  = idp_run::account_free_count;
 constexpr size_t  mail_waiting_max = 64;
 constexpr int     code_free     = 5;
 // Wrong codes one password step may be followed by before it must be given again.
-constexpr int     code_tries    = 3;
+constexpr int     code_tries    = idp_run::code_tries_count;
 constexpr int64_t known_secs    = 90 * 86400;
 // The refresh token families an account keeps, the oldest given up past them: a field each, rt.<id> "<generation> <expires>".
 constexpr size_t  max_families  = 32;
@@ -300,6 +301,11 @@ unsigned hash_threads(uint32_t shards, uint32_t shard)
 
 }   // namespace
 
+std::span<const std::string_view> idp_run::carried_params()
+{
+    return carried;
+}
+
 idp_run::idp_run(idp_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_io(loop, this), m_http(loop, this, owner, *this, max_conns),
       m_hash(hash_threads(std::max<uint32_t>(1, owner.get_shards()), owner.get_shard_index()))
@@ -328,6 +334,7 @@ bool idp_run::start(std::string& why)
     m_issuer_json = socketley::json::quote(m_issuer);
     m_cookie_domain = std::string(m_owner.get_cookie_domain());
     m_secure_cookie = m_issuer.starts_with("https://");
+    passkey_setup();
 
     std::string err;
     m_key = socketley::jws::load_or_make_key(idp_key_path(m_owner.get_name()), "the signing key", err);
@@ -588,6 +595,9 @@ std::string idp_run::stats() const
            "\nsign_ins_refused:" + std::to_string(m_c.refused) + "\nsign_ins_barred:" + std::to_string(m_c.barred) +
            "\ncodes:" + std::to_string(m_c.codes) + "\ntokens:" + std::to_string(m_c.tokens) +
            "\nrefreshes:" + std::to_string(m_c.refreshes) + "\nuserinfo:" + std::to_string(m_c.userinfo) +
+           "\npasskey_sign_ins:" + std::to_string(m_c.passkey_sign_ins) + "\npasskey_refused:" +
+           std::to_string(m_c.passkey_refused) + "\npasskeys_made:" + std::to_string(m_c.passkeys_made) +
+           "\npasskey_ceremonies:" + std::to_string(m_ceremonies.size()) +
            (m_resources.empty() ? std::string()
                                 : "\nconsents:" + std::to_string(m_c.consents) +
                                       "\nclient_fetches:" + std::to_string(m_c.client_fetches) +
@@ -706,7 +716,8 @@ void idp_run::tick()
         it = forget_device(it);
     }
     m_limits.age(now);
-    if (!m_http.empty() || !m_codes.empty() || !m_limits.empty() || !m_devices.empty())
+    expire_ceremonies(now);
+    if (!m_http.empty() || !m_codes.empty() || !m_limits.empty() || !m_devices.empty() || !m_ceremonies.empty())
         arm_tick();
 }
 
@@ -765,8 +776,12 @@ void idp_run::respond(const std::shared_ptr<conn>& c, int status, std::string_vi
     o += "\r\nCache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\n"
          "Referrer-Policy: same-origin\r\n";
     if (type.starts_with("text/html"))
-        o += "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
-             "frame-ancestors 'none'\r\n";
+    {
+        // The passkey pages' one script runs by its hash, and nothing else does.
+        o += "X-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src ";
+        o += passkey_script_source();
+        o += "; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'\r\n";
+    }
     o += extra_headers;
     if (!c->keep_alive)
         o += "Connection: close\r\n";
@@ -893,6 +908,8 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         password_post(c, rq);
     else if ((p == "/account/totp" || p == "/account/app-password" || p == "/account/drive-password") && post)
         security_post(c, rq);
+    else if (p == "/account/passkey" && post)
+        passkey_post(c, rq);
     else if (p == "/.well-known/openid-configuration" || p == "/.well-known/oauth-authorization-server" ||
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
              p == "/token" || p == "/userinfo" || p == "/users" || p == "/groups" || p == "/logout" || p == "/" || p.starts_with("/account") ||
@@ -1078,7 +1095,7 @@ void idp_run::fetch_client(const std::shared_ptr<conn>& c, const std::string& id
 
 // ─── Sessions ───────────────────────────────────────────────────────────────
 
-const account* idp_run::session_of(const request& rq, int64_t* auth_time) const
+const account* idp_run::session_of(const request& rq, int64_t* auth_time, std::string* sid_out) const
 {
     // Over HTTPS the provider's own sign-in is its host's __Host- cookie alone, which no other name can set; the
     // domain's skl_idp beside it is for the runtimes under --cookie-domain, and a page on any name under the domain can
@@ -1121,6 +1138,8 @@ const account* idp_run::session_of(const request& rq, int64_t* auth_time) const
         return nullptr;
     if (found && auth_time)
         *auth_time = found_auth;
+    if (found && sid_out)
+        *sid_out = found_sid;
     // A session in use is a presence, also one signed in before this run began.
     if (found && !found_sid.empty())
         seen_session(found->id, found_sid, found_exp);
@@ -1461,24 +1480,32 @@ std::string idp_run::requested_resource(const params& p, bool& bad) const
     return bad ? std::string() : out;
 }
 
-void idp_run::login_page(const std::shared_ptr<conn>& c, const params& p, std::string_view error, int status)
+void idp_run::login_page(const std::shared_ptr<conn>& c, const params& p, std::string_view error, int status,
+                         const request* rq)
 {
     std::string hidden;
+    params kept;
     for (const auto name : carried)
         if (const std::string_view v = param(p, name); !v.empty())
+        {
             hidden += "<input type=\"hidden\" name=\"" + std::string(name) + "\" value=\"" + html_escape(v) + "\">";
+            kept.emplace_back(std::string(name), std::string(v));
+        }
+    // A passkey, chosen in the browser's list or its autofill of the username, where the page answers a request.
+    std::string set_cookie;
+    const std::string passkey = rq ? passkey_login_part(client_ip(*c, *rq), rq->cookie, kept, set_cookie) : std::string();
     // The domain the session cookie covers is what one sign-in opens, else the provider's own host.
     const std::string host = m_cookie_domain.empty() ? url_host(m_issuer) : m_cookie_domain;
     const std::string body =
-        "<h1>Welcome back</h1><p class=\"mut\">Sign in to " + html_escape(host) + ".</p><form method=\"post\">" +
+        "<h1>Welcome back</h1><p class=\"mut\">Sign in to " + html_escape(host) + ".</p><form method=\"post\" id=\"lf\">" +
         hidden + "<label for=\"u\">User</label><input class=\"inp\" id=\"u\" type=\"text\" name=\"username\" "
-        "autocomplete=\"username\" autofocus required value=\"" + html_escape(param(p, "username")) +
+        "autocomplete=\"username webauthn\" autofocus required value=\"" + html_escape(param(p, "username")) +
         "\"><label for=\"p\">Password</label><input class=\"inp\" id=\"p\" type=\"password\" name=\"password\" "
         "autocomplete=\"current-password\" required><label class=\"chk\"><input type=\"checkbox\" name=\"remember\" "
         "value=\"1\"> Stay signed in on this device</label>" +
         (error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>") +
-        "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>";
-    respond(c, status, "text/html; charset=utf-8", page("Sign in", body));
+        "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>" + passkey;
+    respond(c, status, "text/html; charset=utf-8", page("Sign in", body), set_cookie);
 }
 
 // `n` bytes from the kernel's generator, for a key or an app password; empty where it gave none.
@@ -1490,13 +1517,22 @@ static std::string random_string(size_t n)
 
 void idp_run::code_page(const std::shared_ptr<conn>& c, const std::string& pending, std::string_view error, int status)
 {
-    const std::string body =
-        "<h1>Sign in</h1><p class=\"mut\">The code your authenticator app shows now.</p><form method=\"post\">"
-        "<input type=\"hidden\" name=\"pending\" value=\"" + html_escape(pending) + "\"><label for=\"c\">Code</label>"
-        "<input class=\"inp\" id=\"c\" type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" "
-        "pattern=\"[0-9 ]{6,7}\" autofocus required>" +
-        (error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>") +
-        "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>";
+    // The code where the account has an authenticator app, a passkey where it has passkeys, or both.
+    const auto it = m_pending.find(pending);
+    const account* who = it == m_pending.end() ? nullptr : m_accounts.by_id(it->second.id);
+    const bool code = !who || !who->field("totp").empty();
+    const std::string passkey = it == m_pending.end() ? std::string() : passkey_step_part(it->second, pending);
+    const std::string err = error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>";
+    std::string body;
+    if (code)
+        body = "<h1>Sign in</h1><p class=\"mut\">The code your authenticator app shows now.</p><form method=\"post\">"
+               "<input type=\"hidden\" name=\"pending\" value=\"" + html_escape(pending) + "\"><label for=\"c\">Code</label>"
+               "<input class=\"inp\" id=\"c\" type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" "
+               "pattern=\"[0-9 ]{6,7}\" autofocus required>" + err +
+               "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>" + passkey;
+    else
+        body = "<h1>Sign in</h1><p class=\"mut\">Now your passkey: your fingerprint, face, screen lock or security "
+               "key.</p>" + err + passkey;
     respond(c, status, "text/html; charset=utf-8", page("Sign in", body));
 }
 
@@ -1541,6 +1577,7 @@ std::string idp_run::encode_pending(const pending_sign_in* e)
             w.bytes(k);
             w.bytes(v);
         }
+        w.bytes(e->challenge);
     }
     return w.take();
 }
@@ -1563,7 +1600,7 @@ bool idp_run::decode_pending(std::string_view in, bool& found, pending_sign_in& 
     for (auto& [k, v] : out.p)
         if (!r.bytes(k, 256) || !r.bytes(v, 8192))
             return false;
-    return true;
+    return r.bytes(out.challenge, 64);
 }
 
 // A sign-in another shard keeps is taken from it whole, kept here under a token of this shard's, and the step run
@@ -1618,7 +1655,7 @@ void idp_run::second_step(const std::shared_ptr<conn>& c, const request& rq, par
     {
         if (it != m_pending.end())
             m_pending.erase(it);
-        login_page(c, {}, "The sign-in took too long; sign in again.", 401);
+        login_page(c, {}, "The sign-in took too long; sign in again.", 401, &rq);
         return;
     }
     const int64_t now = wall::now_sec();
@@ -1626,13 +1663,13 @@ void idp_run::second_step(const std::shared_ptr<conn>& c, const request& rq, par
     if (!a || a->disabled())
     {
         m_pending.erase(it);
-        login_page(c, {}, "The user or password is not right.", 401);
+        login_page(c, {}, "The user or password is not right.", 401, &rq);
         return;
     }
     if (!known_device(rq, a) && barred(ip, now))
     {
         ++m_c.barred;
-        login_page(c, it->second.p, "Too many failed sign-ins from here; try again in a quarter of an hour.", 429);
+        login_page(c, it->second.p, "Too many failed sign-ins from here; try again in a quarter of an hour.", 429, &rq);
         return;
     }
     const std::string acct = account_key(rq, "code:", a, {});
@@ -1641,6 +1678,12 @@ void idp_run::second_step(const std::shared_ptr<conn>& c, const request& rq, par
         ++m_c.barred;
         code_page(c, token, "Too many wrong codes for this user; try again in " + std::to_string(wait) + " seconds.",
                   429);
+        return;
+    }
+    // A passkey in place of the code.
+    if (!param(p, "pk_client").empty())
+    {
+        passkey_second(c, rq, token, p);
         return;
     }
     std::weak_ptr<conn> weak = c;
@@ -1738,7 +1781,7 @@ void idp_run::authorize(const std::shared_ptr<conn>& c, const request& rq, bool 
         grant(c, p, *who, {}, auth_time);
         return;
     }
-    login_page(c, p, {}, 200);
+    login_page(c, p, {}, 200, &rq);
 }
 
 void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
@@ -1764,11 +1807,22 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
         second_step(c, rq, std::move(p));
         return;
     }
+    // A passkey's answer, or a username whose passkeys the browser is to be asked for.
+    if (!param(p, "pk_ceremony").empty())
+    {
+        passkey_sign_in(c, rq, std::move(p));
+        return;
+    }
+    if (param(p, "passkey") == "1" && !param(p, "username").empty() && param(p, "password").empty())
+    {
+        passkey_named_page(c, rq, std::move(p));
+        return;
+    }
     const std::string user(param(p, "username"));
     const std::string password(param(p, "password"));
     if (user.empty() || password.empty())
     {
-        login_page(c, p, "Give your user and password.", 400);
+        login_page(c, p, "Give your user and password.", 400, &rq);
         return;
     }
     const std::string ip = client_ip(*c, rq);
@@ -1779,7 +1833,7 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
     if (!known_device(rq, who) && barred(ip, now))
     {
         ++m_c.barred;
-        login_page(c, p, "Too many failed sign-ins from here; try again in a quarter of an hour.", 429);
+        login_page(c, p, "Too many failed sign-ins from here; try again in a quarter of an hour.", 429, &rq);
         return;
     }
     const std::string acct = account_key(rq, {}, who, user);
@@ -1787,12 +1841,12 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
     {
         ++m_c.barred;
         login_page(c, p, "Too many failed sign-ins as this user; try again in " + std::to_string(wait) + " seconds.",
-                   429);
+                   429, &rq);
         return;
     }
     if (hashing_full())
     {
-        login_page(c, p, "Too many sign-ins are being checked; try again in a moment.", 503);
+        login_page(c, p, "Too many sign-ins are being checked; try again in a moment.", 503, &rq);
         return;
     }
     // Counted while its hash is made, so many sent at once are each counted against those sent beside them.
@@ -1801,7 +1855,7 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
     const bool remember = param(p, "remember") == "1";
     const uint64_t began = socketley::turn_clock::now_ns();
     c->waiting = true;
-    check_password(who, password, [this, weak, p = std::move(p), ip, held, acct, user, remember, began](bool ok)
+    check_password(who, password, [this, weak, p = std::move(p), ip, held, acct, user, remember, began, rq](bool ok)
     {
         release(held);
         auto cc = weak.lock();
@@ -1813,22 +1867,22 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
             ++m_c.refused;
             LOG_INFO(("idp " + std::string(m_owner.get_name()) + ": a sign-in as \"" + user + "\" from " + ip +
                       " was refused").c_str());
-            missed(ip, acct, wall::now_sec(), [this, weak, p, began]
+            missed(ip, acct, wall::now_sec(), [this, weak, p, began, rq]
             {
                 auto c2 = weak.lock();
                 if (!c2 || c2->dead)
                     return;
                 m_lat_sign_in.observe(began, socketley::turn_clock::now_ns());
                 c2->waiting = false;
-                login_page(c2, p, "The user or password is not right.", 401);
+                login_page(c2, p, "The user or password is not right.", 401, &rq);
                 m_http.resume(c2);
             });
             return;
         }
         cc->waiting = false;
         m_lat_sign_in.observe(began, socketley::turn_clock::now_ns());
-        // The code before a forced reset, so a password alone never sets a new one and signs in with it.
-        if (!a->field("totp").empty())
+        // The code or passkey before a forced reset, so a password alone never sets a new one and signs in with it.
+        if (two_step(*a))
         {
             // Its password right, the code is asked for, what the sign-in carries kept here five minutes.
             const int64_t now = wall::now_sec();
@@ -1875,7 +1929,7 @@ void idp_run::check_mail_password(const account* who, std::string password, std:
             if (t2 != std::string_view::npos)
                 hashes.emplace_back(line.substr(t1 + 1, t2 - t1 - 1));
         }
-    const bool second = who && !who->field("totp").empty();
+    const bool second = who && two_step(*who);
     auto list = std::make_shared<const std::vector<std::string>>(std::move(hashes));
     // With a second step on, a mail app signs in with an app password alone, as it has no code to give.
     if (second || !list->empty())
@@ -3546,7 +3600,7 @@ void idp_run::home(const std::shared_ptr<conn>& c, const request& rq)
     const account* who = session_of(rq);
     if (!who)
     {
-        login_page(c, {}, {}, 200);
+        login_page(c, {}, {}, 200, &rq);
         return;
     }
     const std::string_view name = who->field("name").empty() ? who->username() : who->field("name");
@@ -3594,7 +3648,7 @@ void idp_run::account_page(const std::shared_ptr<conn>& c, const request& rq, st
         "current-password\" required><label for=\"n\">New password</label><input class=\"inp\" id=\"n\" type=\"password\" "
         "name=\"new\" autocomplete=\"new-password\" required><button class=\"btn pri\" type=\"submit\">Change password</button></form>"
         "<form method=\"post\" action=\"/account/everywhere\"><button class=\"btn bad\" type=\"submit\">Sign out everywhere</button>"
-        "</form>" + security_html(*who);
+        "</form>" + passkeys_html(*who) + security_html(*who);
     respond(c, status, "text/html; charset=utf-8", page("Your account", body));
 }
 
@@ -4697,7 +4751,7 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
             }
         }
         for (const auto& [k, v] : fields)
-            if (k == "password" || k == "revoked_before")
+            if (k == "password" || k == "revoked_before" || k.starts_with(passkey_prefix) || k == "passkey_second")
             {
                 answer_command(ticket, "error: the field " + k + " is set by the provider, not by --set");
                 return;
@@ -4757,6 +4811,17 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         else
             answer_durable(ticket, std::string(done));
     };
+    // passkey <user> list | remove <name> | remove-all: an admin takes an account's passkeys away, as for a lost phone.
+    if (action == "passkey")
+    {
+        field_list change;
+        const std::string out = passkey_command(*who, args, change);
+        if (change.empty())
+            answer_command(ticket, out);
+        else
+            apply(change, out);
+        return;
+    }
     // totp <user> on|off: a second step of signing in, its key given once to put into an authenticator app.
     if (action == "totp")
     {
@@ -4980,6 +5045,12 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
                 answer_command(ticket, "error: the field " + k + " is set by the provider; use passwd or logout");
                 return;
             }
+            // A passkey is made by its authenticator on the account page, so a field of one is no text to give.
+            if (k.starts_with(passkey_prefix) || k == "passkey_second")
+            {
+                answer_command(ticket, "error: the field " + k + " is set by the provider; use idp-user passkey");
+                return;
+            }
             f.emplace_back(std::move(k), args[i].substr(eq + 1));
         }
         if (f.empty())
@@ -5036,7 +5107,7 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
     }
     answer_command(ticket, "error: unknown action '" + action +
                                "'; idp-user takes add, passwd, set, disable, enable, logout, remove, show, list, "
-                               "import, totp, app-password and drive-password");
+                               "import, totp, passkey, app-password and drive-password");
 }
 
 void idp_run::import_page(uint64_t ticket, std::string_view reply)
@@ -5388,9 +5459,16 @@ bool idp_run::write_account(const std::string& id, const field_list& fields, std
     // Disabled, its app and drive passwords go too, as a sign-out everywhere ends them: enable brings back none, and
     // the devices of whoever it was disabled against stay out.
     if (std::any_of(set.begin(), set.end(), [](const auto& kv) { return kv.first == "disabled" && kv.second == "1"; }))
-        for (const char* f : {"app_passwords", "drive_keys"})
+    {
+        for (const char* f : {"app_passwords", "drive_keys", "passkey_second"})
             if (std::none_of(set.begin(), set.end(), [f](const auto& kv) { return kv.first == f; }))
                 set.emplace_back(f, "");
+        // Its passkeys too, which are devices as much: one an intruder added does not come back with `enable`.
+        if (a)
+            for (auto it = a->fields.lower_bound(passkey_prefix);
+                 it != a->fields.end() && it->first.starts_with(passkey_prefix); ++it)
+                set.emplace_back(it->first, "");
+    }
     if (!m_accounts.update(id, set, why))
         return false;
     // Signed out everywhere, disabled, reset, or its groups changed: its SSH certificates end now, not in hours, as one
@@ -5525,6 +5603,14 @@ void idp_run::shard_answer(uint64_t ticket, std::string_view payload)
             if (m_kdc && !req.empty())
                 reply = m_kdc->answer(req);
             mgr->requests().complete_deferred(ticket, request_status::ok, hex_encode(reply));
+            return;
+        }
+        case shard_call::ceremony_take:
+        {
+            // Taken whole, so a passkey's answer is checked once, whichever shard it lands on.
+            ceremony c;
+            const bool live = take_local_ceremony(call.key, c);
+            mgr->requests().complete_deferred(ticket, request_status::ok, encode_ceremony(live ? &c : nullptr));
             return;
         }
         case shard_call::pending_take:
