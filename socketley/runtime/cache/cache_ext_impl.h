@@ -60,6 +60,7 @@ struct ext_ctx
         std::string_view dump_path;
         bool journal;
         uint32_t shards;
+        uint32_t shard;   // this one's index among them
     };
     server_facts server() const;
     // A key was given a deadline: the expiry sweep starts looking.
@@ -86,7 +87,8 @@ enum : uint8_t
 {
     xf_write = 1,    // changes data: refused on a follower
     xf_admin = 2,    // a server command, not a data command
-    xf_block = 4     // may block
+    xf_block = 4,    // may block
+    xf_gather = 8    // reads every key by a filter: under --shards run on each shard and its parts merged
 };
 
 // Each family's commands, in its own file.
@@ -115,6 +117,13 @@ std::unique_ptr<ext_object> ext_load_ts(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_prob(ext_kind k, std::string_view blob);
 std::unique_ptr<ext_object> ext_load_vset(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
+
+// The parts a gathering command's shards answered (each a bulk its family made), as the one reply; false when they do
+// not read as such parts.
+bool ext_gather_ts(const std::string_view* parts, size_t n, std::string& out);
+// A CONFIG SET of a ts-* setting checked by its family: false with `why` when refused, `stored` the value CONFIG GET
+// gives back.
+bool ext_config_ts(std::string_view name, std::string_view v, std::string& why, std::string& stored);
 
 namespace socketley::json { class jnode; }
 // The document a JSON key holds, for C++ to read (FT.* ON JSON): null when `o` is no JSON value.

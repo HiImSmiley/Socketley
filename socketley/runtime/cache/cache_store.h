@@ -671,6 +671,22 @@ public:
         return f(o);
     }
     bool ext_admit(std::string_view key, size_t growth) { return check_memory(growth, key); }
+    // Every live key holding a module value of kind `k`, as f(key, value), for the commands that read many by a
+    // filter and name none (TS.MGET, TS.QUERYINDEX); a key past its deadline is left out.
+    template <class F>
+    void ext_each(ext_kind k, F&& f) const
+    {
+        const bool any_ttl = !m_expiry.empty();
+        const auto now = any_ttl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        for (const auto& e : m_ext)
+        {
+            if (!e.second.p || e.second.p->kind() != k) continue;
+            const std::string_view key = e.first;
+            if (any_ttl)
+                if (const auto x = m_expiry.find(key); x != m_expiry.end() && !(now < x->second)) continue;
+            f(key, e.second.p.get());
+        }
+    }
     // Whether `key` holds a value of any kind but the store's own six, and which.
     const ext_object* ext_any(std::string_view key) const;
     // A string value edited in place: made (empty) when missing and `create`, grown to `min_len` with zero bytes, `f`

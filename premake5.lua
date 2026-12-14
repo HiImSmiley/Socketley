@@ -5283,6 +5283,23 @@ project "fuzz_json_path"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the time series' label filters (TS.MGET, TS.MRANGE, TS.QUERYINDEX) ───
+
+project "fuzz_ts_label_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_ts_label_filter.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the cache's ACL rules, library and script headers, and FUNCTION DUMP payloads ───
 
 project "fuzz_cache_rules"

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -55,6 +56,12 @@ __attribute__((weak)) std::unique_ptr<ext_object> ext_load_ts(std::string_view) 
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_prob(ext_kind, std::string_view) { return nullptr; }
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_vset(std::string_view) { return nullptr; }
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_array(std::string_view) { return nullptr; }
+__attribute__((weak)) bool ext_gather_ts(const std::string_view*, size_t, std::string&) { return false; }
+__attribute__((weak)) bool ext_config_ts(std::string_view, std::string_view, std::string&, std::string& stored)
+{
+    (void)stored;
+    return true;
+}
 __attribute__((weak)) ext_family ext_family_bits() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_geo() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_core() { return {nullptr, 0}; }
@@ -868,7 +875,7 @@ ext_ctx::server_facts ext_ctx::server() const
 {
     return { ci.m_repl_role == cache_instance::repl_follower ? 2 : ci.m_repl_role == cache_instance::repl_leader ? 1 : 0,
              ci.m_followers.size(), ci.m_replicate_target, ci.m_persistent_path, ci.m_journal.is_open(),
-             ci.m_shard_n };
+             ci.m_shard_n, ci.m_shard_i };
 }
 
 void ext_ctx::ttl_marked() { ci.mark_ttl_keys(); }
@@ -1137,6 +1144,20 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
 
 bool cache_instance::ext_route(client_connection* conn, std::string_view* args, int argc)
 {
+    // A command that reads every key by a filter is run on each shard, marked so it answers with what it found, and
+    // the parts are put together by its family (ext_gather_merge).
+    if (SOCKETLEY_UNLIKELY(m_shard_n > 1) && !conn->cluster_port && argc > 0 &&
+        !(args[argc - 1].size() > 1 && args[argc - 1][0] == '\x01'))
+        if (const ext_cmd* c = ext_lookup(fnv1a_lower(args[0])); c && (c->flags & xf_gather) && can_cross(conn))
+        {
+            std::string raw;
+            resp::encode_array_header_into(raw, argc + 1);
+            for (int i = 0; i < argc; ++i) resp::encode_bulk_into(raw, args[i]);
+            resp::encode_bulk_into(raw, conn->resp_proto == 3 ? std::string_view("\x01gather3") : std::string_view("\x01gather"));
+            const uint32_t s = slot_open(conn, true, cache_merge::gather, m_shard_n);
+            for (uint32_t sh = 0; sh < m_shard_n; ++sh) route_part(conn, sh, s, sh, raw, true);
+            return true;
+        }
     thread_local std::vector<std::string_view> keys;
     keys.clear();
     cache_spec_keys(args, argc, keys, false);
@@ -1192,6 +1213,29 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
     for (int i = 1; i < argc; ++i) resp::encode_bulk_into(raw, args[i]);
     route_part(conn, owner, slot, 0, raw, true);
     return true;
+}
+
+bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out)
+{
+    // A shard's refusal is the answer, as every shard reads the command alike.
+    for (size_t i = 0; i < n; ++i)
+        if (!parts[i].empty() && parts[i][0] == '-')
+        {
+            out.append(parts[i]);
+            return true;
+        }
+    std::vector<std::string_view> blobs;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const std::string_view p = parts[i];
+        const size_t eol = p.find("\r\n");
+        size_t len = 0;
+        if (p.size() < 4 || p[0] != '$' || eol == std::string_view::npos ||
+            std::from_chars(p.data() + 1, p.data() + eol, len).ec != std::errc{} || eol + 2 + len + 2 != p.size())
+            return false;
+        blobs.push_back(p.substr(eol + 2, len));
+    }
+    return n > 0 && blobs[0].starts_with("ts\n") && ext_gather_ts(blobs.data(), blobs.size(), out);
 }
 
 // ─── blocking ──────────────────────────────────────────────────────────────

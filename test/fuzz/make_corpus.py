@@ -3397,6 +3397,18 @@ def searchtokenizer_seeds():
 # fuzz_json_path: byte 0 even, a document read with the precision its next bits name; odd, a path, a NUL and the
 # document it runs against.
 
+def tslabelfilter_seeds():
+    labels = b"\x00\x00team\x00a\x00region\x00eu\x00team\x00b\x00odd\x001"
+    queries = {
+        "eq": [b"team=a"], "ne": [b"team!=a", b"region=eu"], "absent": [b"odd=", b"team=b"],
+        "present": [b"odd!=", b"team=(a,b)"], "list": [b"region=(eu,us)"], "nlist": [b"region!=(eu,us)", b"team=a"],
+        "empty_list": [b"team=()"], "dead": [b"team=(a))"], "eq_run": [b"team==a=b"], "lead_eq": [b"=team"],
+        "bad_list": [b"team=(a,,b)"], "no_eq": [b"team"], "only_neg": [b"team!=a"], "paren_inner": [b"team=(a(b)"],
+        "many": [b"team=a", b"region!=us", b"odd=", b"x=(1,2,3)", b"y!=(4)"],
+    }
+    return {"q_" + k: b"\x00".join(v) + labels for k, v in queries.items()}
+
+
 def jsonpath_seeds():
     doc = (b'{"store":{"book":[{"t":"A","p":8.95,"tags":["x"]},{"t":"B","p":12.99,"isbn":"0-1"}],'
            b'"bike":{"color":"red","p":19.95}},"n":10,"ok":true,"z":null,"e":[]}')
@@ -5448,6 +5460,7 @@ def main(argv):
                         ("searchquery", searchquery_seeds()),
                         ("searchsegment", searchsegment_seeds()),
                         ("jsonpath", jsonpath_seeds()),
+                        ("tslabelfilter", tslabelfilter_seeds()),
                         ("cacherules", cacherules_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
