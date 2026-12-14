@@ -85,4 +85,9 @@ TEST_CASE("OIDs from their text and back, the ones SPNEGO and Kerberos name amon
     CHECK_FALSE(der::oid_text("", back));
     CHECK_FALSE(der::oid_text("\x2B\x86", back));
     CHECK_FALSE(der::oid_text(std::string("\x2B\x80\x01", 3), back));
+    // An arc past 2^32 is refused when read as well as when written, so no text is given that will not encode back.
+    CHECK_FALSE(der::oid_text(std::string("\x03\x95\xE2\xDB\xBF\xEE\x7F", 7), back));
+    CHECK(der::oid("1.2.4294967296") == std::string("\x2A\x90\x80\x80\x80\x00", 6));
+    CHECK_FALSE(der::oid_text(std::string("\x2A\x90\x80\x80\x80\x01", 6), back));
+    CHECK(der::oid("2.4294967217").empty());
 }

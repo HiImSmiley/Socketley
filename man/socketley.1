@@ -4965,7 +4965,16 @@ as before; so do a storage runtime without
 .BR \-\-domain ,
 whose S3 API has no name, and an idp whose
 .B \-\-issuer
-names an address, since both are reached by their address. A mail runtime's own ports are not checked: see below.
+names an address, since both are reached by their address. A mail runtime
+checks the ports that speak TLS from the first byte
+.RB ( \-\-imaps ,
+.BR \-\-pop3s ,
+.BR \-\-submissions ),
+which people's mail programs reach by name, against its
+.B \-\-hostname
+and its mail domains with every name under them; port 25 and the ports that
+begin in the clear and upgrade by STARTTLS answer every client, since other
+servers' senders and old clients often name no server.
 .IP
 .B \-\-no\-name\-check
 answers every client again, whatever it names: for clients that send no server
@@ -4992,8 +5001,9 @@ open, and what DNS says of the address, since the A, AAAA, MX and NS records
 .BR \-\-publish )
 point names at it anyway. A mail runtime greets on port 25 with its host name,
 as SMTP requires (RFC 5321), and its MX record names the address; its IMAP and
-POP3 greetings name no host, but its certificate does, since STARTTLS on port 25
-serves senders that ask for no name and its ports answer every client. An SFTP server's SSH host
+POP3 greetings name no host, and IMAPS, POP3S and submissions show its
+certificate only to a client that names it, but STARTTLS shows it to anyone,
+since it serves senders that ask for no name. An SFTP server's SSH host
 certificate names its principals to any SSH client, since SSH asks for no
 server name. To keep the address itself out of sight, serve through a
 .B tunnel
@@ -23706,9 +23716,9 @@ too, a systemd journal is taken at
 as
 .B systemd\-journal\-remote
 takes it:
-.B systemd\-journal\-upload \-\-url=http://host:port
+.B "systemd-journal-upload --url=http://host:port"
 on another machine sends its journal there, and
-.B "journalctl \-o export | curl \-\-data\-binary @\- \-H 'Content\-Type: application/vnd.fdo.journal'"
+.B "journalctl -o export | curl --data-binary @- -H 'Content-Type: application/vnd.fdo.journal'"
 does as well.
 The body is read as it comes, so a backlog of any size is taken.
 Each entry is labelled

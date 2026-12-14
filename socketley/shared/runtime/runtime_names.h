@@ -31,6 +31,10 @@ bool is_entrance(const runtime_instance& rt);
 // The host an idp's issuer names, lower case and without its port or brackets; empty for any other runtime.
 std::string issuer_host(const runtime_instance& rt);
 
+// The names a mail runtime's programs ask for on its TLS ports: its --hostname, and each of its domains with every
+// name under it, as SRV and autoconfig point them to; empty for any other runtime.
+std::vector<std::string> mail_hosts(const runtime_instance& rt);
+
 // Whether `rt` is reached by its address whatever names it has: a storage without --domain, whose S3 API has no name
 // (--website-domain names its buckets' sites), or an idp whose issuer names an address.
 bool reached_by_address(const runtime_instance& rt);

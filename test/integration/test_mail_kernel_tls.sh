@@ -65,6 +65,9 @@ def message(uid):
     return b"".join(out)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+# Connected by address and naming the mail host, which IMAPS asks a client for.
+wrap = ctx.wrap_socket
+ctx.wrap_socket = lambda sock, **kw: wrap(sock, **{**kw, "server_hostname": "mail.example.test"})
 M = imaplib.IMAP4_SSL("127.0.0.1", port, ssl_context=ctx)
 M.login("alice", "alicepassword1")
 rawsock = M.sock
@@ -163,7 +166,7 @@ for cmd in k K; do
     { sleep 0.5; printf 'a LOGIN alice alicepassword1\r\n'; sleep 0.5; printf 's SELECT INBOX\r\n'; sleep 0.5
       printf 'f UID FETCH 3 BODY[]\r\n'; sleep 1.5; printf '%s\n' "$cmd"; sleep 1
       printf 'g UID FETCH 1 BODY[]\r\n'; sleep 1; printf 'z LOGOUT\r\n'; sleep 1; } |
-        timeout 20 openssl s_client -connect "127.0.0.1:$IM" -tls1_3 > "$W/ku$cmd" 2>&1
+        timeout 20 openssl s_client -connect "127.0.0.1:$IM" -servername mail.example.test -tls1_3 > "$W/ku$cmd" 2>&1
     big=$(grep -ac '^m3 line' "$W/ku$cmd"); small=$(grep -ac '^m1 line' "$W/ku$cmd")
     broken=$(grep -acE 'bad record mac|decryption failed|wrong version number|record layer failure' "$W/ku$cmd")
     if [ "$broken" = 0 ] && [ "$big" -gt 70000 ] && [ "$small" -ge 1 ]; then ok

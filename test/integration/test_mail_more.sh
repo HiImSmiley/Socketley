@@ -224,6 +224,9 @@ check "and it is gone from the storage" "$(inbox_count alice)" "1"
 r=$(python3 - "$POPS" <<'PY'
 import poplib, ssl, sys
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+# Connected by address and naming the mail host, which POP3S asks a client for.
+wrap = ctx.wrap_socket
+ctx.wrap_socket = lambda sock, **kw: wrap(sock, **{**kw, "server_hostname": "mail.example.test"})
 M = poplib.POP3_SSL("127.0.0.1", int(sys.argv[1]), context=ctx, timeout=5)
 M.user("alice"); M.pass_("alicepassword1")
 print(M.stat()[0]); M.quit()

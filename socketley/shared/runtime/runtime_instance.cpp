@@ -1721,6 +1721,8 @@ std::shared_ptr<socketley::net::name_gate> runtime_instance::name_gate()
     std::vector<std::string> names = runtime_names::of(*this, /*with_buckets=*/true);
     for (const std::string& a : m_acme_domains)
         names.push_back(runtime_names::normal(a));
+    for (std::string& h : runtime_names::mail_hosts(*this))
+        names.push_back(std::move(h));
     // An entrance has no names of its own and answers those of its routes, which it tells the gate itself.
     if (names.empty() && !runtime_names::is_entrance(*this))
         return nullptr;

@@ -142,7 +142,8 @@ elif mode == "mqtt":
     got, how = drain(s)
     print(how, len(got), connack.hex())
 elif mode == "smtp":
-    s = connect()
+    # A mail port that speaks TLS from the first byte answers a client that names the mail host.
+    s = connect(host="mail.example.test")
     banner = until(s, b"\r\n")
     s.sendall(b"QUIT\r\n")
     got, how = drain(s)
@@ -196,7 +197,7 @@ elif mode in ("resp-set", "resp-stalled"):
 elif mode in ("imapz-logout", "imapz-idle"):
     # COMPRESS DEFLATE over TLS, then LOGOUT, or nothing until the idle sweep says BYE.
     import zlib
-    s = connect()
+    s = connect(host="mail.example.test")
     f = s.makefile("rb")
     f.readline()
     s.sendall(b"a LOGIN alice alicepassword1\r\n")

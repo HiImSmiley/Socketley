@@ -855,6 +855,7 @@ bool mail_run::start(std::string& why)
             why = "the certificate or key could not be loaded";
             return false;
         }
+        check_names();
     }
     if (!m_owner.get_idp().empty())
     {
@@ -984,6 +985,22 @@ bool mail_run::start(std::string& why)
               " as " + m_hostname + ", " + std::to_string(m_spool.entries().size()) + " message(s) queued")
                  .c_str());
     return true;
+}
+
+SSL* mail_run::new_ssl(port_kind kind) const
+{
+    SSL* ssl = m_tls ? m_tls->create_ssl_server() : nullptr;
+    // The name is asked only where a person's mail program speaks TLS from the first byte, and it always sends one:
+    // another server's sender on 25 and an old client upgrading by STARTTLS often send none, and are left to come in.
+    if (ssl && kind != port_kind::imaps && kind != port_kind::pop3s && kind != port_kind::submissions)
+        tls_context::leave_names(ssl);
+    return ssl;
+}
+
+void mail_run::check_names()
+{
+    if (m_tls)
+        m_tls->check_names(m_owner.name_gate());
 }
 
 bool mail_run::certificate_to_come() const
@@ -1209,7 +1226,7 @@ void mail_run::accept_done(listener& l, struct io_uring_cqe* cqe)
             if (l.kind == port_kind::submissions || l.kind == port_kind::imaps || l.kind == port_kind::pop3s ||
                 l.kind == port_kind::sts || (l.kind == port_kind::jmap && m_tls))
             {
-                raw->ssl = m_tls ? m_tls->create_ssl_server() : nullptr;
+                raw->ssl = new_ssl(l.kind);
                 if (raw->ssl && m_kernel_tls && !tls_context::allow_kernel_tls(raw->ssl, raw->fd))
                     m_kernel_tls = false;
                 if (!raw->ssl)
@@ -1431,7 +1448,9 @@ void mail_run::tls_in(conn& c, const char* p, size_t n)
         flush(c);
         if (r < 0)
         {
-            ++m_tls_failures;
+            // A hello turned away for its name is the gate's, counted there, and no failure of TLS.
+            if (!tls_context::turned_away(c.ssl))
+                ++m_tls_failures;
             close_conn(c);
             return;
         }
@@ -1923,7 +1942,7 @@ void mail_run::conn::start_tls()
 {
     // The 220 goes in the clear, and everything after it is the handshake's.
     run->flush(*this);
-    ssl = run->m_tls ? run->m_tls->create_ssl_server() : nullptr;
+    ssl = run->new_ssl(kind);
     if (!ssl)
     {
         run->close_conn(*this);
@@ -3102,6 +3121,7 @@ void mail_run::tick()
         {
             m_tls = std::move(tls);
             m_cert_wait = false;
+            check_names();
             std::string why;
             std::vector<listener*> opened;
             if (!open_secured(why, &opened))
@@ -3303,6 +3323,7 @@ void mail_run::refresh_domains()
     m_domains = std::move(now);
     m_owner.set_resolved_domains(m_domains);
     m_hostname = m_owner.greeting_name();
+    check_names();
     std::string list;
     for (const auto& d : m_domains)
         list += (list.empty() ? "" : ", ") + d;

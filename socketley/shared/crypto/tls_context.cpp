@@ -832,6 +832,13 @@ int turned_away_ex_index()
     return idx;
 }
 
+// Set on a connection the gate leaves alone, whose context checks the names of its others.
+int unchecked_ex_index()
+{
+    static const int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return idx;
+}
+
 // The host_name of a ClientHello's server_name extension, empty when it has none.
 std::string_view hello_server_name(SSL* ssl)
 {
@@ -884,7 +891,7 @@ int server_client_hello(SSL* ssl, int* alert, void* /*arg*/)
     }
     const auto* gate = static_cast<const std::shared_ptr<const socketley::net::name_gate>*>(
         SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), gate_ex_index()));
-    if (gate && *gate && !(*gate)->admits(name))
+    if (gate && *gate && !SSL_get_ex_data(ssl, unchecked_ex_index()) && !(*gate)->admits(name))
     {
         socketley::net::name_gate::count_turned_away();
         SSL_set_ex_data(ssl, turned_away_ex_index(), reinterpret_cast<void*>(1));
@@ -2298,6 +2305,16 @@ void tls_context::send_refusal(SSL* ssl, int fd)
 #else
     (void)ssl;
     (void)fd;
+#endif
+}
+
+void tls_context::leave_names(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    if (ssl)
+        SSL_set_ex_data(ssl, unchecked_ex_index(), reinterpret_cast<void*>(1));
+#else
+    (void)ssl;
 #endif
 }
 

@@ -64,11 +64,14 @@ while [ $SECONDS -lt $end ]; do curl -s -o /dev/null "http://127.0.0.1:$S/b"; sl
 h=$(hist "runtime=st&range=60&points=12")
 expect "a runtime's last minute comes in the buckets asked for, each of its figures" \
     "$(echo "$h" | j "sorted(k for k in d if isinstance(d[k], list) and len(d[k]) == 12)")" \
-    "['conn', 'cpu', 'in', 'msg', 'out', 'rss']"
+    "['conn', 'cpu', 'dmem', 'in', 'msg', 'out', 'rss']"
+# dmem, the daemon's own memory, is the fleet's figure: a single runtime's view holds it null.
+expect "the daemon's own memory is no runtime's" "$(echo "$h" | j "all(v is None for v in d['dmem'])")" True
 expect "with the messages it was sent, per second" "$(echo "$h" | j "max(v or 0 for v in d['msg']) > 2")" True
 expect "and its memory" "$(echo "$h" | j "max(v or 0 for v in d['rss']) > 1e6")" True
 expect "a bucket without a point is null, not 0" "$(echo "$h" | j "d['msg'][0]")" None
 expect "the daemon's own is there too" "$(hist "range=60&points=12" | j "max(v or 0 for v in d['msg']) > 2")" True
+expect "and the fleet's view has the daemon's memory beside it" "$(hist "range=60&points=12" | j "max(v or 0 for v in d['dmem']) > 1e6")" True
 # The overview's line ends where its figure stands: the daemon's own memory is counted in both, as the tile says.
 expect "the daemon's own memory is a series of its own" \
     "$(curl -s -m 10 -b "$T/jar" "$U/metrics" | awk '$1=="socketley_daemon_memory_bytes" {print ($2 > 1e6)}')" 1

@@ -519,6 +519,10 @@ private:
     // A certificate the entrance has still to write, the listeners that need it waiting for it.
     bool m_cert_wait = false;
     bool certificate_to_come() const;
+    // A server-side connection for a client on a port of `kind`, null without a certificate.
+    SSL* new_ssl(port_kind kind) const;
+    // The context checks the names the runtime's programs ask for, once it has a certificate and as its domains change.
+    void check_names();
     // The listeners that take a password or speak TLS, those opened added to `opened`.
     bool open_secured(std::string& why, std::vector<listener*>* opened = nullptr);
     listener m_smtp, m_sub, m_subs, m_imap_l, m_imaps_l, m_sieve_l, m_pop3_l, m_pop3s_l, m_lmtp_l, m_sts_l, m_jmap_l,

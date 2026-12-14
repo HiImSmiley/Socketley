@@ -167,6 +167,8 @@ public:
     static bool turned_away(SSL* ssl);
     // A hello turned away for its name: its queued alert is sent on fd at once, before the caller closes it.
     static void send_refusal(SSL* ssl, int fd);
+    // A connection whose client may name no server, as on a port it upgrades by STARTTLS, is not checked by the gate.
+    static void leave_names(SSL* ssl);
 
     // ─── Kernel TLS, on a socket a runtime lends ────────────────────────────
     // start_kernel_tls changes a TLS 1.3 connection's send key and OpenSSL hands the new one to the kernel, which

@@ -29,6 +29,13 @@
 #
 # So every flag the page names must exist.  No exceptions, and adding one is
 # the wrong repair for the next failure.
+#
+# ─── ANOTHER PROGRAM'S FLAGS ────────────────────────────────────────────────
+# A command line of another program in the page (curl, journalctl, openssl)
+# is written with plain hyphens, `curl --cacert server.pem`, which this pattern
+# does not read; socketley's own flags are escaped.  So the page says by its
+# spelling whose flag it is, and a curl flag escaped like socketley's is the
+# page's mistake: 110a3fc5a8 wrote `curl \-\-data\-binary` and this file failed.
 set -euo pipefail
 
 MAN="$(dirname "$0")/../../man/socketley.1"

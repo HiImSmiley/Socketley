@@ -137,6 +137,22 @@ std::string issuer_host(const runtime_instance& rt)
     return normal(h);
 }
 
+std::vector<std::string> mail_hosts(const runtime_instance& rt)
+{
+    std::vector<std::string> out;
+    if (rt.get_type() != runtime_mail)
+        return out;
+    const auto& mail = static_cast<const mail_instance&>(rt);
+    if (!mail.get_hostname().empty())
+        out.push_back(normal(mail.get_hostname()));
+    for (const std::string& d : mail.domains())
+    {
+        out.push_back(normal(d));
+        out.push_back("*." + normal(d));
+    }
+    return out;
+}
+
 bool reached_by_address(const runtime_instance& rt)
 {
     if (rt.get_type() == runtime_storage)

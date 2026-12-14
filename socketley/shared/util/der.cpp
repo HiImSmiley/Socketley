@@ -91,6 +91,9 @@ bool read_uint(std::string_view c, int32_t& out)
     return true;
 }
 
+// The largest arc either direction takes, so that every text oid_text gives encodes back.
+static constexpr uint64_t max_arc = 1ull << 32;
+
 std::string oid(std::string_view dotted)
 {
     std::vector<uint64_t> arcs;
@@ -99,12 +102,12 @@ std::string oid(std::string_view dotted)
         const size_t dot = std::min(dotted.find('.', at), dotted.size());
         uint64_t v = 0;
         const auto r = std::from_chars(dotted.data() + at, dotted.data() + dot, v);
-        if (dot == at || r.ec != std::errc{} || r.ptr != dotted.data() + dot || v > (1ull << 32))
+        if (dot == at || r.ec != std::errc{} || r.ptr != dotted.data() + dot || v > max_arc)
             return {};
         arcs.push_back(v);
         at = dot + 1;
     }
-    if (arcs.size() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39))
+    if (arcs.size() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39) || arcs[0] * 40 + arcs[1] > max_arc)
         return {};
     std::string out;
     const auto base128 = [&out](uint64_t v)
@@ -140,7 +143,7 @@ bool oid_text(std::string_view c, std::string& dotted)
         if (v == 0 && b == 0x80)
             return false;
         v = (v << 7) | (b & 0x7F);
-        if (v > (1ull << 40))
+        if (v > max_arc)
             return false;
         if (b & 0x80)
             continue;
