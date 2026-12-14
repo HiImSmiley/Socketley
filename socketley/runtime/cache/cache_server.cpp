@@ -757,6 +757,9 @@ void cmd_config(ext_ctx& c)
         // DEL reads this switch on every call, so it is kept as a flag beside the table.
         const auto lud = x.config.find("lazyfree-lazy-user-del");
         c.ci.m_lazy_user_del = lud != x.config.end() && ieq(lud->second, "yes");
+        // DUMP's compression, read by the store that writes the payload (rdbchecksum is fixed at start, as Redis's).
+        const auto rc = x.config.find("rdbcompression");
+        c.st.dump_options().compress = rc == x.config.end() || !ieq(rc->second, "no");
         return c.out.ok();
     }
     if (ieq(sub, "resetstat"))
@@ -902,6 +905,7 @@ void cmd_restore(ext_ctx& c)
     {
         case cache_store::restore_result::busy: return c.out.err("BUSYKEY Target key name already exists.");
         case cache_store::restore_result::bad_payload: return c.out.err("ERR DUMP payload version or checksum are wrong");
+        case cache_store::restore_result::bad_format: return c.out.err("ERR Bad data format");
         case cache_store::restore_result::denied:
             return c.out.err("OOM command not allowed when used memory > 'maxmemory'.");
         case cache_store::restore_result::ok: break;
@@ -1075,9 +1079,14 @@ void cmd_debug(ext_ctx& c)
         c.ci.m_active_expire = c.a[2] != "0";
         return c.out.ok();
     }
+    if (ieq(sub, "set-skip-checksum-validation") && c.n == 3)
+    {
+        c.st.dump_options().skip_check = c.a[2] != "0";
+        return c.out.ok();
+    }
     if (ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
         ieq(sub, "listpack") || ieq(sub, "quicklist") || ieq(sub, "change-repl-id") || ieq(sub, "stringmatch-len") ||
-        ieq(sub, "set-skip-checksum-validation") || ieq(sub, "replybuffer") || ieq(sub, "dict-resizing") ||
+        ieq(sub, "replybuffer") || ieq(sub, "dict-resizing") ||
         ieq(sub, "pause-cron") || ieq(sub, "log") || ieq(sub, "script") || ieq(sub, "mark-internal-client") ||
         ieq(sub, "set-allow-access-expired") || ieq(sub, "set-disable-deny-scripts") ||
         ieq(sub, "reply-copy-avoidance") || ieq(sub, "config-rewrite-force-all") || ieq(sub, "client-eviction") ||

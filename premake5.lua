@@ -5350,6 +5350,23 @@ project "fuzz_prob"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: a RESTORE payload in Redis's RDB format, LZF and the listpack writer ───
+
+project "fuzz_rdb_payload"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_rdb_payload.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the time series' label filters (TS.MGET, TS.MRANGE, TS.QUERYINDEX) ───
 
 project "fuzz_ts_label_filter"

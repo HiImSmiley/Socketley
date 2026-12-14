@@ -4080,7 +4080,7 @@ bool cache_store::load(std::string_view path, size_t offset)
 // figure would then never come back to zero.
 void cache_store::flush_all(bool sync)
 {
-    m_enc_held.clear();
+    encoding_forget_all();
     m_blessed.clear();
     const size_t held = m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size() +
                         m_streams.size() + m_ext.size() + m_list_elems + m_set_elems + m_hash_fields + m_zset_members;

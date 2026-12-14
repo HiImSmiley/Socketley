@@ -10821,9 +10821,10 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         if (core_c_route(*this, conn, h, args, argc))
             return;
         // The runtime's settings are every shard's: a CONFIG SET reaches them all and is OK when all took it.
-        // DEBUG RELOAD and SET-ACTIVE-EXPIRE too, since every shard holds keys to reload and expire.
+        // DEBUG RELOAD, SET-ACTIVE-EXPIRE and SET-SKIP-CHECKSUM-VALIDATION too, since every shard holds keys.
         if (((h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat"))) ||
-             (h == fnv1a("debug") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("reload") || fnv1a_lower(args[1]) == fnv1a("set-active-expire")))) &&
+             (h == fnv1a("debug") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("reload") || fnv1a_lower(args[1]) == fnv1a("set-active-expire") ||
+                                                   fnv1a_lower(args[1]) == fnv1a("set-skip-checksum-validation")))) &&
             can_cross(conn) && !conn->cluster_port)
         {
             std::string raw;

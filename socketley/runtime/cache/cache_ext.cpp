@@ -219,6 +219,7 @@ bool cache_store::dump_key(std::string_view key, std::string& out)
 {
     check_expiry(key);
     out.clear();
+    if (dump_rdb(key, out)) return true;
     if (auto it = m_data.find(key); it != m_data.end())
     {
         out.push_back(static_cast<char>(dump_string));
@@ -275,14 +276,23 @@ bool cache_store::dump_key(std::string_view key, std::string& out)
 cache_store::restore_result cache_store::restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms,
                                                      bool replace)
 {
-    if (payload.size() < 11)
-        return restore_result::bad_payload;
-    uint16_t ver = 0;
-    std::memcpy(&ver, payload.data() + payload.size() - 10, 2);
-    uint64_t crc = 0;
-    std::memcpy(&crc, payload.data() + payload.size() - 8, 8);
-    if (ver != dump_version || socketley::crc::crc64nvme(payload.data(), payload.size() - 8) != crc)
-        return restore_result::bad_payload;
+    // This cache's own payload ends in its version 1 and a CRC-64/NVMe, which a Redis payload's CRC-64/Jones never
+    // matches; anything else is read as Redis's.
+    if (payload.size() >= 11)
+    {
+        uint16_t ver = 0;
+        std::memcpy(&ver, payload.data() + payload.size() - 10, 2);
+        uint64_t crc = 0;
+        std::memcpy(&crc, payload.data() + payload.size() - 8, 8);
+        if (ver == dump_version && socketley::crc::crc64nvme(payload.data(), payload.size() - 8) == crc)
+            return restore_own(key, payload, ttl_ms, replace);
+    }
+    return restore_rdb(key, payload, ttl_ms, replace);
+}
+
+cache_store::restore_result cache_store::restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms,
+                                                     bool replace)
+{
     check_expiry(key);
     if (exists(key) && !replace)
         return restore_result::busy;
@@ -502,7 +512,7 @@ std::string_view cache_store::encoding_read(std::string_view key) const
     if (auto it = m_lists.find(key); it != m_lists.end())
     {
         // A list is a listpack until it outgrows list-max-listpack-size (entries when positive, bytes when negative),
-        // and a quicklist goes back only once one packed node holds it at half that.
+        // and a quicklist goes back only when a write shrinks it to half that, as Redis converts on shrinking only.
         static constexpr size_t levels[] = {4096, 8192, 16384, 32768, 65536};
         const int64_t fill = lim.list_size;
         const size_t size_limit = fill < 0 ? levels[std::min<int64_t>(-fill, 5) - 1] : 8192;
@@ -521,13 +531,25 @@ std::string_view cache_store::encoding_read(std::string_view key) const
         }
         else
             bytes = SIZE_MAX;
+        const std::string k(key);
         if (bytes > size_limit || count > count_limit)
         {
             hold(enc_quick);
+            m_enc_qlen[k] = count;
             return "quicklist";
         }
         const bool half = fill < 0 ? bytes <= size_limit / 2 : count <= count_limit / 2;
-        if (held == enc_quick && (large || !half)) return "quicklist";
+        if (held == enc_quick)
+        {
+            const auto seen = m_enc_qlen.find(k);
+            const bool shrunk = seen == m_enc_qlen.end() || count < seen->second;
+            if (large || !half || !shrunk)
+            {
+                m_enc_qlen[k] = count;
+                return "quicklist";
+            }
+            if (seen != m_enc_qlen.end()) m_enc_qlen.erase(seen);
+        }
         if (held_it != m_enc_held.end()) m_enc_held.erase(held_it);
         return "listpack";
     }

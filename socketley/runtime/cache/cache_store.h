@@ -53,10 +53,13 @@ public:
     bool score_of(std::string_view member, double& out) const { return order.score_of(member, out); }
 
     // A member that is not in the set yet.
-    void add(double score, std::string_view member) { order.emplace(score, member); }
+    void add(double score, std::string_view member) { order.emplace(packed_score(score), member); }
 
     // A member that is, moved from `old` to `score`.
-    void rescore(std::string_view member, double old, double score) { order.rescore(old, member, score); }
+    void rescore(std::string_view member, double old, double score) { order.rescore(old, member, packed_score(score)); }
+
+    // The packed form keeps an integral score as an integer, as Redis's listpack does, so -0 is 0 there.
+    double packed_score(double score) const { return score == 0 && !order.big() ? 0.0 : score; }
 
     void remove(std::string_view member, double old) { order.erase(old, member); }
 
@@ -735,9 +738,18 @@ public:
     // One key's whole value and deadline as DUMP's payload (cache_ext.cpp), and the key made from one; false where
     // the key is missing or the payload is not one.
     bool dump_key(std::string_view key, std::string& out);
-    enum class restore_result { ok, busy, bad_payload, denied };
+    enum class restore_result { ok, busy, bad_payload, bad_format, denied };
+    // How DUMP writes a payload and RESTORE checks one: rdbcompression and DEBUG SET-SKIP-CHECKSUM-VALIDATION.
+    struct dump_opts
+    {
+        bool compress{true}, skip_check{false};
+    };
+    dump_opts& dump_options() { return m_dump; }
     restore_result restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     static void dump_value(const ext_value& v, std::string& out);
+    // The value in Redis's RDB object format (cache_rdb.cpp): strings, lists, sets, sorted sets and hashes, false for
+    // any other type, which keeps this cache's own payload.
+    bool dump_rdb(std::string_view key, std::string& out) const;
     // The type name, encoding and element count OBJECT and MEMORY read.
     std::string_view encoding(std::string_view key) const;
     // The elements Redis's lazyfree counts for this key's value (LAZYFREE_THRESHOLD is 64).
@@ -749,7 +761,13 @@ public:
         int64_t hash_entries{512}, hash_value{64};
         int64_t set_intset{512}, set_entries{128}, set_value{64};
     };
-    enc_limits& encoding_limits() { m_enc_track = true; return m_enc_lim; }
+    enc_limits& encoding_limits()
+    {
+        // The keys written under the old limits are looked at under them before the caller changes one.
+        m_enc_track = true;
+        encoding_settle();
+        return m_enc_lim;
+    }
     // Once an encoding was asked for, each write's keys are looked at before the next command, so a form Redis leaves
     // only upwards is kept even when nobody looked between the growing and the shrinking.
     bool encoding_tracked() const { return m_enc_track; }
@@ -765,9 +783,23 @@ public:
     // while it shrinks, a set or hash that once outgrew its packed form) holds it until the key goes.
     void encoding_forget(std::string_view key)
     {
-        if (__builtin_expect(!m_enc_held.empty(), 0)) m_enc_held.erase(std::string(key));
+        if (__builtin_expect(!m_enc_held.empty(), 0))
+        {
+            m_enc_held.erase(std::string(key));
+            if (!m_enc_qlen.empty()) m_enc_qlen.erase(std::string(key));
+        }
     }
-    void encoding_forget_all() { m_enc_held.clear(); }
+    void encoding_forget_all()
+    {
+        m_enc_held.clear();
+        m_enc_qlen.clear();
+    }
+    // A list held as a quicklist whatever its size, as Redis keeps one it loaded in that form, until it shrinks.
+    void encoding_quick(std::string_view key, size_t len)
+    {
+        m_enc_held[std::string(key)] = enc_quick;
+        m_enc_qlen[std::string(key)] = len;
+    }
     static constexpr uint8_t enc_raw = 8, enc_quick = 1, enc_set_listpack = 1, enc_table = 2;
     void encoding_raw(std::string_view key) { m_enc_held[std::string(key)] = enc_raw; }
 
@@ -1276,9 +1308,15 @@ private:
     enc_limits m_enc_lim;
     // What encoding() learned and keeps: per key the lowest form it may still report (see encoding_forget).
     mutable std::unordered_map<std::string, uint8_t> m_enc_held;
+    // A held quicklist's length when last looked at, so only a list that shrank since can go back to a listpack.
+    mutable std::unordered_map<std::string, size_t> m_enc_qlen;
     mutable std::vector<std::string> m_enc_pending;
     std::string_view encoding_read(std::string_view key) const;
     mutable bool m_enc_track{false};
+    dump_opts m_dump;
+    // RESTORE of a payload in this cache's own format, and of one in Redis's.
+    restore_result restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
+    restore_result restore_rdb(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     key_expiry_observer m_on_kexp{nullptr};
     void* m_on_kexp_ctx{nullptr};
     void put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only = false);
