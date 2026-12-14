@@ -16,6 +16,7 @@
 #include "cjk_dict.h"
 #include "../persist/read_file.h"
 #include "../persist/replaced_file.h"
+#include "../loop/parallel_batch.h"
 #include "../util/xxhash.h"
 
 namespace socketley::search
@@ -1021,13 +1022,12 @@ void index::seed_live(const view& v)
     m_live->store(std::move(next));
 }
 
-void index::carry_live(const staged_batch& staged, const built_batch& built)
+void index::carry_live(const staged_batch& staged, const segment& sg)
 {
     const auto now = m_live->load();
     if (!now || now->fields.empty())
         return;
     auto next = std::make_shared<live_state>(*now);
-    const segment& sg = *built.seg;
     bitmap written;
     for (size_t i = 0; i < sg.size(); ++i)
         written.add(sg.ordinals[i]);
@@ -1584,6 +1584,93 @@ built_batch index::build(staged_batch& staged, bool ram, socketley::parallel_bat
         }
         return n;
     };
+    // A batch of many documents, where the index splits no compounds by the batch's words, is built as up to four
+    // segments of at least split_docs documents at once, one a lane, each with all of its own work, files too.
+    constexpr size_t split_docs = 1024;
+    const size_t k = lanes && !staged.rebuild && !b.ram && !staged.settings->roles.decompound && staged.fields.size()
+                         ? std::min<size_t>({lanes->lanes(), 4, staged.docs.size() / split_docs})
+                         : 1;
+    if (k >= 2)
+    {
+        std::sort(staged.docs.begin(), staged.docs.end(),
+                  [](const staged_doc& x, const staged_doc& y) { return x.o < y.o; });
+        std::vector<std::vector<staged_doc>> part(k);
+        const size_t n = staged.docs.size();
+        for (size_t i = 0; i < k; ++i)
+            part[i].assign(std::make_move_iterator(staged.docs.begin() + static_cast<std::ptrdiff_t>(n * i / k)),
+                           std::make_move_iterator(staged.docs.begin() + static_cast<std::ptrdiff_t>(n * (i + 1) / k)));
+        std::vector<field_map> fm(k, staged.fields);
+        std::vector<std::shared_ptr<segment>> segs(k);
+        lanes->run(k, [&](size_t i, unsigned) {
+            segs[i] = build_segment(part[i], i == 0 ? staged.tombstones : std::vector<ordinal>{}, fm[i], *cutter,
+                                    &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()),
+                                    nullptr);
+        }, 2);
+        bool same = true;
+        for (const field_map& f : fm)
+            same = same && f.size() == staged.fields.size();
+        if (same)
+        {
+            std::vector<uint64_t> id(k);
+            for (size_t i = 0; i < k; ++i)
+                id[i] = m_next_seg->fetch_add(1);
+            std::vector<std::string> why(k);
+            std::vector<char> ok(k, 1);
+            lanes->run(k, [&](size_t i, unsigned) {
+                segment& seg = *segs[i];
+                seg.index_keys();
+                if (m_opts.dir.empty())
+                    return;
+                if (!seg.ordinals.empty())
+                {
+                    std::string file;
+                    doc_writer w([&file](std::string_view block) {
+                        file.append(block);
+                        return true;
+                    });
+                    for (const std::string& d : seg.docs)
+                        w.add(d);
+                    w.finish();
+                    seg.doc_index = w.take();
+                    if (!write_file(seg_name(id[i]) + ".d", file, why[i]))
+                        ok[i] = 0;
+                }
+                std::string bytes;
+                seg.write(bytes);
+                const bool any = !seg.ordinals.empty() || !seg.tombstones.empty();
+                if (ok[i] && !write_vectors_file(m_opts.dir, id[i], seg, m_opts.sync, why[i]))
+                    ok[i] = 0;
+                if (ok[i] && any && !write_file(seg_name(id[i]), bytes, why[i]))
+                    ok[i] = 0;
+                if (ok[i] && any && !seg.page_out(m_opts.dir + "/" + seg_name(id[i]), why[i]))
+                    ok[i] = 0;
+                if (ok[i] && !seg.doc_index.empty() && !attach_docs(seg, id[i], why[i]))
+                    ok[i] = 0;
+            }, 2);
+            std::vector<uint64_t> ids = staged.at ? staged.seg_ids : m_seg_ids;
+            for (size_t i = 0; i < k; ++i)
+                if (!segs[i]->ordinals.empty() || !segs[i]->tombstones.empty())
+                    ids.push_back(id[i]);
+            b.manifest = manifest_text(ids, staged.fields, staged.settings_text, staged.primary_key);
+            for (size_t i = 0; i < k && b.ok; ++i)
+                if (!ok[i])
+                {
+                    b.ok = false;
+                    b.error = why[i];
+                }
+            if (b.ok && !m_opts.dir.empty() && !write_file("MANIFEST", b.manifest, b.error))
+                b.ok = false;
+            b.seg_id = id[0];
+            b.seg = std::move(segs[0]);
+            for (size_t i = 1; i < k; ++i)
+                b.more.emplace_back(std::move(segs[i]), id[i]);
+            return b;
+        }
+        // A field new to the index numbered apart in each part: the batch is built as one segment instead.
+        staged.docs.clear();
+        for (auto& p : part)
+            std::move(p.begin(), p.end(), std::back_inserter(staged.docs));
+    }
     auto seg = build_segment(staged.docs, staged.rebuild ? std::vector<ordinal>{} : staged.tombstones, staged.fields,
                              *cutter, &staged.settings->roles, vocabulary, staged.primary_key.value_or(std::string()),
                              lanes);
@@ -1645,14 +1732,25 @@ void index::publish(staged_batch& staged, built_batch& built)
         if (built.ram)
             m_ram_ids.push_back(built.seg_id);
     }
+    for (const auto& [seg, id] : built.more)
+        if (!seg->ordinals.empty())
+        {
+            segs.push_back(seg);
+            ids.push_back(id);
+        }
     // The live fields' values brought along before the keys move to their new ordinals.
-    carry_live(staged, built);
+    carry_live(staged, *built.seg);
+    for (const auto& [seg, id] : built.more)
+        carry_live(staged, *seg);
     for (const std::string& k : staged.deleted_keys)
         m_keys.erase(k);
     if (staged.rebuild)
         m_keys.clear();
     for (size_t i = 0; i < built.seg->size(); ++i)
         m_keys[built.seg->keys[i]] = built.seg->ordinals[i];
+    for (const auto& [seg, id] : built.more)
+        for (size_t i = 0; i < seg->size(); ++i)
+            m_keys[seg->keys[i]] = seg->ordinals[i];
     republish(std::move(segs), std::move(ids), std::make_shared<field_map>(std::move(staged.fields)), staged.settings,
               staged.settings_text, staged.primary_key);
 }

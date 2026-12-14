@@ -1077,6 +1077,83 @@ std::map<ordinal, double> phrase(const view& v, const field_stats& stats, const 
 
 }   // namespace reference
 
+TEST_CASE("a large batch built as several segments at once answers as the one segment the caller builds, reopened too")
+{
+    char tmpl[] = "/tmp/skl-search-XXXXXX";
+    REQUIRE(::mkdtemp(tmpl));
+    socketley::parallel_batch lanes(4);
+    std::string why;
+    search_index::options o;
+    o.sync = false;
+    o.max_segments = 64;
+    o.dir = std::string(tmpl) + "/split";
+    auto split = search_index::create(o, std::string("id"), why);
+    REQUIRE(split);
+    o.dir = std::string(tmpl) + "/one";
+    auto one = search_index::create(o, std::string("id"), why);
+    REQUIRE(one);
+    const auto ops_of = [](int from, int to, int round, int gone_from, int gone_to) {
+        std::vector<write_op> ops;
+        for (int i = from; i < to; ++i)
+        {
+            write_op op;
+            op.k = write_op::kind::replace;
+            op.doc = parse("{\"id\":\"" + std::to_string(i) + "\",\"t\":\"w" + std::to_string(i % 97) + " r" +
+                           std::to_string(round) + " common\",\"n\":" + std::to_string(i % 7) + "}");
+            ops.push_back(std::move(op));
+        }
+        for (int i = gone_from; i < gone_to; ++i)
+        {
+            write_op op;
+            op.k = write_op::kind::remove;
+            op.key = std::to_string(i);
+            ops.push_back(std::move(op));
+        }
+        return ops;
+    };
+    const auto write = [&](search_index& ix, std::vector<write_op> ops) {
+        staged_batch st = ix.stage(ops, std::nullopt);
+        REQUIRE(st.error.empty());
+        built_batch b = ix.build(st, false, &ix == split.get() ? &lanes : nullptr);
+        REQUIRE_MESSAGE(b.ok, b.error);
+        ix.publish(st, b);
+    };
+    // The first batch meets every field first and is built as one; the second replaces 2000 documents, adds 1000 and
+    // deletes 100 others, and is built in parts; the third replaces and deletes documents of the second's last part.
+    for (search_index* ix : {split.get(), one.get()})
+    {
+        write(*ix, ops_of(0, 3000, 0, 0, 0));
+        write(*ix, ops_of(1000, 4000, 1, 0, 100));
+        write(*ix, ops_of(3500, 3600, 2, 3600, 3620));
+    }
+    CHECK(split->current()->segs.size() > one->current()->segs.size());
+    const auto same = [&](const search_index& a, const search_index& b) {
+        const view& va = *a.current();
+        const view& vb = *b.current();
+        CHECK(va.size() == 3880);
+        CHECK(vb.size() == 3880);
+        for (int i = 0; i < 4000; ++i)
+        {
+            const std::string id = std::to_string(i);
+            const auto oa = va.find_key(id), ob = vb.find_key(id);
+            REQUIRE(oa.has_value() == ob.has_value());
+            CHECK(oa.has_value() == (i >= 100 && (i < 3600 || i >= 3620)));
+            if (oa)
+                CHECK(std::string(va.doc(*oa).text) == std::string(vb.doc(*ob).text));
+        }
+        for (const char* text : {"common", "r0", "r1", "r2", "w5", "w5 r1", "w96 common"})
+            CHECK(ids(va, q(text)) == ids(vb, q(text)));
+        CHECK(ids(va, q("r0")).size() == ids(vb, q("r0")).size());
+    };
+    same(*split, *one);
+    split.reset();
+    o.dir = std::string(tmpl) + "/split";
+    auto again = search_index::open(o, why);
+    REQUIRE_MESSAGE(again, why);
+    same(*again, *one);
+    if (std::system(("rm -rf " + std::string(tmpl)).c_str()) != 0) {}
+}
+
 TEST_CASE("words and phrases answer as the hash-map nodes did: the same documents, the same scores, over batches, "
           "replacements, deletes, merges and an index on disk")
 {

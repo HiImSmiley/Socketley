@@ -353,6 +353,8 @@ struct built_batch
     std::vector<std::shared_ptr<const segment>> sources;   // the same segments, which a later view is searched for
     uint64_t seg_id{0};
     std::string manifest;
+    // The batch's further segments, built beside the first from the documents after its own.
+    std::vector<std::pair<std::shared_ptr<const segment>, uint64_t>> more;
     // Built in memory alone, its documents inline: no file until a flush writes it with the others.
     bool ram{false};
     bool ok{true};
@@ -482,7 +484,7 @@ private:
     std::shared_ptr<live_slot> m_live{std::make_shared<live_slot>()};
     // The live fields brought along by a published batch: a live field is its source's, so a document written again
     // keeps its value whatever its text says, a new one takes its text's, a deleted one loses its own.
-    void carry_live(const staged_batch& staged, const built_batch& built);
+    void carry_live(const staged_batch& staged, const segment& sg);
     // Fields the settings make live and the slot does not hold yet, filled in from `v`'s documents; a reader, which
     // publishes no batches, brings the values from the view it read before to `v` as carry_live() does.
     void seed_live(const view& v);
