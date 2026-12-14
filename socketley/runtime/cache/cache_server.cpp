@@ -704,14 +704,17 @@ void cmd_restore(ext_ctx& c)
     if (!replace && c.st.exists(c.a[1])) return c.out.err("BUSYKEY Target key name already exists.");
     if (!pi64(c.a[2], ttl)) return c.out.not_int();
     if (ttl < 0) return c.out.err("ERR Invalid TTL value, must be >= 0");
+    // A relative TTL that runs past the clock's end when added to now is refused, as Redis refuses it.
+    if (!abs && ttl > 0 && ttl > INT64_MAX - c.now_ms()) return c.out.err("ERR invalid expire time in 'restore' command");
     if (abs && ttl > 0)
     {
         ttl -= c.now_ms();
         if (ttl <= 0)
         {
-            // Already past: Redis takes it and deletes it at once.
+            // Already past: Redis takes it and deletes it at once, and counts it among the expired keys.
             c.st.check_expiry(c.a[1]);
             if (c.st.exists(c.a[1]) && !replace) return c.out.err("BUSYKEY Target key name already exists.");
+            ++c.ci.m_stat_keys_expired;
             if (c.st.del(c.a[1])) c.notify('g', "del", c.a[1]);
             c.repl();
             return c.out.ok();
@@ -861,8 +864,16 @@ void cmd_debug(ext_ctx& c)
     if (ieq(sub, "set-active-expire") || ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
         ieq(sub, "listpack") || ieq(sub, "quicklist") || ieq(sub, "change-repl-id") || ieq(sub, "stringmatch-len") ||
         ieq(sub, "set-skip-checksum-validation") || ieq(sub, "replybuffer") || ieq(sub, "dict-resizing") ||
-        ieq(sub, "pause-cron") || ieq(sub, "log") || ieq(sub, "script"))
+        ieq(sub, "pause-cron") || ieq(sub, "log") || ieq(sub, "script") || ieq(sub, "mark-internal-client") ||
+        ieq(sub, "set-allow-access-expired") || ieq(sub, "set-disable-deny-scripts") ||
+        ieq(sub, "reply-copy-avoidance") || ieq(sub, "config-rewrite-force-all") || ieq(sub, "client-eviction") ||
+        ieq(sub, "drop-cluster-packet-filter") || ieq(sub, "set-crash-watchdog-timeout") ||
+        ieq(sub, "aof-flush-sleep") || ieq(sub, "aof-flush-force") || ieq(sub, "hotkeys-shift-start") ||
+        ieq(sub, "enable-keymeta-runtime-registration"))
         return c.out.ok();
+    // DEBUG ERROR answers the text it was given as an error, as Redis does for its tests of error replies.
+    if (ieq(sub, "error") && c.n == 3) return c.out.err(c.a[2]);
+    if (ieq(sub, "stringmatch-test")) return c.out.simple("Apparently Redis did not crash: test passed");
     c.out.err("ERR unknown subcommand or wrong number of arguments for '" + std::string(sub) + "'. Try DEBUG HELP.");
 }
 
