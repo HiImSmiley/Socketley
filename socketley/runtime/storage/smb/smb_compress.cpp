@@ -1,4 +1,5 @@
 #include "smb_compress.h"
+#include "../../../shared/util/string_fill.h"
 
 #include <algorithm>
 #include <cstring>
@@ -57,7 +58,7 @@ std::string stream_of(compress_choice c, const uint8_t* p, size_t n)
     std::string out;
     if (c.algorithm == static_cast<uint16_t>(xpress::algorithm::lz77))
     {
-        out.resize_and_overwrite(xpress::lz77_bound(n), [p, n](char* d, size_t)
+        socketley::string_fill(out, xpress::lz77_bound(n), [p, n](char* d, size_t)
         {
             return xpress::lz77_compress(p, n, reinterpret_cast<uint8_t*>(d));
         });
@@ -65,7 +66,7 @@ std::string stream_of(compress_choice c, const uint8_t* p, size_t n)
     else if (c.algorithm == static_cast<uint16_t>(xpress::algorithm::lz77_huffman))
     {
         const size_t cap = n + n / 8 + 1024;
-        out.resize_and_overwrite(cap, [p, n](char* d, size_t cap)
+        socketley::string_fill(out, cap, [p, n](char* d, size_t cap)
         {
             return xpress::huffman_compress(p, n, reinterpret_cast<uint8_t*>(d), cap);
         });
@@ -97,7 +98,7 @@ bool open_compressed(std::string_view frame, const std::vector<uint16_t>& allowe
         const std::string_view head = frame.substr(compress_header_size, offset);
         const std::string_view body = frame.substr(compress_header_size + offset);
         bool ok = false;
-        out.resize_and_overwrite(offset + original, [&](char* d, size_t)
+        socketley::string_fill(out, offset + original, [&](char* d, size_t)
         {
             std::memcpy(d, head.data(), head.size());
             ok = xpress::decompress(static_cast<xpress::algorithm>(a), bytes(body), body.size(),
@@ -109,7 +110,7 @@ bool open_compressed(std::string_view frame, const std::vector<uint16_t>& allowe
     if (!chained || original > limit)
         return false;
     bool ok = true;
-    out.resize_and_overwrite(original, [&](char* d, size_t)
+    socketley::string_fill(out, original, [&](char* d, size_t)
     {
         size_t ip = 8, op = 0;
         while (ok && ip < frame.size())

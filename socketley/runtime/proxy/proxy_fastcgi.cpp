@@ -8,6 +8,7 @@
 // /upload.jpg/x.php is never handed to the interpreter, whatever cgi.fix_pathinfo says.
 
 #include "proxy_instance.h"
+#include "../../shared/util/string_fill.h"
 
 #include <algorithm>
 #include <cctype>
@@ -727,7 +728,7 @@ void proxy_instance::fcgi_file_next(proxy_client_connection* conn, bool inline_c
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(f.left, file_window));
     // Sized without being cleared, the read writing every byte that is sent, and in a kept buffer when one fits.
     socketley::spare::take(f.buf, n);
-    f.buf.resize_and_overwrite(n, [](char*, size_t len) { return len; });
+    socketley::string_room(f.buf, n);
     f.reading = true;
     std::shared_ptr<fcgi_file> keep = conn->file;
     if (!m_files->io.pread(f.fd, f.buf.data(), n, f.off,

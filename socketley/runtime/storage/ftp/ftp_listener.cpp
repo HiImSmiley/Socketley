@@ -1,4 +1,5 @@
 #include "ftp_listener.h"
+#include "../../../shared/util/string_fill.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -2138,7 +2139,7 @@ void listener::impl::pump(const std::shared_ptr<dat>& d)
         return;
     const auto n = static_cast<uint32_t>(std::min<uint64_t>(read_piece, x->end - x->pos));
     auto buf = std::make_shared<std::string>();
-    buf->resize_and_overwrite(n, [](char*, size_t k) { return k; });
+    socketley::string_room(*buf, n);
     x->reading = true;
     auto alive_l = alive;
     std::weak_ptr<ctl> weak = c;

@@ -2,6 +2,7 @@
 // capabilities and user, Login Flow v2, remote.php/dav's files on the WebDAV of /~dav/ (whose answers then carry the
 // oc: properties and hrefs under the client's root), and chunked uploads v2 made into one file by the file layer.
 #include "storage_run.h"
+#include "../../shared/util/string_fill.h"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -1025,7 +1026,7 @@ void storage_run::nc_assemble(const std::shared_ptr<conn>& c, std::string bucket
                     return;
                 }
                 const auto n = static_cast<uint32_t>(std::min<uint64_t>(4u << 20, p.meta.size - j->part_off));
-                j->buf.resize_and_overwrite(n, [](char*, size_t k) { return k; });
+                socketley::string_room(j->buf, n);
                 backing->read_into_as(c, s, p.key, j->part_off, n, j->buf.data(),
                                       [this, weak, j, again](fs::fs_err re, uint32_t got)
                 {

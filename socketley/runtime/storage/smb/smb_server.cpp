@@ -1,4 +1,5 @@
 #include "smb_server.h"
+#include "../../../shared/util/string_fill.h"
 #include "smb_ifinfo.h"
 
 #include <algorithm>
@@ -6049,7 +6050,7 @@ void connection::do_read(const std::shared_ptr<work>& w, const header& h, uint64
     // A buffer of a sent answer's when one is kept (spare_buffers, H8): no fault-and-zero of a fresh MiB per READ.
     auto buf = std::make_shared<std::string>();
     socketley::spare::take(*buf, head + q.length);
-    buf->resize_and_overwrite(head + q.length, [](char*, size_t n) { return n; });
+    socketley::string_room(*buf, head + q.length);
     char* dst = buf->data() + head;
     auto alive = m_alive;
     const auto give = [this, alive, q, r, buf, room, head](fs::fs_err e, uint32_t got)

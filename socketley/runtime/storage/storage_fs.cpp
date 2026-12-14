@@ -6,6 +6,7 @@
 // a removal a DeleteObject. The user an SMB client names is an access key, and its secret is the password, as the
 // WebDAV drive signs in.
 #include "storage_fs.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/net/bind_address.h"
 
 #include <algorithm>
@@ -1093,7 +1094,7 @@ public:
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
         auto buf = std::make_shared<std::string>();
-        buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+        socketley::string_room(*buf, len);
         read_into(off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
         {
             buf->resize(e == fs::fs_err::ok ? got : 0);
@@ -3208,7 +3209,7 @@ public:
     void read(uint64_t off, uint32_t len, std::function<void(fs::fs_err, std::string)> cb) override
     {
         auto buf = std::make_shared<std::string>();
-        buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+        socketley::string_room(*buf, len);
         read_into(off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
         {
             buf->resize(e == fs::fs_err::ok ? got : 0);
@@ -6377,7 +6378,7 @@ void storage_backing::read(const fs::who& w, const fs::share& s, std::string key
                            std::function<void(fs::fs_err, std::string)> cb)
 {
     auto buf = std::make_shared<std::string>();
-    buf->resize_and_overwrite(len, [](char*, size_t n) { return n; });
+    socketley::string_room(*buf, len);
     read_into(w, s, std::move(key), off, len, buf->data(), [buf, cb = std::move(cb)](fs::fs_err e, uint32_t got)
     {
         buf->resize(e == fs::fs_err::ok ? got : 0);

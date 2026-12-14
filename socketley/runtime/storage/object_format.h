@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../../shared/http/conditional.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/storage/fs_time.h"
 
 #include "checksum.h"
@@ -616,7 +617,7 @@ size_t object_header_len(std::string_view key, const object_meta& m);
 inline constexpr uint32_t header_read_bytes = 64 * 1024;
 inline char* header_room(std::string& buf)
 {
-    buf.resize_and_overwrite(header_read_bytes, [](char*, size_t n) { return n; });
+    socketley::string_room(buf, header_read_bytes);
     return buf.data();
 }
 

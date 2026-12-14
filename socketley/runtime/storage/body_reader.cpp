@@ -1,4 +1,5 @@
 #include "body_reader.h"
+#include "../../shared/util/string_fill.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -21,7 +22,7 @@ constexpr size_t open_inline_max = 64 * 1024;
 // Sized without zeroing, since the read, or the open of every chunk it read, writes each byte a window hands out.
 void sized_for_overwrite(std::string& b, size_t n)
 {
-    b.resize_and_overwrite(n, [](char*, size_t len) { return len; });
+    socketley::string_room(b, n);
 }
 
 // Whether a window that has reached plaintext `end` takes chunk `c` too: one holding bytes before it, or an

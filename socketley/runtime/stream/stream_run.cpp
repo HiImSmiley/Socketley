@@ -1,4 +1,5 @@
 #include "stream_run.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/util/disk_room.h"
 #include "stream_node_frames.h"
 #include "../../shared/ipc/exit_bound.h"
@@ -1393,7 +1394,7 @@ void stream_run::cold_fill(const std::shared_ptr<kconn>& c)
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(p.len - c->cold_ahead, cold_chunk));
         auto r = std::make_shared<kconn::cold_read>();
         // Sized without being cleared: the read fills every byte it returns, and what it does not is cut off.
-        r->buf.resize_and_overwrite(n, [](char*, size_t k) { return k; });
+        socketley::string_room(r->buf, n);
         // The read's own descriptor, so a connection closed meanwhile does not leave the ring reading a closed one.
         const int rfd = ::dup(p.fd);
         if (rfd < 0)

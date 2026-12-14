@@ -1,4 +1,5 @@
 #include "../../shared/net/reconnect_policy.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/net/socket_tuning.h"
 #include "client_instance.h"
 #include "../../shared/net/unix_listener.h"
@@ -1963,7 +1964,7 @@ void client_instance::tls_feed(conn_t* conn, const char* data, size_t len)
     {
         int n = 0;
         const size_t at = conn->partial.size();
-        conn->partial.resize_and_overwrite(at + record, [&](char* p, size_t) {
+        socketley::string_fill(conn->partial, at + record, [&](char* p, size_t) {
             n = tls_context::ssl_read(conn->ssl, p + at, static_cast<int>(record));
             return at + (n > 0 ? static_cast<size_t>(n) : 0);
         });

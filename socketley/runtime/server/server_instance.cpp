@@ -1,4 +1,5 @@
 #include "../../shared/net/reconnect_policy.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/net/name_gate.h"
 #include "../../shared/crypto/cert_keeper.h"
 #include "../../shared/net/socket_tuning.h"
@@ -4041,7 +4042,7 @@ void server_instance::stream_file_more(server_connection* conn, bool force)
     // Read into the string's own storage, so the piece is moved into the queue
     // rather than copied into it; sized without being cleared, since the read
     // writes every byte that is kept.
-    conn->stream_buf.resize_and_overwrite(want, [](char*, size_t len) { return len; });
+    socketley::string_room(conn->stream_buf, want);
     conn->stream_req = { this, conn->stream_buf.data(), conn->fd,
                          static_cast<uint32_t>(want), op_file_read, conn->generation };
     if (!m_loop->submit_file_read(conn->stream_fd, conn->stream_buf.data(),

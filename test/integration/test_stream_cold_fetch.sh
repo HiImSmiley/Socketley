@@ -8,6 +8,9 @@
 #     that read back out of place, or a batch whose CRC does not match)
 #   * a read ahead of the piece's position counted twice or not at all (an answer longer or shorter than its length)
 #   * the cold path not taken at all, so nothing here is what it says (copied_bytes stays 0)
+#   * a last read of 16 to 29 bytes given a buffer longer than it: libstdc++ 12, the packages' library, grew the empty
+#     string to 30 for it, and the 1 MiB + 20 bytes answer carried ten bytes more than its frame, which the next
+#     answer on the connection was read from
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -40,6 +43,7 @@ daemon_start "$BIN"
     || bad "the stream is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 "$BIN" cf topic create cold --partitions 1 --config max.message.bytes=4194304 >/dev/null 2>&1 || bad "topic cold is made" ""
+"$BIN" cf topic create tail --partitions 1 --config max.message.bytes=4194304 >/dev/null 2>&1 || bad "topic tail is made" ""
 
 tally_to_end < <(timeout 240 python3 -u - "$P" "$HERE" "$DISK/d" "$BIN" 2>&1 <<'PY'
 import os, subprocess, sys, time
@@ -86,6 +90,48 @@ for _ in range(40):
         break
     time.sleep(0.25)
 check("and it came out of the disk through the ring, not by sendfile", got > 0, "%d bytes read through memory" % got)
+# Two batches of 1 MiB and 20 bytes together, read out of the disk as one read of 1 MiB and one of 20 bytes.
+want = (1 << 20) + 20
+now = int(time.time() * 1000)
+def sized(n):
+    return k.batch([(b"t", b"v" * n, [])], base_ts=now)
+first = sized(600000)
+lo, hi = 0, want
+while lo < hi:
+    mid = (lo + hi) // 2
+    if len(first) + len(sized(mid)) < want:
+        lo = mid + 1
+    else:
+        hi = mid
+second = sized(lo)
+check("two batches make 1 MiB and 20 bytes", len(first) + len(second) == want, len(first) + len(second))
+for b in (first, second):
+    _, e, _ = k.produce(c, "tail", 0, b, acks=1)
+    check("a batch of the tail topic is taken", not e, e)
+time.sleep(1)
+for f in [os.path.join(r, f) for r, _, fs in os.walk(D) for f in fs if f.endswith(".log") and "tail" in r]:
+    fd = os.open(f, os.O_RDONLY)
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    os.close(fd)
+before = stat("copied_bytes")
+try:
+    e, part = k.fetch(c, "tail", 0, 0, max_bytes=8 << 20)
+    blob = part[4] if part else b""
+    vals = [r[2] for b in k.read_batches(blob) for r in b[2]]
+    check("the 1 MiB and 20 bytes read back as they were sent",
+          not e and len(blob) == want and vals == [b"v" * 600000, b"v" * lo], (e, len(blob), [len(v) for v in vals]))
+    e, part = k.fetch(c, "tail", 0, 2)
+    check("and the next answer on the connection is its own, with nothing of the last read before it",
+          not e and part is not None and part[4] == b"", (e, part and len(part[4])))
+except Exception as x:
+    check("and the next answer on the connection is its own, with nothing of the last read before it", False, repr(x))
+for _ in range(40):
+    got = stat("copied_bytes") - before
+    if got >= want:
+        break
+    time.sleep(0.25)
+check("and the tail topic too came out of the disk through the ring", got >= want, "%d bytes read through memory" % got)
 print("end")
 PY
 )

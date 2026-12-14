@@ -1,6 +1,7 @@
 // The wire side of a storage run: accepting, reading, writing, HTTP framing,
 // the streaming of a body into an object and of an object out to a socket.
 #include "storage_run.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/net/bind_address.h"
 #include <openssl/crypto.h>
 
@@ -2965,7 +2966,7 @@ void storage_run::file_pump(const std::shared_ptr<conn>& c)
 
     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(c->file_left, stream_chunk));
     // Sized without being cleared: the read writes every byte the answer takes.
-    c->sbuf.resize_and_overwrite(n, [](char*, size_t len) { return len; });
+    socketley::string_room(c->sbuf, n);
     std::weak_ptr<conn> weak = c;
     if (!m_io.pread(c->file_fd, c->sbuf.data(), n, c->file_off,
             [this, weak](int64_t res)

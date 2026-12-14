@@ -1,4 +1,5 @@
 #include "segment_log.h"
+#include "../util/string_fill.h"
 
 #include "segment_log_codec.h"
 #include "segment_log_files.h"
@@ -1081,7 +1082,7 @@ void log::read_async(int64_t offset, uint32_t max_bytes, std::function<void(read
         return done(st, {});
     auto* r = new async_read;
     r->fd = ::dup(sp.fd);
-    r->buf.resize_and_overwrite(sp.len, [](char*, size_t n) { return n; });
+    socketley::string_room(r->buf, sp.len);
     r->done = std::move(done);
     r->req.owner = &m_ring;
     r->req.buffer = reinterpret_cast<char*>(r);
