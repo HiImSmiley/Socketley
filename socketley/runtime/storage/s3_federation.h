@@ -13,6 +13,7 @@
 #include <openssl/types.h>
 
 #include "../../shared/crypto/jwt_verify.h"
+#include "../../shared/crypto/oidc_token.h"
 #include "../../shared/persist/file_stamp.h"
 
 namespace socketley::storage
@@ -84,18 +85,14 @@ bool federation_user_name(std::string_view user);
 
 // ---- OIDC ----
 
-// A clock up to a minute off either way still takes a token that is on time.
-inline constexpr int64_t oidc_leeway_secs = 60;
-// The longest token taken, past every IdP's in practice.
-inline constexpr size_t  jwt_max_bytes = 16384;
+// A clock up to a minute off either way still takes a token that is on time, and the longest token taken (oidc_token.h).
+inline constexpr int64_t oidc_leeway_secs = socketley::oidc::leeway_secs;
+inline constexpr size_t  jwt_max_bytes = socketley::oidc::max_token_bytes;
 
 using jwt::evp_pkey_free;
 using jwt::jwk;
 using jwt::jwks_keys;
 using jwt::parse_jwks;
-
-// A JWS ECDSA signature, r and s of `coord` bytes each, as the DER SEQUENCE OpenSSL verifies.
-bool jws_ecdsa_to_der(std::string_view raw, size_t coord, std::string& der);
 
 
 // The JWKS file of a provider, read again when its mtime, size or inode changed.

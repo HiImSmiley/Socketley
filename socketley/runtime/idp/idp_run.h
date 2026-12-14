@@ -24,6 +24,7 @@
 #include "idp_logic.h"
 #include "idp_ssh_certs.h"
 #include "idp_shard.h"
+#include "idp_upstream.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/net/rate_bucket.h"
 #include "../../shared/loop/event_loop.h"
@@ -456,6 +457,124 @@ private:
     // `passkey <user> list|remove <name>|remove-all`: the answer, with `change` the fields to write.
     std::string passkey_command(const account& who, const std::vector<std::string>& args, field_list& change);
 
+    // ─── Signing in through another provider (idp_broker.cpp) ───
+    // A sign-in begun at another provider and waiting for its answer, under the token its `state` carries, kept by the
+    // shard that began it: bound to the browser by a cookie of its own, and a link's or a proof's to the session.
+    struct upstream_flow
+    {
+        enum intent_t : uint8_t
+        {
+            sign_in = 1,
+            link    = 2,
+            prove   = 3,
+        };
+        intent_t intent{sign_in};
+        std::string provider;
+        std::string binder;
+        std::string nonce, verifier;
+        // A link's or a proof's account and the session that asked.
+        std::string account, sid;
+        // What a sign-in carries on, and whether it stays signed in.
+        params p;
+        bool remember{false};
+        // E-mail's: the address and the code mailed to it, and the wrong codes given for it.
+        std::string email, code;
+        int misses{0};
+        // The address or IPv6 site that began it, whose flows are counted.
+        std::string from;
+        int64_t until_s{0};
+    };
+    std::unordered_map<std::string, upstream_flow, string_hash, string_equal> m_flows;
+    std::unordered_map<std::string, std::deque<std::string>, string_hash, string_equal> m_flows_from;
+    std::deque<std::string> m_flow_order;
+    socketley::rate_table m_flow_rate{4096};
+    // A provider of the providers file, with what was fetched of it: its discovery document and its JWK Set.
+    struct upstream_state
+    {
+        upstream cfg;
+        upstream_discovery disc;
+        int64_t disc_until{0};
+        socketley::jwt::jwks_keys keys;
+        int64_t keys_until{0};
+        // The kids its keys were last fetched for and lacked, by when, so a stranger's made-up kid refetches them once a
+        // minute; and when they were fetched again for a kid at all, so many made-up kids refetch them a few times a minute.
+        std::unordered_map<std::string, int64_t, string_hash, string_equal> kids_asked;
+        std::deque<int64_t> refetched;
+    };
+    std::vector<std::unique_ptr<upstream_state>> m_upstreams;
+    std::optional<socketley::file_stamp> m_providers_stamp;
+    int64_t m_providers_checked{0};
+    // What waits for a provider's document or keys, by "<provider>\n<what>".
+    std::unordered_map<std::string, std::vector<std::function<void(std::string)>>, string_hash, string_equal> m_upstream_waits;
+    // The threads a provider is asked on: its document, its keys, the code exchanged, its profile.
+    hash_pool m_upstream_pool{4};
+    bool m_upstream_attached{false};
+
+    // The providers file read again when it changed, at most once a second.
+    void load_providers();
+    // A provider of --providers that is set up, null otherwise.
+    upstream_state* find_upstream(std::string_view name);
+    // The providers of --providers that are set up, in its order.
+    std::vector<const upstream_state*> enabled_upstreams();
+    // The provider's discovery document, or its JWK Set (fetched again for `fresh_kid`, a kid it lacked), known: `then`
+    // given why not.
+    void with_discovery(const std::string& name, std::function<void(std::string)> then);
+    void with_keys(const std::string& name, std::string_view fresh_kid, std::function<void(std::string)> then);
+    // The flow kept here under a new token, empty when the address begins them too fast or no randomness came.
+    std::string begin_flow(const std::string& ip, upstream_flow f);
+    void forget_flow_order(const std::string& from, const std::string& token);
+    void expire_flows(int64_t now);
+    bool take_local_flow(const std::string& token, upstream_flow& out);
+    // The flow `token` names taken, here or from the shard that keeps it; true when the answer waits on another shard.
+    bool take_flow(const std::string& token, std::function<void(bool, upstream_flow)> then);
+    static std::string encode_flow(const upstream_flow* f);
+    static bool decode_flow(std::string_view in, bool& found, upstream_flow& out);
+    // The browser's cookie a flow is bound to, sent on the provider's way back, and in `set_cookie` one made new.
+    std::string flow_binder(std::string_view cookies, std::string& set_cookie) const;
+    // A sign-in, link or proof sent to the provider `name`.
+    void upstream_begin(const std::shared_ptr<conn>& c, const request& rq, params p, upstream_flow::intent_t intent,
+                        const std::string& name, const account* who = nullptr, const std::string& sid = {});
+    // The provider's answer at /callback/<name>, a redirect's query or Apple's form_post.
+    void upstream_callback(const std::shared_ptr<conn>& c, const request& rq);
+    void upstream_answered(const std::shared_ptr<conn>& c, const request& rq, const params& answer, bool found,
+                           upstream_flow f);
+    // The person the provider vouched for, signed in, made, linked or proved, as the flow asked.
+    void upstream_signed(const std::shared_ptr<conn>& c, const request& rq, const upstream_flow& f,
+                         upstream_identity id);
+    // An OpenID provider's ID token checked against its keys, fetched again once (`again`) for a kid they lack.
+    void upstream_token(const std::shared_ptr<conn>& c, const request& rq, upstream_flow f, std::string id_token,
+                        std::string apple_user, bool again);
+    void upstream_refused(const std::shared_ptr<conn>& c, const request& rq, const upstream_flow& f, std::string_view why,
+                          int status = 401);
+    // A sign-in through a provider that found its account: the second step where it has one, the grant otherwise.
+    void upstream_sign_in(const std::shared_ptr<conn>& c, const request& rq, const upstream_flow& f, const account& a);
+    // A new account for the provider's person, made by shard 0 under a username free there, its id to `then`.
+    void create_upstream_account(const upstream_identity& id, std::function<void(bool, std::string)> then);
+    bool create_account_here(const std::string& base, const field_list& fields, std::string& id, std::string& why);
+    // E-mail: the code sent and the page it is typed on; its answer, typed or by the mail's link.
+    void email_begin(const std::shared_ptr<conn>& c, const request& rq, params p, upstream_flow::intent_t intent,
+                     const account* who = nullptr, const std::string& sid = {});
+    void email_page(const std::shared_ptr<conn>& c, const std::string& token, std::string_view address,
+                    std::string_view error, int status, std::string_view set_cookie = {});
+    void email_answer(const std::shared_ptr<conn>& c, const request& rq, params p);
+    void send_code_mail(const upstream& u, const std::string& to, const std::string& code, const std::string& token);
+    // The sign-in page's buttons, one a provider of --providers, with what the sign-in carries.
+    std::string providers_login_part(const params& carried);
+    // The account page's providers: linked ones to unlink, the others to link, and the proof again for an account
+    // without a password.
+    std::string providers_html(const account& who, const request& rq);
+    void provider_post(const std::shared_ptr<conn>& c, const request& rq);
+    // The field a change asks the person to prove again with: the code, the password, or none where a fresh sign-in at a
+    // provider already proved it (proved()).
+    std::string again_field(const account& who, std::string_view id, std::string_view what) const;
+    // A fresh sign-in at a linked provider, kept in a cookie bound to the session for ten minutes.
+    std::string proof_cookie(const account& who, std::string_view sid) const;
+    bool proved(const request& rq, const account& who) const;
+    // Password, passkeys and providers: the ways into an account, the last of which is never taken away.
+    static size_t ways_in(const account& a);
+    // What `socketley idp-user show` and the account page say of a link: the provider's address or id.
+    static std::string link_shown(std::string_view value);
+
     void answer_command(uint64_t ticket, std::string_view text);
     // The same once every account change made so far is on the disk, and told to the other shards.
     void answer_durable(uint64_t ticket, std::string text);
@@ -609,6 +728,7 @@ private:
         uint64_t sign_ins{0}, refused{0}, barred{0}, codes{0}, tokens{0}, refreshes{0}, userinfo{0}, devices{0}, ssh_certs{0};
         uint64_t consents{0}, client_fetches{0}, client_fetch_failures{0};
         uint64_t passkey_sign_ins{0}, passkey_refused{0}, passkeys_made{0};
+        uint64_t upstream_sign_ins{0}, upstream_refused{0}, upstream_signups{0}, upstream_links{0}, mail_codes{0};
         uint64_t crossed{0}, crossings_served{0}, reopened{0};
     } m_c;
     // A password sign-in from its form to its answer, the hash and a refusal's record included, in loop turns.

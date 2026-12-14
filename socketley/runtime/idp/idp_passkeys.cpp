@@ -865,14 +865,9 @@ std::string idp_run::passkeys_html(const account& who) const
            "<label for=\"pkn\">Name it</label><input class=\"inp\" id=\"pkn\" type=\"text\" name=\"name\" "
            "placeholder=\"Phone\" maxlength=\"64\" required>";
     // Made only once the person proves again who they are, as a session alone would otherwise give itself a way back.
-    if (who.field("totp").empty())
-        out += "<label for=\"pkp\">Your password, to add one</label><input class=\"inp\" id=\"pkp\" type=\"password\" "
-               "name=\"password\" autocomplete=\"current-password\" required>";
-    else
-        out += "<label for=\"pkc\">The code your authenticator app shows, to add one</label><input class=\"inp\" "
-               "id=\"pkc\" type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
+    out += again_field(who, "pkp", "to add one");
     out += "<button class=\"btn pri\" type=\"submit\">Add a passkey</button></form>";
-    if (has_passkeys(who) && who.field("totp").empty())
+    if (has_passkeys(who) && who.field("totp").empty() && !who.field("password").empty())
     {
         const bool on = who.field("passkey_second") == "1";
         out += std::string("<p class=\"mut\">") +
@@ -1039,9 +1034,9 @@ void idp_run::passkey_post(const std::shared_ptr<conn>& c, const request& rq)
         // The last way in is never taken away: an account without a password keeps its last passkey, and one whose
         // second step is a passkey keeps one while that step is on.
         const size_t count = passkeys_of(*who).size();
-        if (count == 1 && who->field("password").empty())
+        if (ways_in(*who) <= 1)
         {
-            account_page(c, rq, {}, "This is your only way to sign in; add another passkey before you remove it.", 400);
+            account_page(c, rq, {}, "This is your only way to sign in; add another before you remove it.", 400);
             return;
         }
         if (count == 1 && who->field("passkey_second") == "1")

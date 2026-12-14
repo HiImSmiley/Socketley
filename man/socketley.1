@@ -1431,6 +1431,88 @@ socketley auth user import ui
 .fi
 .RE
 .TP
+.B \fIidp\fB provider \fR[\fBls\fR]
+.TQ
+.B \fIidp\fB provider add \fR[\fIprovider\fR] [\fB\-\-client\-id \fIid\fR] [\fB\-\-secret\-file \fIfile\fR] [\fB\-\-issuer \fIurl\fR] [\fB\-\-tenant \fIt\fR] [\fB\-\-team\-id \fIid\fR] [\fB\-\-key\-id \fIid\fR] [\fB\-\-key\-file \fIfile.p8\fR] [\fB\-\-mail \fImail\fR] [\fB\-\-from \fIaddr\fR] [\fBno\-signup\fR|\fBsignup\fR]
+.TQ
+.B \fIidp\fB provider update \fIprovider\fR [the same flags]
+.TQ
+.B \fIidp\fB provider remove\fR|\fBenable\fR|\fBdisable \fIprovider\fR...
+.TQ
+.B \fIidp\fB provider export \fR[\fIprovider\fR...]
+.TQ
+.B \fIidp\fB provider import
+.TQ
+.B \fIidp\fB provider export\-to \fIidp\fR[\fB,\fIidp\fR...] [\fIprovider\fR...]
+The providers a person may sign in through, or get an account by:
+.BR google ,
+.B outlook
+(Microsoft),
+.BR apple ,
+.BR github ,
+.BR discord ,
+.BR steam ,
+.B email
+(a code mailed through a
+.B mail
+runtime) and
+.BI oidc: name
+for any OpenID Connect provider, found by its discovery document.
+.IP
+.B add
+without a provider offers a choice. It prints the redirect URL to register at
+the provider,
+.BI https:// domain /callback/ provider
+for the issuer's address, and then asks for what the provider needs: the client
+id and the secret (not shown as it is typed), Apple's team id, key id and
+.B .p8
+key, the issuer of an
+.B oidc:
+provider, the mail runtime of
+.BR email .
+The last question is whether a person new here gets an account by signing in
+there; no makes it
+.BR no\-signup ,
+sign-in only.
+Every question has its flag. A value the flags leave out is read a line at a
+time from a pipe, and only a terminal is asked.
+.B update
+asks the same, Enter keeping what is set.
+.B add
+turns the provider on;
+.B enable
+and
+.B disable
+only change
+.BR \-\-providers ,
+the secrets staying.
+.B ls
+shows each provider, whether it is on, whether it makes new accounts, and its
+redirect URL.
+.IP
+The secrets are kept in the idp's state folder, readable by the daemon's user
+only, as its signing key is; they are never in its configuration, in
+.BR ls ,
+or in a log.
+.B export
+writes the providers with their secrets in the format
+.B import
+reads, to a pipe or a file only: to a terminal it is refused.
+.B import
+reads it from stdin, puts the providers in or replaces them, turns them on, and
+prints the redirect URLs this idp has at each.
+.B export\-to
+does the same for other idp runtimes of this daemon.
+.RS
+.PP
+.nf
+socketley auth provider add google
+socketley auth provider add github \-\-client\-id Iv1.8a \-\-secret\-file gh.secret no\-signup
+socketley auth provider export | ssh host socketley auth provider import
+socketley auth provider export\-to auth2,auth3 google
+.fi
+.RE
+.TP
 .BI "login " "idp" " \fR[\fB\-\-client \fIid\fR]"
 .TQ
 .BI "logout " idp
@@ -20200,6 +20282,59 @@ counts
 .B passkey_refused
 and
 .BR passkeys_made .
+.TP
+.B \-\-providers \fIprovider\fR[\fB,\fIprovider\fR...]|\fBnone
+The providers the sign-in page offers, each a button, in this order:
+.BR google ,
+.BR outlook ,
+.BR apple ,
+.BR github ,
+.BR discord ,
+.BR steam ,
+.B email
+and
+.BI oidc: name\fR.
+Each is set up with
+.BR "\fIidp\fB provider add" ,
+which also adds it here. It takes effect at once on
+.BR edit .
+.IP
+A person who signs in through a provider is signed in to the account that
+provider's id of them is linked to. With none, an account that confirmed the
+address the provider vouches for is linked to it (Google, Apple, GitHub,
+Discord and an
+.BI oidc: name
+provider where they say the address is verified; never Microsoft, where any
+tenant's admin writes its users' addresses, and never Steam, which gives none).
+An
+.BI oidc: name
+provider that lets strangers set verified addresses of their own is best added
+.BR no\-signup ,
+with no account confirming its address. Otherwise, unless the provider is
+.BR no\-signup ,
+a new account is made, without a password, under a username taken from the
+provider's; else the sign-in is refused. An account links and unlinks providers
+on its account page, after proving itself again; its last way to sign in cannot
+be taken away. An account without a password proves itself again by a fresh
+sign-in at a linked provider, and can then add a passkey or set a password.
+.IP
+Each sign-in carries a random state, nonce and PKCE verifier, lives ten
+minutes, is bound to the browser by a cookie, and is taken once. An ID token is
+checked against the provider's keys (fetched with its discovery document, kept
+an hour, fetched again for a key it lacks): signature, issuer, audience,
+expiry, issue time and nonce. Steam's answer is confirmed by Steam. An
+.B email
+code has six digits, holds ten minutes, takes three tries, and is mailed at most
+five times in fifteen minutes to an address and twenty times from one; the page
+says the same whether the address has an account or not.
+.B stats
+counts
+.BR upstream_sign_ins ,
+.BR upstream_refused ,
+.BR upstream_signups ,
+.B upstream_links
+and
+.BR mail_codes .
 .PP
 An address that failed to sign in five times in fifteen minutes is refused
 until the oldest of those failures is fifteen minutes old. When the request

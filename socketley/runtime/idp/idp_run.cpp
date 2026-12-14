@@ -318,6 +318,7 @@ idp_run::~idp_run()
     m_hash.stop();
     m_standing_pool.stop();
     m_fetch_pool.stop();
+    m_upstream_pool.stop();
     m_loop.deregister_owner(this);
     if (m_key)
         EVP_PKEY_free(m_key);
@@ -451,6 +452,9 @@ bool idp_run::start(std::string& why)
     m_hash.name("idp-hash");
     m_standing_pool.name("idp-standing");
     m_fetch_pool.name("idp-fetch");
+    // Providers to sign in through are asked off the loop: their threads start with the first sign-in.
+    m_upstream_pool.name("idp-upstream");
+    m_upstream_attached = m_upstream_pool.attach(m_io);
     if (!m_hash.attach(m_io))
         m_hash.stop();
     m_standing_attached = m_standing_pool.attach(m_io);
@@ -494,6 +498,8 @@ void idp_run::stop()
     m_hash.retire(m_loop);
     m_standing_pool.retire(m_loop);
     m_fetch_pool.retire(m_loop);
+    m_upstream_pool.retire(m_loop);
+    m_upstream_waits.clear();
     m_fetching.clear();
     m_standing_waiters.clear();
     m_reload_waiters.clear();
@@ -717,7 +723,9 @@ void idp_run::tick()
     }
     m_limits.age(now);
     expire_ceremonies(now);
-    if (!m_http.empty() || !m_codes.empty() || !m_limits.empty() || !m_devices.empty() || !m_ceremonies.empty())
+    expire_flows(now);
+    if (!m_http.empty() || !m_codes.empty() || !m_limits.empty() || !m_devices.empty() || !m_ceremonies.empty() ||
+        !m_flows.empty())
         arm_tick();
 }
 
@@ -910,11 +918,16 @@ void idp_run::route(const std::shared_ptr<conn>& c, request& rq)
         security_post(c, rq);
     else if (p == "/account/passkey" && post)
         passkey_post(c, rq);
+    else if (p == "/account/provider" && post)
+        provider_post(c, rq);
+    // A provider's answer, a redirect's or Apple's form posted from its own site, which its flow's cookie binds.
+    else if (p.starts_with("/callback/") && (get || post))
+        upstream_callback(c, rq);
     else if (p == "/.well-known/openid-configuration" || p == "/.well-known/oauth-authorization-server" ||
              p == "/consent" || p == "/jwks" || p == "/authorize" || p == "/login" ||
              p == "/token" || p == "/userinfo" || p == "/users" || p == "/groups" || p == "/logout" || p == "/" || p.starts_with("/account") ||
              p == "/device" || p == "/device_authorization" || p == "/ssh/ca.pub" || p == "/ssh/user-cert" ||
-             p == "/ssh/krl" || p == "/KdcProxy")
+             p == "/ssh/krl" || p == "/KdcProxy" || p.starts_with("/callback/"))
         respond(c, 405, "text/plain", "method not allowed\n");
     else
         respond(c, 404, "text/plain", "not found\n");
@@ -1504,7 +1517,7 @@ void idp_run::login_page(const std::shared_ptr<conn>& c, const params& p, std::s
         "autocomplete=\"current-password\" required><label class=\"chk\"><input type=\"checkbox\" name=\"remember\" "
         "value=\"1\"> Stay signed in on this device</label>" +
         (error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>") +
-        "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>" + passkey;
+        "<button class=\"btn pri\" type=\"submit\">Sign in</button></form>" + passkey + providers_login_part(kept);
     respond(c, status, "text/html; charset=utf-8", page("Sign in", body), set_cookie);
 }
 
@@ -1805,6 +1818,12 @@ void idp_run::sign_in(const std::shared_ptr<conn>& c, const request& rq)
     if (!param(p, "pending").empty())
     {
         second_step(c, rq, std::move(p));
+        return;
+    }
+    // A sign-in through another provider, sent there, or a code mailed.
+    if (const std::string provider(param(p, "provider")); !provider.empty())
+    {
+        upstream_begin(c, rq, std::move(p), upstream_flow::sign_in, provider);
         return;
     }
     // A passkey's answer, or a username whose passkeys the browser is to be asked for.
@@ -2931,12 +2950,8 @@ void idp_run::device_confirm(const std::shared_ptr<conn>& c, const account& who,
     body += "<p class=\"mut\">Allow it only if you started this sign-in yourself, just now, on a device in front of "
             "you. If someone sent you this link or this code, refuse it.</p><form method=\"post\" action=\"/device\">"
             "<input type=\"hidden\" name=\"user_code\" value=\"" + html_escape(user_code) + "\">";
-    if (proof && !who.field("totp").empty())
-        body += "<label for=\"tc\">The code your authenticator app shows, to allow it</label><input class=\"inp\" "
-                "id=\"tc\" type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
-    else if (proof)
-        body += "<label for=\"pw\">Your password, to allow it</label><input class=\"inp\" id=\"pw\" type=\"password\" "
-                "name=\"password\" autocomplete=\"current-password\" required>";
+    if (proof)
+        body += again_field(who, "pw", "to allow it");
     body += (error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>") +
             "<div class=\"acts\"><button class=\"btn pri\" type=\"submit\" name=\"action\" value=\"allow\">Allow"
             "</button><button class=\"btn\" type=\"submit\" name=\"action\" value=\"deny\" formnovalidate>Refuse"
@@ -3107,6 +3122,15 @@ void idp_run::prove_again(const std::shared_ptr<conn>& c, const request& rq, con
     const std::string ip = client_ip(*c, rq);
     const int64_t now = wall::now_sec();
     const bool by_code = !who.field("totp").empty();
+    // An account made by a provider, with neither a password nor a code: a fresh sign-in there, bound to this session.
+    if (!by_code && who.field("password").empty())
+    {
+        if (proved(rq, who))
+            then(0, {});
+        else
+            then(401, "Confirm it is you first, with a provider you linked, at the top of your account page.");
+        return;
+    }
     const std::string acct = account_key(rq, by_code ? "code:" : "", &who, {});
     if (!known_device(rq, &who) && barred(ip, now))
     {
@@ -3613,12 +3637,16 @@ void idp_run::home(const std::shared_ptr<conn>& c, const request& rq)
 
 void idp_run::reset_page(const std::shared_ptr<conn>& c, const std::string& token, std::string_view error, int status)
 {
-    // The sign-in it finishes is the token's, kept here with where it goes on to, and not what the form says.
+    // The sign-in it finishes is the token's, kept here with where it goes on to, and not what the form says; an
+    // account a provider made has no current password to give.
+    const auto it = m_pending.find(token);
+    const account* who = it == m_pending.end() ? nullptr : m_accounts.by_id(it->second.id);
+    const bool current = !who || !who->field("password").empty();
     const std::string body =
         "<h1>Set a new password</h1><p class=\"mut\">Your password must be set again before you go on.</p>"
         "<form method=\"post\" action=\"/account/password\"><input type=\"hidden\" name=\"reset_token\" value=\"" +
-        html_escape(token) + "\"><label for=\"o\">Current password</label><input class=\"inp\" id=\"o\" type=\"password\" name=\"current\" "
-        "autocomplete=\"current-password\" required><label for=\"n\">New password</label><input class=\"inp\" id=\"n\" "
+        html_escape(token) + "\">" + (current ? "<label for=\"o\">Current password</label><input class=\"inp\" id=\"o\" "
+        "type=\"password\" name=\"current\" autocomplete=\"current-password\" required>" : "") + "<label for=\"n\">New password</label><input class=\"inp\" id=\"n\" "
         "type=\"password\" name=\"new\" autocomplete=\"new-password\" required>" +
         (error.empty() ? std::string() : "<p class=\"err\">" + html_escape(error) + "</p>") +
         "<button class=\"btn pri\" type=\"submit\">Set password</button></form>";
@@ -3634,6 +3662,14 @@ void idp_run::account_page(const std::shared_ptr<conn>& c, const request& rq, st
         redirect(c, "/login?rd=" + url_encode("/account"));
         return;
     }
+    // An account a provider made sets its first password with no current one, once it confirmed it is itself.
+    const bool has_password = !who->field("password").empty();
+    const std::string password_part =
+        has_password ? std::string("<h2>Password</h2><form method=\"post\" action=\"/account/password\"><label for=\"o\">"
+                                   "Current password</label><input class=\"inp\" id=\"o\" type=\"password\" name=\"current\" "
+                                   "autocomplete=\"current-password\" required>")
+                     : std::string("<h2>Password</h2><p class=\"mut\">You sign in without one. Set one to sign in with it "
+                                   "too.</p><form method=\"post\" action=\"/account/password\">");
     const std::string body =
         "<h1>Your account</h1><p class=\"mut\">Signed in as <b>" + html_escape(who->username()) + "</b></p>" +
         (note.empty() ? std::string() : "<p class=\"mut\">" + html_escape(note) + "</p>") +
@@ -3643,10 +3679,10 @@ void idp_run::account_page(const std::shared_ptr<conn>& c, const request& rq, st
         "id=\"em\" type=\"text\" name=\"email\" value=\"" + html_escape(who->field("email")) +
         "\"><input type=\"hidden\" name=\"people_form\" value=\"1\"><label><input type=\"checkbox\" name=\"people\" "
         "value=\"on\"" + (who->field("people_hidden") == "1" ? "" : " checked") +
-        "> Show me in people search</label><button class=\"btn pri\" type=\"submit\">Save</button></form><h2>Password</h2><form method=\"post\" action=\"/account/password\"><label "
-        "for=\"o\">Current password</label><input class=\"inp\" id=\"o\" type=\"password\" name=\"current\" autocomplete=\""
-        "current-password\" required><label for=\"n\">New password</label><input class=\"inp\" id=\"n\" type=\"password\" "
-        "name=\"new\" autocomplete=\"new-password\" required><button class=\"btn pri\" type=\"submit\">Change password</button></form>"
+        "> Show me in people search</label><button class=\"btn pri\" type=\"submit\">Save</button></form>" +
+        providers_html(*who, rq) + password_part + "<label for=\"n\">New password</label><input class=\"inp\" id=\"n\" "
+        "type=\"password\" name=\"new\" autocomplete=\"new-password\" required><button class=\"btn pri\" type=\"submit\">" +
+        (has_password ? "Change password" : "Set password") + "</button></form>"
         "<form method=\"post\" action=\"/account/everywhere\"><button class=\"btn bad\" type=\"submit\">Sign out everywhere</button>"
         "</form>" + passkeys_html(*who) + security_html(*who);
     respond(c, status, "text/html; charset=utf-8", page("Your account", body));
@@ -3657,9 +3693,8 @@ std::string idp_run::security_html(const account& who)
     std::string out = "<h2>Two-step sign-in</h2>";
     if (who.field("totp").empty())
         out += "<p class=\"mut\">Off: your password alone signs you in.</p><form method=\"post\" "
-               "action=\"/account/totp\"><input type=\"hidden\" name=\"do\" value=\"start\"><label for=\"tp\">Your password, "
-               "to turn it on</label><input class=\"inp\" id=\"tp\" type=\"password\" name=\"password\" "
-               "autocomplete=\"current-password\" required><button class=\"btn pri\" type=\"submit\">Turn on</button></form>";
+               "action=\"/account/totp\"><input type=\"hidden\" name=\"do\" value=\"start\">" +
+               again_field(who, "tp", "to turn it on") + "<button class=\"btn pri\" type=\"submit\">Turn on</button></form>";
     else
         out += "<p class=\"mut\">On: a code from your authenticator app follows your password, and mail apps sign in "
                "with an app password.</p><form method=\"post\" action=\"/account/totp\"><input type=\"hidden\" "
@@ -3684,12 +3719,7 @@ std::string idp_run::security_html(const account& who)
            "<label for=\"al\">For</label><input class=\"inp\" id=\"al\" type=\"text\" name=\"label\" placeholder=\"Phone\" "
            "maxlength=\"64\" required>";
     // Made only once the person proves again who they are, as a session alone would otherwise open the mail.
-    if (who.field("totp").empty())
-        out += "<label for=\"ap\">Your password, to make one</label><input class=\"inp\" id=\"ap\" type=\"password\" "
-               "name=\"password\" autocomplete=\"current-password\" required>";
-    else
-        out += "<label for=\"ac\">The code your authenticator app shows, to make one</label><input class=\"inp\" id=\"ac\" "
-               "type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
+    out += again_field(who, "ap", "to make one");
     out += "<button class=\"btn pri\" type=\"submit\">Make one</button></form>";
     // Network drives: a password per device, which a storage's SMB asks this provider to check.
     out += "<h2>Network drives</h2><p class=\"mut\">For a computer or a phone that opens a storage's files as a drive: "
@@ -3702,12 +3732,7 @@ std::string idp_run::security_html(const account& who)
     out += "<form method=\"post\" action=\"/account/drive-password\"><input type=\"hidden\" name=\"do\" value=\"add\">"
            "<label for=\"dl\">For</label><input class=\"inp\" id=\"dl\" type=\"text\" name=\"label\" placeholder=\"Laptop\" "
            "maxlength=\"64\" required>";
-    if (who.field("totp").empty())
-        out += "<label for=\"dp\">Your password, to make one</label><input class=\"inp\" id=\"dp\" type=\"password\" "
-               "name=\"password\" autocomplete=\"current-password\" required>";
-    else
-        out += "<label for=\"dc\">The code your authenticator app shows, to make one</label><input class=\"inp\" id=\"dc\" "
-               "type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required>";
+    out += again_field(who, "dp", "to make one");
     out += "<button class=\"btn pri\" type=\"submit\">Make one</button></form>";
     return out;
 }
@@ -4140,7 +4165,9 @@ void idp_run::password_form(const std::shared_ptr<conn>& c, const request& rq, p
     const std::string problem = socketley::crypto::password_problem(fresh, who ? who->username() : "");
     std::weak_ptr<conn> weak = c;
     c->waiting = true;
-    check_password(who, current, [this, weak, rq, token, carried_on, ip, held, acct, id, fresh, problem, from_reset](bool ok)
+    // An account a provider made has no password to give: a fresh sign-in there, or the reset's token, proves it.
+    const bool no_password = who->field("password").empty();
+    auto after = [this, weak, rq, token, carried_on, ip, held, acct, id, fresh, problem, from_reset, no_password](bool ok)
     {
         release(held);
         auto cc = weak.lock();
@@ -4158,16 +4185,18 @@ void idp_run::password_form(const std::shared_ptr<conn>& c, const request& rq, p
         };
         if (!ok || !a || a->disabled())
         {
-            missed(ip, acct, wall::now_sec(), [this, weak, rq, token, from_reset]
+            missed(ip, acct, wall::now_sec(), [this, weak, rq, token, from_reset, no_password]
             {
                 auto c2 = weak.lock();
                 if (!c2 || c2->dead)
                     return;
                 c2->waiting = false;
+                const std::string_view why = no_password ? "Confirm it is you first, with a provider you linked."
+                                                         : "The current password is not right.";
                 if (from_reset)
-                    reset_page(c2, token, "The current password is not right.", 401);
+                    reset_page(c2, token, why, 401);
                 else
-                    account_page(c2, rq, {}, "The current password is not right.", 401);
+                    account_page(c2, rq, {}, why, 401);
                 m_http.resume(c2);
             });
             return;
@@ -4226,7 +4255,11 @@ void idp_run::password_form(const std::shared_ptr<conn>& c, const request& rq, p
                 m_http.resume(c3);
             });
         });
-    });
+    };
+    if (no_password)
+        after(from_reset || proved(rq, *who));
+    else
+        check_password(who, current, std::move(after));
 }
 
 }   // namespace socketley::idp
@@ -4751,7 +4784,8 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
             }
         }
         for (const auto& [k, v] : fields)
-            if (k == "password" || k == "revoked_before" || k.starts_with(passkey_prefix) || k == "passkey_second")
+            if (k == "password" || k == "revoked_before" || k.starts_with(passkey_prefix) || k == "passkey_second" ||
+                k.starts_with(link_prefix))
             {
                 answer_command(ticket, "error: the field " + k + " is set by the provider, not by --set");
                 return;
@@ -5051,6 +5085,13 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
                 answer_command(ticket, "error: the field " + k + " is set by the provider; use idp-user passkey");
                 return;
             }
+            // A provider's link is made by a sign-in there, which alone shows whose it is; it can only be taken away.
+            if (k.starts_with(link_prefix) && eq + 1 != args[i].size())
+            {
+                answer_command(ticket, "error: the field " + k + " is made by a sign-in through that provider; "
+                                       "only " + k + "= (empty) unlinks it");
+                return;
+            }
             f.emplace_back(std::move(k), args[i].substr(eq + 1));
         }
         if (f.empty())
@@ -5097,11 +5138,22 @@ void idp_run::command(uint64_t ticket, std::string_view payload)
         std::string out = "id: " + id + "\n";
         // A drive password's NT hash signs in as the password does, so it is said by its devices only.
         for (const auto& [k, v] : who->fields)
+        {
+            // A provider's link: its id of the person, and the address it vouched for where it did.
+            std::string link;
+            if (k.starts_with(link_prefix))
+            {
+                const std::string_view sub = std::string_view(v).substr(0, v.find('\t'));
+                const std::string shown = link_shown(v);
+                link = std::string(sub) + (shown != sub ? " (" + shown + ")" : std::string());
+            }
             out += k + ": " +
-                   (k == "password"     ? std::string("(set)")
-                    : k == "drive_keys" ? std::to_string(drive_keys_of(*who).size()) + " device(s)"
-                                        : v) +
+                   (k == "password"                ? std::string("(set)")
+                    : k == "drive_keys"            ? std::to_string(drive_keys_of(*who).size()) + " device(s)"
+                    : k.starts_with(link_prefix)   ? link
+                                                   : v) +
                    "\n";
+        }
         answer_command(ticket, out);
         return;
     }
@@ -5463,12 +5515,28 @@ bool idp_run::write_account(const std::string& id, const field_list& fields, std
         for (const char* f : {"app_passwords", "drive_keys", "passkey_second"})
             if (std::none_of(set.begin(), set.end(), [f](const auto& kv) { return kv.first == f; }))
                 set.emplace_back(f, "");
-        // Its passkeys too, which are devices as much: one an intruder added does not come back with `enable`.
+        // Its passkeys too, which are devices as much: one an intruder added does not come back with `enable`; and the
+        // providers linked to it, for the same reason.
         if (a)
+        {
             for (auto it = a->fields.lower_bound(passkey_prefix);
                  it != a->fields.end() && it->first.starts_with(passkey_prefix); ++it)
                 set.emplace_back(it->first, "");
+            for (auto it = a->fields.lower_bound(link_prefix); it != a->fields.end() && it->first.starts_with(link_prefix); ++it)
+                if (std::none_of(set.begin(), set.end(), [&](const auto& kv) { return kv.first == it->first; }))
+                    set.emplace_back(it->first, "");
+        }
     }
+    // A provider's person names one account, the first linked: a second link of theirs is refused, wherever it comes from.
+    for (const auto& [k, v] : set)
+        if (k.starts_with(link_prefix) && !v.empty())
+            if (const account* other = m_accounts.by_link(std::string_view(k).substr(link_prefix.size()),
+                                                          std::string_view(v).substr(0, v.find('\t')));
+                other && other->id != id)
+            {
+                why = "that sign-in is another account's";
+                return false;
+            }
     if (!m_accounts.update(id, set, why))
         return false;
     // Signed out everywhere, disabled, reset, or its groups changed: its SSH certificates end now, not in hours, as one
@@ -5611,6 +5679,34 @@ void idp_run::shard_answer(uint64_t ticket, std::string_view payload)
             ceremony c;
             const bool live = take_local_ceremony(call.key, c);
             mgr->requests().complete_deferred(ticket, request_status::ok, encode_ceremony(live ? &c : nullptr));
+            return;
+        }
+        case shard_call::flow_take:
+        {
+            // Taken whole, so a provider's answer is taken once, whichever shard it lands on.
+            upstream_flow f;
+            const bool live = take_local_flow(call.key, f);
+            mgr->requests().complete_deferred(ticket, request_status::ok, encode_flow(live ? &f : nullptr));
+            return;
+        }
+        case shard_call::create:
+        {
+            // An account a provider's sign-in makes, under a username free here; its id is the answer.
+            std::string id, why;
+            const bool ok = !m_reader && create_account_here(call.key, call.fields, id, why);
+            if (!ok)
+            {
+                mgr->requests().complete_deferred(ticket, request_status::ok,
+                                                  encode_result(false, m_reader ? "the accounts are written by shard 0" : why));
+                return;
+            }
+            m_accounts.when_durable([this, ticket, id](bool durable) {
+                publish_accounts([this, ticket, durable, id] {
+                    if (auto* m = m_owner.get_runtime_manager())
+                        m->requests().complete_deferred(ticket, request_status::ok,
+                            encode_result(durable, durable ? id : "the account could not be written to the disk"));
+                });
+            });
             return;
         }
         case shard_call::pending_take:

@@ -270,6 +270,7 @@ struct runtime_config
     std::string idp_search_runtime;
     uint16_t idp_kerberos = 0;
     bool idp_user_verification = false;
+    std::string idp_providers;
 
     // Tunnel
     uint8_t tunnel_mode = 0;

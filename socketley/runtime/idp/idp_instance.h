@@ -29,6 +29,10 @@ std::string idp_accounts_dir(std::string_view runtime_name);
 // <state>/idp/<name>.ssh-ca, the Ed25519 key it signs SSH certificates with under --ssh-ca.
 std::string idp_ssh_ca_path(std::string_view runtime_name);
 
+// <state>/idp/<name>.providers, the providers it signs in through with their client secrets (0600), which
+// `socketley <idp> provider` writes and the runtime reads again when it changes.
+std::string idp_providers_path(std::string_view runtime_name);
+
 class idp_instance : public runtime_instance, public deferred_request_sink
 {
 public:
@@ -66,6 +70,10 @@ public:
     // present (--user-verification); read at each ceremony, so an edit is in force at the next.
     void set_user_verification(bool on) { m_user_verification = on; }
     bool get_user_verification() const { return m_user_verification; }
+    // The providers a person may sign in through (--providers google,github,email,...), each set up in the providers
+    // file; read at each sign-in page, so an edit is in force at the next.
+    void set_providers(std::string_view list) { m_providers = std::string(list); }
+    std::string_view get_providers() const { return m_providers; }
     // The port its Kerberos KDC answers on (--kerberos), UDP and TCP, 0 for none.
     void set_kerberos_port(uint16_t p) { m_kerberos_port = p; }
     uint16_t get_kerberos_port() const { return m_kerberos_port; }
@@ -103,6 +111,7 @@ private:
     std::string m_search_runtime;
     uint16_t m_kerberos_port{0};
     bool m_user_verification{false};
+    std::string m_providers;
 
     std::unique_ptr<socketley::idp::idp_run> m_run;
     // Runs stopped but still owed completions by the ring.

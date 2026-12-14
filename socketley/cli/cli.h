@@ -18,6 +18,8 @@ bool ensure_daemon(bool start = true);
 int cli_forward(int argc, char** argv);
 int cli_send(int argc, char** argv);
 int cli_idp_user(int argc, char** argv);
+// `socketley <idp> provider ...`, in cli_idp_provider.cpp.
+int cli_idp_provider(const std::string& idp, int argc, char** argv);
 int cli_db_backup(int argc, char** argv);
 int cli_search_task(int argc, char** argv);
 // `socketley mqtt-pub`, `mqtt-sub` and `mqtt-passwd`, in cli_mqtt.cpp.

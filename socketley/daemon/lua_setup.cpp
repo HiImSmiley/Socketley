@@ -195,6 +195,7 @@ constexpr config_key config_keys[] = {
     { "ssh_ca",             "--ssh-ca",             key_kind::integer },
     { "kerberos",           "--kerberos",           key_kind::integer },
     { "user_verification",  "--user-verification",  key_kind::boolean },
+    { "providers",          "--providers",          key_kind::text    },
     // ── tunnel ──────────────────────────────────────────────────────────────
     { "to",                 "--to",                 key_kind::text    },
     { "join",               "--join",               key_kind::text    },

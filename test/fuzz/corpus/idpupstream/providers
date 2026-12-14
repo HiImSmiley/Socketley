@@ -1,0 +1,18 @@
+socketley-idp-providers 1
+# comment
+provider google
+client-id 1.apps
+secret c2VjcmV0
+provider apple
+client-id com.x
+team-id T
+key-id K
+key LS0tLS1CRUdJTg==
+no-signup
+provider email
+mail mx
+from a@b.c
+provider oidc:corp
+issuer https://sso.corp
+client-id c
+secret cw==

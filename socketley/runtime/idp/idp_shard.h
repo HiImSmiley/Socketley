@@ -97,6 +97,8 @@ struct shard_call
         kdc           = 11,  // a KDC message (field "req", hex) a KDC proxy took, answered by shard 0's KDC
         command       = 12,  // a command as idp-user sends it, a field "a" a word, run by shard 0 and answered with its text
         ceremony_take = 13,  // the passkey ceremony `key`, taken from the shard that began it
+        flow_take     = 14,  // the sign-in at another provider `key`, taken from the shard that began it
+        create        = 15,  // an account made by shard 0 of `fields`, its username `key` or one after it
     };
     op_t op{redeem};
     std::string key;

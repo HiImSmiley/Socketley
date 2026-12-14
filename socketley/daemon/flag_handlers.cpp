@@ -40,6 +40,7 @@
 #include "../runtime/metrics/metrics_query.h"
 #include "../runtime/metrics/metrics_scrape.h"
 #include "../runtime/idp/idp_logic.h"
+#include "../runtime/idp/idp_upstream.h"
 #include "../shared/net/bind_address.h"
 #include "../shared/net/ip_block.h"
 #include "../shared/net/dns_feed.h"
@@ -2298,6 +2299,34 @@ int parse_idp_flags(idp_instance* ip, const parsed_args& pa, size_t& i, std::str
                 return 1;
             }
             ip->set_ssh_ca_hours(h);
+            ++i;
+            return 0;
+        }
+        // The providers a person may sign in through, each set up by `socketley <idp> provider add`; none for none.
+        case fnv1a("--providers"):
+        {
+            if (i + 1 >= pa.count)
+            {
+                flag_out() << "--providers requires the providers to sign in through, comma-separated, such as "
+                             "google,github,email, or none\n";
+                return 1;
+            }
+            const std::string_view v = pa.args[i + 1];
+            std::string list;
+            if (v != "none")
+                for (std::string_view rest = v; !rest.empty();)
+                {
+                    const std::string_view one = socketley::take_item(rest, ',');
+                    if (!socketley::idp::valid_provider_name(one))
+                    {
+                        flag_out() << "--providers: '" << one << "' is none of google, outlook, apple, github, discord, "
+                                     "steam, email or oidc:<name> (a-z, 0-9 and -)\n";
+                        return 1;
+                    }
+                    if (("," + list + ",").find("," + std::string(one) + ",") == std::string::npos)
+                        list += (list.empty() ? "" : ",") + std::string(one);
+                }
+            ip->set_providers(list);
             ++i;
             return 0;
         }

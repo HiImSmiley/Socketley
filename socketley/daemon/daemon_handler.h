@@ -236,6 +236,7 @@ private:
     int cmd_restart(ipc_connection* conn, const parsed_args& pa);
     int cmd_action(ipc_connection* conn, const parsed_args& pa);
     int cmd_idp_user(ipc_connection* conn, const parsed_args& pa);
+    int cmd_idp_provider(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_backup(ipc_connection* conn, const parsed_args& pa);
     int cmd_db_query(ipc_connection* conn, const parsed_args& pa);
     // search, search-drop and search-repair: a search runtime's index searched from the command line, dropped, or

@@ -99,7 +99,7 @@ inline constexpr std::string_view live_config_keys[] = {
     "max_connections", "rate_limit", "global_rate_limit", "idle_timeout", "write_buffer", "read_buffer", "write_file",
     "strategy", "health_interval", "health_path", "health_threshold", "circuit_threshold", "circuit_timeout",
     "backend_timeout", "retry_count", "retry_all", "max_bytes", "blocklist", "allowlist", "block_answer", "policy",
-    "logs_keep", "keys", "key_expiry", "device_approval", "mtu", "no_dns", "user_verification"};
+    "logs_keep", "keys", "key_expiry", "device_approval", "mtu", "no_dns", "user_verification", "providers"};
 
 // The types that read every setting of their own when they start, so a running one takes none of the keys above and
 // `edit` refuses its flags with --restart named (daemon_handler's edit).

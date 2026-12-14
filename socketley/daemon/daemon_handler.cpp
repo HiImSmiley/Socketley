@@ -45,6 +45,7 @@
 #include "../shared/ipc/stream_command.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
+#include "../shared/persist/read_file.h"
 #include "../runtime/metrics/metrics_query.h"
 #include "../shared/http/url.h"
 #include "../shared/util/wall_clock.h"
@@ -1816,6 +1817,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("settings"):      return cmd_settings(conn, pa);
         case fnv1a("ping"):          return cmd_ping(conn);
         case fnv1a("idp-user"):      return cmd_idp_user(conn, pa);
+        case fnv1a("idp-provider"):  return cmd_idp_provider(conn, pa);
         case fnv1a("db-backup"):     return cmd_db_backup(conn, pa);
         case fnv1a("mqtt-pub"):
         case fnv1a("mqtt-sessions"):
@@ -6574,6 +6576,148 @@ int daemon_handler::cmd_idp_user(ipc_connection* conn, const parsed_args& pa)
     return reply.starts_with("error: ") ? 1 : 0;
 }
 
+// The providers an idp signs in through, kept by the daemon in <state>/idp/<name>.providers (0600) beside its signing
+// key, whether the runtime runs or not; it reads the file again within a second of a change.
+//   info                      the issuer, --providers, and each provider without its secrets
+//   export [name...]          the providers file, secrets with it, of all or the named
+//   import <base64> [merge]   a providers file's providers put in; with merge a field it leaves empty keeps its value
+//   remove <name>             one taken away
+int daemon_handler::cmd_idp_provider(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace ip = socketley::idp;
+    if (pa.count < 3)
+    {
+        conn->write_buf = "usage: idp-provider <idp> info|export [name...]|import <base64> [merge]|remove <name>\n";
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_idp)
+    {
+        conn->write_buf = "no idp runtime named " + std::string(name) + "\n";
+        return 1;
+    }
+    auto* idp = static_cast<idp_instance*>(instance);
+    const std::string path = idp_providers_path(name);
+    std::vector<ip::upstream> list;
+    {
+        std::string text, why;
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0 && (!socketley::read_file(path, text) || !ip::parse_providers(text, list, why)))
+        {
+            conn->write_buf = path + " is not read: " + (why.empty() ? std::string("it cannot be read") : why) + "\n";
+            return 1;
+        }
+    }
+    const auto save = [&](std::string& why) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        if (!std::filesystem::exists(dir, ec))
+        {
+            std::filesystem::create_directories(dir, ec);
+            ::chmod(dir.c_str(), 0700);
+        }
+        return socketley::replace_file(path, ip::providers_text(list, true), socketley::durability::data_and_dir, &why, 0600);
+    };
+    const std::string_view verb = pa.args[2];
+    if (verb == "info")
+    {
+        std::string out = "issuer " + idp->issuer() + "\nproviders " + std::string(idp->get_providers()) + "\n";
+        for (const ip::upstream& u : list)
+        {
+            const std::string problem = ip::upstream_problem(u);
+            out += "provider " + u.name + "\t" + (u.signup ? "signup" : "no-signup") + "\t" +
+                   (problem.empty() ? std::string("ready") : problem) + "\t" + u.client_id + "\t" + u.issuer + "\t" +
+                   u.tenant + "\t" + u.team_id + "\t" + u.key_id + "\t" + u.mail + "\t" + u.from + "\t" +
+                   (u.secret.empty() ? "" : "secret") + (u.key.empty() ? "" : ",key") + "\n";
+        }
+        conn->write_buf = out;
+        return 0;
+    }
+    if (verb == "export")
+    {
+        std::vector<ip::upstream> chosen;
+        for (size_t i = 3; i < pa.count; ++i)
+        {
+            const auto it = std::find_if(list.begin(), list.end(), [&](const ip::upstream& u) { return u.name == pa.args[i]; });
+            if (it == list.end())
+            {
+                conn->write_buf = std::string(pa.args[i]) + " is not set up at " + std::string(name) + "\n";
+                return 1;
+            }
+            chosen.push_back(*it);
+        }
+        conn->write_buf = ip::providers_text(pa.count > 3 ? chosen : list, true);
+        return 0;
+    }
+    if (verb == "import" && (pa.count == 4 || (pa.count == 5 && pa.args[4] == "merge")))
+    {
+        std::string text, why;
+        std::vector<ip::upstream> given;
+        if (!socketley::base64::decode(pa.args[3], text) || !ip::parse_providers(text, given, why))
+        {
+            conn->write_buf = "the providers given are not taken: " + (why.empty() ? std::string("not base64") : why) + "\n";
+            return 1;
+        }
+        const bool merge = pa.count == 5;
+        std::string out;
+        for (ip::upstream& g : given)
+        {
+            auto it = std::find_if(list.begin(), list.end(), [&](const ip::upstream& u) { return u.name == g.name; });
+            if (it != list.end() && merge)
+            {
+                for (auto f : {&ip::upstream::client_id, &ip::upstream::secret, &ip::upstream::issuer, &ip::upstream::tenant,
+                               &ip::upstream::team_id, &ip::upstream::key_id, &ip::upstream::key, &ip::upstream::mail,
+                               &ip::upstream::from})
+                    if (!(g.*f).empty())
+                        (*it).*f = g.*f;
+                it->signup = g.signup;
+            }
+            else if (it != list.end())
+                *it = g;
+            else
+            {
+                list.push_back(g);
+                it = list.end() - 1;
+            }
+            const std::string problem = ip::upstream_problem(*it);
+            out += it->name + "\t" + (problem.empty() ? std::string("ready") : problem) + "\n";
+        }
+        if (list.size() > 64)
+        {
+            conn->write_buf = "an idp signs in through 64 providers at most\n";
+            return 1;
+        }
+        if (!save(why))
+        {
+            conn->write_buf = "the providers are not kept: " + why + "\n";
+            return 1;
+        }
+        conn->write_buf = out;
+        return 0;
+    }
+    if (verb == "remove" && pa.count == 4)
+    {
+        const auto it = std::find_if(list.begin(), list.end(), [&](const ip::upstream& u) { return u.name == pa.args[3]; });
+        if (it == list.end())
+        {
+            conn->write_buf = std::string(pa.args[3]) + " is not set up at " + std::string(name) + "\n";
+            return 1;
+        }
+        list.erase(it);
+        std::string why;
+        if (!save(why))
+        {
+            conn->write_buf = "the providers are not kept: " + why + "\n";
+            return 1;
+        }
+        conn->write_buf = "removed\n";
+        return 0;
+    }
+    conn->write_buf = "usage: idp-provider <idp> info|export [name...]|import <base64> [merge]|remove <name>\n";
+    return 1;
+}
+
 int daemon_handler::cmd_action(ipc_connection* conn, const parsed_args& pa)
 {
     if (pa.count < 3)
@@ -7691,8 +7835,9 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     result = -1;
                     break;
                 case runtime_idp:
-                    // An idp reads at each passkey ceremony whether it must verify the user, so that one is edited.
-                    if (pa.hashes[i] == fnv1a("--user-verification"))
+                    // An idp reads at each passkey ceremony whether it must verify the user, and at each sign-in page
+                    // the providers it offers, so those are edited.
+                    if (pa.hashes[i] == fnv1a("--user-verification") || pa.hashes[i] == fnv1a("--providers"))
                     {
                         result = parse_idp_flags(static_cast<idp_instance*>(instance), pa, i, name);
                         break;

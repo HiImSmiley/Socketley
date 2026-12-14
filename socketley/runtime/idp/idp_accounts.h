@@ -46,6 +46,12 @@ struct account
 
 using field_list = std::vector<std::pair<std::string, std::string>>;
 
+// An account's sign-in through another provider, the field link.<provider> holding `<sub>\t<email>\t<when>`: the
+// provider's own id of the person, never their address, is what names the account.
+inline constexpr std::string_view link_prefix = "link.";
+// The key the store indexes such a field by, `<provider>\n<sub>`, empty for a field that is none.
+std::string link_key(std::string_view field, std::string_view value);
+
 class account_store
 {
 public:
@@ -107,6 +113,8 @@ public:
     }
     // The accounts holding `email`, case aside, ordered by username.
     std::vector<const account*> by_email(std::string_view email) const;
+    // The account a provider's person `sub` signs in as, null for none.
+    const account* by_link(std::string_view provider, std::string_view sub) const;
     size_t size() const { return m_accounts.size(); }
 
     // A new account under a new id with `fields`, which must hold a username no other account has.
@@ -149,6 +157,8 @@ private:
     // Usernames lower-cased, to the id they name; and e-mail addresses lower-cased, to the ids holding them.
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_names;
     std::unordered_multimap<std::string, std::string> m_emails;
+    // link_key() of every link.* field, to the account holding it.
+    std::unordered_map<std::string, std::string, string_hash, string_equal> m_links;
     // Every change a record, applied at once so the next one sees it and made durable by a group sync through the
     // ring (mesh L2); folded into a snapshot now and then.
     durable_journal m_journal;

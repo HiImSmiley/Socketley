@@ -99,6 +99,9 @@ void account_store::index(const account& a)
         m_names[lower(u)] = a.id;
     if (const std::string_view e = a.field("email"); !e.empty())
         m_emails.emplace(lower(e), a.id);
+    for (auto it = a.fields.lower_bound(link_prefix); it != a.fields.end() && it->first.starts_with(link_prefix); ++it)
+        if (const std::string key = link_key(it->first, it->second); !key.empty())
+            m_links[key] = a.id;
 }
 
 void account_store::unindex(const account& a)
@@ -113,6 +116,9 @@ void account_store::unindex(const account& a)
                 m_emails.erase(it);
                 break;
             }
+    for (auto it = a.fields.lower_bound(link_prefix); it != a.fields.end() && it->first.starts_with(link_prefix); ++it)
+        if (const auto l = m_links.find(link_key(it->first, it->second)); l != m_links.end() && l->second == a.id)
+            m_links.erase(l);
 }
 
 bool account_store::apply(std::string_view record)
@@ -400,6 +406,7 @@ void account_store::take_followed(account_store& fresh)
     m_accounts.swap(fresh.m_accounts);
     m_names.swap(fresh.m_names);
     m_emails.swap(fresh.m_emails);
+    m_links.swap(fresh.m_links);
     std::swap(m_follow_fd, fresh.m_follow_fd);
     std::swap(m_follow_off, fresh.m_follow_off);
     std::swap(m_follow_id, fresh.m_follow_id);
@@ -433,6 +440,7 @@ void account_store::close()
     m_accounts.clear();
     m_names.clear();
     m_emails.clear();
+    m_links.clear();
     m_journal_records = 0;
     m_follow_id = 0;
 }
@@ -532,6 +540,28 @@ bool account_store::take_standing_dirty(std::vector<std::string>& ids)
     ids.swap(m_standing_dirty);
     m_standing_dirty.clear();
     return all;
+}
+
+std::string link_key(std::string_view field, std::string_view value)
+{
+    if (!field.starts_with(link_prefix) || field.size() == link_prefix.size())
+        return {};
+    const std::string_view sub = value.substr(0, value.find('\t'));
+    if (sub.empty())
+        return {};
+    std::string key(field.substr(link_prefix.size()));
+    key += '\n';
+    key += sub;
+    return key;
+}
+
+const account* account_store::by_link(std::string_view provider, std::string_view sub) const
+{
+    std::string key(provider);
+    key += '\n';
+    key += sub;
+    const auto it = m_links.find(key);
+    return it == m_links.end() ? nullptr : by_id(it->second);
 }
 
 std::vector<const account*> account_store::by_email(std::string_view email) const

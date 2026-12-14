@@ -92,7 +92,7 @@ bool internal_field(std::string_view k)
                                                "app_passwords", "drive_keys", "revoked_before", "email_verified",
                                                "people_hidden", "passkey_second"};
     return std::find(std::begin(own), std::end(own), k) != std::end(own) || k.starts_with("rt.") ||
-           k.starts_with(signed_out_prefix) || k.starts_with(passkey_prefix);
+           k.starts_with(signed_out_prefix) || k.starts_with(passkey_prefix) || k.starts_with(link_prefix);
 }
 
 bool in_list(std::string_view list, std::string_view item)

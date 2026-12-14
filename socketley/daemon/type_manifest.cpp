@@ -107,7 +107,7 @@ constexpr std::string_view reserved_keys[] = {
     "federation", "forward", "greylist", "health", "hostname", "imap", "imaps", "instructions", "issuer", "jmap",
     "join", "keepalive_max", "lmtp", "local_root", "logs", "logs_keep", "lua_ffi", "mail_domain", "max_recipients",
     "max_series", "max_sessions", "max_size", "mdns", "mpu_expire", "mta_sts", "mta_sts_port", "no_local",
-    "no_reply", "notify", "offer", "policy", "prefix", "proxy", "public", "publish", "query_timeout",
+    "no_reply", "notify", "offer", "policy", "prefix", "providers", "proxy", "public", "publish", "query_timeout",
     "queue_lifetime", "queue_max", "quota_warn", "receive", "recipient_delimiter", "recursion",
     "refuse_attachments", "relay", "replication_targets", "reports", "repositories", "resources", "retained_max",
     "rrl", "rspamd", "rules", "schema", "scrape", "secret_key", "session_expiry", "session_queue", "shares", "spool_shared",

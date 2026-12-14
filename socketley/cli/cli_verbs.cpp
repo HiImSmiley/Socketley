@@ -78,6 +78,10 @@ constexpr verb verbs[] = {
      "Lists the retained messages under a topic filter (# for all), or with --clear removes the one on a topic."},
     {"idp", "user", "idp-user", shape::name_rest, {}, "user add|set|del|list|show|reset ...",
      "Manages the provider's accounts: add, change, disable, delete, list, show, or make a one-time reset link."},
+    {"idp", "provider", "idp-provider", shape::name_rest, {},
+     "provider ls|add [provider]|update|remove|enable|disable <provider>|export|import|export-to <idp,...>",
+     "Sets up the providers a person signs in through (google, outlook, apple, github, discord, steam, email, oidc:<name>), "
+     "turns them on and off, and copies them, secrets with them, to another idp."},
     {"idp", "ssh-ca", "idp-ssh", shape::name_word_rest, "ca", "ssh-ca",
      "Prints the public key of the provider's SSH certificate authority, for sshd's TrustedUserCAKeys."},
     {"idp", "login", "login", shape::name_rest, {}, "login [--client <id>]",
@@ -1001,6 +1005,8 @@ int cli_runtime_verb(int argc, char** argv)
     // --protocol mysql.
     if (type == "sql" && (word == "psql" || word == "mysql"))
         return sql_client(name, argc, argv);
+    if (type == "idp" && word == "provider")
+        return cli_idp_provider(name, argc, argv);
     if (type == "dns" && word == "log")
         for (int i = 3; i < argc; ++i)
             if (std::string_view(argv[i]) == "--follow")

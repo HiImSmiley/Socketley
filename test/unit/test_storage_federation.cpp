@@ -316,16 +316,16 @@ TEST_CASE("an ECDSA signature's r||s becomes the DER OpenSSL writes, and only at
         const std::string der = sign_der(ec_256(), "ES256", input);
         const std::string raw = der_to_raw(der, 32);
         std::string back;
-        REQUIRE(jws_ecdsa_to_der(raw, 32, back));
+        REQUIRE(socketley::oidc::ecdsa_to_der(raw, 32, back));
         CHECK(back == der);
     }
     const std::string der384 = sign_der(ec_384(), "ES384", "x");
     std::string back;
-    CHECK(jws_ecdsa_to_der(der_to_raw(der384, 48), 48, back));
+    CHECK(socketley::oidc::ecdsa_to_der(der_to_raw(der384, 48), 48, back));
     CHECK(back == der384);
-    CHECK_FALSE(jws_ecdsa_to_der(std::string(63, '\x01'), 32, back));
-    CHECK_FALSE(jws_ecdsa_to_der(std::string(65, '\x01'), 32, back));
-    CHECK_FALSE(jws_ecdsa_to_der({}, 0, back));
+    CHECK_FALSE(socketley::oidc::ecdsa_to_der(std::string(63, '\x01'), 32, back));
+    CHECK_FALSE(socketley::oidc::ecdsa_to_der(std::string(65, '\x01'), 32, back));
+    CHECK_FALSE(socketley::oidc::ecdsa_to_der({}, 0, back));
 }
 
 // ---- JWK Sets ----
