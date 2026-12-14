@@ -20317,6 +20317,12 @@ provider's; else the sign-in is refused. An account links and unlinks providers
 on its account page, after proving itself again; its last way to sign in cannot
 be taken away. An account without a password proves itself again by a fresh
 sign-in at a linked provider, and can then add a passkey or set a password.
+Google, Microsoft, Apple and an
+.BI oidc: name
+provider are asked for the password again (prompt=login, max_age=0) and must
+say it was given within five minutes; GitHub, Discord, Steam and e\-mail cannot
+be made to ask again, so for them the proof is a fresh round trip within the
+session, which a person still signed in there passes without typing anything.
 .IP
 Each sign-in carries a random state, nonce and PKCE verifier, lives ten
 minutes, is bound to the browser by a cookie, and is taken once. An ID token is

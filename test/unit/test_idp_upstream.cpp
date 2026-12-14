@@ -206,6 +206,10 @@ TEST_CASE("a discovery document: its issuer is the one asked, its endpoints on h
     CHECK_MESSAGE(ip::parse_discovery(R"({"issuer":"https://login.microsoftonline.com/{tenantid}/v2.0","authorization_endpoint":"https://login.microsoftonline.com/common/oauth2/v2.0/authorize","token_endpoint":"https://login.microsoftonline.com/common/oauth2/v2.0/token","jwks_uri":"https://login.microsoftonline.com/common/discovery/v2.0/keys"})",
                                       "https://login.microsoftonline.com/common/v2.0", d, why), why);
     CHECK(d.tenant_issuer);
+    // The template on another port, or the host spelt otherwise, is another origin (fuzz_idp_upstream found the second).
+    for (const char* other : {"https://login.microsoftonline.com:8443/{tenantid}/v2.0", "https://login.Microsoftonline.com/{tenantid}/v2.0"})
+        CHECK_FALSE(ip::parse_discovery(std::string(R"({"issuer":")") + other + R"(","authorization_endpoint":"https://login.microsoftonline.com/common/oauth2/v2.0/authorize","token_endpoint":"https://login.microsoftonline.com/common/oauth2/v2.0/token","jwks_uri":"https://login.microsoftonline.com/common/discovery/v2.0/keys"})",
+                                        "https://login.microsoftonline.com/common/v2.0", d, why));
     CHECK_FALSE(ip::parse_discovery("not json", "https://accounts.example.com", d, why));
 }
 

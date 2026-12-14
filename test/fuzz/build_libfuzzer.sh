@@ -470,7 +470,8 @@ want fuzz_idp_upstream && build fuzz_idp_upstream "$ROOT/test/fuzz/fuzz_idp_upst
     "$ROOT/socketley/runtime/idp/idp_upstream.cpp" "$ROOT/socketley/runtime/idp/idp_logic.cpp" \
     "$ROOT/socketley/shared/crypto/oidc_token.cpp" "$ROOT/socketley/shared/crypto/jwt_verify.cpp" \
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/crypto/jws.cpp" \
-    "$ROOT/socketley/shared/crypto/password_hash.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
+    "$ROOT/socketley/shared/crypto/password_hash.cpp" "$ROOT/socketley/shared/crypto/scrypt.cpp" \
+    "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
 want fuzz_krb5 && build fuzz_krb5 "$ROOT/test/fuzz/fuzz_krb5.cpp" "$ROOT/socketley/shared/crypto/krb5_codec.cpp" \
     "$ROOT/socketley/shared/crypto/krb5_crypto.cpp" "$ROOT/socketley/shared/crypto/krb5_kdc.cpp" \
     "$ROOT/socketley/shared/crypto/krb5_acceptor.cpp" "$ROOT/socketley/shared/util/der.cpp" \

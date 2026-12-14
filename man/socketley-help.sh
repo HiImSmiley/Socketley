@@ -597,6 +597,8 @@ cli_commands() {
     echo "  takes --client-id, --secret-file, --team-id, --key-id, --key-file, --issuer,"
     echo "  --tenant, --mail, --from and no-signup. export (to a pipe only) and import"
     echo "  carry them, secrets with them, to another idp; export-to to one here."
+    echo "  An account without a password proves itself again by a fresh sign-in there;"
+    echo "  GitHub, Discord, Steam and e-mail cannot be made to ask for the password."
     echo -e "  ${CYAN}socketley auth provider add google${NC}"
     echo -e "  ${CYAN}socketley auth provider export | ssh host socketley auth provider import${NC}"
     echo ""

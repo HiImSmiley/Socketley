@@ -65,6 +65,15 @@ bool truthy(const jvalue* v)
     return v && ((v->k == jvalue::kind::boolean && v->b) || (v->k == jvalue::kind::string && v->s == "true"));
 }
 
+// An address's scheme, host and port as written, up to the path; empty when it has no "://".
+std::string_view origin_written(std::string_view url)
+{
+    const size_t s = url.find("://");
+    if (s == std::string_view::npos)
+        return {};
+    return url.substr(0, url.find_first_of("/?#", s + 3));
+}
+
 std::string text_of(const jvalue& o, std::string_view name, size_t most = 256)
 {
     const std::string_view v = socketley::json::string_of(o, name);
@@ -317,8 +326,10 @@ bool parse_discovery(std::string_view json, std::string_view asked_issuer, upstr
     out.issuer = text_of(doc, "issuer", 2048);
     // Microsoft's common endpoint names its issuer by a template the token's tenant fills; the host stays its own.
     out.tenant_issuer = out.issuer.find("{tenantid}") != std::string::npos;
-    if (out.issuer != asked_issuer && !(out.tenant_issuer && url_host(out.issuer) == url_host(asked_issuer) &&
-                                        out.issuer.starts_with("https://")))
+    // The template's origin is the one asked, as written: another port, or a host spelt otherwise, is another issuer.
+    if (out.issuer != asked_issuer &&
+        !(out.tenant_issuer && out.issuer.starts_with("https://") && !origin_written(asked_issuer).empty() &&
+          origin_written(out.issuer) == origin_written(asked_issuer)))
     {
         why = "the discovery document's issuer \"" + out.issuer + "\" is not " + std::string(asked_issuer);
         return false;
