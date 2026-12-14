@@ -195,7 +195,7 @@ for sb in nstage notifyb; do
     wait_up "$P1" || bad "the runtime comes back for $sb" "no answer on $P1"
     HW=17 run_lib "the staged half ran on $sb" nt staged "$P1" "$HOOK" "$sb"
 done
-HW=2 run_lib "the drop half ran" nt drop "$P1" "$HOOK"
+HW=3 run_lib "the drop half ran" nt drop "$P1" "$HOOK"
 "$BIN" stop nt >/dev/null 2>&1
 
 # ── users ───────────────────────────────────────────────────────────────────

@@ -317,10 +317,13 @@ void object_store::stream_fids(std::string_view bucket_name, int64_t before_ms,
 
 void object_store::streams_drop(std::string_view bucket_name, uint64_t fid)
 {
-    if (!fid)
+    bucket* b = find_bucket(bucket_name);
+    if (!fid || !b || b->closing)
         return;
     const std::string dir = stream_dir(fid);
     const std::string prefix = hex16(fid) + ".";
+    // The removal it follows has been answered, so a drop of the emptied bucket waits for it instead of refusing.
+    ++b->settling;
     stream_job(bucket_name, [dir, prefix](int bdir) -> st
     {
         const int dfd = ::openat(bdir, dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -340,7 +343,11 @@ void object_store::streams_drop(std::string_view bucket_name, uint64_t fid)
             if (::unlinkat(::dirfd(d), g.c_str(), 0) != 0) {}
         ::closedir(d);
         return st::ok;
-    }, [](st) {});
+    }, [this, alive = m_alive, bname = std::string(bucket_name)](st)
+    {
+        if (*alive)
+            settle_end(bname);
+    });
 }
 
 }   // namespace socketley::storage

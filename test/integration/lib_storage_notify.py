@@ -15,7 +15,8 @@ usage: lib_storage_notify.py MODE ARGS...
                             the event could go, and the event arrives from the restarted worker's outbox
   staged PORT HOOK BUCKET   a change killed once its event is durable and before it is made sends nothing, and an
                             answered one killed before its confirmation is written sends its event
-  drop PORT HOOK            a bucket emptied by a notifying DELETE is dropped the moment the DELETE is answered
+  drop PORT HOOK            a bucket emptied by a notifying DELETE is dropped the moment the DELETE is answered,
+                            and so is one emptied by a plain DELETE while its shard's core is busy
   shards HOOK NODE0 NODE1   two shards, one node each: every change sends one event, whichever shard took it
 
 HOOK and OTHER are the ports the two webhook targets listen on.
@@ -796,6 +797,38 @@ def mode_drop(port, hook_port):
           wait_for(lambda: sum(1 for n, _, _ in hook.records() if n == "ObjectRemoved:Delete") == 20, 10),
           len(hook.records()))
     hook.down()
+
+    # The work a DELETE leaves behind its answer (its file's streams are removed on a helper thread) is late when the
+    # shard's core is busy, and the drop waits for it rather than refusing.
+    pid = int(worker_pid() or 0)
+    cpu = max(os.sched_getaffinity(pid)) if pid else 0
+    tids = [int(t) for t in os.listdir("/proc/%d/task" % pid)] if pid else []
+    was = {t: os.sched_getaffinity(t) for t in tids}
+    for t in tids:
+        os.sched_setaffinity(t, {cpu})
+    spin = [subprocess.Popen(["sh", "-c", "while :; do :; done"], preexec_fn=lambda: os.sched_setaffinity(0, {cpu}))
+            for _ in range(3)]
+    refused = []
+    try:
+        for i in range(60):
+            b = "pdrop%02d" % i
+            req("PUT", "/" + b)
+            req("PUT", "/%s/k" % b, b"x")
+            req("DELETE", "/%s/k" % b)
+            st, _, body = req("DELETE", "/" + b)
+            if st != 204:
+                refused.append((b, st, code_of(body)))
+    finally:
+        for p in spin:
+            p.kill()
+            p.wait()
+        for t, cpus in was.items():
+            try:
+                os.sched_setaffinity(t, cpus)
+            except OSError:
+                pass
+    check("a bucket emptied by a DELETE is dropped at once while its shard's core is busy, 60 of 60",
+          pid and not refused, (pid, refused))
 
 
 def mode_shards(hook_port, nodes):

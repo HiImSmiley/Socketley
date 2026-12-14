@@ -5110,14 +5110,20 @@ void object_store::lane_settle(const std::string& bucket_name, const std::string
         if (!*alive)
             return;
         lane_leave(bucket_name, key);
-        bucket* b = find_bucket(bucket_name);
-        if (!b || --b->settling > 0)
-            return;
-        auto cbs = std::move(b->settled_cbs);
-        b->settled_cbs.clear();
-        for (auto& cb : cbs)
-            cb();
+        settle_end(bucket_name);
     });
+}
+
+void object_store::settle_end(const std::string& bucket_name)
+{
+    bucket* b = find_bucket(bucket_name);
+    // A bucket made again under the name since the work began owes it nothing.
+    if (!b || b->settling == 0 || --b->settling > 0)
+        return;
+    auto cbs = std::move(b->settled_cbs);
+    b->settled_cbs.clear();
+    for (auto& cb : cbs)
+        cb();
 }
 
 void object_store::after_settled(std::string_view bucket_name, std::function<void()> then)
@@ -5509,7 +5515,7 @@ void object_store::stage_doc(bucket_doc kind, std::string name, std::string xml,
         cb(st::no_such_bucket);
         return;
     }
-    // Counted as work in the bucket until the change is committed or abandoned, so a drop waits for it.
+    // Counted as work in the bucket until the change is committed or abandoned, so a drop refuses while it is open.
     ++b->active_ops;
     const int dir_fd = b->dir_fd;
     const std::string file = std::string(doc_file(kind)) + ".new";

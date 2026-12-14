@@ -1415,7 +1415,7 @@ public:
     void stream_read(std::string_view bucket, uint64_t fid, std::string name, std::function<void(st, std::string)> cb);
     void stream_remove(std::string_view bucket, uint64_t fid, std::string name, std::function<void(st)> cb);
     void stream_names(std::string_view bucket, uint64_t fid, std::function<void(st, std::vector<std::string>)> cb);
-    // Every stream of the file `fid`, once the file itself is gone; nothing waits for it.
+    // Every stream of the file `fid`, once the file itself is gone; no answer waits for it, a drop of the bucket does.
     void streams_drop(std::string_view bucket, uint64_t fid);
     // The file ids this shard's stream area of `bucket` holds streams of, each stream file last changed before
     // `before_ms` (ms since 1970): what the sweep for streams whose file is gone looks at.
@@ -1561,7 +1561,7 @@ private:
         // Syncs of pool/: whoever asks while one runs is covered by the next.
         bool        pool_syncing{false};
         std::vector<std::function<void(bool)>> pool_sync_next;
-        // Lanes held until the end of a change's events is durable, and what waits for there to be none.
+        // Work behind an answer (a lane held for its events, streams being removed), and what waits for none to be left.
         uint32_t    settling{0};
         std::vector<std::function<void()>> settled_cbs;
         // This shard's segment log of the bucket (seg/<nshards>.<shard>/), opened at its first record, and the keys
@@ -1897,6 +1897,8 @@ private:
     // The key's lane is handed on once whether the change was made is durable, so no later change of the key reaches
     // the disk while a crash would leave its events undecided.
     void lane_settle(const std::string& bucket_name, const std::string& key, uint64_t ticket, bool made);
+    // One piece of work left behind an answer is over, and a drop that waited for the bucket to settle goes on.
+    void settle_end(const std::string& bucket_name);
     // True when a test aid takes the change over: it dies once the events are durable and before the change is made.
     bool killed_after_event(uint64_t ticket, std::string_view key);
     // The answer to a tag change, which waits for its event and its copy when the bucket has a notification or a
