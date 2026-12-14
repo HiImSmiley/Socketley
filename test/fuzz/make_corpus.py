@@ -3427,6 +3427,29 @@ def jsonpath_seeds():
     return seeds
 
 
+# fuzz_vset_filter: a VSIM FILTER expression, a NUL and the JSON attributes it runs against.
+
+def vsetfilter_seeds():
+    attrs = b'{"year": 1999, "name": "x", "tags": ["a", 2, [3]], "live": true, "none": null, "o": {"k": 1}}'
+    exprs = {
+        "compare": ".year > 1990 and .name == 'x'", "logic": "!.live or not (.year < 2000) && .year != 3",
+        "arith": "(.year - 1980) * 2 / 3 % 7 + 2 ** 3 ** 2 > -1.5e2", "in_tuple": '.year in [1999, "x", 3]',
+        "in_field": '"a" in .tags', "substring": '"x" in .name', "null": ".none == null", "nested": ".o",
+        "missing": ".nope == 1", "number_forms": "1e3 == 1000 and .5 < 1 and -0 == 0", "strings": "'a\\'b' == \"c\"",
+        "err_paren": "(.year > 1", "err_op": ".year === 1", "err_tuple": "[1, ", "err_string": "'abc",
+        "err_sel": ". year", "deep": "(" * 64 + "1" + ")" * 64, "long_chain": " + ".join(["1"] * 64) + " > 0",
+    }
+    seeds = {"e_" + k: v.encode() + b"\x00" + attrs for k, v in exprs.items()}
+    docs = {
+        "deep": b"[" * 200 + b"]" * 200, "escapes": b'{"s": "\\u00e9\\n\\"", "year": 1}', "dupes": b'{"year": 1, "year": 2}',
+        "not_object": b"[1, 2]", "bad": b'{"year": 1', "trailing": b'{"year": 1} x', "huge": b'{"year": 1e400}',
+    }
+    for k, v in docs.items():
+        seeds["d_" + k] = b".year >= 1\x00" + v
+    seeds["no_attrs"] = b".year > 1"
+    return seeds
+
+
 # fuzz_prob: byte 0 modulo 8 picks a Bloom or cuckoo SCANDUMP header, the serial form of a Bloom filter, a cuckoo
 # filter, a count-min sketch, a top-k or a t-digest, or a run of doubles a t-digest takes in.
 
@@ -5483,6 +5506,7 @@ def main(argv):
                         ("searchquery", searchquery_seeds()),
                         ("searchsegment", searchsegment_seeds()),
                         ("jsonpath", jsonpath_seeds()),
+                        ("vsetfilter", vsetfilter_seeds()),
                         ("prob", prob_seeds()),
                         ("cacherules", cacherules_seeds())):
         d, count, written, stale = write_set(root, name, seeds)

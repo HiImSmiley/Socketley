@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "resp_parser.h"
+#include "../../shared/util/grisu2.h"
 
 enum class ext_kind : uint8_t
 {
@@ -72,30 +73,25 @@ struct ext_value
     ext_kind kind() const { return p->kind(); }
 };
 
-// A double as Redis 7+ writes one: the shortest digits that read back the same, inf and nan by name.
-// A double as Redis 8 writes one: an integral value in long long's range as that integer, otherwise its shortest
-// round-trip digits, plain while the exponent is small and as d.ddde±x past it.
+// A double as Redis 8 writes one: an integral value within half of long long's range as that integer, otherwise its
+// Grisu2 digits (shared/util/grisu2.h, Redis's fpconv), plain while the exponent is small and as d.ddde±x past it.
 inline void ext_double_text(std::string& out, double v)
 {
     if (std::isinf(v)) { out.append(v > 0 ? "inf" : "-inf"); return; }
     if (std::isnan(v)) { out.append("nan"); return; }
     if (v == 0) { out.append(std::signbit(v) ? "-0" : "0"); return; }
-    if (v > -9223372036854775808.0 && v < 9223372036854775808.0 && v == static_cast<double>(static_cast<long long>(v)))
+    constexpr double half = static_cast<double>(INT64_MAX / 2);
+    if (v >= -half && v <= half && v == static_cast<double>(static_cast<long long>(v)))
     {
         out.append(std::to_string(static_cast<long long>(v)));
         return;
     }
-    char buf[64];
-    const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);
-    const std::string_view sci(buf, static_cast<size_t>(r.ptr - buf));
-    const size_t e_at = sci.find('e');
-    const bool neg = sci[0] == '-';
-    std::string digits;
-    for (size_t i = neg ? 1 : 0; i < e_at; ++i)
-        if (sci[i] != '.') digits.push_back(sci[i]);
-    const int e = std::atoi(std::string(sci.substr(e_at + 1)).c_str());
-    const int nd = static_cast<int>(digits.size());
-    const int k = e - (nd - 1);
+    char dg[24];
+    int k = 0;
+    const int nd = socketley::grisu2::digits_of(v, dg, k);
+    const std::string digits(dg, static_cast<size_t>(nd));
+    const bool neg = std::signbit(v);
+    const int e = k + nd - 1;
     const int ae = e < 0 ? -e : e;
     if (neg) out.push_back('-');
     if (k >= 0 && ae < nd + 7)
