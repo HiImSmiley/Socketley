@@ -271,6 +271,12 @@ std::string encode_report(const report& r)
     out.append(reinterpret_cast<const char*>(r.who.addr), 16);
     out += char(n);
     out.append(r.runtime, 0, n);
+    // A fingerprint rides behind the name, its length first; a frame without one is the frame of before.
+    if (socketley::tls::ja4_shaped(r.ja4))
+    {
+        out += char(r.ja4.size());
+        out += r.ja4;
+    }
     return out;
 }
 
@@ -283,9 +289,14 @@ bool decode_report(std::string_view bytes, report& out)
     const auto fam = static_cast<uint8_t>(bytes[3]);
     const auto bits = static_cast<uint8_t>(bytes[4]);
     const auto n = static_cast<uint8_t>(bytes[21]);
-    if (why == 0 || why >= reasons || (fam != 4 && fam != 6) || bits > (fam == 4 ? 32 : 128) ||
-        bytes.size() != 22u + n)
+    if (why == 0 || why >= reasons || (fam != 4 && fam != 6) || bits > (fam == 4 ? 32 : 128) || bytes.size() < 22u + n)
         return false;
+    if (const std::string_view rest = bytes.substr(22u + n); !rest.empty())
+    {
+        if (uint8_t(rest[0]) + 1u != rest.size() || !socketley::tls::ja4_shaped(rest.substr(1)))
+            return false;
+        out.ja4.assign(rest.substr(1));
+    }
     out.why = static_cast<reason>(why);
     out.who.family = fam == 4 ? AF_INET : AF_INET6;
     out.who.bits = bits;
@@ -421,16 +432,16 @@ bool link::banned_fd(int fd)
     return banned(peer);
 }
 
-void link::report_peer(reason r, int fd)
+void link::report_peer(reason r, int fd, std::string_view ja4)
 {
     sockaddr_storage peer{};
     socklen_t len = sizeof peer;
     ip_block who{};
     if (fd >= 0 && ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0 && prefix_of(peer, who))
-        report_to(r, who);
+        report_to(r, who, ja4);
 }
 
-void link::report_to(reason r, const ip_block& who)
+void link::report_to(reason r, const ip_block& who, std::string_view ja4)
 {
     if (m_shield.empty() || (who.family != AF_INET && who.family != AF_INET6))
         return;
@@ -447,7 +458,7 @@ void link::report_to(reason r, const ip_block& who)
     if (m_report_path.size() >= sizeof to.sun_path)
         return;
     std::memcpy(to.sun_path, m_report_path.c_str(), m_report_path.size() + 1);
-    const std::string d = encode_report({r, who, m_runtime});
+    const std::string d = encode_report({r, who, m_runtime, std::string(ja4)});
     if (::sendto(m_sock, d.data(), d.size(), MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&to),
                  static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + m_report_path.size() + 1)) ==
         static_cast<ssize_t>(d.size()))

@@ -1429,17 +1429,17 @@ socketley::shield::link* runtime_instance::shield_link() const
     return m_shield_link.get();
 }
 
-void runtime_instance::report_unnamed(int fd) const
+void runtime_instance::report_unnamed(int fd, std::string_view ja4) const
 {
     if (!m_shield.empty())
-        shield_link()->report_peer(socketley::shield::reason::tls_name, fd);
+        shield_link()->report_peer(socketley::shield::reason::tls_name, fd, ja4);
 }
 
-void runtime_instance::report_unnamed(const sockaddr_storage& peer) const
+void runtime_instance::report_unnamed(const sockaddr_storage& peer, std::string_view ja4) const
 {
     socketley::ip_block who{};
     if (!m_shield.empty() && socketley::shield::prefix_of(peer, who))
-        shield_link()->report_to(socketley::shield::reason::tls_name, who);
+        shield_link()->report_to(socketley::shield::reason::tls_name, who, ja4);
 }
 
 bool runtime_instance::admit_connection(int fd)

@@ -161,7 +161,7 @@ struct options
     // The names a client must ask for to be answered, null for any.
     std::shared_ptr<const socketley::net::name_gate> names;
     // Told the address of a client those names turned away at its handshake (quic::options::turned_away).
-    std::function<void(const sockaddr_storage&)> turned_away;
+    std::function<void(const sockaddr_storage&, std::string_view ja4)> turned_away;
 };
 
 struct endpoint_free { void operator()(endpoint* e) const; };

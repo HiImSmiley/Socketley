@@ -59,16 +59,18 @@ public:
         std::string status, headers, body;
     };
     // The request whose head runs from its request line to the blank line, from `peer` (behind a hop on this machine
-    // the client it names last in X-Forwarded-For), with what the caller read off it.
+    // the client it names last in X-Forwarded-For), with what the caller read off it; `ja4` is the fingerprint of the
+    // client's TLS hello where the caller holds the handshake, empty elsewhere.
     answer decide(std::string_view head, std::string_view peer, bool tls, std::string_view method,
-                  std::string_view path);
+                  std::string_view path, std::string_view ja4 = {});
 
-    // The difficulty a client of `net` is asked now.
-    uint32_t bits_for(const ip_block& net);
+    // The difficulty a client of `net` whose hello had fingerprint `ja4` is asked now.
+    uint32_t bits_for(const ip_block& net, std::string_view ja4 = {});
 
     struct counters
     {
         uint64_t pages{0}, solved{0}, wrong{0}, passed{0}, crawlers{0}, crawler_lookups{0}, crawlers_refused{0};
+        uint64_t prints_raised{0};
     };
     const counters& counted() const { return m_c; }
     std::string stats() const;
@@ -93,7 +95,7 @@ public:
 private:
     std::string key_of(int64_t epoch) const;
     std::string page(std::string_view task, uint32_t bits, std::string_view back) const;
-    answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s);
+    answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s, std::string_view ja4);
     // What is known of a crawler's address: 0 nothing yet, 1 asked, 2 verified, 3 not one.
     int crawler_state(std::string_view crawler, const ip_block& addr, int64_t now_ms);
     void judge_window(int64_t now_ms);
@@ -115,6 +117,8 @@ private:
         bool told{false};
     };
     std::unordered_map<std::string, net_count> m_nets;
+    // The same per TLS fingerprint: a crowd spread over many networks that speaks with one client library.
+    std::unordered_map<std::string, net_count> m_prints;
     uint32_t m_given{0}, m_solved{0}, m_level{0};
     int64_t m_window_ms{0};
 

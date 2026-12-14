@@ -795,7 +795,7 @@ void endpoint::read_into(const std::shared_ptr<conn>& hc, const sockaddr_storage
         {
             ngtcp2_ccerr_set_tls_alert(&hc->err, ngtcp2_conn_get_tls_alert(hc->q), nullptr, 0);
             if (o.turned_away && tls_context::turned_away(hc->ssl))
-                o.turned_away(hc->remote);
+                o.turned_away(hc->remote, tls_context::ja4(hc->ssl));
         }
         else if (hc->err.error_code == 0)
             ngtcp2_ccerr_set_liberr(&hc->err, r, nullptr, 0);

@@ -898,7 +898,7 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
         if (r < 0)
         {
             if (tls_context::turned_away(c->ssl))
-                m_rt.report_unnamed(c->fd);
+                m_rt.report_unnamed(c->fd, tls_context::ja4(c->ssl));
             tls_context::send_refusal(c->ssl, c->fd);
             return false;
         }

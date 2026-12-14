@@ -7257,6 +7257,10 @@ is reported to its
 .B \-\-shield
 as
 .BR challenge .
+Behind TLS the same counting runs per JA4 fingerprint of the client's hello:
+one that leaves more than 50 tasks and more than half of its own unsolved in
+ten seconds is asked up to 4 bits more wherever it comes from, and the report
+carries the fingerprint.
 Each task is good for 5 minutes and once.
 A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot
 passes when its address's reverse name is one of that search engine's and the
@@ -29714,8 +29718,9 @@ dropped. The nodes' addresses are never banned.
 .TP
 .BI \-\-lua " script"
 A script whose
-.B on_report(address, reason, runtime)
-hears each report before it bans: nil or true bans for as long as the history
+.B on_report(address, reason, runtime, ja4)
+hears each report before it bans, with the JA4 fingerprint of the TLS hello
+behind it where there was one and nil elsewhere: nil or true bans for as long as the history
 says, false bans nothing, a number of seconds or a duration such as
 .B """1d"""
 bans that long.

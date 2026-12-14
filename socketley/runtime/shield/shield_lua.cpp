@@ -17,7 +17,8 @@
 namespace socketley::shield
 {
 
-int64_t hook_report(shield_instance& owner, const ip_block& who, reason why, std::string_view runtime, bool& spare)
+int64_t hook_report(shield_instance& owner, const ip_block& who, reason why, std::string_view runtime,
+                    std::string_view ja4, bool& spare)
 {
     spare = false;
     lua_context* lua = owner.lua();
@@ -75,8 +76,9 @@ int64_t hook_report(shield_instance& owner, const ip_block& who, reason why, std
         }
     });
     lua_suspender::id_t id = 0;
+    sol::object print = ja4.empty() ? sol::object(sol::lua_nil) : sol::make_object(lua->state(), std::string(ja4));
     sus.start(f, "on_report", lua->callback_timeout_ms(), id, prefix_text(normal_prefix(who)),
-              std::string(reason_name(why)), std::string(runtime));
+              std::string(reason_name(why)), std::string(runtime), print);
     if (!s->done)
         return -1;
     spare = s->spare;
@@ -130,7 +132,7 @@ void register_lua_table(runtime_instance* owner, sol::state&, sol::table& self)
 namespace socketley::shield
 {
 
-int64_t hook_report(shield_instance&, const ip_block&, reason, std::string_view, bool& spare)
+int64_t hook_report(shield_instance&, const ip_block&, reason, std::string_view, std::string_view, bool& spare)
 {
     spare = false;
     return -1;

@@ -86,7 +86,8 @@ private:
     void drain_reports();
     void take(const report& r);
     // A ban from an event, through the script's word; `duration_ms` -1 for what the history says.
-    bool ban_event(const ip_block& who, reason why, std::string_view source, int64_t duration_ms = -1);
+    bool ban_event(const ip_block& who, reason why, std::string_view source, int64_t duration_ms = -1,
+                   std::string_view ja4 = {});
     void apply(const std::vector<ban_table::change>& changes, bool tell_nodes, std::string_view origin = {});
     void mark_dirty();
     void write_bans();

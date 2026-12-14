@@ -42,6 +42,10 @@ constexpr uint32_t most_level = 4;
 // Lookups of crawlers begun for one network in a minute.
 constexpr uint32_t looks_per_minute = 4;
 constexpr size_t most_nets = 65536, most_looks = 65536, most_taken = 1u << 20;
+// Unsolved tasks of one TLS fingerprint in ten seconds, more than half its tasks, past which its tasks grow harder; a
+// fingerprint is shared by every client of one library, so it adds at most 4 bits and needs more than a network does.
+constexpr uint32_t print_unsolved = 50, most_print_extra = 4;
+constexpr size_t most_prints = 4096;
 
 // The page's one script, whose hash the page's policy names: the task from the page, then SHA-256 by WebCrypto or,
 // where a page over plain HTTP has none, by its own code, until a counter gives enough zero bits.
@@ -501,13 +505,30 @@ void challenge::judge_window(int64_t now_ms)
         n.told = false;
         it = n.extra == 0 ? m_nets.erase(it) : std::next(it);
     }
+    for (auto it = m_prints.begin(); it != m_prints.end();)
+    {
+        net_count& n = it->second;
+        if (n.given > n.solved + print_unsolved && n.solved * 2 < n.given)
+        {
+            if (n.extra == 0)
+                ++m_c.prints_raised;
+            n.extra = std::min<uint32_t>(n.extra + 2, most_print_extra);
+        }
+        else if (n.extra > 0)
+            --n.extra;
+        n.given = n.solved = 0;
+        it = n.extra == 0 ? m_prints.erase(it) : std::next(it);
+    }
 }
 
-uint32_t challenge::bits_for(const ip_block& net)
+uint32_t challenge::bits_for(const ip_block& net, std::string_view ja4)
 {
     uint32_t bits = base_bits + m_level;
     if (const auto it = m_nets.find(net_text(network_of(net))); it != m_nets.end())
         bits += it->second.extra;
+    if (!ja4.empty())
+        if (const auto it = m_prints.find(std::string(ja4)); it != m_prints.end())
+            bits += it->second.extra;
     return std::min(bits, most_bits);
 }
 
@@ -532,7 +553,8 @@ std::string challenge::page(std::string_view task, uint32_t bits, std::string_vi
     return p;
 }
 
-challenge::answer challenge::verify(std::string_view query, const ip_block& client, bool tls, int64_t now_s)
+challenge::answer challenge::verify(std::string_view query, const ip_block& client, bool tls, int64_t now_s,
+                                    std::string_view ja4)
 {
     answer a;
     a.pass = false;
@@ -561,6 +583,9 @@ challenge::answer challenge::verify(std::string_view query, const ip_block& clie
     ++m_solved;
     if (auto it = m_nets.find(net); it != m_nets.end())
         ++it->second.solved;
+    if (!ja4.empty())
+        if (auto it = m_prints.find(std::string(ja4)); it != m_prints.end())
+            ++it->second.solved;
     a.status = "303 See Other";
     a.headers = "Location: " + back + "\r\nSet-Cookie: " + std::string(cookie_name) + "=" +
                 make_cookie(client, now_s, bits) + "; Path=/; Max-Age=" + std::to_string(pass_s) +
@@ -569,7 +594,7 @@ challenge::answer challenge::verify(std::string_view query, const ip_block& clie
 }
 
 challenge::answer challenge::decide(std::string_view head, std::string_view peer, bool tls, std::string_view method,
-                                    std::string_view path)
+                                    std::string_view path, std::string_view ja4)
 {
     answer a;
     if (!m_on)
@@ -603,7 +628,7 @@ challenge::answer challenge::decide(std::string_view head, std::string_view peer
 
     const size_t q = path.find('?');
     if (path.substr(0, q) == answer_path)
-        return verify(q == std::string_view::npos ? std::string_view{} : path.substr(q + 1), addr, tls, now_s);
+        return verify(q == std::string_view::npos ? std::string_view{} : path.substr(q + 1), addr, tls, now_s, ja4);
 
     if (method != "GET" && method != "HEAD")
         return a;
@@ -653,9 +678,15 @@ challenge::answer challenge::decide(std::string_view head, std::string_view peer
     {
         nc.told = true;
         if (m_report)
-            m_report->report_to(shield::reason::challenge, network_of(addr));
+            m_report->report_to(shield::reason::challenge, network_of(addr), ja4);
     }
-    const uint32_t bits = bits_for(addr);
+    if (!ja4.empty())
+    {
+        if (m_prints.size() >= most_prints && !m_prints.contains(std::string(ja4)))
+            m_prints.clear();
+        ++m_prints[std::string(ja4)].given;
+    }
+    const uint32_t bits = bits_for(addr, ja4);
     ++m_c.pages;
     a.pass = false;
     a.status = "200 OK";
@@ -673,7 +704,11 @@ std::string challenge::stats() const
            "\nchallenge_wrong:" + std::to_string(m_c.wrong) + "\nchallenge_passed:" + std::to_string(m_c.passed) +
            "\nchallenge_crawlers:" + std::to_string(m_c.crawlers) + "\nchallenge_crawler_lookups:" +
            std::to_string(m_c.crawler_lookups) + "\nchallenge_crawlers_refused:" + std::to_string(m_c.crawlers_refused) +
-           "\nchallenge_bits:" + std::to_string(base_bits + m_level) + "\n";
+           "\nchallenge_bits:" + std::to_string(base_bits + m_level) + "\nchallenge_prints_raised:" +
+           std::to_string(m_c.prints_raised) + "\nchallenge_prints_hard:" +
+           std::to_string(std::count_if(m_prints.begin(), m_prints.end(),
+                                        [](const auto& p) { return p.second.extra > 0; })) +
+           "\n";
 }
 
 }   // namespace socketley::http

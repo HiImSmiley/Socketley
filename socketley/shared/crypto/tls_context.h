@@ -166,6 +166,8 @@ public:
     static bool peer_closed(SSL* ssl);
     // Whether the ClientHello was turned away for a server name this side does not serve, its alert still queued.
     static bool turned_away(SSL* ssl);
+    // The JA4 fingerprint of the connection's ClientHello, empty for a client connection or a hello not read yet.
+    static std::string_view ja4(SSL* ssl);
     // A hello turned away for its name: its queued alert is sent on fd at once, before the caller closes it.
     static void send_refusal(SSL* ssl, int fd);
     // A connection whose client may name no server, as on a port it upgrades by STARTTLS, is not checked by the gate.

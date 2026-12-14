@@ -5201,7 +5201,8 @@ bool proxy_instance::challenge_admits(proxy_client_connection* conn)
     const size_t end = conn->partial.find("\r\n\r\n");
     const std::string_view head(conn->partial.data(), end == std::string::npos ? conn->partial.size() : end + 2);
     socketley::http::challenge::answer a =
-        m_challenge.decide(head, conn->peer_addr, conn->tls(), conn->ex.method, conn->ex.path);
+        m_challenge.decide(head, conn->peer_addr, conn->tls(), conn->ex.method, conn->ex.path,
+                           tls_context::ja4(conn->tls()));
     if (a.pass)
         return true;
     send_error(conn, a.status, a.body, true, a.headers);
@@ -12407,7 +12408,7 @@ void proxy_instance::tls_feed(Conn* conn, const char* data, size_t len)
         if (SOCKETLEY_UNLIKELY(r < 0))
         {
             if (tls_context::turned_away(conn->ssl))
-                report_unnamed(conn->fd);
+                report_unnamed(conn->fd, tls_context::ja4(conn->ssl));
             // Closing but not silently, because the alert is the only
             // diagnosis the other end gets -- and on the backend leg this is
             // also where a certificate is rejected, answered 502 rather than

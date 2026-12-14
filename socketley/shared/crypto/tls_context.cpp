@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "cert_keeper.h"
+#include "ja4.h"
 #include "mac.h"
 #include "ticket_keys.h"
 #include "../persist/file_stamp.h"
@@ -839,6 +840,60 @@ int unchecked_ex_index()
     return idx;
 }
 
+// The hello's JA4 fingerprint, kept by the connection from its ClientHello on.
+int ja4_ex_index()
+{
+    static const int idx = SSL_get_ex_new_index(
+        0, nullptr, nullptr, nullptr, [](void*, void* p, CRYPTO_EX_DATA*, int, long, void*) {
+            delete static_cast<std::string*>(p);
+        });
+    return idx;
+}
+
+std::string_view hello_ext(SSL* ssl, unsigned int type)
+{
+    const unsigned char* p = nullptr;
+    size_t n = 0;
+    if (SSL_client_hello_get0_ext(ssl, type, &p, &n) != 1 || !p)
+        return {};
+    return {reinterpret_cast<const char*>(p), n};
+}
+
+void keep_ja4(SSL* ssl)
+{
+    if (SSL_get_ex_data(ssl, ja4_ex_index()))
+        return;
+    socketley::tls::hello_view h;
+    int* types = nullptr;
+    size_t count = 0;
+    if (SSL_client_hello_get1_extensions_present(ssl, &types, &count) != 1)
+        return;
+    h.extensions.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        h.extensions.push_back(static_cast<uint16_t>(types[i]));
+        // A QUIC client's hello carries its transport parameters in an extension no TCP one sends.
+        if (types[i] == 0x39)
+            h.quic = true;
+        if (types[i] == TLSEXT_TYPE_server_name)
+            h.server_name = true;
+    }
+    OPENSSL_free(types);
+    const unsigned char* c = nullptr;
+    const size_t cn = SSL_client_hello_get0_ciphers(ssl, &c);
+    h.ciphers = {reinterpret_cast<const char*>(c), c ? cn : 0};
+    h.legacy_version = static_cast<uint16_t>(SSL_client_hello_get0_legacy_version(ssl));
+    h.supported_versions = hello_ext(ssl, 43);
+    h.signature_algorithms = hello_ext(ssl, TLSEXT_TYPE_signature_algorithms);
+    h.alpn = hello_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation);
+    std::string fp = socketley::tls::ja4(h);
+    if (fp.empty())
+        return;
+    auto* kept = new std::string(std::move(fp));
+    if (SSL_set_ex_data(ssl, ja4_ex_index(), kept) != 1)
+        delete kept;
+}
+
 // The host_name of a ClientHello's server_name extension, empty when it has none.
 std::string_view hello_server_name(SSL* ssl)
 {
@@ -857,6 +912,7 @@ std::string_view hello_server_name(SSL* ssl)
 // any other client whose server name the context's gate does not admit is turned away before a certificate is sent.
 int server_client_hello(SSL* ssl, int* alert, void* /*arg*/)
 {
+    keep_ja4(ssl);
     const std::string_view name = hello_server_name(ssl);
     const unsigned char* alpn = nullptr;
     size_t alpn_len = 0;
@@ -2292,6 +2348,17 @@ bool tls_context::turned_away(SSL* ssl)
 #else
     (void)ssl;
     return false;
+#endif
+}
+
+std::string_view tls_context::ja4(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    const auto* fp = ssl ? static_cast<const std::string*>(SSL_get_ex_data(ssl, ja4_ex_index())) : nullptr;
+    return fp ? std::string_view(*fp) : std::string_view();
+#else
+    (void)ssl;
+    return {};
 #endif
 }
 

@@ -349,14 +349,15 @@ void shield_run::take(const report& r)
         if (m_tls_bar.barred_for(key, now) == 0)
             return;
     }
-    ban_event(r.who, r.why, r.runtime);
+    ban_event(r.who, r.why, r.runtime, -1, r.ja4);
 }
 
-bool shield_run::ban_event(const ip_block& who, reason why, std::string_view source, int64_t duration_ms)
+bool shield_run::ban_event(const ip_block& who, reason why, std::string_view source, int64_t duration_ms,
+                           std::string_view ja4)
 {
     // The script decides first: nil the history's length, false none, a number of seconds or a duration.
     bool spare = false;
-    const int64_t said = hook_report(m_owner, who, why, source, spare);
+    const int64_t said = hook_report(m_owner, who, why, source, ja4, spare);
     if (spare)
     {
         ++m_c.script_spared;
@@ -373,7 +374,8 @@ bool shield_run::ban_event(const ip_block& who, reason why, std::string_view sou
         ++m_c.banned;
         ++m_c.by_reason[static_cast<size_t>(why)];
         LOG_INFO(("shield " + std::string(m_owner.get_name()) + ": banned " + prefix_text(normal_prefix(who)) + " (" +
-                  reason_name(why) + " from " + std::string(source) + ") for " + left_text(until - wall::now_ms()))
+                  reason_name(why) + " from " + std::string(source) + (ja4.empty() ? "" : ", ja4 " + std::string(ja4)) +
+                  ") for " + left_text(until - wall::now_ms()))
                      .c_str());
     }
     apply(ch, true);

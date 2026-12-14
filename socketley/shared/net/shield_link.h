@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 
 #include "ip_block.h"
+#include "../crypto/ja4.h"
 
 namespace socketley::shield
 {
@@ -79,6 +80,8 @@ struct report
     reason why{reason::none};
     ip_block who{};
     std::string runtime;
+    // The JA4 fingerprint of the TLS hello behind the report, empty where there was none.
+    std::string ja4;
 };
 std::string encode_report(const report& r);
 // The text of a prefix: an address alone where it is whole (/32, /128), else address/bits.
@@ -103,10 +106,10 @@ public:
     bool banned(const sockaddr_storage& peer);
     bool banned(const ip_block& addr);
     // Told to the shield, dropped when it does not run.
-    void report_to(reason r, const ip_block& who);
+    void report_to(reason r, const ip_block& who, std::string_view ja4 = {});
     void report_to(reason r, std::string_view address_text);
     // The same of the peer of `fd`, nothing for a socket with none.
-    void report_peer(reason r, int fd);
+    void report_peer(reason r, int fd, std::string_view ja4 = {});
 
     // Whether the ban file was there at the last look: the shield runs, or ran and left its last word.
     bool attached() const { return m_attached; }

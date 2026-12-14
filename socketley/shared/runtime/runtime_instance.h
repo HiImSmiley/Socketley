@@ -214,9 +214,9 @@ public:
     // with no --shield it reports nothing and bans nothing.
     socketley::shield::link* shield_link() const;
     // A TLS client on `fd` its handshake turned away for naming none of this runtime's names, which name_gate has
-    // counted, told to the shield as tls_name.
-    void report_unnamed(int fd) const;
-    void report_unnamed(const sockaddr_storage& peer) const;
+    // counted, told to the shield as tls_name with its hello's JA4 fingerprint.
+    void report_unnamed(int fd, std::string_view ja4) const;
+    void report_unnamed(const sockaddr_storage& peer, std::string_view ja4) const;
 
     // Rate limiting (messages per second, 0 = unlimited)
     void set_rate_limit(double rate);
