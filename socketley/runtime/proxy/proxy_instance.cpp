@@ -5205,8 +5205,55 @@ bool proxy_instance::challenge_admits(proxy_client_connection* conn)
                            tls_context::ja4(conn->tls()));
     if (a.pass)
         return true;
-    send_error(conn, a.status, a.body, true, a.headers);
+    // A browser fetches the page it was sent to on the connection it has: only a refused answer ends it.
+    if (a.close || end == std::string::npos || !answer_kept_alive(conn, end + 4, a.status, a.headers, a.body))
+        send_error(conn, a.status, a.body, true, a.headers);
     return false;
+}
+
+bool proxy_instance::answer_kept_alive(proxy_client_connection* conn, size_t head_end, std::string_view status,
+                                       std::string_view headers, std::string_view body)
+{
+    // A stream ends with its answer anyway, a body would have to be read away first, and HTTP/1.0 closes by default;
+    // pipelined requests answered here one inside the other stop at eight, the rest closing as before.
+    if (conn->h2_parent || conn->h3s || conn->ex.version != "HTTP/1.1" || conn->ex.declared_body_len != 0 ||
+        conn->ex.declared_body_chunked || conn->client_eof || m_kept_alive_depth >= 8 || conn->fd < 0)
+        return false;
+    const std::string_view head(conn->partial.data(), head_end);
+    int n = 0;
+    const std::string_view connection = http_request_field(head, "connection", n);
+    if (n > 0 && http_list_has_token(connection, "close", 5))
+        return false;
+    std::string r;
+    r.reserve(64 + status.size() + headers.size() + body.size());
+    r += "HTTP/1.1 ";
+    r += status;
+    r += "\r\nContent-Length: ";
+    r += std::to_string(body.size());
+    r += "\r\n";
+    r += headers;
+    r += "\r\n";
+    if (conn->ex.method != "HEAD")
+        r += body;
+    conn->partial.erase(0, head_end);
+    conn->write_queue.push(std::move(r));
+    const int fd = conn->fd;
+    if (!conn->write_pending && !flush_client_write_queue(conn))
+    {
+        conn->write_queue.clear();
+        close_pair(fd, conn->ex.backend_fd);
+        return true;
+    }
+    ++m_kept_alive_depth;
+    reset_client_for_next_request(conn);
+    --m_kept_alive_depth;
+    // A pipelined request answered inside may have ended the pair and given the struct back to the pool.
+    if (m_conn_idx[fd].side != conn_client || m_conn_idx[fd].client != conn)
+        return true;
+    // Nothing more buffered: the next request is read as any keep-alive client's is.
+    if (!conn->closing && conn->partial.empty() && !conn->read_pending && !arm_read(fd, conn))
+        close_pair(fd, conn->ex.backend_fd);
+    return true;
 }
 
 bool proxy_instance::auth_admits(proxy_client_connection* conn)

@@ -575,6 +575,7 @@ challenge::answer challenge::verify(std::string_view query, const ip_block& clie
     if (!task_ok(task, client, now_s, bits) || !solves(task, counter, bits) || m_taken.contains(std::string(task)))
     {
         ++m_c.wrong;
+        a.close = true;
         // Sent back to the page it came from, whose next load gives a fresh task.
         a.status = "303 See Other";
         a.headers = "Location: " + back + "\r\nCache-Control: no-store\r\n";

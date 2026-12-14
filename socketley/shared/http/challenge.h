@@ -57,6 +57,8 @@ public:
     struct answer
     {
         bool pass{true};
+        // A refused answer ends the connection; a page, a pass or a crawler's wait leaves it open for the next request.
+        bool close{false};
         std::string status, headers, body;
     };
     // The request whose head runs from its request line to the blank line, from `peer` (behind a hop on this machine

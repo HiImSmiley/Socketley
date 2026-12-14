@@ -1279,6 +1279,12 @@ private:
     // refuses, and false then.
     bool auth_admits(proxy_client_connection* conn);
     bool challenge_admits(proxy_client_connection* conn);
+    // A local answer to a bodiless HTTP/1.1 request whose head ends at `head_end` in conn->partial, sent with the
+    // connection kept for the client's next request; false when it cannot be kept, and nothing is sent then.
+    bool answer_kept_alive(proxy_client_connection* conn, size_t head_end, std::string_view status,
+                           std::string_view headers, std::string_view body);
+    // How deep answer_kept_alive() is in itself, through pipelined requests it answers one after another.
+    int m_kept_alive_depth{0};
     // --redirect-https's answer to a parsed request.
     void answer_https_redirect(proxy_client_connection* conn);
     // The one answer for a request that will never reach a backend, where 502
