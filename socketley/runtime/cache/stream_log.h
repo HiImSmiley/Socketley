@@ -385,7 +385,14 @@ public:
         m_max_deleted = max_deleted;
     }
     void set_last(stream_id last) { m_last = last; }
-    void set_entries_added(uint64_t n) { m_entries_added = n; }
+    // Lowered, it brings every group's entries_read down with it, so no lag reads negative.
+    void set_entries_added(uint64_t n)
+    {
+        if (n < m_entries_added && m_groups)
+            for (auto& [name, g] : *m_groups)
+                if (g.entries_read != -1 && static_cast<uint64_t>(g.entries_read) > n) g.entries_read = static_cast<int64_t>(n);
+        m_entries_added = n;
+    }
     void set_max_deleted(stream_id id) { m_max_deleted = id; }
 
     // ─── Entries ────────────────────────────────────────────────────────────
@@ -652,7 +659,9 @@ public:
     // A group's lag, false when Redis answers it with a null.
     bool lag(const group& g, int64_t& out) const
     {
-        if (!m_entries_added) { out = 0; return true; }
+        if (!m_entries_added || !m_length) { out = 0; return true; }
+        // A group and every tombstone behind the first entry still have the whole stream ahead of them.
+        if (g.last < first_id() && m_max_deleted < first_id()) { out = static_cast<int64_t>(m_length); return true; }
         if (g.entries_read != -1 && !tombstone_from(g.last))
         {
             out = static_cast<int64_t>(m_entries_added) - g.entries_read;

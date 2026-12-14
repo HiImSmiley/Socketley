@@ -128,6 +128,20 @@ for _ in $(seq 1 50); do [ "$(FR xlen f)" = "3" ] && break; sleep 0.1; done
 eq "the follower holds the same entries" "$(FR xrange f - +)" "4-1|a|4|5-1|a|5|6-1|a|6"
 eq "and the same pending list" "$(FR xpending f g)" "$(R xpending f g)"
 
+echo "--- 2b. ENTRIESREAD past what the stream took is capped, as Redis 8.2.2 does ---"
+R del er er2 >/dev/null
+R xadd er 1-1 a 1 >/dev/null; R xadd er 2-1 a 2 >/dev/null; R xadd er 3-1 a 3 >/dev/null
+eq 'XGROUP CREATE er g 0 ENTRIESREAD 7' "$(R xgroup create er g 0 entriesread 7)" OK
+eq 'its entries-read is the stream'"'"'s three' "$(R xinfo groups er)" "name|g|consumers|0|pending|0|last-delivered-id|0-0|entries-read|3|lag|3"
+eq 'XGROUP SETID er g 0 ENTRIESREAD 9' "$(R xgroup setid er g 0 entriesread 9)" OK
+eq 'SETID caps it too' "$(R xinfo groups er)" "name|g|consumers|0|pending|0|last-delivered-id|0-0|entries-read|3|lag|3"
+R xgroup create er h 0 entriesread 3 >/dev/null; R xdel er 1-1 2-1 >/dev/null
+eq 'XSETID lowering ENTRIESADDED' "$(R xsetid er 3-1 entriesadded 1)" OK
+eq 'brings every group down with it' "$(R xinfo groups er)" "name|g|consumers|0|pending|0|last-delivered-id|0-0|entries-read|1|lag|1|name|h|consumers|0|pending|0|last-delivered-id|0-0|entries-read|1|lag|1"
+R xgroup create er2 g 0 mkstream entriesread 5 >/dev/null
+eq 'MKSTREAM caps it at nought' "$(R xinfo groups er2)" "name|g|consumers|0|pending|0|last-delivered-id|0-0|entries-read|0|lag|0"
+R del er er2 >/dev/null
+
 echo "--- 3. across a restart ---"
 R xadd k 1-1 a 1 >/dev/null; R xadd k 2-1 a 2 >/dev/null; R xadd k 3-1 a 3 >/dev/null
 R xgroup create k g 0 >/dev/null

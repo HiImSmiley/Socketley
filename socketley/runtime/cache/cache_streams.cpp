@@ -24,6 +24,15 @@ constexpr sv oom       = "OOM command not allowed when used memory > 'maxmemory'
 using socketley::ascii::iequals;
 
 void err(std::string& rb, sv m) { resp::encode_error_into(rb, m); }
+
+// ENTRIESREAD past what the stream has ever taken is brought down to that count, as Redis does.
+template <typename Stream>
+int64_t clamp_read(int64_t entries_read, const Stream& s)
+{
+    if (entries_read != -1 && static_cast<uint64_t>(entries_read) > s.entries_added())
+        return static_cast<int64_t>(s.entries_added());
+    return entries_read;
+}
 void err_code(std::string& rb, sv m) { resp::encode_error_code_into(rb, m); }
 
 void err_arity(std::string& rb, sv name)
@@ -964,6 +973,7 @@ struct stream_commands
             if (!s) { err_code(rb, oom); return; }
             bool fresh = false;
             ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
+                entries_read = clamp_read(entries_read, st);
                 fresh = st.create_group(gname, id, entries_read) != nullptr;
             });
             if (!fresh) { err_code(rb, "BUSYGROUP Consumer Group name already exists"); return; }
@@ -983,7 +993,7 @@ struct stream_commands
             if (a[4] == "$") id = s->last_id();
             else if (!stream_parse_id(a[4], id, 0, false, nullptr)) { err(rb, bad_id); return; }
             g->last = id;
-            g->entries_read = entries_read;
+            g->entries_read = clamp_read(entries_read, *s);
             ci.m_store.stream_get(key);
             resp::encode_ok_into(rb);
             repl_group(key, gname, *g);
