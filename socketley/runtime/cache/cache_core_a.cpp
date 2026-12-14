@@ -797,9 +797,10 @@ bool cache_instance::core_a_set(client_connection* conn, std::string_view* args,
             return false;
         }
     }
-    // A deadline already past: the key goes, and nothing is written.
+    // A deadline already past: the key goes, and nothing is written, yet Redis counts the key as one that expired.
     if (o.has_expire && at <= c.now_ms())
     {
+        ++c.ci.m_stat_keys_expired;
         if (found)
         {
             m_store.del(key);
@@ -1239,6 +1240,7 @@ void cmd_increx(ext_ctx& c)
     const bool new_ttl = at != 0 && (!(f & enx) || !had_ttl);
     if (new_ttl && at <= c.now_ms())
     {
+        ++c.ci.m_stat_keys_expired;
         if (cur)
         {
             c.st.del(key);

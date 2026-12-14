@@ -320,6 +320,27 @@ eq "EXPIRE with an overflowing count is refused as Redis does" "$(R expire far4 
 eq "a dump keeps it" "$(R save)|$(R debug reload)|$(R expiretime far4)|$(R pexpiretime far2)" "OK|OK|33177117420|9223370399119966"
 R del far2 far3 far4 >/dev/null
 
+echo "--- OBJECT REFCOUNT, DEBUG HTSTATS-KEY and lazyfreed_objects, as Redis 8.12.2 gives them ---"
+R set rc 5 >/dev/null; R rpush rcl a >/dev/null
+eq "OBJECT REFCOUNT of a small integer is 1, no value being shared" "$(R object refcount rc)|$(R incr rc >/dev/null; R object refcount rc)|$(R object refcount rcl)" "1|1|1"
+eq "DEBUG HTSTATS-KEY of no key" "$(R debug htstats-key nokey)" "ERR no such key"
+R sadd hsmall a b >/dev/null
+eq "DEBUG HTSTATS-KEY of a listpack" "$(R debug htstats-key hsmall)" "ERR The value stored at the specified key is not represented using an hash table"
+R config set set-max-listpack-entries 0 >/dev/null; R sadd hbig $(seq 1 100) a >/dev/null; R config set set-max-listpack-entries 128 >/dev/null
+eq "DEBUG HTSTATS-KEY of a hashtable names the table and its elements" \
+   "$(redis-cli -p "$P" debug htstats-key hbig | sed -n '1p;3p' | paste -sd'|')" "Hash table 0 stats (main hash table):| number of elements: 101"
+eq "and FULL its slots" "$(redis-cli -p "$P" debug htstats-key hbig full | grep -c 'different slots\|max chain length')" "2"
+lazyfreed() { redis-cli -p "$P" info memory | tr -d '\r' | sed -n 's/^lazyfreed_objects://p'; }
+bighash() { local i; for i in $(seq 1 1024); do echo "HSET $1 $i value"; done | redis-cli -p "$P" >/dev/null; }
+eq "INFO names lazyfreed_objects" "$(lazyfreed | grep -c '^[0-9][0-9]*$')" "1"
+R config set lazyfree-lazy-user-del yes >/dev/null; bighash lz1; b=$(lazyfreed); R del lz1 >/dev/null
+eq "DEL of a 1024-field hash under lazyfree-lazy-user-del counts one" "$(( $(lazyfreed) - b ))" "1"
+R config set lazyfree-lazy-user-del no >/dev/null; bighash lz2; b=$(lazyfreed); R del lz2 >/dev/null
+eq "and without it none" "$(( $(lazyfreed) - b ))" "0"
+bighash lz3; b=$(lazyfreed); R unlink lz3 >/dev/null; R sadd lzs 1 >/dev/null; R unlink lzs >/dev/null
+eq "UNLINK counts the big hash and not the small set" "$(( $(lazyfreed) - b ))" "1"
+eq "CONFIG RESETSTAT zeroes it" "$(R config resetstat >/dev/null; lazyfreed)" "0"
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

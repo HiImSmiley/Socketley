@@ -739,6 +739,8 @@ public:
     static void dump_value(const ext_value& v, std::string& out);
     // The type name, encoding and element count OBJECT and MEMORY read.
     std::string_view encoding(std::string_view key) const;
+    // The elements Redis's lazyfree counts for this key's value (LAZYFREE_THRESHOLD is 64).
+    size_t free_effort(std::string_view key) const;
     // OBJECT ENCODING's limits as CONFIG SET names them, Redis 8.12's defaults until it does.
     struct enc_limits
     {
@@ -756,7 +758,7 @@ public:
         if (m_enc_pending.empty()) return;
         std::vector<std::string> keys;
         keys.swap(m_enc_pending);
-        for (const std::string& k : keys) encoding(k);
+        for (const std::string& k : keys) encoding_read(k);
     }
     // A key whose encoding is past what its contents alone say (a string APPEND made raw, a list still a quicklist
     // while it shrinks, a set or hash that once outgrew its packed form) holds it until the key goes.
@@ -1274,6 +1276,7 @@ private:
     // What encoding() learned and keeps: per key the lowest form it may still report (see encoding_forget).
     mutable std::unordered_map<std::string, uint8_t> m_enc_held;
     mutable std::vector<std::string> m_enc_pending;
+    std::string_view encoding_read(std::string_view key) const;
     mutable bool m_enc_track{false};
     key_expiry_observer m_on_kexp{nullptr};
     void* m_on_kexp_ctx{nullptr};

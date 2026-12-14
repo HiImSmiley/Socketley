@@ -11765,14 +11765,18 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int deleted = 0;
+            // UNLINK, or DEL under lazyfree-lazy-user-del, is where Redis frees a value over 64 elements lazily.
+            const bool lazy = cmd_hash == fnv1a("unlink") || SOCKETLEY_UNLIKELY(m_lazy_user_del);
             for (int i = 1; i < argc; i++)
             {
                 // del() succeeds on an already-expired key, so without this the
                 // reply would count keys that Redis reports as absent.
                 if (m_has_ttl_keys) m_store.check_expiry(args[i]);
+                const bool heavy = lazy && m_store.free_effort(args[i]) > 64;
                 if (m_store.del(args[i]))
                 {
                     deleted++;
+                    m_stat_lazyfreed += heavy;
 #ifndef SOCKETLEY_NO_LUA
                     if (lua() && lua()->has_on_delete())
                     {

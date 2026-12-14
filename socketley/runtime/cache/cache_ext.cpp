@@ -445,6 +445,39 @@ std::string_view cache_store::encoding(std::string_view key) const
 {
     m_enc_track = true;
     encoding_settle();
+    return encoding_read(key);
+}
+
+// What Redis's lazyfree weighs a value by: its elements in a table form, a quicklist's nodes, and 1 for one block.
+size_t cache_store::free_effort(std::string_view key) const
+{
+    size_t n = 0;
+    if (const auto it = m_lists.find(key); it != m_lists.end()) n = it->second.size();
+    else if (const auto st = m_sets.find(key); st != m_sets.end()) n = st->second.size();
+    else if (const auto ht = m_hashes.find(key); ht != m_hashes.end()) n = ht->second.size();
+    else if (const auto zt = m_zsets.find(key); zt != m_zsets.end()) n = zt->second.order.size();
+    // Under 65 elements no form weighs more than the threshold, and the form is not worth working out.
+    if (n <= 64) return 1;
+    const std::string_view e = encoding_read(key);
+    if (e == "hashtable" || e == "btree" || e == "skiplist") return n;
+    if (e != "quicklist") return 1;
+    // A quicklist's nodes: the fill in entries, or its listpacks' bytes over the node size.
+    static constexpr size_t levels[] = {4096, 8192, 16384, 32768, 65536};
+    const int64_t fill = m_enc_lim.list_size;
+    if (fill > 0) return (n + static_cast<size_t>(fill) - 1) / static_cast<size_t>(fill);
+    const size_t node = levels[std::min<int64_t>(-fill, 5) - 1];
+    size_t nodes = 1, bytes = 7;
+    for (std::string_view v : m_lists.find(key)->second)
+    {
+        const size_t b = listpack_entry(v);
+        if (bytes + b > node) { ++nodes; bytes = 7; }
+        bytes += b;
+    }
+    return nodes;
+}
+
+std::string_view cache_store::encoding_read(std::string_view key) const
+{
     const auto held_it = m_enc_held.empty() ? m_enc_held.end() : m_enc_held.find(std::string(key));
     const uint8_t held = held_it == m_enc_held.end() ? 0 : held_it->second;
     const auto hold = [&](uint8_t level) {

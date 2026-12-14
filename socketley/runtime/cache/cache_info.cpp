@@ -278,6 +278,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvi(o, "mem_fragmentation_bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
         kv(o, "mem_allocator", "libc");
         kv(o, "lazyfree_pending_objects", "0");
+        kv(o, "lazyfreed_objects", i.m_stat_lazyfreed);
     }
     if (on("persistence", false))
     {

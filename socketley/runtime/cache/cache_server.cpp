@@ -741,10 +741,14 @@ void cmd_config(ext_ctx& c)
             else
                 x.config[name] = v;
         }
+        // DEL reads this switch on every call, so it is kept as a flag beside the table.
+        const auto lud = x.config.find("lazyfree-lazy-user-del");
+        c.ci.m_lazy_user_del = lud != x.config.end() && ieq(lud->second, "yes");
         return c.out.ok();
     }
     if (ieq(sub, "resetstat"))
     {
+        c.ci.m_stat_lazyfreed = 0;
         c.ci.m_stat_commands = 0;
         c.ci.m_stat_error_replies = 0;
         c.ci.m_stat_get_hits = 0;
@@ -807,18 +811,8 @@ void cmd_object(ext_ctx& c)
     c.st.check_expiry(c.a[2]);
     if (!c.st.exists(c.a[2])) return c.out.null();
     if (ieq(sub, "encoding")) return c.out.bulk(c.st.encoding(c.a[2]));
-    if (ieq(sub, "refcount"))
-    {
-        const std::string_view e = c.st.encoding(c.a[2]);
-        if (e == "int")
-        {
-            bool w = false;
-            const std::string* v = c.st.string_peek(c.a[2], w);
-            int64_t n = -1;
-            if (v && pi64(*v, n) && n >= 0 && n < 10000) return c.out.integer(2147483647);
-        }
-        return c.out.integer(1);
-    }
+    // Redis 8.12 keeps a key with its value in one object, so no value is shared and every count is 1.
+    if (ieq(sub, "refcount")) return c.out.integer(1);
     if (ieq(sub, "idletime"))
     {
         const auto& p = c.xs().config;
@@ -1033,6 +1027,35 @@ void cmd_debug(ext_ctx& c)
         ::unlink(path.c_str());
         if (!ok) return c.out.err("ERR Error trying to load the RDB dump");
         return c.out.ok();
+    }
+    // DEBUG HTSTATS-KEY key [FULL]: the table behind a set or hash in Redis's words, read off this cache's own table,
+    // where every slot holds at most one member and no chain forms.
+    if (ieq(sub, "htstats-key") && c.n >= 3)
+    {
+        const bool full = c.n >= 4 && ieq(c.a[3], "full");
+        c.st.check_expiry(c.a[2]);
+        if (!c.st.exists(c.a[2])) return c.out.err("ERR no such key");
+        if (c.st.encoding(c.a[2]) != "hashtable")
+            return c.out.err("ERR The value stored at the specified key is not represented using an hash table");
+        size_t n = 0, slots = 1;
+        if (const set_inner* s = c.st.set_ptr(c.a[2])) { n = s->size(); slots = s->bucket_count(); }
+        else if (const hash_inner* h = c.st.hash_ptr(c.a[2])) { n = h->size(); slots = h->bucket_count(); }
+        // A hash still packed here is a table to Redis, sized as its dict would be: the power of two that holds it.
+        if (slots < n)
+            for (slots = 4; slots < n; slots <<= 1) {}
+        std::string t = "Hash table 0 stats (main hash table):\n table size: " + std::to_string(slots) +
+                        "\n number of elements: " + std::to_string(n) + "\n";
+        if (full && n > 0)
+        {
+            char pct[32];
+            t += " different slots: " + std::to_string(n) + "\n max chain length: 1\n";
+            t += " avg chain length (counted): 1.00\n avg chain length (computed): 1.00\n Chain length distribution:\n";
+            std::snprintf(pct, sizeof pct, "%.02f", 100.0 * static_cast<double>(slots - n) / static_cast<double>(slots));
+            t += "   0: " + std::to_string(slots - n) + " (" + pct + "%)\n";
+            std::snprintf(pct, sizeof pct, "%.02f", 100.0 * static_cast<double>(n) / static_cast<double>(slots));
+            t += "   1: " + std::to_string(n) + " (" + pct + "%)\n";
+        }
+        return c.out.verbatim(t);
     }
     if (ieq(sub, "set-active-expire") || ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
         ieq(sub, "listpack") || ieq(sub, "quicklist") || ieq(sub, "change-repl-id") || ieq(sub, "stringmatch-len") ||

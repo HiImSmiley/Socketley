@@ -389,6 +389,11 @@ eq "INCRBYFLOAT nan" "$(R incrbyfloat ifs nan)" "ERR value is not a valid float"
 eq "INCRBYFLOAT on no float" "$(R incrbyfloat ifa 1)" "ERR value is not a valid float"
 R set ifw "    11" >/dev/null
 eq "INCRBYFLOAT on a value with leading spaces" "$(R incrbyfloat ifw 1)" "ERR value is not a valid float"
+expired() { redis-cli -p "$P" info stats | tr -d '\r' | sed -n 's/^expired_keys://p'; }
+b=$(expired); R del pastk >/dev/null
+eq "SET GET PXAT in the past with no value stores nothing" "$(R set pastk v GET PXAT 1000)|$(R exists pastk)" "|0"
+R set pastk v >/dev/null; R set pastk w PXAT 1000 >/dev/null; R increx pastn byint 1 pxat 1000 >/dev/null
+eq "and counts an expired key each time, as INCREX does" "$(( $(expired) - b ))|$(R exists pastk pastn)" "3|0"
 eq "INCRBYFLOAT after the refusals" "$(R incrbyfloat ifs 1.5)" "2.5"
 eq "the cache is still there" "$(R ping)" "PONG"
 
