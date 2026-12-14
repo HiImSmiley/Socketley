@@ -1315,10 +1315,34 @@ private:
     bool wake_rerun(uint64_t seq, client_connection* c);
     // The keys a write names that parked commands wait on, served once the turn's commands are done.
     std::vector<std::string> m_ext_ready;
+    // Transactions and scripts under way: a push inside one leaves its waiters to the ready list.
+    int m_hold_wakes{0};
     void ext_note_ready(std::string_view* args, int argc);
     // Set while hooks or keyspace notifications are on: the GET and SET fast lane stands aside for the general path.
     bool m_ext_nofast{false};
+    // ─── core-a (cache_core_a.cpp): the core's keyspace notifications and the string writers' options ──
+    friend struct ks_scope;
+    // Set while notify-keyspace-events names a class and a channel kind: the core's commands are watched.
+    bool m_ks_notify{false};
+    // How many watched commands are running; their events wait in the queue until the outermost one is done.
+    int m_ks_depth{0};
+    struct ks_event
+    {
+        uint32_t cls;
+        std::string event, key;
+    };
+    std::vector<ks_event> m_ks_queue;
+    // The keys eviction took while notifications are on, told as "evicted".
+    std::vector<std::string> m_ks_evicted;
+    void ks_publish(uint32_t cls, std::string_view event, std::string_view key);
+    void ks_flush();
+    // SET with options (NX XX GET EX PX EXAT PXAT KEEPTTL IFEQ IFNE IFDEQ IFDNE), true when it wrote; plain SET is
+    // the core case's.
+    bool core_a_set(client_connection* conn, std::string_view* args, int argc, int64_t& ex_sec);
+    void core_a_copy(client_connection* conn, std::string_view* args, int argc);
 public:
+    // A string written whatever the key held before (SET, MSET, SETEX replace another type); false on want of room.
+    bool set_any(std::string_view key, std::string_view value);
     void ext_hooks_update();
     // CONFIG hz: how often a second the TTL sweep runs while keys carry an expiry, as Redis's active expiry does.
     long ttl_sweep_hz() const { return m_ttl_sweep_ms > 0 ? 1000 / m_ttl_sweep_ms : 0; }
@@ -1954,4 +1978,24 @@ private:
     cache_ft& ft();
     std::unique_ptr<timer_op> m_ft_timer;
     bool m_ft_timer_armed{false};
+};
+
+// One core command watched for keyspace notifications (cache_core_a.cpp): what its keys held before it ran, and the
+// events that follow from what they hold after; nothing but a test of one flag while notifications are off.
+struct ks_state;
+struct ks_scope
+{
+    ks_state* s{nullptr};
+    ks_scope(cache_instance& ci, client_connection* conn, std::string_view* a, int n, uint32_t h)
+    {
+        if (__builtin_expect(ci.m_ks_notify, 0)) begin(ci, conn, a, n, h);
+    }
+    ~ks_scope()
+    {
+        if (__builtin_expect(s != nullptr, 0)) end();
+    }
+    ks_scope(const ks_scope&) = delete;
+    ks_scope& operator=(const ks_scope&) = delete;
+    void begin(cache_instance& ci, client_connection* conn, std::string_view* a, int n, uint32_t h);
+    void end();
 };

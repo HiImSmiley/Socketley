@@ -187,9 +187,18 @@ void cmd_bitop(ext_ctx& c)
         return;
     }
     const int64_t len = static_cast<int64_t>(r.size());
+    c.st.check_expiry(dest);
+    // setKey's events come before the command's own: "new", or "overwritten" and "type_changed" over another type.
+    const bool was_there = c.st.exists(dest), was_string = c.st.type(dest) == "string";
     c.st.del(dest);
     if (!c.st.set(dest, r)) return c.out.err("OOM command not allowed when used memory > 'maxmemory'.");
     c.out.integer(len);
+    if (!was_there) c.notify('n', "new", dest);
+    else
+    {
+        c.notify('o', "overwritten", dest);
+        if (!was_string) c.notify('c', "type_changed", dest);
+    }
     c.notify('$', "set", dest);
     c.repl();
 }

@@ -113,9 +113,11 @@ ext_object* cache_store::ext_make(std::string_view key, std::unique_ptr<ext_obje
     const size_t need = new_key_cost(key.size()) + v->heap_bytes();
     if (!check_memory(need, key))
         return nullptr;
+    const bool fresh = m_on_new && !exists(key);
     auto it = m_ext.insert_or_assign(std::string(key), ext_value(std::move(v))).first;
     track_add(entry_cost(it->first, it->second));
     touch_lru(key);
+    if (fresh && m_on_new) m_on_new(m_on_new_ctx, key);
     return it->second.p.get();
 }
 
@@ -557,17 +559,34 @@ void cache_instance::keyspace_notify(uint32_t cls, std::string_view event, std::
 {
     if (SOCKETLEY_LIKELY(!m_xs) || !(m_xs->notify & cls) || !(m_xs->notify & (nk_keyspace | nk_keyevent)))
         return;
+    // Inside a watched core command the events wait for the ones its outcome adds before them (cache_core_a.cpp).
+    if (m_ks_depth > 0)
+    {
+        m_ks_queue.push_back({ cls, std::string(event), std::string(key) });
+        return;
+    }
+    ks_publish(cls, event, key);
+}
+
+void cache_instance::ks_publish(uint32_t cls, std::string_view event, std::string_view key)
+{
+    if (!m_xs || !(m_xs->notify & cls)) return;
+    const auto send = [&](std::string_view ch, std::string_view msg) {
+        publish(ch, msg);
+        // A subscriber connected to another shard hears it too.
+        if (m_shard_n > 1) fan_publish_siblings(ch, msg);
+    };
     if (m_xs->notify & nk_keyspace)
     {
         std::string ch = "__keyspace@0__:";
         ch.append(key);
-        publish(ch, event);
+        send(ch, event);
     }
     if (m_xs->notify & nk_keyevent)
     {
         std::string ch = "__keyevent@0__:";
         ch.append(event);
-        publish(ch, key);
+        send(ch, key);
     }
 }
 
@@ -625,6 +644,30 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
         sub += '|';
         sub += lower(args[1]);
         if (const resp_command_info* s = cache_command_info(sub)) c = s;
+    }
+    // SORT's STORE key has a spec Redis cannot write down (begin_search unknown), found here as its sortGetKeys does:
+    // past LIMIT's two words and BY's and GET's one, the last STORE wins.
+    const bool sort_store = c->name == "sort";
+    if (sort_store && c->nspecs >= 1 && !writes_only && argc >= 2)
+    {
+        out.push_back(args[1]);
+        if (specs) specs->push_back(&c->specs[0]);
+    }
+    if (sort_store)
+    {
+        int store = -1;
+        for (int i = 2; i < argc; ++i)
+        {
+            if (ieq(args[i], "limit")) i += 2;
+            else if (ieq(args[i], "get") || ieq(args[i], "by")) i += 1;
+            else if (ieq(args[i], "store") && i + 1 < argc) store = i + 1;
+        }
+        if (store > 0)
+        {
+            out.push_back(args[store]);
+            if (specs && c->nspecs >= 2) specs->push_back(&c->specs[1]);
+        }
+        return;
     }
     for (uint8_t si = 0; si < c->nspecs; ++si)
     {
@@ -706,6 +749,14 @@ void cache_instance::ext_hooks_update()
 {
     m_ext_hooks = m_xs && (!m_xs->monitors.empty() || m_xs->timing);
     m_ext_nofast = m_ext_hooks || (m_xs && m_xs->notify != 0);
+    m_ks_notify = m_xs && (m_xs->notify & (nk_keyspace | nk_keyevent)) && (m_xs->notify & ~(nk_keyspace | nk_keyevent));
+    m_store.log_evictions(m_ks_notify && (m_xs->notify & nk_evicted) ? &m_ks_evicted : nullptr);
+    // A module type's new key says "new" where it is made, before the command's own event.
+    if (m_ks_notify && (m_xs->notify & nk_new))
+        m_store.on_new([](void* ci, std::string_view k) { static_cast<cache_instance*>(ci)->keyspace_notify(nk_new, "new", k); },
+                       this);
+    else
+        m_store.on_new(nullptr, nullptr);
 }
 
 namespace
@@ -1052,8 +1103,9 @@ void cache_instance::ext_note_ready(std::string_view* args, int argc)
     {
         auto it = m_wait_key.find(k);
         if (it == m_wait_key.end() || it->second.empty()) continue;
-        // Only parked commands of these families are run again; a BLPOP is handed its element where it is pushed.
+        // A parked command of these families is run again, and a BLPOP is served too where a write other than a
+        // push (RENAME, SORT ... STORE, COPY) put a list under its key.
         auto b = m_blocked.find(it->second.front());
-        if (b != m_blocked.end() && !b->second.rerun.empty()) m_ext_ready.emplace_back(k);
+        if (b != m_blocked.end() && !b->second.stream) m_ext_ready.emplace_back(k);
     }
 }

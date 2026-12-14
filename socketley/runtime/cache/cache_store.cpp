@@ -944,6 +944,7 @@ int cache_store::rename_key(std::string_view src, std::string_view dst, bool nx)
                           e->second.time_since_epoch()).count();
         m_expiry.erase(e);
     }
+    const bool was_blessed = blessed(src);
     drop_lru(src);
 
     // Not refused for room, since RENAME has no answer for it: what grows is
@@ -962,6 +963,7 @@ int cache_store::rename_key(std::string_view src, std::string_view dst, bool nx)
     if (deadline_ms >= 0)
         m_expiry.insert_or_assign(std::string(dst),
             std::chrono::steady_clock::time_point(std::chrono::milliseconds(deadline_ms)));
+    if (was_blessed) bless(dst, true);
     return 1;
 }
 
@@ -1000,6 +1002,7 @@ int cache_store::copy_key(std::string_view src, std::string_view dst, bool repla
     }
     if (taken)
         del(dst);
+    if (blessed(src)) bless(dst, true);
     if (stream_copy)
     {
         auto nit = m_streams.insert_or_assign(std::string(dst), std::move(*stream_copy)).first;
@@ -3066,6 +3069,19 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         emit();
     }
 
+    // Blessed keys, each as the BLESS SET that marked it.
+    for (const auto& key : m_blessed)
+    {
+        if (theirs(key))
+            continue;
+        const std::string_view a[] = { "BLESS", "SET", key, "NO-EVICT" };
+        cmd.append("rapply ");
+        cmd.append(key);
+        cmd.push_back(' ');
+        stream_args_encode(cmd, a, 4);
+        emit();
+    }
+
     // ─── TTLs, in milliseconds ──────────────────────────────────────────────
     // pexpire rather than expire, because the cast truncated a key with 500 ms
     // left to `expire key 0`, which the `> 0` test then dropped and the key
@@ -3108,7 +3124,7 @@ static int64_t expiry_left_ms(uint8_t flag, int64_t v, int64_t wall_now_ms)
 // Append-only: an older build reads a dump it does not know the types in,
 // which is why a new one goes on the end and never in the middle.
 enum : uint8_t { TYPE_STRING = 0, TYPE_LIST = 1, TYPE_SET = 2, TYPE_HASH = 3,
-                 TYPE_ZSET = 4, TYPE_STREAM = 5, TYPE_EXT = 6 };
+                 TYPE_ZSET = 4, TYPE_STREAM = 5, TYPE_EXT = 6, TYPE_BLESS = 7 };
 
 void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
                               uint32_t shard_count)
@@ -3174,6 +3190,8 @@ void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
             carry_expiry(it->first);
             adopt_loaded_ext(std::string(it->first), std::move(it->second));
         }
+    for (const auto& k : other.m_blessed)
+        if (mine(k)) bless(k, true);
 }
 
 bool cache_store::save(std::string_view path, std::string_view prefix) const
@@ -3246,6 +3264,8 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
         v.p->serialize(ext_blobs.back());
         total_size += entry_overhead(key) + 8 + ext_blobs.back().size();
     }
+    // A blessed key's mark follows every value, as its key alone.
+    for (const auto& key : m_blessed) total_size += 1 + 4 + key.size();
 
     // Phase 2: mmap temp file and serialize directly into mapped region
     //
@@ -3385,6 +3405,7 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
         emit(blob.data(), blob.size());
         emit_expiry(key);
     }
+    for (const auto& key : m_blessed) emit_key(TYPE_BLESS, key);
 
     // A dump the disk could not take is no dump, and the one before it stays in place.
     const bool synced = msync(map, total_size, MS_SYNC) == 0;
@@ -3481,8 +3502,9 @@ bool cache_store::load(std::string_view path, size_t offset)
 // only copy: a second hand-written clear is a second chance to leave
 // m_list_elems standing while the lists it counts are gone, and the memory
 // figure would then never come back to zero.
-void cache_store::flush_all()
+void cache_store::flush_all(bool sync)
 {
+    m_blessed.clear();
     const size_t held = m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size() +
                         m_streams.size() + m_ext.size() + m_list_elems + m_set_elems + m_hash_fields + m_zset_members;
     if (held >= retire_floor)
@@ -3502,7 +3524,7 @@ void cache_store::flush_all()
         };
         std::unique_ptr<garbage> r = std::make_unique<retired>(*this);
         // With no thread to be had it is freed here, as every flush was.
-        if (!the_reaper().take(r))
+        if (sync || !the_reaper().take(r))
             r.reset();
     }
     m_data.clear();
@@ -3727,6 +3749,9 @@ bool cache_store::load_v2(const char* data, size_t size, uint32_t owner_index, u
                     adopt_loaded_ext(std::move(key), ext_value(std::move(v)));
                 break;
             }
+            case TYPE_BLESS:
+                if (keep && this->type(key) != "none") bless(key, true);
+                break;
             default:
                 return false;
         }
@@ -3914,6 +3939,9 @@ bool cache_store::load_v2_stream(std::ifstream& file)
                     adopt_loaded_ext(std::move(key), ext_value(std::move(v)));
                 break;
             }
+            case TYPE_BLESS:
+                if (this->type(key) != "none") bless(key, true);
+                break;
             default:
                 return false;
         }
@@ -4046,6 +4074,7 @@ void cache_store::rebuild_lru()
 
 void cache_store::drop_lru(std::string_view key)
 {
+    if (__builtin_expect(!m_blessed.empty(), 0)) bless(key, false);
     if (!m_lru.erase(key))
         return;
     // The copy of the key goes with it, counted here because entering and
@@ -4078,13 +4107,20 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         const bool protect_resident = (protect != nullptr && m_lru.contains(*protect));
         const bool pinned_resident  = (m_pinned != nullptr && m_lru.contains(*m_pinned)
                                        && !(protect_resident && *m_pinned == *protect));
-        const size_t candidates = m_lru.size() - (protect_resident ? 1 : 0)
-                                               - (pinned_resident ? 1 : 0);
+        // A blessed key is no candidate either, counted once where it is also the protected or pinned one.
+        size_t holy = m_blessed.size();
+        if (holy != 0)
+        {
+            if (protect_resident && blessed(*protect)) --holy;
+            if (pinned_resident && blessed(*m_pinned) && !(protect_resident && *m_pinned == *protect)) --holy;
+        }
+        const size_t held_n = (protect_resident ? 1 : 0) + (pinned_resident ? 1 : 0) + holy;
+        const size_t candidates = m_lru.size() > held_n ? m_lru.size() - held_n : 0;
         if (candidates == 0)
             break;
 
         auto is_held = [&](std::string_view k) {
-            return (protect_resident && k == *protect) || (pinned_resident && k == *m_pinned);
+            return (protect_resident && k == *protect) || (pinned_resident && k == *m_pinned) || blessed(k);
         };
 
         size_t skip = 0;
@@ -4187,7 +4223,9 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         }
     }
 
-    return get_memory_used() + needed <= m_max_memory;
+    // What blessed keys hold may take the store a quarter past its limit before a write is refused, as Redis allows.
+    const size_t want = get_memory_used() + needed;
+    return want <= m_max_memory || (!m_blessed.empty() && want <= m_max_memory + m_max_memory / 4);
 }
 
 // ─── Pub/Sub ───
