@@ -1,12 +1,15 @@
 #pragma once
-// Questions the shards of one runtime post to the region they share, so the shard that gets a slot (shard_slots.h)
-// answers those of every shard in one batch: idp's password checks, which scrypt makes four at once in the time of one
-// or two, where each shard batching only its own made most of them alone.
+// Questions the shards of one runtime post to the region they share, answered in batches by a hasher for each slot,
+// each homed in one shard (serve()): idp's password checks, which scrypt makes four at once in the time of one or two,
+// where each shard batching only its own made most of them alone. A hasher keeps its one scrypt table, so the runtime
+// holds as many as it has slots, however many shards ask; askers that hashed themselves left one in every process.
 //
 // A cell's word holds its generation above its state, so an answer for a cell given back and taken again is refused.
+// Its asker sleeps on the cell's own bell, rung when its question is answered and by nothing else.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -36,6 +39,8 @@ struct cell
     std::atomic<uint32_t> owner;   // the posting shard's index + 1
     std::atomic<uint32_t> taker;   // the answering shard's index + 1
     std::atomic<uint64_t> seq;     // the order of posting, oldest answered first
+    std::atomic<uint32_t> bell;    // bumped for the asker, the word it sleeps on
+    std::atomic<uint32_t> asleep;  // the asker sleeps on the bell, so a ring nobody waits for makes no call
     uint16_t key_len;
     uint16_t value_len;
     char     key[key_bytes];
@@ -45,6 +50,8 @@ struct cell
 struct region
 {
     std::atomic<uint64_t> next_seq;
+    std::atomic<uint32_t> posted;           // bumped at every question posted, the word an idle hasher sleeps on
+    std::atomic<uint32_t> hashers_asleep;   // so a post with no hasher asleep makes no call
     cell                  cells[cell_count];
 };
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -81,6 +88,10 @@ inline ref post(region& r, uint32_t shard, std::string_view key, std::string_vie
         std::memcpy(c.value, value.data(), value.size());
         c.seq.store(r.next_seq.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
         c.word.store(word_of(gen_of(w), st_posted), std::memory_order_release);
+        // One hasher asleep woken: one busy takes it with its next batch.
+        r.posted.fetch_add(1, std::memory_order_seq_cst);
+        if (r.hashers_asleep.load(std::memory_order_seq_cst))
+            shard_slots::futex_wake(r.posted, 1);
         return {i, gen_of(w)};
     }
     return {};
@@ -139,12 +150,24 @@ inline std::string_view value_of(const region& r, ref q)
     return {c.value, std::min<size_t>(c.value_len, value_bytes)};
 }
 
+// The asker of cell `i` woken where it sleeps.
+inline void ring(region& r, uint32_t i)
+{
+    cell& c = r.cells[i];
+    c.bell.fetch_add(1, std::memory_order_seq_cst);
+    if (c.asleep.load(std::memory_order_seq_cst))
+        shard_slots::futex_wake(c.bell, 1);
+}
+
 // The answer to a question taken, refused where its cell was given back meanwhile.
 inline bool answer(region& r, ref q, bool yes)
 {
     uint32_t w = word_of(q.gen, st_taken);
     const uint32_t to = word_of(q.gen, yes ? st_yes : st_no);
-    return r.cells[q.i].word.compare_exchange_strong(w, to, std::memory_order_release);
+    if (!r.cells[q.i].word.compare_exchange_strong(w, to, std::memory_order_release))
+        return false;
+    ring(r, q.i);
+    return true;
 }
 
 // The cell of an answered question given back, its value wiped, under the next generation.
@@ -170,24 +193,66 @@ inline void reclaim(region& r, uint32_t shard)
         }
         else if (state_of(w) == st_taken && c.taker.load(std::memory_order_relaxed) == shard + 1)
         {
-            if (!c.word.compare_exchange_strong(w, word_of(gen_of(w), st_posted), std::memory_order_release)) {}
+            if (c.word.compare_exchange_strong(w, word_of(gen_of(w), st_posted), std::memory_order_release))
+                ring(r, static_cast<uint32_t>(&c - r.cells));
         }
     }
+    r.posted.fetch_add(1, std::memory_order_seq_cst);
+    shard_slots::futex_wake(r.posted, INT_MAX);
 }
 
-// The answer to `own`, its cell given back, made by the shard that took it or here once one of the first `n` slots is
-// free, in a batch with whatever else waits, which `judge(region, questions, count, answers)` answers.
+// A batch of up to `most` questions taken and answered by `judge(region, questions, count, answers)`; false if none.
 template <class Judge>
-bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shard, size_t most, Judge&& judge)
+bool answer_some(region& r, uint32_t shard, ref own, size_t most, Judge& judge)
 {
     ref batch[16];
     bool yes[16];
     most = most < 1 ? 1 : (most > 16 ? 16 : most);
+    const size_t k = take(r, shard, own, batch, most);
+    if (!k)
+        return false;
+    judge(r, batch, k, yes);
+    for (size_t i = 0; i < k; ++i)
+        if (!answer(r, batch[i], yes[i])) {}
+    return true;
+}
+
+// A hasher of shard `shard`: batches of whatever is posted, by any shard, until `stop`.
+template <class Judge>
+void serve(region& r, uint32_t shard, size_t most, const std::atomic<bool>& stop, Judge&& judge)
+{
+    while (!stop.load(std::memory_order_acquire))
+    {
+        const uint32_t seen = r.posted.load(std::memory_order_acquire);
+        if (answer_some(r, shard, {}, most, judge))
+            continue;
+        r.hashers_asleep.fetch_add(1, std::memory_order_seq_cst);
+        if (r.posted.load(std::memory_order_seq_cst) == seen && !stop.load(std::memory_order_acquire))
+            shard_slots::futex_wait(r.posted, seen);
+        r.hashers_asleep.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+// Wakes the hashers so they see `stop`.
+inline void wake_hashers(region& r)
+{
+    r.posted.fetch_add(1, std::memory_order_seq_cst);
+    shard_slots::futex_wake(r.posted, INT_MAX);
+}
+
+// The answer to `own`, its cell given back. A hasher answers it; one that took it and died five seconds ago has it
+// asked again, and a question no hasher took for a second, as none runs, is answered here with one of the first `n`
+// slots (shard_slots.h), in a batch with whatever else waits.
+template <class Judge>
+bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shard, size_t most, Judge&& judge)
+{
+    cell& mine = r.cells[own.i];
+    const auto posted_at = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point taken_at{};
     for (;;)
     {
-        // Read before the state, so a give-back after it wakes the wait below at once.
-        const uint32_t seen = s.released.load(std::memory_order_acquire);
+        // Read before the state, so a ring after it wakes the wait below at once.
+        const uint32_t rung = mine.bell.load(std::memory_order_acquire);
         const uint32_t st = state(r, own);
         if (st == st_yes || st == st_no || st == st_free)
         {
@@ -195,10 +260,9 @@ bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shar
                 give_back(r, own);
             return st == st_yes;
         }
-        // Taken five seconds ago and still not answered, its taker died: it is asked again, and either answer is right.
+        const auto now = std::chrono::steady_clock::now();
         if (st == st_taken)
         {
-            const auto now = std::chrono::steady_clock::now();
             if (taken_at == std::chrono::steady_clock::time_point{})
                 taken_at = now;
             else if (now - taken_at > std::chrono::seconds(5))
@@ -206,25 +270,25 @@ bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shar
                 uint32_t w = word_of(own.gen, st_taken);
                 const uint32_t to = word_of(own.gen, st_posted);
                 if (r.cells[own.i].word.compare_exchange_strong(w, to, std::memory_order_acq_rel))
+                {
                     taken_at = {};
+                    r.posted.fetch_add(1, std::memory_order_seq_cst);
+                    shard_slots::futex_wake(r.posted, 1);
+                }
                 continue;
             }
         }
-        if (st == st_posted)
+        if (st == st_posted && now - posted_at > std::chrono::seconds(1))
             if (const int slot = shard_slots::try_acquire(s, n, shard); slot >= 0)
             {
-                if (const size_t k = take(r, shard, own, batch, most))
-                {
-                    judge(r, batch, k, yes);
-                    for (size_t i = 0; i < k; ++i)
-                        if (!answer(r, batch[i], yes[i])) {}
-                }
+                if (!answer_some(r, shard, own, most, judge)) {}
                 shard_slots::release(s, static_cast<uint32_t>(slot));
                 continue;
             }
-        s.waiting.fetch_add(1, std::memory_order_seq_cst);
-        shard_slots::futex_wait(s.released, seen);
-        s.waiting.fetch_sub(1, std::memory_order_relaxed);
+        mine.asleep.store(1, std::memory_order_seq_cst);
+        if (mine.bell.load(std::memory_order_seq_cst) == rung)
+            shard_slots::futex_wait(mine.bell, rung);
+        mine.asleep.store(0, std::memory_order_relaxed);
     }
 }
 

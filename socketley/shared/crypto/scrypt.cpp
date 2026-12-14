@@ -546,6 +546,17 @@ bool kept_memory_clear(size_t& bytes)
     return true;
 }
 
+uint64_t held_bytes()
+{
+#if defined(__x86_64__)
+    kept_mappings& k = kept();
+    std::lock_guard lock(k.m);
+    return k.in_use + k.bytes;
+#else
+    return 0;
+#endif
+}
+
 void tick(std::chrono::steady_clock::time_point now)
 {
 #if defined(__x86_64__)

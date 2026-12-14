@@ -34,4 +34,7 @@ bool kept_memory_clear(size_t& bytes);
 // The kept memory given back once no hash has run for a while; called each loop turn, a load and a compare otherwise.
 void tick(std::chrono::steady_clock::time_point now);
 
+// The bytes of tables this process holds now, those hashes run in and those kept for the next.
+uint64_t held_bytes();
+
 }   // namespace socketley::crypto::scrypt

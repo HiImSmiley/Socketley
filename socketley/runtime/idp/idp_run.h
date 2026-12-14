@@ -12,6 +12,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include <sys/socket.h>
@@ -589,6 +591,9 @@ private:
     std::unique_ptr<kdc_service> m_kdc;
     // A thread a core the process may run on, up to four, as each sign-in's scrypt is one core's milliseconds.
     hash_pool m_hash;
+    // The hashers of the slots homed in this shard (shard_batch::serve), stopped before the pool.
+    std::vector<std::thread> m_hashers;
+    std::atomic<bool> m_hashers_stop{false};
     // Password checks waiting for a hashing thread, which takes up to four at once.
     struct password_checks
     {

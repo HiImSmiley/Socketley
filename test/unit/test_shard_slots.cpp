@@ -8,6 +8,7 @@
 #include <chrono>
 #include <csignal>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <string>
 #include <thread>
@@ -218,19 +219,36 @@ TEST_CASE("the oldest questions are taken first, the asker's own before them")
     ::munmap(b, sizeof(*b));
 }
 
-TEST_CASE("one slot answers the questions of four shards in batches across them, each asker given its own answer")
+// A hasher in a process of its own, as a shard's, until the region says stop.
+static pid_t hasher(both* b, uint32_t shard, std::atomic<int>* batches, std::atomic<int>* largest, std::atomic<bool>* stop)
+{
+    const pid_t pid = ::fork();
+    if (pid == 0)
+    {
+        shard_batch::serve(b->checks, shard, 4, *stop, judge{batches, largest});
+        ::_exit(0);
+    }
+    return pid;
+}
+
+TEST_CASE("one hasher answers the questions of four shards in batches across them, each asker given its own answer")
 {
     both* b = shared_both();
-    auto* counts = static_cast<std::atomic<int>*>(
-        ::mmap(nullptr, 2 * sizeof(std::atomic<int>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
-    REQUIRE(counts != MAP_FAILED);
+    struct tally
+    {
+        std::atomic<int> batches, largest;
+        std::atomic<bool> stop;
+    };
+    auto* n = static_cast<tally*>(::mmap(nullptr, sizeof(tally), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(n != MAP_FAILED);
+    const pid_t h = hasher(b, 0, &n->batches, &n->largest, &n->stop);
     std::vector<pid_t> shards;
     for (uint32_t s = 0; s < 4; ++s)
     {
         const pid_t pid = ::fork();
         if (pid == 0)
         {
-            // Two askers on each shard, one asking what is true, through one slot for all eight.
+            // Two askers on each shard, one asking what is true; none of them hashes.
             std::vector<std::thread> ts;
             std::atomic<int> wrong{0};
             for (int t = 0; t < 2; ++t)
@@ -239,7 +257,9 @@ TEST_CASE("one slot answers the questions of four shards in batches across them,
                     const bool truth = t % 2 == 0;
                     const std::string value = truth ? std::string(key.rbegin(), key.rend()) : "no";
                     const shard_batch::ref q = shard_batch::post(b->checks, s, key, value);
-                    if (!q || shard_batch::await(b->checks, b->slots, q, 1, s, 4, judge{counts, counts + 1}) != truth)
+                    std::atomic<int> none{0};
+                    if (!q || shard_batch::await(b->checks, b->slots, q, 1, s, 4, judge{&none, &none}) != truth ||
+                        none.load())
                         wrong.fetch_add(1);
                 });
             for (auto& t : ts)
@@ -250,12 +270,29 @@ TEST_CASE("one slot answers the questions of four shards in batches across them,
     }
     for (const pid_t pid : shards)
         CHECK(exits_ok(pid, 20000));
+    n->stop.store(true);
+    shard_batch::wake_hashers(b->checks);
+    CHECK(exits_ok(h, 5000));
     // A batch held the questions of more than one shard, as no shard asked more than two.
-    CHECK(counts[0].load() < 8);
-    CHECK(counts[1].load() > 2);
+    CHECK(n->batches.load() < 8);
+    CHECK(n->largest.load() > 2);
     for (uint32_t i = 0; i < shard_batch::cell_count; ++i)
         CHECK(shard_batch::state_of(b->checks.cells[i].word.load()) == shard_batch::st_free);
-    ::munmap(counts, 2 * sizeof(std::atomic<int>));
+    ::munmap(n, sizeof(tally));
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("a question no hasher takes is answered by its asker after a second, in a slot")
+{
+    both* b = shared_both();
+    std::atomic<int> batches{0}, largest{0};
+    const shard_batch::ref q = shard_batch::post(b->checks, 1, "abc", "cba");
+    REQUIRE(q);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(shard_batch::await(b->checks, b->slots, q, 1, 1, 4, judge{&batches, &largest}));
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(900));
+    CHECK(batches.load() == 1);
+    CHECK(b->slots.holder[0].load() == 0);
     ::munmap(b, sizeof(*b));
 }
 
@@ -271,6 +308,59 @@ TEST_CASE("a shard that died with questions out gets its cells back, and what it
     CHECK(shard_batch::state(b->checks, other) == shard_batch::st_posted);
     std::atomic<int> counts[2]{};
     CHECK(shard_batch::await(b->checks, b->slots, other, 1, 1, 4, judge{counts, counts + 1}));
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("an asker sleeps until its own question is answered, not at every batch")
+{
+    both* b = shared_both();
+    struct tally
+    {
+        std::atomic<long> switches;
+        std::atomic<int> batches, largest;
+        std::atomic<bool> stop;
+    };
+    auto* n = static_cast<tally*>(::mmap(nullptr, sizeof(tally), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(n != MAP_FAILED);
+    const pid_t h = hasher(b, 0, &n->batches, &n->largest, &n->stop);
+    std::vector<pid_t> shards;
+    constexpr int askers = 8;
+    for (uint32_t s = 0; s < 4; ++s)
+    {
+        const pid_t pid = ::fork();
+        if (pid == 0)
+        {
+            // Eight askers on each shard, thirty-two for one hasher: they sleep while it makes eight batches or more.
+            std::vector<std::thread> ts;
+            std::atomic<int> wrong{0};
+            for (int t = 0; t < askers; ++t)
+                ts.emplace_back([&, t] {
+                    const std::string key = "s" + std::to_string(s) + "t" + std::to_string(t);
+                    const shard_batch::ref q = shard_batch::post(b->checks, s, key, std::string(key.rbegin(), key.rend()));
+                    std::atomic<int> none{0};
+                    if (!q || !shard_batch::await(b->checks, b->slots, q, 1, s, 4, judge{&none, &none}))
+                        wrong.fetch_add(1);
+                    rusage ru{};
+                    ::getrusage(RUSAGE_THREAD, &ru);
+                    n->switches.fetch_add(ru.ru_nvcsw);
+                });
+            for (auto& t : ts)
+                t.join();
+            ::_exit(wrong.load() == 0 ? 0 : 1);
+        }
+        shards.push_back(pid);
+    }
+    for (const pid_t pid : shards)
+        CHECK(exits_ok(pid, 30000));
+    n->stop.store(true);
+    shard_batch::wake_hashers(b->checks);
+    CHECK(exits_ok(h, 5000));
+    // An asker sleeps for its answer, once; woken at every batch it slept as many times as batches came before it.
+    const long switches = n->switches.load(), questions = 4 * askers;
+    INFO("switches ", switches, " for ", questions, " questions in ", n->batches.load(), " batches");
+    CHECK(n->batches.load() >= 8);
+    CHECK(switches < 2 * questions);
+    ::munmap(n, sizeof(tally));
     ::munmap(b, sizeof(*b));
 }
 

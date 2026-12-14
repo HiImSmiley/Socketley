@@ -292,8 +292,19 @@ namespace
 constexpr std::string_view carried[] = {"client_id", "redirect_uri", "response_type", "scope", "state", "nonce",
                                         "code_challenge", "code_challenge_method", "resource", "rd"};
 
-// One scrypt holds 16 MiB and a thread makes up to four at once, so four threads are sixteen at most: with the slots
-// the shards share every shard starts all four and the slots keep four at work, else they are shared out.
+// The password checks of a batch out of the region, scrypt making them together.
+void judge_checks(const shard_batch::region& r, const shard_batch::ref* qs, size_t k, bool* out)
+{
+    socketley::crypto::password_check asked[16];
+    for (size_t i = 0; i < k; ++i)
+        asked[i] = {shard_batch::key_of(r, qs[i]), shard_batch::value_of(r, qs[i])};
+    socketley::crypto::password_matches_many({asked, k});
+    for (size_t i = 0; i < k; ++i)
+        out[i] = asked[i].matches;
+}
+
+// One scrypt holds 16 MiB and a thread makes up to four at once, so four threads are sixteen at most: with the region
+// the shards share each shard's four only wait for the hashers of the slots, else the four are shared out.
 unsigned hash_threads(uint32_t shards, uint32_t shard, bool slots)
 {
     const unsigned all = std::clamp(event_loop::helper_cpu_count(), 1u, 4u);
@@ -316,6 +327,11 @@ idp_run::idp_run(idp_instance& owner, event_loop& loop)
 idp_run::~idp_run()
 {
     *m_alive = false;
+    m_hashers_stop.store(true, std::memory_order_release);
+    if (shard_batch::region* shared = m_owner.hash_checks(); shared && !m_hashers.empty())
+        shard_batch::wake_hashers(*shared);
+    for (std::thread& t : m_hashers)
+        t.join();
     m_hash.stop();
     m_standing_pool.stop();
     m_fetch_pool.stop();
@@ -337,6 +353,15 @@ bool idp_run::start(std::string& why)
     m_cookie_domain = std::string(m_owner.get_cookie_domain());
     m_secure_cookie = m_issuer.starts_with("https://");
     passkey_setup();
+    // The hasher of every slot whose number is this shard's modulo the shards, so each shard keeps a slot's table.
+    if (shard_batch::region* shared = m_owner.hash_checks(); shared && m_hash.enabled() && m_hashers.empty())
+        for (uint32_t i = m_shard; i < m_hash.threads(); i += m_shards)
+        {
+            m_hashers.emplace_back([shared, shard = m_shard, stop = &m_hashers_stop] {
+                shard_batch::serve(*shared, shard, socketley::crypto::scrypt::max_batch, *stop, judge_checks);
+            });
+            ::pthread_setname_np(m_hashers.back().native_handle(), "idp-hasher");
+        }
 
     std::string err;
     m_key = socketley::jws::load_or_make_key(idp_key_path(m_owner.get_name()), "the signing key", err);
@@ -616,7 +641,8 @@ std::string idp_run::stats() const
                          : std::string()) +
            (m_feed ? "\nfeed_calls:" + std::to_string(m_feed->calls()) + "\nfeed_seq:" + std::to_string(m_feed->seq())
                    : std::string()) +
-           (m_clients_error.empty() ? std::string() : "\nclients_error:" + m_clients_error) + "\n" + latency_line();
+           (m_clients_error.empty() ? std::string() : "\nclients_error:" + m_clients_error) +
+           "\nhash_tables_bytes:" + std::to_string(socketley::crypto::scrypt::held_bytes()) + "\n" + latency_line();
 }
 
 std::string idp_run::latency_line() const
@@ -2006,23 +2032,15 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
         --m_hashing;
         then(ok);
     };
-    // With shards, the check waits in the region they share, answered in the batch of whichever shard gets a slot.
+    // With shards, the check waits in the region they share, answered in a batch by a hasher of any shard.
     const uint32_t shard = m_owner.get_shard_index();
     shard_batch::region* shared = m_owner.hash_checks();
     if (const shard_batch::ref own = shared ? shard_batch::post(*shared, shard, hash, password) : shard_batch::ref{})
     {
         auto yes = std::make_shared<bool>(false);
         m_hash.submit(m_hash.next_lane(), [shared, slots = m_owner.hash_slots(), own, pool = &m_hash, shard, yes] {
-            const auto judge = [](const shard_batch::region& r, const shard_batch::ref* qs, size_t k, bool* out) {
-                socketley::crypto::password_check asked[16];
-                for (size_t i = 0; i < k; ++i)
-                    asked[i] = {shard_batch::key_of(r, qs[i]), shard_batch::value_of(r, qs[i])};
-                socketley::crypto::password_matches_many({asked, k});
-                for (size_t i = 0; i < k; ++i)
-                    out[i] = asked[i].matches;
-            };
             *yes = shard_batch::await(*shared, *slots, own, pool->threads(), shard, socketley::crypto::scrypt::max_batch,
-                                      judge);
+                                      judge_checks);
         }, [alive = m_alive, yes, real, counted = std::move(counted)] {
             if (*alive)
                 counted(real && *yes);
