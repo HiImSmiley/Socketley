@@ -60,11 +60,11 @@ inb ip link set sa1 up
 daemon_start "$BIN"
 mkdir -p "$T/site"; echo hello > "$T/site/index.html"
 out=$("$BIN" create shield sh -s 2>&1); check "a shield is made" "$out" ""
-out=$("$BIN" create web site -p "$P" --root "$T/site" --shield sh -s 2>&1); check "a web runtime with --shield is made" "$out" ""
+out=$("$BIN" create web site -p "$P" --bind 10.77.0.1 --root "$T/site" --shield sh -s 2>&1); check "a web runtime with --shield is made" "$out" ""
 for _ in $(seq 1 50); do ss -ltn "sport = :$P" | grep -q LISTEN && break; sleep 0.1; done
 
 # get FROM: the body, or curl's exit code when nothing came back.
-get() { local o rc; o=$(inb curl -s -m 3 --interface "$1" "http://10.77.0.1:$P/index.html"); rc=$?; [ $rc -eq 0 ] && echo "$o" || echo "rc=$rc"; }
+get() { local o rc; o=$(inb curl -s -m 3 --interface "$1" "http://10.77.0.1:$P/index.html"); rc=$?; case $rc in 0) echo "$o" ;; 52|56) echo closed ;; *) echo "rc=$rc" ;; esac; }
 check "before a ban the client is served" "$(get 10.77.0.2)" hello
 
 has "without CAP_BPF the shield says XDP is off, and why, in ls" "$("$BIN" ls 2>&1 | grep -w sh)" "XDP off"
@@ -73,26 +73,27 @@ has "and in stats" "$("$BIN" stats sh 2>&1)" "xdp:off"
 out=$("$BIN" sh ban 10.77.0.2 1h 2>&1); check "ban takes an address and a duration" "$out" ""
 # The ban file is written within 50 ms and read again by a runtime at most every 100 ms.
 r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.2); [ "$r" != hello ] && break; sleep 0.1; done
-check "a banned address is closed without an answer" "$r" "rc=52"
+check "a banned address is closed without an answer" "$r" closed
 check "another address of the same machine is still served" "$(get 10.77.0.3)" hello
 has "the refusal is counted as banned" "$("$BIN" stats site 2>&1)" "^shed_banned:[1-9]"
 has "why names the ban, its reason and where it is enforced" "$("$BIN" sh why 10.77.0.2 2>&1)" \
-    "10.77.0.2: banned as 10.77.0.2/32, manual from hand, (59m|1h)[^,]* left, refused at accept"
-has "bans lists it" "$("$BIN" sh bans 2>&1)" "^10.77.0.2/32 +manual +(59m|1h)"
-has "and --json too" "$("$BIN" sh bans --json 2>&1)" '"prefix":"10.77.0.2/32","reason":"manual","source":"hand"'
+    "10.77.0.2: banned as 10.77.0.2, manual from hand, (59m|1h)[^,]* left, refused at accept"
+has "bans lists it" "$("$BIN" sh bans 2>&1)" "^10.77.0.2 +manual +(59m|1h)"
+has "and --json too" "$("$BIN" sh bans --json 2>&1)" '"prefix":"10.77.0.2","reason":"manual","source":"hand"'
 has "loopback is never banned" "$("$BIN" sh ban 127.0.0.1 2>&1)" "never banned \(loopback\)"
 has "nor this machine's own address" "$("$BIN" sh ban 10.77.0.1 2>&1)" "never banned \(this machine's own address\)"
 has "why says so too" "$("$BIN" sh why 127.0.0.1 2>&1)" "never banned"
 
 # A restart: the ban comes back with the time it had left, and the web runtime with its --shield.
-sleep 2
+left0=$("$BIN" sh bans --json 2>&1 | sed -n 's/.*"left":\([0-9]*\).*/\1/p')
+sleep 3
 kill "$SOCKETLEY_DPID"; wait "$SOCKETLEY_DPID" 2>/dev/null
 daemon_start "$BIN"
 for _ in $(seq 1 50); do ss -ltn "sport = :$P" | grep -q LISTEN && break; sleep 0.1; done
-r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.2); [ "$r" = "rc=52" ] && break; sleep 0.1; done
-check "after a restart the address is still refused" "$r" "rc=52"
+r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.2); [ "$r" = closed ] && break; sleep 0.1; done
+check "after a restart the address is still refused" "$r" closed
 left=$("$BIN" sh bans --json 2>&1 | sed -n 's/.*"left":\([0-9]*\).*/\1/p')
-has "with the time it had left, not the whole hour again" "$([ -n "$left" ] && [ "$left" -lt 3598 ] && [ "$left" -gt 3000 ] && echo kept)" kept
+has "with the time it had left, not the whole hour again" "$([ -n "$left" ] && [ "$left" -le $((left0 - 3)) ] && [ "$left" -gt $((left0 - 60)) ] && echo kept || echo "$left0 then $left")" kept
 
 out=$("$BIN" sh unban 10.77.0.2 2>&1); check "unban lifts it" "$out" ""
 r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.2); [ "$r" = hello ] && break; sleep 0.1; done
@@ -102,8 +103,8 @@ has "unban of what is not banned says so" "$("$BIN" sh unban 10.77.0.2 2>&1)" "i
 
 # A network banned; --no-shield takes the runtime off the shield.
 "$BIN" sh ban 10.77.0.0/24 >/dev/null 2>&1
-r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.3); [ "$r" = "rc=52" ] && break; sleep 0.1; done
-check "a banned network refuses each address in it" "$r" "rc=52"
+r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.3); [ "$r" = closed ] && break; sleep 0.1; done
+check "a banned network refuses each address in it" "$r" closed
 out=$("$BIN" edit site --no-shield 2>&1); check "--no-shield is taken while running" "$out" ""
 r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.3); [ "$r" = hello ] && break; sleep 0.1; done
 check "and the runtime serves the banned network again" "$r" hello

@@ -125,15 +125,15 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     {
         const int not_udp = a.label();
         a.jnei(BPF_REG_1, 17, not_udp);
+        // Only a header without options (IHL 5), so every offset into the packet is a constant: the verifier takes a
+        // variable one only from a process with CAP_PERFMON, which a shield is not given.
         a.ldb(BPF_REG_1, BPF_REG_9, 0);
         a.andi(BPF_REG_1, 0x0f);
-        a.lshi(BPF_REG_1, 2);
+        a.jnei(BPF_REG_1, 5, not_udp);
         a.mov(BPF_REG_2, BPF_REG_9);
-        a.add(BPF_REG_2, BPF_REG_1);
-        a.mov(BPF_REG_3, BPF_REG_2);
-        a.addi(BPF_REG_3, 4);
-        a.jgt(BPF_REG_3, BPF_REG_8, not_udp);
-        a.ldh(BPF_REG_1, BPF_REG_2, 2);
+        a.addi(BPF_REG_2, 24);
+        a.jgt(BPF_REG_2, BPF_REG_8, not_udp);
+        a.ldh(BPF_REG_1, BPF_REG_9, 22);
         trap(not_udp);
         a.bind(not_udp);
     }
@@ -362,8 +362,23 @@ bool xdp_filter::load(std::string& why)
     m_prog = bpf::prog_load(a, BPF_PROG_TYPE_XDP, "skl_shield", m_log, sizeof m_log);
     if (m_prog < 0)
     {
-        why = errno == EPERM ? "no CAP_BPF and CAP_NET_ADMIN to load the program"
-                             : std::string("the kernel refused the program: ") + std::strerror(errno);
+        const int e = errno;
+        // The verifier's last word before its tally says what it refused, which strerror (EACCES) does not.
+        std::string_view log(m_log, ::strnlen(m_log, sizeof m_log)), said;
+        while (!log.empty())
+        {
+            while (!log.empty() && (log.back() == '\n' || log.back() == ' '))
+                log.remove_suffix(1);
+            const size_t nl = log.rfind('\n');
+            said = log.substr(nl == std::string_view::npos ? 0 : nl + 1);
+            if (!said.starts_with("processed ") && !said.starts_with("verification time"))
+                break;
+            log = log.substr(0, nl == std::string_view::npos ? 0 : nl);
+            said = {};
+        }
+        why = e == EPERM ? std::string("no CAP_BPF and CAP_NET_ADMIN to load the program")
+                         : std::string("the kernel refused the program: ") + std::strerror(e) +
+                               (said.empty() ? "" : " (" + std::string(said) + ")");
         return false;
     }
     return true;

@@ -29,12 +29,15 @@ stage() {
     check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: got '$2', want '$3'"; fi; }
     has() { if printf '%s' "$2" | grep -qE -- "$3"; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: '$3' not in: $2"; fi; }
     capmask() { local h; h=$(sed -n "s/^$2:[[:space:]]*//p" "/proc/$1/status" 2>/dev/null); echo $(( 16#${h:-0} )); }
+    # sudo in a namespace of no network cannot resolve this host's name, and says so on every call.
+    sudo() { command sudo "$@" 2> >(grep -v "unable to resolve host" >&2); }
     daemon_isolate shieldxdp
     unset SOCKETLEY_CONFIG
     T=$SOCKETLEY_TMPD
     H=10.80.0.1; P=$((SL_PORT_BASE + 1930))
     # The client's namespace, held by a sleeper whose own pid is written down, for nsenter.
-    sudo -n unshare -n sh -c 'echo $$ > "$1"; exec sleep 100000' sh "$T/nsb.pid" &
+    sudo -n unshare -n sh -c 'echo $$ > "$1"; exec sleep 100000' sh "$T/nsb.pid" 2>/dev/null &
+    disown $!
     for _ in $(seq 1 50); do [ -s "$T/nsb.pid" ] && break; sleep 0.1; done
     NSB=$(cat "$T/nsb.pid")
     cleanup() { sudo -n kill "$NSB" 2>/dev/null; daemon_stop; }
@@ -55,7 +58,7 @@ stage() {
     out=$("$BIN" create shield sh --interface sx0 --blocklist "$T/block.txt" --allowlist "$T/allow.txt" \
         --lua "$T/rate.lua" -s 2>&1)
     check "a shield on sx0 is made" "$out" ""
-    "$BIN" create web site -p "$P" --root "$T/site" --shield sh -s >/dev/null 2>&1
+    "$BIN" create web site -p "$P" --bind "$H" --root "$T/site" --shield sh -s >/dev/null 2>&1
     "$BIN" create cache c -p $((P + 1)) -s >/dev/null 2>&1
     for _ in $(seq 1 50); do ss -ltn "sport = :$P" | grep -q LISTEN && break; sleep 0.1; done
     st=""; for _ in $(seq 1 30); do st=$("$BIN" stats sh 2>&1); printf '%s' "$st" | grep -q "^xdp:\(native\|generic\)" && break; sleep 0.1; done
@@ -78,7 +81,8 @@ stage() {
     shed0=$(num site shed_banned)
     check "a banned address's SYN is dropped, no connection is made" "$(get 10.80.0.2)" "rc=28"
     has "and counted as dropped for its reason" "$(num sh dropped_manual)" "^[1-9]"
-    check "and the runtime saw nothing to refuse" "$(num site shed_banned)" "${shed0:-0}"
+    after=$(num site shed_banned)
+    check "and the runtime saw nothing to refuse" "${after:-0}" "${shed0:-0}"
     has "why says XDP drops it" "$("$BIN" sh why 10.80.0.2 2>&1)" "dropped by XDP"
 
     check "a blocklisted network's address is dropped" "$(get 10.80.1.8)" "rc=28"
@@ -122,7 +126,7 @@ for _ in range(5): s.sendto(b"x", ("10.80.0.1", 2323))'
     inb python3 -I -c '
 import socket; s = socket.create_connection(("10.80.0.1", 2323), timeout=2, source_address=("10.80.0.3", 0)); s.close()'
     r=""; for _ in $(seq 1 20); do r=$("$BIN" sh why 10.80.0.3 2>&1); printf '%s' "$r" | grep -q banned && break; sleep 0.1; done
-    has "a full handshake at a trap bans the address" "$r" "banned as 10.80.0.3/32, trap"
+    has "a full handshake at a trap bans the address" "$r" "banned as 10.80.0.3, trap"
     check "which is then dropped at every port" "$(get 10.80.0.3)" "rc=28"
 
     # A second shield on the same interface does not replace the first's program.

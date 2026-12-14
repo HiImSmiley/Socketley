@@ -241,6 +241,8 @@ void shield_run::stop()
         m_links->stop();
     // The programs come off with their links: a shield that stops leaves no filter behind.
     m_xdp.detach_all();
+    // Nor a ban file the runtimes would go on refusing by, as `ls` says of a shield that is not running.
+    ::unlink((m_dir + "/bans").c_str());
     if (m_state_dirty)
         persist();
     if (m_fetcher.joinable())

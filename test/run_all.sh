@@ -351,6 +351,7 @@ fuzz_corpus_of() {
         fuzz_doh)            corpus=doh ;;
         fuzz_dns_cache)      corpus=dnscache ;;
         fuzz_dns_filter)     corpus=dnsfilter ;;
+        fuzz_shield)         corpus=shield ;;
         fuzz_dns_validator)  corpus=dnsval ;;
         fuzz_quic_endpoint)  corpus=quic ;;
         fuzz_smb2)           corpus=smb2 ;;

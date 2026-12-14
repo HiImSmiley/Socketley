@@ -7,6 +7,7 @@
 #include <cstring>
 #include <map>
 
+#include <arpa/inet.h>
 #include <sys/stat.h>
 
 #include <openssl/bn.h>
@@ -127,6 +128,20 @@ public:
                 remember(login, v.user->id, v.user->id, {}, 0);
             cb(v.allowed && v.user && !v.user->disabled);
         });
+    }
+    void password_refused(const sockaddr_storage& peer) override
+    {
+        // Counted where FTP, WebDAV and SMB count theirs (lock_decide's I on shard 0), whose bar tells the --shield.
+        char buf[INET6_ADDRSTRLEN] = {};
+        const bool v4 = peer.ss_family == AF_INET;
+        const void* a = v4 ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(&peer)->sin_addr)
+                           : static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_addr);
+        if ((!v4 && peer.ss_family != AF_INET6) || !::inet_ntop(peer.ss_family, a, buf, sizeof buf))
+            return;
+        fs::who w;
+        w.address = v4 ? std::string(buf) + ":0" : "[" + std::string(buf) + "]:0";
+        w.protocol = "sftp";
+        m_run.m_fs_backing->may_sign_in(w, [](int64_t) {});
     }
     bool wants_code(std::string_view) override { return !idp().empty(); }
     void check_password_code(std::string_view user, std::string_view password, std::string_view code,

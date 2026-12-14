@@ -4582,6 +4582,23 @@ project "fuzz_dns_cache"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: a shield's ban file, lists, report datagrams, and --challenge's cookies and tasks ───
+
+project "fuzz_shield"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_shield.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the block/allow image's reader over bytes it did not build ───
 
 project "fuzz_dns_filter"

@@ -95,19 +95,19 @@ mkdir -p "$T/site"; echo hello > "$T/site/index.html"
 out=$("$BIN" create shield sh --blocklist "$T/drop.txt,$T/zone.zone,https://127.0.0.1:$PW/tor.txt" \
     --allowlist "$T/allow.txt" -s 2>&1)
 check "a shield with lists is made" "$out" ""
-"$BIN" create web site -p "$P" --root "$T/site" --shield sh -s >/dev/null 2>&1
+"$BIN" create web site -p "$P" --bind "$H" --root "$T/site" --shield sh -s >/dev/null 2>&1
 for _ in $(seq 1 50); do ss -ltn "sport = :$P" | grep -q LISTEN && break; sleep 0.1; done
 has "a list that is no https:// URL nor an absolute path is refused" \
     "$("$BIN" create shield sh2 --blocklist http://127.0.0.1/x.txt 2>&1)" "https"
 
-get() { local o rc; o=$(inb curl -s -m 3 --interface "$1" "http://$H:$P/index.html"); rc=$?; [ $rc -eq 0 ] && echo "$o" || echo "rc=$rc"; }
+get() { local o rc; o=$(inb curl -s -m 3 --interface "$1" "http://$H:$P/index.html"); rc=$?; case $rc in 0) echo "$o" ;; 52|56) echo closed ;; *) echo "rc=$rc" ;; esac; }
 # until WANT FROM: waits up to 6 s for FROM's answer to be WANT, and prints the last.
 until_is() { local r; for _ in $(seq 1 60); do r=$(get "$2"); [ "$r" = "$1" ] && break; sleep 0.1; done; echo "$r"; }
 
-check "an address in a DROP line's network is refused" "$(until_is rc=52 10.79.0.2)" "rc=52"
+check "an address in a DROP line's network is refused" "$(until_is closed 10.79.0.2)" closed
 check "an address on the allowlist is served though a blocklist names its network" "$(get 10.79.0.7)" hello
-check "an address of an ipdeny zone is refused" "$(get 10.79.2.9)" "rc=52"
-check "a Tor exit fetched over https:// is refused" "$(until_is rc=52 10.79.1.5)" "rc=52"
+check "an address of an ipdeny zone is refused" "$(get 10.79.2.9)" closed
+check "a Tor exit fetched over https:// is refused" "$(until_is closed 10.79.1.5)" closed
 check "an address in none is served" "$(get 10.79.1.6)" hello
 has "why names the list" "$("$BIN" sh why 10.79.0.2 2>&1)" "banned as 10.79.0.0/24 by --blocklist $T/drop.txt"
 has "why names the allowlist" "$("$BIN" sh why 10.79.0.7 2>&1)" "never banned \(--allowlist $T/allow.txt\)"
@@ -119,17 +119,17 @@ has "and the fetched one's" "$st" "blocklist https://127.0.0.1:$PW/tor.txt:2 pre
 # A file that changes is read again.
 printf '10.79.3.0/24 ; SBL9\n' > "$T/drop.txt"
 check "a list file that changed: the network it took out is served again" "$(until_is hello 10.79.0.2)" hello
-check "and the one it put in is refused" "$(until_is rc=52 10.79.3.3)" "rc=52"
+check "and the one it put in is refused" "$(until_is closed 10.79.3.3)" closed
 
 # A broken list keeps what the last good one banned.
 printf 'this is not a list\n<html>oops</html>\n' > "$T/drop.txt"
 sleep 2
-check "a list that broke keeps what it banned" "$(get 10.79.3.3)" "rc=52"
+check "a list that broke keeps what it banned" "$(get 10.79.3.3)" closed
 has "and says so" "$("$BIN" stats sh 2>&1)" "blocklist $T/drop.txt:1 prefixes, error: no address in 2 lines"
 
 # The URL's list changed at the server: fetched again within the refresh, with the ETag of the copy it holds.
 printf '10.79.1.6\n' > "$T/web/tor.txt"
-check "a fetched list that changed at the server is fetched again" "$(until_is rc=52 10.79.1.6)" "rc=52"
+check "a fetched list that changed at the server is fetched again" "$(until_is closed 10.79.1.6)" closed
 check "and the address it no longer names is served" "$(until_is hello 10.79.1.5)" hello
 sleep 3
 has "a refresh brings the server's ETag back" "$(tail -1 "$T/web/asked")" '^"[0-9a-f]{16}"$'
@@ -137,7 +137,7 @@ has "a refresh brings the server's ETag back" "$(tail -1 "$T/web/asked")" '^"[0-
 # A server that goes away keeps the copy.
 kill "$WEB"; wait "$WEB" 2>/dev/null; WEB=""
 sleep 3
-check "a list whose server is gone keeps its last copy" "$(get 10.79.1.6)" "rc=52"
+check "a list whose server is gone keeps its last copy" "$(get 10.79.1.6)" closed
 
 [ "$FAIL" -gt 0 ] && tail -8 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'
 echo "=== Results: $PASS passed, $FAIL failed ==="

@@ -38,6 +38,8 @@ public:
         (void)user, (void)password, (void)code;
         cb(false);
     }
+    // A password or a keyboard-interactive answer refused, from `peer`, for a count of failures across connections.
+    virtual void password_refused(const sockaddr_storage& peer) { (void)peer; }
 };
 
 class userauth

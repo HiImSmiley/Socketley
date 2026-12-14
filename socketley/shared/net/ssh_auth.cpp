@@ -75,6 +75,7 @@ void userauth::answered(bool ok, std::string user, std::string method)
         success(user, method);
     else
     {
+        m_b.password_refused(m_peer);
         failure();
         failed_once();
     }

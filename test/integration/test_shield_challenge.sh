@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# suite: isolated -- its own daemon, socket, state directory and port window, and loopback addresses of its own
+# suite: isolated -- its own user and network namespaces, daemon, socket, state directory and port window
 # Integration test: --challenge at a web runtime and a proxy. A browser that opens a page works a moment and is let
 # through with a cookie; curl, an API client, a browser's own fetch and a verified crawler are not asked; a client that
 # says it is Googlebot from an address whose names say otherwise is asked like anyone. Headless Chrome solves the
-# page through to the content; the crawlers' names come from a dns runtime serving a test zone.
+# page through to the content; the crawlers' names come from a dns runtime serving a test zone. A client of this machine
+# is never asked, so every client is a second network namespace on a veth.
 #
 # What each check would catch:
 #   * a program that names itself (curl, an API's client) shown the page, which would break every API behind it
@@ -18,6 +19,16 @@ set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(readlink -f "$BIN")
+if [ -z "${SL_IN_NETNS:-}" ]; then
+    if ! unshare -rn true 2>/dev/null; then
+        echo "=== Integration: --challenge at a web runtime and a proxy ==="
+        echo "  SKIP: no unprivileged network namespace here"
+        exit 0
+    fi
+    # Looked for here: in the namespace this user is root, whose home has no browser installed.
+    CH=$(python3 -c "import sys; sys.path.insert(0, '$(dirname "$0")'); import lib_cdp; print(lib_cdp.find_chrome() or 'none')")
+    exec unshare -rn env SL_IN_NETNS=1 BIN="$BIN" SOCKETLEY_TEST_CHROME="$CH" bash "$0" "$@"
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
@@ -28,15 +39,29 @@ check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo
 has() { if printf '%s' "$2" | grep -qE -- "$3"; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: '$3' not in: $2"; fi; }
 
 echo "=== Integration: --challenge at a web runtime and a proxy ==="
+CHROME=$(python3 -c "import sys; sys.path.insert(0, '$HERE'); import lib_cdp; print(lib_cdp.find_chrome() or '')")
+ip link set lo up
 daemon_isolate shieldchal
 unset SOCKETLEY_CONFIG
 T=$SOCKETLEY_TMPD
 PW=$((SL_PORT_BASE + 1970)); PB=$((SL_PORT_BASE + 1971)); PP=$((SL_PORT_BASE + 1972))
 PN=$((SL_PORT_BASE + 1973)); PD=$((SL_PORT_BASE + 1974))
-trap daemon_stop EXIT
+H=10.82.0.1; C=10.82.0.2
+unshare -n sleep 100000 &
+NSB=$!
+cleanup() { kill "$NSB" 2>/dev/null; wait "$NSB" 2>/dev/null; daemon_stop; }
+trap cleanup EXIT
+sleep 0.2
+ip link add sc0 type veth peer name sc1 netns "/proc/$NSB/ns/net"
+ip addr add "$H/24" dev sc0
+ip link set sc0 up
+inb() { nsenter -t "$NSB" -n -- "$@"; }
+inb ip link set lo up
+for a in $C 10.82.0.3 10.82.0.4 10.82.0.5; do inb ip addr add "$a/24" dev sc1; done
+inb ip link set sc1 up
 
-# The crawlers' names: 127.0.0.3 is crawl-66-249-66-1.googlebot.com, whose address is 127.0.0.3; 127.0.0.4 says it is
-# Google's and its name is not; 127.0.0.5 has a Google name whose address is another.
+# The crawlers' names: 10.82.0.3 is crawl-66-249-66-1.googlebot.com, whose address is 10.82.0.3; 10.82.0.4 says it is
+# Google's and its name is not; 10.82.0.5 has a Google name whose address is another.
 mkdir -p "$T/z"
 cat > "$T/z/google.zone" <<'EOF'
 $ORIGIN googlebot.com.
@@ -44,11 +69,11 @@ $TTL 300
 @                       IN SOA ns hostmaster ( 1 1800 900 604800 60 )
                         IN NS  ns
 ns                      IN A   127.0.0.1
-crawl-66-249-66-1       IN A   127.0.0.3
-crawl-66-249-66-9       IN A   127.0.0.9
+crawl-66-249-66-1       IN A   10.82.0.3
+crawl-66-249-66-9       IN A   10.82.0.9
 EOF
 cat > "$T/z/rev.zone" <<'EOF'
-$ORIGIN 0.0.127.in-addr.arpa.
+$ORIGIN 0.82.10.in-addr.arpa.
 $TTL 300
 @                       IN SOA ns.googlebot.com. hostmaster.googlebot.com. ( 1 1800 900 604800 60 )
                         IN NS  ns.googlebot.com.
@@ -62,10 +87,10 @@ daemon_start "$BIN"
 "$BIN" create dns zones -p "$PD" --bind 127.0.0.1 --zone "$T/z/google.zone,$T/z/rev.zone" --proxy none --rrl 0 -s \
     >/dev/null 2>&1 || echo "  FAIL [the test zones' dns runtime is made]: $(tail -3 "$SOCKETLEY_DLOG")"
 mkdir -p "$T/site"; echo hello > "$T/site/index.html"; echo '{"a":1}' > "$T/site/api.json"
-out=$("$BIN" create web site -p "$PW" --root "$T/site" --challenge -s 2>&1); check "a web runtime with --challenge is made" "$out" ""
+out=$("$BIN" create web site -p "$PW" --bind "$H" --root "$T/site" --challenge -s 2>&1); check "a web runtime with --challenge is made" "$out" ""
 "$BIN" create web back -p "$PB" --root "$T/site" -s >/dev/null 2>&1
-out=$("$BIN" create proxy gate -p "$PP" --backend "127.0.0.1:$PB" --challenge -s 2>&1); check "a proxy with --challenge is made" "$out" ""
-"$BIN" create web strict -p "$PN" --root "$T/site" --challenge no-crawlers -s >/dev/null 2>&1
+out=$("$BIN" create proxy gate -p "$PP" --bind "$H" --backend "127.0.0.1:$PB" --challenge -s 2>&1); check "a proxy with --challenge is made" "$out" ""
+"$BIN" create web strict -p "$PN" --bind "$H" --root "$T/site" --challenge no-crawlers -s >/dev/null 2>&1
 has "--challenge takes on, no-crawlers or nothing" "$("$BIN" create web bad -p $((PN + 9)) --root "$T/site" --challenge maybe 2>&1)" "challenge"
 for p in $PW $PB $PP $PN; do for _ in $(seq 1 50); do ss -ltn "sport = :$p" | grep -q LISTEN && break; sleep 0.1; done; done
 has "ls shows the challenge" "$("$BIN" ls 2>&1 | grep -w site)" "site"
@@ -73,7 +98,9 @@ has "ls shows the challenge" "$("$BIN" ls 2>&1 | grep -w site)" "site"
 MOZ='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 GBOT='Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'
 # get PORT PATH [curl args]: status and body's first line.
-get() { local port=$1 path=$2; shift 2; curl -s -m 5 -o "$T/body" -D "$T/head" -w '%{http_code}' "$@" "http://127.0.0.1:$port$path"; }
+# The proxy serves its backend under /gate/.
+get() { local port=$1 path=$2; shift 2; [ "$port" = "$PP" ] && path=/gate$path
+        inb curl -s -m 5 --interface "$C" -o "$T/body" -D "$T/head" -w '%{http_code}' "$@" "http://$H:$port$path"; }
 
 check "curl is not asked" "$(get $PW /index.html) $(cat "$T/body")" "200 hello"
 check "nor an API client in a browser's clothes that names no navigation" \
@@ -82,17 +109,17 @@ check "nor a POST" "$(get $PW /index.html -A "$MOZ" -X POST -d x)" "$(get $PW /i
 st=$(get $PW /index.html -A "$MOZ" -H 'Sec-Fetch-Mode: navigate')
 check "a browser opening a page is shown the challenge" "$st $(grep -c 'data-t=' "$T/body")" "200 1"
 has "which nobody caches" "$(cat "$T/head")" "[Cc]ache-[Cc]ontrol: no-store"
-has "whose script runs only by its hash" "$(cat "$T/head")" "[Cc]ontent-[Ss]ecurity-[Pp]olicy: [^\r]*script-src 'sha256-"
+has "whose script runs only by its hash" "$(cat "$T/head")" "[Cc]ontent-[Ss]ecurity-[Pp]olicy: default-src 'none'; script-src 'sha256-"
 has "with a word for a browser without JavaScript" "$(cat "$T/body")" "<noscript>"
 check "a Mozilla User-Agent with no Sec-Fetch headers at all is asked too" "$(get $PW /index.html -A "$MOZ"; grep -c 'data-t=' "$T/body")" "2001"
 
 # Solving it as the page's script does, in Python: the cookie lets the next request through.
-solve() {   # solve PORT: prints the cookie, or what went wrong
-    python3 -I - "$1" "$MOZ" <<'EOF'
+solve() {   # solve PORT PATH: prints the cookie, or what went wrong
+    inb python3 -I - "$1" "$MOZ" "$H" "$C" "$2" <<'EOF'
 import hashlib, http.client, re, sys, urllib.parse
-port, ua = int(sys.argv[1]), sys.argv[2]
-c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-c.request("GET", "/index.html", headers={"User-Agent": ua, "Sec-Fetch-Mode": "navigate"})
+port, ua, host, me, path = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+c = http.client.HTTPConnection(host, port, timeout=5, source_address=(me, 0))
+c.request("GET", path, headers={"User-Agent": ua, "Sec-Fetch-Mode": "navigate"})
 body = c.getresponse().read().decode()
 t, b, r = (re.search(' data-%s="([^"]*)"' % k, body).group(1) for k in "tbr")
 bits, n = int(b), 0
@@ -114,7 +141,7 @@ st, again = answer(n)
 print("again:%d:%s" % (st, "cookie" if again else "none"))
 EOF
 }
-S=$(solve $PW)
+S=$(solve $PW /index.html)
 has "a wrong answer is sent back without a cookie" "$S" "^wrong:303:none"
 has "the right one is given the cookie" "$S" "right:303:socketley_pass="
 has "and a task is taken once" "$S" "again:303:none"
@@ -127,35 +154,33 @@ has "stats counts what was solved" "$("$BIN" stats site 2>&1)" "challenge_solved
 # The proxy asks the same and passes what it lets through.
 check "the proxy shows a browser the challenge" "$(get $PP /index.html -A "$MOZ" -H 'Sec-Fetch-Mode: navigate'; grep -c 'data-t=' "$T/body")" "2001"
 check "and passes curl to its backend" "$(get $PP /index.html) $(cat "$T/body")" "200 hello"
-S=$(solve $PP)
+S=$(solve $PP /gate/index.html)
 CK=$(printf '%s\n' "$S" | sed -n 's/^right:303://p')
 check "and a solved browser too" "$(get $PP /index.html -A "$MOZ" -H 'Sec-Fetch-Mode: navigate' -H "Cookie: $CK") $(cat "$T/body")" "200 hello"
 
 # Crawlers: a verified Googlebot goes through after its names are looked up; the others are asked.
-crawl() { local r; for _ in $(seq 1 30); do r=$(get "$1" /index.html -A "$GBOT" --interface "$2"); [ "$r" != 503 ] && break; sleep 0.2; done
+crawl() { local r; for _ in $(seq 1 30); do r=$(C=$2 get "$1" /index.html -A "$GBOT"); [ "$r" != 503 ] && break; sleep 0.2; done
           [ "$r" = 200 ] && grep -q 'data-t=' "$T/body" && r=challenged; echo "$r"; }
-check "a Googlebot whose names agree goes through" "$(crawl $PW 127.0.0.3)" 200
+check "a Googlebot whose names agree goes through" "$(crawl $PW 10.82.0.3)" 200
 has "after a 503 with Retry-After while its names are looked up" "$("$BIN" stats site 2>&1)" "challenge_crawlers:[1-9]"
-check "a Googlebot whose reverse name is not Google's is asked" "$(crawl $PW 127.0.0.4)" challenged
-check "nor is one whose Google name points elsewhere" "$(crawl $PW 127.0.0.5)" challenged
-check "--challenge no-crawlers asks even a verified Googlebot" "$(crawl $PN 127.0.0.3)" challenged
+check "a Googlebot whose reverse name is not Google's is asked" "$(crawl $PW 10.82.0.4)" challenged
+check "nor is one whose Google name points elsewhere" "$(crawl $PW 10.82.0.5)" challenged
+check "--challenge no-crawlers asks even a verified Googlebot" "$(crawl $PN 10.82.0.3)" challenged
 
 # Headless Chrome: from the page to the content, with the cookie set.
-CHROME=$(python3 -c "import sys; sys.path.insert(0, '$HERE'); import lib_cdp; print(lib_cdp.find_chrome() or '')")
 if [ -z "$CHROME" ]; then
     echo "  SKIP browser: no headless Chrome (chrome-headless-shell, chromium or SOCKETLEY_TEST_CHROME)"
 else
-    export HERE
-    R=$(timeout 120 python3 - "$PW" "$PP" "$CHROME" 2>&1 <<'PY'
+    R=$(inb env HERE="$HERE" timeout 120 python3 - "$PW" "$PP" "$CHROME" "$H" 2>&1 <<'PY'
 import os, sys, time
 sys.path.insert(0, os.environ["HERE"])
 from lib_cdp import Chrome
-pw, pp, path = sys.argv[1:4]
+pw, pp, path, host = sys.argv[1:5]
 with Chrome(path) as ch:
-    for port in (pw, pp):
+    for port, where in ((pw, "/index.html"), (pp, "/gate/index.html")):
         p = ch.page()
         t0 = time.time()
-        p.call("Page.navigate", url="http://127.0.0.1:%s/index.html" % port)
+        p.call("Page.navigate", url="http://%s:%s%s" % (host, port, where))
         got = p.wait("document.body && document.body.innerText.trim() === 'hello'", 20)
         print("%s:%s:%s:%.1f" % (port, "content" if got else "stuck: " + (p.js("document.body ? document.body.innerText : ''") or "")[:80],
                                  "cookie" if "socketley_pass" in str(p.call("Network.getCookies")) else "none", time.time() - t0))

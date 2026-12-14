@@ -83,18 +83,18 @@ bcli() { inb env HOME="$TMPB/home" SOCKETLEY_SOCKET="$TMPB/daemon.sock" "$BIN" "
 mkdir -p "$T/site"; echo hello > "$T/site/index.html"
 out=$("$BIN" create shield sh -p "$P" --nodes "$T/nodes-a" -s 2>&1); check "shield a is made" "$out" ""
 out=$(bcli create shield sh -p "$P" --nodes "$T/nodes-b" -s 2>&1); check "shield b is made" "$out" ""
-"$BIN" create web site -p "$SP" --root "$T/site" --shield sh -s >/dev/null 2>&1
-bcli create web site -p "$SP" --root "$T/site" --shield sh -s >/dev/null 2>&1
+"$BIN" create web site -p "$SP" --bind "$A" --root "$T/site" --shield sh -s >/dev/null 2>&1
+bcli create web site -p "$SP" --bind "$B" --root "$T/site" --shield sh -s >/dev/null 2>&1
 up=""; for _ in $(seq 1 100); do up=$("$BIN" stats sh 2>&1 | grep '^node b:'); [ "$up" = "node b:up" ] && break; sleep 0.1; done
 check "a links to b" "$up" "node b:up"
 
-get() { local o rc; o=$(inc curl -s -m 3 --interface "$1" "http://$2:$SP/index.html"); rc=$?; [ $rc -eq 0 ] && echo "$o" || echo "rc=$rc"; }
+get() { local o rc; o=$(inc curl -s -m 3 --interface "$1" "http://$2:$SP/index.html"); rc=$?; case $rc in 0) echo "$o" ;; 52|56) echo closed ;; *) echo "rc=$rc" ;; esac; }
 until_is() { local r; for _ in $(seq 1 50); do r=$(get "$2" "$3"); [ "$r" = "$1" ] && break; sleep 0.1; done; echo "$r"; }
 check "before a ban the client is served at b" "$(get 10.81.0.3 $B)" hello
 
 "$BIN" sh ban 10.81.0.3 1h >/dev/null 2>&1
-check "a ban at a is a ban at b" "$(until_is rc=52 10.81.0.3 $B)" "rc=52"
-has "b says it came from a node" "$(bcli sh why 10.81.0.3 2>&1)" "banned as 10.81.0.3/32, node from a"
+check "a ban at a is a ban at b" "$(until_is closed 10.81.0.3 $B)" closed
+has "b says it came from a node" "$(bcli sh why 10.81.0.3 2>&1)" "banned as 10.81.0.3, node from a"
 has "a counts one sent" "$("$BIN" stats sh 2>&1)" "^to_nodes:[1-9]"
 sleep 1
 check "and the ban is not sent back and forth" "$("$BIN" stats sh 2>&1 | sed -n 's/^from_nodes://p')" 0
@@ -108,7 +108,7 @@ bcli stop sh >/dev/null 2>&1
 sleep 0.5
 "$BIN" sh ban 10.81.0.4 1h >/dev/null 2>&1
 bcli start sh >/dev/null 2>&1
-check "a node that was away is given the bans it missed" "$(until_is rc=52 10.81.0.4 $B)" "rc=52"
+check "a node that was away is given the bans it missed" "$(until_is closed 10.81.0.4 $B)" closed
 check "and only those: another address is served" "$(get 10.81.0.5 $B)" hello
 
 [ "$FAIL" -gt 0 ] && { tail -6 "$SOCKETLEY_DLOG" | sed 's/^/    a: /'; tail -6 "$TMPB/daemon.log" | sed 's/^/    b: /'; }

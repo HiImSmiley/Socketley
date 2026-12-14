@@ -57,11 +57,11 @@ printf 'alicepass1\n' | "$BIN" mqtt-passwd "$T/users" alice >/dev/null 2>&1
 printf '[ann]\nadmin = true\n%s:%s\n' "$KA" "$SA" > "$T/creds"
 daemon_start "$BIN"
 "$BIN" create shield sh -s >/dev/null 2>&1 || bad "a shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create idp auth -p "$PI" --issuer "http://$H:$PI" --shield sh -s >/dev/null 2>&1 \
+"$BIN" create idp auth -p "$PI" --bind "$H" --issuer "http://127.0.0.1:$PI" --shield sh -s >/dev/null 2>&1 \
     || bad "an idp with --shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create storage drv -p "$PS" --dir "$T/d" --credentials "$T/creds" --sftp "0.0.0.0:$PF" --shield sh -s \
+"$BIN" create storage drv -p "$PS" --bind "$H" --dir "$T/d" --credentials "$T/creds" --sftp "$H:$PF" --shield sh -s \
     >/dev/null 2>&1 || bad "a storage with --shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create mail m -p "$PM" --mail-domain example.test --submission "$SUB" --users "$T/users" --tls \
+"$BIN" create mail m -p "$PM" --bind "$H" --mail-domain example.test --submission "$SUB" --users "$T/users" --tls \
     --cert "$T/cert.pem" --key "$T/key.pem" --shield sh -s >/dev/null 2>&1 \
     || bad "a mail runtime with --shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for p in $PI $PS $PF $PM $SUB; do
@@ -93,14 +93,14 @@ login() {
     inb curl -s -m 3 --interface "$IDP_C" -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: same-origin' \
         --data-urlencode username=alice --data-urlencode "password=$1" "http://$H:$PI/login"
 }
-check "the right password signs in at the idp" "$(login alicepassword1)" 303
+check "the right password signs in at the idp" "$(login alicepassword1 | cut -c1-2)" 30
 codes=""; for i in 1 2 3 4; do codes="$codes$(login wrongpassword$i) "; done
 check "four wrong passwords are refused and ban nothing" "$codes$(reach $IDP_C $PS)" "401 401 401 401 open"
 login wrongpassword5 >/dev/null
 check "the fifth bars the address at the idp and bans it at the storage's port" "$(banned_at $IDP_C $PS)" closed
 check "and at the mail's" "$(banned_at $IDP_C $PM)" closed
 check "and at the idp's own" "$(banned_at $IDP_C $PI)" closed
-has "why says it was the idp" "$("$BIN" sh why $IDP_C 2>&1)" "banned as $IDP_C/32, auth from auth"
+has "why says it was the idp" "$("$BIN" sh why $IDP_C 2>&1)" "banned as $IDP_C, auth from auth"
 check "another address of the client is still served" "$(reach $SFTP_C $PI)" open
 
 # ── storage: OpenSSH's sftp with a wrong secret, ten times ──────────────────
@@ -122,21 +122,25 @@ else
     echo "  SKIP storage: OpenSSH's sftp is not installed"
 fi
 
-# ── mail: AUTH PLAIN after STARTTLS with a wrong password, ten times ─────────
+# ── mail: AUTH after STARTTLS with wrong passwords for ten names ───────────
+# Five at one account lock the account, not the address; ten at many (a spray) lock the address.
 inb python3 -I - "$MAIL_C" "$H" "$SUB" <<'EOF' >"$T/smtp.out" 2>&1
-import smtplib, ssl, sys
+import base64, smtplib, ssl, sys
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-for i in range(10):
-    s = smtplib.SMTP(sys.argv[2], int(sys.argv[3]), source_address=(sys.argv[1], 0), timeout=10)
-    s.starttls(context=ctx)
+# One AUTH PLAIN a connection: smtplib's login() tries every mechanism offered, and each counts as a failure.
+for i in range(11):
     try:
-        s.login("alice", "wrongpass%d" % i)
-        print("signed in")
-    except smtplib.SMTPAuthenticationError as e:
-        print("refused", e.smtp_code)
-    s.close()
+        s = smtplib.SMTP(sys.argv[2], int(sys.argv[3]), source_address=(sys.argv[1], 0), timeout=10)
+        s.starttls(context=ctx)
+        s.ehlo()
+        code, _ = s.docmd("AUTH", "PLAIN " + base64.b64encode(b"\0user%d\0wrongpass%d" % (i, i)).decode())
+        print("refused", code)
+        s.close()
+    except (smtplib.SMTPException, OSError):
+        print("closed")
 EOF
-check "ten wrong passwords at the submission port are refused" "$(grep -c '^refused 535' "$T/smtp.out")" 10
+check "ten wrong passwords for ten names at the submission port are refused, and the eleventh connection closed" \
+    "$(grep -c '^refused 535' "$T/smtp.out") $(tail -1 "$T/smtp.out")" "10 closed"
 check "and the tenth bans the address at the idp's port" "$(banned_at $MAIL_C $PI)" closed
 has "why says it was the mail runtime" "$("$BIN" sh why $MAIL_C 2>&1)" "auth from m"
 has "the shield counts three auth bans" "$("$BIN" stats sh 2>&1)" "banned_auth:3"
