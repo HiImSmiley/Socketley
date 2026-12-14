@@ -1720,8 +1720,10 @@ struct core_c
         conn->resp_proto = static_cast<uint8_t>(ver);
         rw o{c.out.b, ver == 3};
         o.map(7);
+        // "redis", as other servers of this dialect answer, because clients gate features on it (redis-py's
+        // client-side cache refuses any other name); INFO's socketley_version says what this is.
         o.bulk("server");
-        o.bulk("socketley");
+        o.bulk("redis");
         o.bulk("version");
         o.bulk(cache_dialect_version);
         o.bulk("proto");

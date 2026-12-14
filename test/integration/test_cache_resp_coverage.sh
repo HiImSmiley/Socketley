@@ -115,7 +115,7 @@ want "touch counts like exists" ":2 |" '[["TOUCH","ex1","ex2","nosuch"]]'
 echo "--- 2. HELLO negotiates instead of failing ---"
 want "hello 3 answers a map"           "%7"        '[["HELLO","3"]]'
 want "hello 4 is refused with NOPROTO" "-NOPROTO"  '[["HELLO","4"]]'
-want "hello 2 answers a map"           "socketley" '[["HELLO","2"]]'
+want "hello 2 answers a map"           "redis"     '[["HELLO","2"]]'
 want "hello with no argument answers"  "proto"     '[["HELLO"]]'
 
 echo "--- 3. the handshake set a client library sends ---"
