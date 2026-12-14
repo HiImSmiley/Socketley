@@ -72,7 +72,10 @@ bool conn_server::listen_tcp(uint32_t addr, uint16_t port, bool shared, std::str
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = addr;
     a.sin_port = htons(port);
-    if (::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0 || ::listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
+    const auto* at = reinterpret_cast<sockaddr*>(&a);
+    const int bound = m_rt.get_state() == runtime_running ? ::bind(m_listen_fd, at, sizeof a)
+                                                          : socketley::net::bind_waiting(m_listen_fd, at, sizeof a);
+    if (bound < 0 || ::listen(m_listen_fd, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + " could not be bound: " + std::strerror(errno);
         ::close(m_listen_fd);

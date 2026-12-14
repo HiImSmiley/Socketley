@@ -11,6 +11,10 @@ class runtime_instance;
 namespace socketley::net
 {
 
+// bind(), a port in use tried again for up to 3 s: a process killed and started again at once finds its port still held
+// by the old process's ring, which the kernel tears down only after the process is gone.
+int bind_waiting(int fd, const sockaddr* a, socklen_t len);
+
 // One listening socket of `family` at `a`, with SO_REUSEPORT when `shared`; -1 in `out` and false with `why` when not.
 bool listen_one(runtime_instance& rt, int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared,
                 bool freebind, int& out, std::string& why);

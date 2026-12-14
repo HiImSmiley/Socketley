@@ -14,6 +14,14 @@
 namespace socketley::net
 {
 
+int bind_waiting(int fd, const sockaddr* a, socklen_t len)
+{
+    int rc = -1;
+    for (int waited_ms = 0; (rc = ::bind(fd, a, len)) != 0 && errno == EADDRINUSE && waited_ms < 3000; waited_ms += 50)
+        ::usleep(50000);
+    return rc;
+}
+
 bool listen_one(runtime_instance& rt, int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared,
                 bool freebind, int& out, std::string& why)
 {
@@ -35,7 +43,9 @@ bool listen_one(runtime_instance& rt, int family, const sockaddr* a, socklen_t l
         if (family == AF_INET6 ? ::setsockopt(out, IPPROTO_IPV6, IPV6_FREEBIND, &one, sizeof one) < 0
                                : ::setsockopt(out, IPPROTO_IP, IP_FREEBIND, &one, sizeof one) < 0) {}
     }
-    if (::bind(out, a, len) < 0 || ::listen(out, socket_tuning::listen_backlog) < 0)
+    // Waited for only while the runtime starts: a running one's bind (FTP's passive ports) is answered at once.
+    const int bound = rt.get_state() == runtime_running ? ::bind(out, a, len) : bind_waiting(out, a, len);
+    if (bound < 0 || ::listen(out, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + (family == AF_INET6 ? " over IPv6" : "") + " could not be bound: " +
               std::strerror(errno);

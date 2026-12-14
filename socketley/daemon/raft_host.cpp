@@ -13,6 +13,7 @@
 #include "../shared/cluster/raft_codec.h"
 #include "../shared/util/random_id.h"
 #include "../shared/net/socket_tuning.h"
+#include "../shared/net/tcp_listen.h"
 #include "../shared/persist/replaced_file.h"
 #include "../shared/runtime/cgroup.h"
 #include "../shared/util/version.h"
@@ -531,12 +532,7 @@ bool raft_host::bind_listener(std::string& err)
         err = "cannot listen on " + m_cfg.listen + " before the mesh node is up: " + std::strerror(errno) + "\n";
         return false;
     }
-    // A node killed and started again at once finds its port still held by the old process's ring, which the kernel
-    // tears down after the process is gone, so a port in use is tried again for a few seconds.
-    int rc = -1;
-    for (int waited_ms = 0; (rc = ::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&sa), len)) != 0 && errno == EADDRINUSE
-                            && waited_ms < 3000; waited_ms += 50)
-        ::usleep(50000);
+    const int rc = socketley::net::bind_waiting(m_listen_fd, reinterpret_cast<sockaddr*>(&sa), len);
     if (rc != 0 || ::listen(m_listen_fd, 64) != 0)
     {
         err = "cannot listen on " + m_cfg.listen + ": " + std::strerror(errno) + "\n";
