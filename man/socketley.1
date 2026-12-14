@@ -29644,7 +29644,7 @@ shield starts and each a runtime of this daemon is given, so a trap never takes
 a service's port.
 The address is banned once its handshake is complete, so a forged SYN bans
 nobody. With XDP, a datagram to a trap port is dropped and bans nobody.
-The connection itself is held open and never answered (a tarpit): the scanner
+The connection of an address it bans is held open and never answered (a tarpit): the scanner
 waits on it until its own timeout, as the ban drops what it sends next. A
 shield holds at most 1024 for ten minutes each, fewer when its worker has fewer
 than four times as many descriptors, and lets the oldest go with a reset when
@@ -29753,7 +29753,7 @@ dropped. The nodes' addresses are never banned.
 .BI \-\-lua " script"
 A script whose
 .B on_report(address, reason, runtime, ja4)
-hears each report before it bans, with the JA4 fingerprint of the TLS hello
+hears each report that would ban, before it does, with the JA4 fingerprint of the TLS hello
 behind it where there was one and nil elsewhere: nil or true bans for as long as the history
 says, false bans nothing, a number of seconds or a duration such as
 .B """1d"""

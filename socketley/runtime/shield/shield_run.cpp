@@ -615,12 +615,17 @@ void shield_run::trap_done(listener& l, struct io_uring_cqe* cqe)
         sockaddr_storage peer{};
         socklen_t len = sizeof peer;
         ip_block who;
+        bool banned = false;
         if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0 && prefix_of(peer, who))
         {
             ++m_c.trapped;
-            ban_event(who, reason::trap, "trap " + std::to_string(l.port));
+            banned = ban_event(who, reason::trap, "trap " + std::to_string(l.port));
         }
-        tarpit(fd);
+        // Held only where a ban came of it: an address never banned (loopback, the allowlist) is let go at once.
+        if (banned)
+            tarpit(fd);
+        else
+            ::close(fd);
     }
     if (!m_stopped && fd != -ECANCELED)
         arm_trap(l);
