@@ -221,6 +221,14 @@ public:
       m_shard_clients_fd = clients_fd; m_shared_fd = shared_fd; }
     uint32_t shard_index() const { return m_shard_index; }
 
+    // Where the daemon pinned this child (shard_cpus()): its runtime, its set's first place in the CPU order and its
+    // CPU, -1 for none, given up at retire() so a set started after may take the CPU.
+    void set_placed(std::string name, int32_t base, int32_t cpu)
+    { m_placed_name = std::move(name); m_placed_base = base; m_placed_cpu = cpu; }
+    const std::string& placed_name() const { return m_placed_name; }
+    int32_t placed_base() const { return m_placed_base; }
+    int32_t placed_cpu() const { return m_placed_cpu; }
+
     // The shard mesh ends this child inherits, placed by the fork and closed by whoever made them: the daemon once
     // the whole set is forked, or check_liveness() once a restart has forked.
     // A read-only descriptor of daemon.resolver's cache region, for the worker's own lookups to read (dns_client), -1
@@ -591,6 +599,9 @@ private:
     int          m_shard_clients_fd{-1};
     int          m_shared_fd{-1};
     int          m_resolver_cache_fd{-1};
+    std::string  m_placed_name;
+    int32_t      m_placed_base{-1};
+    int32_t      m_placed_cpu{-1};
 
     // This child's callback as the daemon sees it, judged on every sweep: told
     // to stop past its limit, and killed for the death policy to replace once

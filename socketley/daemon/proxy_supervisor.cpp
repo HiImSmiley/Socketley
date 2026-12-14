@@ -187,6 +187,7 @@ uint32_t proxy_supervisor::retire()
     // The deadline line goes now and not with the object, which waits out its last completions: a retired child is
     // watched by nobody, and its memfd would outlive the runtime by as long as that wait.
     m_deadline.close();
+    set_placed({}, -1, -1);
 
     if (!m_loop)
         return 0;
@@ -639,34 +640,57 @@ static std::vector<uint32_t> shard_order(uint64_t mask)
 }
 
 // A shard set that fits the daemon's CPUs gives each shard one of them, so two loops are never stacked on a core
-// while another idles, with the sets of several runtimes taking the CPUs after each other in shard_order, and no two
-// sets' shard 0 on one CPU while a CPU is left without one.
-static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name, uint32_t shards, uint32_t index)
+// while another idles. A set starts where the CPUs carry the fewest shards of the other runtimes' sets alive now, so
+// no two runtimes share a CPU while one is free and, where the set must wrap round, each CPU carries as few as the
+// count allows; among those, on a CPU no other set's shard 0 is on (shard 0 carries most types' one-shard work), the
+// round going on from the last set placed.
+static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name, uint32_t shards, uint32_t index,
+                               proxy_supervisor* self)
 {
     if (shards <= 1 || set.all || shards > set.count())
         return set;
-    static std::unordered_map<std::string, uint32_t, string_hash, string_equal> bases;
     static uint32_t next = 0;
-    static uint64_t zeros = 0;   // the places in shard_order an earlier set's shard 0 took
-    const auto [it, fresh] = bases.try_emplace(name, next);
-    if (fresh)
-    {
-        // A set that wraps round starts on a CPU no other set's shard 0 is on, as shard 0 carries the one-shard work
-        // of most types (mail's intake, db's and idp's writes): mail's and storage's on one CPU made SMTP 0.68x.
-        const uint32_t n = set.count();
-        for (uint32_t step = 0; step < n; ++step)
-            if (!((zeros >> ((next + step) % n)) & 1))
-            {
-                it->second = next + step;
-                break;
-            }
-        zeros |= uint64_t{1} << (it->second % n);
-        next = it->second + shards;
-    }
     const std::vector<uint32_t> order = shard_order(set.mask);
+    const uint32_t n = static_cast<uint32_t>(order.size());
+    int32_t base = -1;
+    for (const proxy_supervisor* s : supervisors())
+        if (s->placed_base() >= 0 && s->placed_name() == name)
+        {
+            base = s->placed_base();   // a shard started again, or a sibling, keeps the set where it is
+            break;
+        }
+    if (base < 0)
+    {
+        uint32_t load[cpu_set_spec::max_cpus] = {};
+        bool zero[cpu_set_spec::max_cpus] = {};
+        for (const proxy_supervisor* s : supervisors())
+            if (s != self && s->placed_cpu() >= 0 && s->placed_name() != name)
+            {
+                ++load[s->placed_cpu()];
+                if (s->shard_index() == 0)
+                    zero[s->placed_cpu()] = true;
+            }
+        uint64_t best = UINT64_MAX;
+        for (uint32_t step = 0; step < n; ++step)
+        {
+            const uint32_t b = (next + step) % n;
+            uint64_t cost = 0;
+            for (uint32_t i = 0; i < shards; ++i)
+                cost += load[order[(b + i) % n]];
+            cost = cost * 2 + (zero[order[b]] ? 1 : 0);
+            if (cost < best)
+            {
+                best = cost;
+                base = static_cast<int32_t>(b);
+            }
+        }
+        next = (static_cast<uint32_t>(base) + shards) % n;
+    }
+    const uint32_t cpu = order[(static_cast<uint32_t>(base) + index) % n];
+    self->set_placed(name, base, static_cast<int32_t>(cpu));
     cpu_set_spec one;
     one.all = false;
-    one.mask = uint64_t{1} << order[(it->second + index) % order.size()];
+    one.mask = uint64_t{1} << cpu;
     return one;
 }
 
@@ -695,7 +719,7 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
     if (m_loop)
     {
         if (effective.cpus.empty() && !m_loop->cpus().all)
-            effective.cpus = shard_cpus(m_loop->cpus(), cfg.name, cfg.shards, m_shard_index).to_string();
+            effective.cpus = shard_cpus(m_loop->cpus(), cfg.name, cfg.shards, m_shard_index, this).to_string();
     }
 
     // Keep the config so a restart can replay it without going back to disk,
