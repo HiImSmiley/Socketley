@@ -123,8 +123,10 @@ def no_tree(r):
     t, v = r
     # Fields XINFO gained after Redis 8.0 (idempotent producers, XNACK) are dropped on both sides for an older reference.
     later = ('idmp-duration', 'idmp-maxsize', 'pids-tracked', 'iids-tracked', 'iids-added', 'iids-duplicates', 'nacked-count')
-    if t == '%': return ('%', [(k, ('<t>', '') if k == ('$', 'radix-tree-nodes') else no_tree(x)) for k, x in v
-                               if not (k[0] == '$' and k[1] in later)])
+    # A consumer's idle and inactive are milliseconds since it was seen, a clock a loaded box moves by one; -1 stays.
+    clock = lambda k, x: k in (('$', 'idle'), ('$', 'inactive')) and x[0] == ':' and x[1] != '-1'
+    if t == '%': return ('%', [(k, ('<t>', '') if k == ('$', 'radix-tree-nodes') else ('<ms>', '') if clock(k, x)
+                                else no_tree(x)) for k, x in v if not (k[0] == '$' and k[1] in later)])
     if t in '*~>' and v is not None: return (t, [no_tree(e) for e in v])
     if t == ':' and len(v) >= 13: return (':', '<ms>')
     return r
