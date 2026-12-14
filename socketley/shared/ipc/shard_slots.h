@@ -42,32 +42,41 @@ inline void futex_wake(std::atomic<uint32_t>& w, int n)
     ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), FUTEX_WAKE, n, nullptr, nullptr, 0);
 }
 
+// One of the first `n` slots for `shard` if one is free now, else -1.
+inline int try_acquire(region& r, uint32_t n, uint32_t shard)
+{
+    n = n < 1 ? 1 : (n > max_slots ? max_slots : n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        uint32_t free = 0;
+        if (r.holder[i].load(std::memory_order_relaxed) == 0 &&
+            r.holder[i].compare_exchange_strong(free, shard + 1, std::memory_order_acquire))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
 // One of the first `n` slots for `shard`, waiting until one is free; its number, which release() takes.
 inline uint32_t acquire(region& r, uint32_t n, uint32_t shard)
 {
-    n = n < 1 ? 1 : (n > max_slots ? max_slots : n);
     for (;;)
     {
         const uint32_t seen = r.released.load(std::memory_order_acquire);
-        for (uint32_t i = 0; i < n; ++i)
-        {
-            uint32_t free = 0;
-            if (r.holder[i].load(std::memory_order_relaxed) == 0 &&
-                r.holder[i].compare_exchange_strong(free, shard + 1, std::memory_order_acquire))
-                return i;
-        }
+        if (const int i = try_acquire(r, n, shard); i >= 0)
+            return static_cast<uint32_t>(i);
         r.waiting.fetch_add(1, std::memory_order_seq_cst);
         futex_wait(r.released, seen);
         r.waiting.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 
+// Every waiter woken, as some wait for a slot and others for an answer a batch just gave (shard_batch.h).
 inline void release(region& r, uint32_t slot)
 {
     r.holder[slot].store(0, std::memory_order_release);
     r.released.fetch_add(1, std::memory_order_seq_cst);
     if (r.waiting.load(std::memory_order_seq_cst))
-        futex_wake(r.released, 1);
+        futex_wake(r.released, INT_MAX);
 }
 
 // Every slot `shard` holds given back, for a shard that starts again after one of its processes died holding some.

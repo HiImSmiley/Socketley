@@ -1,12 +1,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 #include "../../socketley/shared/ipc/shard_slots.h"
+#include "../../socketley/shared/ipc/shard_batch.h"
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -121,4 +123,152 @@ TEST_CASE("a shard that died holding slots gets them back when it starts again")
     shard_slots::reclaim(*r, 3);
     CHECK(exits_ok(waiter, 2000));
     ::munmap(r, sizeof(*r));
+}
+
+namespace
+{
+
+struct both
+{
+    shard_slots::region slots;
+    shard_batch::region checks;
+};
+
+both* shared_both()
+{
+    void* p = ::mmap(nullptr, sizeof(both), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(p != MAP_FAILED);
+    return static_cast<both*>(p);
+}
+
+// Answers yes where the value is the key backwards, and counts the batches and their sizes.
+struct judge
+{
+    std::atomic<int>* batches;
+    std::atomic<int>* largest;
+    void operator()(const shard_batch::region& r, const shard_batch::ref* qs, size_t k, bool* out) const
+    {
+        batches->fetch_add(1);
+        for (int was = largest->load(); static_cast<int>(k) > was;)
+            if (largest->compare_exchange_weak(was, static_cast<int>(k)))
+                break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (size_t i = 0; i < k; ++i)
+        {
+            const std::string key(shard_batch::key_of(r, qs[i])), value(shard_batch::value_of(r, qs[i]));
+            out[i] = std::string(key.rbegin(), key.rend()) == value;
+        }
+    }
+};
+
+}   // namespace
+
+TEST_CASE("a question is posted, taken, answered and given back, and a stale answer is refused")
+{
+    both* b = shared_both();
+    const shard_batch::ref q = shard_batch::post(b->checks, 2, "abc", "cba");
+    REQUIRE(q);
+    CHECK(shard_batch::state(b->checks, q) == shard_batch::st_posted);
+    shard_batch::ref got[4];
+    REQUIRE(shard_batch::take(b->checks, 1, {}, got, 4) == 1);
+    CHECK(got[0].i == q.i);
+    CHECK(shard_batch::key_of(b->checks, got[0]) == "abc");
+    CHECK(shard_batch::value_of(b->checks, got[0]) == "cba");
+    CHECK(shard_batch::take(b->checks, 1, {}, got + 1, 3) == 0);   // taken once
+    CHECK(shard_batch::answer(b->checks, got[0], true));
+    CHECK(shard_batch::state(b->checks, q) == shard_batch::st_yes);
+    shard_batch::give_back(b->checks, q);
+    CHECK(shard_batch::value_of(b->checks, q).find('c') == std::string_view::npos);   // the value wiped
+    // The cell taken again by a new question: the old answer names an older generation and changes nothing.
+    const shard_batch::ref again = shard_batch::post(b->checks, 0, "x", "y");
+    REQUIRE(again);
+    CHECK(again.i == q.i);
+    CHECK(again.gen != q.gen);
+    shard_batch::ref took[1];
+    REQUIRE(shard_batch::take(b->checks, 0, again, took, 1) == 1);
+    CHECK_FALSE(shard_batch::answer(b->checks, got[0], true));
+    CHECK(shard_batch::state(b->checks, again) == shard_batch::st_taken);
+    CHECK(shard_batch::state(b->checks, q) == shard_batch::st_free);
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("a question too long for a cell, or one past the last cell, is not posted")
+{
+    both* b = shared_both();
+    CHECK_FALSE(shard_batch::post(b->checks, 0, std::string(shard_batch::key_bytes + 1, 'k'), "v"));
+    CHECK_FALSE(shard_batch::post(b->checks, 0, "k", std::string(shard_batch::value_bytes + 1, 'v')));
+    for (uint32_t i = 0; i < shard_batch::cell_count; ++i)
+        CHECK(shard_batch::post(b->checks, 0, "k", "v"));
+    CHECK_FALSE(shard_batch::post(b->checks, 0, "k", "v"));
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("the oldest questions are taken first, the asker's own before them")
+{
+    both* b = shared_both();
+    shard_batch::ref q[6];
+    for (int i = 0; i < 6; ++i)
+        q[i] = shard_batch::post(b->checks, 0, std::to_string(i), "v");
+    shard_batch::ref got[3];
+    REQUIRE(shard_batch::take(b->checks, 1, q[5], got, 3) == 3);
+    CHECK(got[0].i == q[5].i);
+    CHECK(got[1].i == q[0].i);
+    CHECK(got[2].i == q[1].i);
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("one slot answers the questions of four shards in batches across them, each asker given its own answer")
+{
+    both* b = shared_both();
+    auto* counts = static_cast<std::atomic<int>*>(
+        ::mmap(nullptr, 2 * sizeof(std::atomic<int>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(counts != MAP_FAILED);
+    std::vector<pid_t> shards;
+    for (uint32_t s = 0; s < 4; ++s)
+    {
+        const pid_t pid = ::fork();
+        if (pid == 0)
+        {
+            // Two askers on each shard, one asking what is true, through one slot for all eight.
+            std::vector<std::thread> ts;
+            std::atomic<int> wrong{0};
+            for (int t = 0; t < 2; ++t)
+                ts.emplace_back([&, t] {
+                    const std::string key = "s" + std::to_string(s) + "t" + std::to_string(t);
+                    const bool truth = t % 2 == 0;
+                    const std::string value = truth ? std::string(key.rbegin(), key.rend()) : "no";
+                    const shard_batch::ref q = shard_batch::post(b->checks, s, key, value);
+                    if (!q || shard_batch::await(b->checks, b->slots, q, 1, s, 4, judge{counts, counts + 1}) != truth)
+                        wrong.fetch_add(1);
+                });
+            for (auto& t : ts)
+                t.join();
+            ::_exit(wrong.load() == 0 ? 0 : 1);
+        }
+        shards.push_back(pid);
+    }
+    for (const pid_t pid : shards)
+        CHECK(exits_ok(pid, 20000));
+    // A batch held the questions of more than one shard, as no shard asked more than two.
+    CHECK(counts[0].load() < 8);
+    CHECK(counts[1].load() > 2);
+    for (uint32_t i = 0; i < shard_batch::cell_count; ++i)
+        CHECK(shard_batch::state_of(b->checks.cells[i].word.load()) == shard_batch::st_free);
+    ::munmap(counts, 2 * sizeof(std::atomic<int>));
+    ::munmap(b, sizeof(*b));
+}
+
+TEST_CASE("a shard that died with questions out gets its cells back, and what it had taken is asked again")
+{
+    both* b = shared_both();
+    const shard_batch::ref mine = shard_batch::post(b->checks, 3, "dead", "daed");
+    const shard_batch::ref other = shard_batch::post(b->checks, 1, "live", "evil");
+    shard_batch::ref took[2];
+    REQUIRE(shard_batch::take(b->checks, 3, mine, took, 2) == 2);   // shard 3 took both, then died
+    shard_batch::reclaim(b->checks, 3);
+    CHECK(shard_batch::state(b->checks, mine) == shard_batch::st_free);
+    CHECK(shard_batch::state(b->checks, other) == shard_batch::st_posted);
+    std::atomic<int> counts[2]{};
+    CHECK(shard_batch::await(b->checks, b->slots, other, 1, 1, 4, judge{counts, counts + 1}));
+    ::munmap(b, sizeof(*b));
 }

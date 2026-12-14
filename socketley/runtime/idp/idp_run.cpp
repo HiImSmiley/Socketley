@@ -2006,6 +2006,29 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
         --m_hashing;
         then(ok);
     };
+    // With shards, the check waits in the region they share, answered in the batch of whichever shard gets a slot.
+    const uint32_t shard = m_owner.get_shard_index();
+    shard_batch::region* shared = m_owner.hash_checks();
+    if (const shard_batch::ref own = shared ? shard_batch::post(*shared, shard, hash, password) : shard_batch::ref{})
+    {
+        auto yes = std::make_shared<bool>(false);
+        m_hash.submit(m_hash.next_lane(), [shared, slots = m_owner.hash_slots(), own, pool = &m_hash, shard, yes] {
+            const auto judge = [](const shard_batch::region& r, const shard_batch::ref* qs, size_t k, bool* out) {
+                socketley::crypto::password_check asked[16];
+                for (size_t i = 0; i < k; ++i)
+                    asked[i] = {shard_batch::key_of(r, qs[i]), shard_batch::value_of(r, qs[i])};
+                socketley::crypto::password_matches_many({asked, k});
+                for (size_t i = 0; i < k; ++i)
+                    out[i] = asked[i].matches;
+            };
+            *yes = shard_batch::await(*shared, *slots, own, pool->threads(), shard, socketley::crypto::scrypt::max_batch,
+                                      judge);
+        }, [alive = m_alive, yes, real, counted = std::move(counted)] {
+            if (*alive)
+                counted(real && *yes);
+        });
+        return;
+    }
     {
         std::lock_guard<std::mutex> g(m_checks->mu);
         m_checks->waiting.push_back({hash, std::string(password), real, std::move(counted)});

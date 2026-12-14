@@ -12,6 +12,7 @@
 
 #include "../../shared/ipc/memfd_region.h"
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/ipc/shard_batch.h"
 #include "../../shared/ipc/shard_slots.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
@@ -102,12 +103,23 @@ public:
     void listen_addresses(std::vector<std::string>& out) const override;
     uint16_t effective_port() const override;
 
-    // The hashing slots the shards share, so a shard's scrypt runs on another shard's idle core; null on one shard.
-    size_t shared_region_size() const override { return get_shards() > 1 ? sizeof(shard_slots::region) : 0; }
+    // The hashing slots the shards share, so a shard's scrypt runs on another shard's idle core, and the password
+    // checks that wait for them, so one batch takes those of every shard; null on one shard.
+    struct hash_region
+    {
+        shard_slots::region slots;
+        shard_batch::region checks;
+    };
+    size_t shared_region_size() const override { return get_shards() > 1 ? sizeof(hash_region) : 0; }
     const char* shared_region_name() const override { return "socketley-idp-hash"; }
-    bool format_shared_region(void*, size_t len) const override { return len >= sizeof(shard_slots::region); }
+    bool format_shared_region(void*, size_t len) const override { return len >= sizeof(hash_region); }
     bool adopt_shared_region(void* base, size_t len) override;
     shard_slots::region* hash_slots() const { return shard_slots::adopt(m_hash_region.base(), m_hash_region.size()); }
+    shard_batch::region* hash_checks() const
+    {
+        return m_hash_region.size() >= sizeof(hash_region) ? &static_cast<hash_region*>(m_hash_region.base())->checks
+                                                           : nullptr;
+    }
 
 private:
     memfd_region::mapping m_hash_region;
