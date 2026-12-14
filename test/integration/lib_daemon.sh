@@ -83,17 +83,16 @@ daemon_watch() {
         # The same pid with the same start time, so a reused pid is not mistaken for the test.
         alive() { [ "$(awk "{print \$22}" "/proc/$me/stat" 2>/dev/null)" = "$born" ]; }
         while alive; do sleep 1; done
-        killed=0
         for d in /proc/[0-9]*; do
             p=${d#/proc/}
             [ "$p" = "$$" ] && continue
             # A binary with file capabilities hides its environ, not its argv[0].
             { tr "\0" "\n" <"$d/environ"; } 2>/dev/null | grep -q "^SOCKETLEY_SOCKET=$tmpd/" ||
                 { head -z -n1 "$d/cmdline" | tr -d "\0"; } 2>/dev/null | grep -q "^$tmpd/" || continue
-            kill -9 "$p" 2>/dev/null && killed=1
+            kill -9 "$p" 2>/dev/null
         done
-        # Only after a kill: a test that ended through its own trap may keep what it chose to.
-        [ "$killed" = 1 ] && [ -z "$keep" ] && rm -rf "$tmpd"
+        # Also when nothing was left to kill: a trap that died (an unset variable under set -u) never reached daemon_stop.
+        [ -z "$keep" ] && rm -rf "$tmpd"
         exit 0
     ' daemon-watch "$me" "$born" "$tmpd" "${SOCKETLEY_KEEP_TMPD:-}" \
         </dev/null >/dev/null 2>&1

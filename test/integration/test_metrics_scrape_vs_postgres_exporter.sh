@@ -37,7 +37,7 @@ PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
         if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
         else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
-trap 'kill $IDLE 2>/dev/null; my_stop; pg_stop; daemon_stop' EXIT
+trap 'kill ${IDLE:-} 2>/dev/null; my_stop; pg_stop; daemon_stop' EXIT
 
 echo "=== Integration: --scrape postgres:// and mysql:// as postgres_exporter and mysqld_exporter ==="
 pg_start "$PG" || { echo "  SKIP: no Postgres to scrape"; exit 0; }
