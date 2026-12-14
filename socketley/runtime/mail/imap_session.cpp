@@ -3217,9 +3217,8 @@ const imap_session::view_ordinals& imap_session::ordinals_of(const std::shared_p
     {
         while (k < map.by_uid.size() && map.by_uid[k].first < m_view[idx])
             ++k;
-        if (k == map.by_uid.size() || map.by_uid[k].first != m_view[idx])
-            continue;
-        if (map.by_uid[k].second == UINT32_MAX)
+        // A message the map does not list, made before the folder had it, is searched as one the index does not hold.
+        if (k == map.by_uid.size() || map.by_uid[k].first != m_view[idx] || map.by_uid[k].second == UINT32_MAX)
             m_ords.unindexed.push_back(idx);
         else
             m_ords.at[idx] = map.by_uid[k].second;
