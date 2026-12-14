@@ -553,6 +553,76 @@ public:
         return deleted;
     }
 
+    // Whether a group still needs `id`: one has not read that far, or holds it pending (Redis's
+    // streamEntryIsReferenced).
+    bool referenced(stream_id id) const
+    {
+        if (!m_groups) return false;
+        for (const auto& [name, g] : *m_groups)
+            if (g.last < id) return true;
+        for (const auto& [name, g] : *m_groups)
+            if (g.ix.locate(id) != pel_index::npos) return true;
+        return false;
+    }
+
+    // `id` acknowledged in every group that holds it pending, true when one did (DELREF).
+    bool drop_refs(stream_id id)
+    {
+        bool any = false;
+        if (m_groups)
+            for (auto& [name, g] : *m_groups) any |= ack(g, id);
+        return any;
+    }
+
+    // XTRIM and XADD's trimming under ACKED (`acked`) or DELREF, entry by entry as Redis does for them: an entry a
+    // group still needs stays under ACKED, its pending references go under DELREF, and LIMIT counts whole blocks.
+    // What goes is not a tombstone, so max_deleted() stays.
+    uint64_t trim_refs(const trim_spec& t, bool acked)
+    {
+        if (t.by == trim_by::none) return 0;
+        uint64_t deleted = 0;
+        const stream_id keep = m_max_deleted;
+        stream_id after;
+        bool started = false;
+        std::vector<stream_id> gone;
+        while (m_length && m_head < m_blocks.size())
+        {
+            if (t.by == trim_by::maxlen && m_length <= t.maxlen) break;
+            // The next block past the ones already walked, found by id because a dropped block moves the index.
+            size_t b = m_head;
+            if (started)
+            {
+                auto it = std::upper_bound(m_blocks.begin() + static_cast<std::ptrdiff_t>(m_head), m_blocks.end(),
+                                           after, [](stream_id x, const block& k) { return x < k.first; });
+                b = static_cast<size_t>(it - m_blocks.begin());
+                if (b >= m_blocks.size()) break;
+            }
+            const block& bk = m_blocks[b];
+            if (t.limit && deleted + bk.live > static_cast<uint64_t>(t.limit)) break;
+            after = bk.last;
+            started = true;
+            gone.clear();
+            bool stop = false;
+            uint64_t len = m_length;
+            for (const char* p = bk.buf + bk.body; p < bk.buf + bk.used;)
+            {
+                entry en;
+                p = decode(bk, p, en);
+                stop = t.by == trim_by::maxlen ? len <= t.maxlen : !(en.id < t.minid);
+                if (stop) break;
+                if (acked ? referenced(en.id) : (drop_refs(en.id), false)) continue;
+                gone.push_back(en.id);
+                --len;
+            }
+            for (const stream_id& id : gone) erase(id);
+            deleted += gone.size();
+            if (stop) break;
+        }
+        m_max_deleted = keep;
+        if (m_length == 0) m_last_live = {};
+        return deleted;
+    }
+
     // Whether an XDEL has left a hole at or after `start`, which is what makes
     // a group's read counter unknowable (Redis's streamRangeHasTombstones).
     bool tombstone_from(stream_id start) const

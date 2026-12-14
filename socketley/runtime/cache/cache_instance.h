@@ -203,6 +203,8 @@ struct client_connection
     // puts in every subscribe confirmation -- a client counts down from it to
     // know when its own subscribe batch is complete.
     uint32_t sub_count{0};
+    // Shard channels (SSUBSCRIBE) it holds, which their own confirmations count apart from the others.
+    uint32_t ssub_count{0};
 
     // Waiting on BLPOP or BRPOP, which is the one command here that answers on
     // a later turn than the one it arrived on.  Everything already pipelined
@@ -334,6 +336,7 @@ struct client_connection
         watched_live.clear();
         watch_dirty = false;
         sub_count = 0;
+        ssub_count = 0;
         ho_state = handoff::none;
         ho_want = false;
         ho_shed = false;
@@ -621,7 +624,9 @@ public:
     bool get_public() const;
 
     // Pub/Sub
-    int publish(std::string_view channel, std::string_view message);
+    // `self`, when given, is the publisher, whose own message goes into `mine` to follow its reply as Redis sends it.
+    int publish(std::string_view channel, std::string_view message, client_connection* self = nullptr,
+                std::string* mine = nullptr);
 
     // Replication
     enum repl_role : uint8_t { repl_none = 0, repl_leader = 1, repl_follower = 2 };
@@ -1340,6 +1345,20 @@ private:
     // the core case's.
     bool core_a_set(client_connection* conn, std::string_view* args, int argc, int64_t& ex_sec);
     void core_a_copy(client_connection* conn, std::string_view* args, int argc);
+    // ─── core-b (cache_core_b.cpp): sorted sets, streams and pub/sub of Redis 8 ──
+    // ZRANGE and ZREVRANGE with options past WITHSCORES, and ZRANK and ZREVRANK WITHSCORE, as the core cases hand
+    // them over; both answer RESP2, which the reply's shape makes RESP3.
+    void core_b_zrange(client_connection* conn, std::string_view* args, int argc);
+    void core_b_zrank(client_connection* conn, std::string_view* args, int argc);
+    // The pub/sub commands of the file, which reach the subscribers and the routing.
+    friend struct core_b;
+    // SSUBSCRIBE, SUNSUBSCRIBE, SPUBLISH and PUBSUB over the shards, true when answered or sent on.
+    bool core_b_route(client_connection* conn, uint32_t h, std::string_view* args, int argc);
+    // A RESP2 subscriber's command other than the pub/sub verbs, PING, QUIT and RESET, refused as Redis does: true
+    // when it was.
+    bool core_b_sub_refused(client_connection* conn, std::string_view* args, int argc);
+    // A PUBSUB answer put together from every shard's, false when a part is not one.
+    static bool core_b_merge(cache_merge m, const std::string_view* parts, size_t n, std::string& out);
 public:
     // A string written whatever the key held before (SET, MSET, SETEX replace another type); false on want of room.
     bool set_any(std::string_view key, std::string_view value);

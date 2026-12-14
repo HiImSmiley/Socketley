@@ -566,6 +566,11 @@ void cmd_config(ext_ctx& c)
                 x.off_cpu = ieq(v, "yes");
             else if (name == "hz" && pi64(v, n))
                 c.ci.set_ttl_sweep_hz(n);
+            else if ((name == "zset-max-listpack-entries" || name == "zset-max-listpack-value") && pi64(v, n))
+            {
+                x.config[name] = v;
+                zskiplist::set_pack_limit(name == "zset-max-listpack-entries", n);
+            }
             else if (name == "latency-tracking")
             {
                 x.config[name] = v;

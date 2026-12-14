@@ -543,6 +543,15 @@ public:
     // 1 set, 0 already there, -1 type conflict -- sadd's answers.
     int  hsetnx(std::string_view key, std::string_view field, std::string_view val);
 
+    // The sorted set at `key` to read, null when there is none: the walks the families do themselves.
+    const zset_inner* zset_ptr(std::string_view key) const
+    {
+        auto it = m_zsets.find(key);
+        return it == m_zsets.end() ? nullptr : &it->second;
+    }
+    // The sorted set at `key` in its big form, its shape charged anew.
+    void zset_widen(std::string_view key);
+
     // --- Sorted sets, by score rather than by rank ---
     // A score range with its two ends each open or closed, walked from the low
     // end or the high one.
@@ -791,6 +800,15 @@ public:
     }
     const std::unordered_set<int>* get_subscribers(std::string_view channel) const;
     size_t channel_count() const { return m_channels.size(); }
+    const channel_map& channels() const { return m_channels; }
+
+    // Shard channels (SSUBSCRIBE), a namespace of their own beside the channels; unsubscribe_all() drops them too.
+    bool ssubscribe(int fd, std::string_view channel);
+    bool sunsubscribe(int fd, std::string_view channel);
+    std::vector<std::string> ssubscriptions_of(int fd) const;
+    size_t ssubscription_count(int fd) const;
+    const std::unordered_set<int>* get_ssubscribers(std::string_view channel) const;
+    const channel_map& schannels() const { return m_schannels; }
 
 private:
     bool has_type_conflict_for_string(std::string_view key) const;
@@ -1124,6 +1142,8 @@ private:
     using name_set = std::unordered_set<std::string, string_hash, string_equal>;
     std::unordered_map<int, name_set> m_fd_channels;
     std::unordered_map<int, name_set> m_fd_patterns;
+    channel_map m_schannels;
+    std::unordered_map<int, name_set> m_fd_schannels;
     channel_observer m_chan_observer{nullptr};
     void*            m_chan_observer_ctx{nullptr};
     // Where log_evictions() has try_evict() write its victims' names; last, so it moves no member a command reads.

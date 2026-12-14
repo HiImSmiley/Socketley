@@ -17,6 +17,7 @@
 
 #include "../../shared/util/nh_hash.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,15 @@ public:
     // the tree for good.
     static constexpr size_t SMALL_MAX     = 128;
     static constexpr size_t SMALL_MAX_LEN = 64;
+    // The packed form's limits as CONFIG SET zset-max-listpack-entries and -value give them, the length at most
+    // SMALL_MAX_LEN; a set already packed keeps its form until it next grows, as a Redis listpack does.
+    static inline std::atomic<uint32_t> pack_entries{SMALL_MAX};
+    static inline std::atomic<uint32_t> pack_len{SMALL_MAX_LEN};
+    static void set_pack_limit(bool entries, int64_t v)
+    {
+        const int64_t c = std::clamp<int64_t>(v, 0, entries ? INT32_MAX : static_cast<int64_t>(SMALL_MAX_LEN));
+        (entries ? pack_entries : pack_len).store(static_cast<uint32_t>(c), std::memory_order_relaxed);
+    }
 
     // What an iterator answers in either form: the score and a view of the name.
     using entry = std::pair<double, std::string_view>;
@@ -69,6 +79,10 @@ public:
     }
 
     bool big() const { return m_big_form; }
+
+    // The big form now, as Redis converts a listpack for a ZADD that carries more pairs than it may hold.
+    void widen() { if (!m_big_form) promote(); }
+    static bool packs_count(size_t n) { return n <= pack_entries.load(std::memory_order_relaxed); }
 
     // A member's score: a walk of the pack while the set is small, the member
     // index once it is big.
@@ -496,6 +510,22 @@ public:
         if (i < lf->n && lf->s[i] == score && lf->m[i]->member() == member)
             return r + static_cast<size_t>(i);
         return npos;
+    }
+
+    // The 0-based rank of the first entry not ordered before (score, member), size() when there is none.
+    size_t lower_rank(double score, std::string_view member) const
+    {
+        if (!big()) return small_lower(score, member).first;
+        size_t r = 0;
+        const void* nd = m_st->root;
+        for (uint32_t h = m_st->height; h > 0; --h)
+        {
+            const inner* x = static_cast<const inner*>(nd);
+            const int ci = route(x, score, member);
+            for (int k = 0; k < ci; ++k) r += x->cnt[k];
+            nd = x->kid[ci];
+        }
+        return r + static_cast<size_t>(leaf_lower(static_cast<const leaf*>(nd), score, member));
     }
 
     // The entry at a 0-based index, end() past the last.
@@ -1003,7 +1033,10 @@ private:
     }
 
     // Whether a member of `len` bytes joins the packed form.
-    bool packs(size_t len) const { return m_count < SMALL_MAX && len <= SMALL_MAX_LEN; }
+    bool packs(size_t len) const
+    {
+        return m_count < pack_entries.load(std::memory_order_relaxed) && len <= pack_len.load(std::memory_order_relaxed);
+    }
 
     unsigned char tag_at(size_t off) const { return static_cast<unsigned char>(m_pack[off]); }
     double score_at(size_t off) const { return decode_score(m_pack.data() + off + 1, tag_at(off)); }

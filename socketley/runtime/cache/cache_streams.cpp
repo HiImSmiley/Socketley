@@ -1,6 +1,7 @@
 // The stream commands, Redis 8.0's to the error text, in one place for both
 // protocols, the replication log and the readers a write wakes.
 #include "cache_instance.h"
+#include "cache_ext_state.h"
 #include "resp_parser.h"
 #include "../../cli/command_hashing.h"
 #include "../../shared/util/logging.h"
@@ -85,7 +86,14 @@ struct trim_args
     bool      id_given{false};
     bool      seq_given{true};
     stream_id id;
+    int       strategy{-1};   // KEEPREF (0, the default), DELREF (1) or ACKED (2)
 };
+
+// The trim `t` asks for, by its strategy.
+uint64_t run_trim(stream_inner& st, const trim_args& t)
+{
+    return t.strategy > 0 ? st.trim_refs(t.spec, t.strategy == 2) : st.trim(t.spec);
+}
 
 // Redis's streamParseAddOrTrimArgsOrReply, answering the id's position or -1
 // with the error already written.
@@ -135,6 +143,8 @@ int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb)
             limit_given = true;
             ++i;
         }
+        else if (t.strategy < 0 && (iequals(o, "keepref") || iequals(o, "delref") || iequals(o, "acked")))
+            t.strategy = iequals(o, "keepref") ? 0 : iequals(o, "delref") ? 1 : 2;
         else if (xadd && iequals(o, "nomkstream"))
             t.nomkstream = true;
         else if (xadd)
@@ -320,7 +330,7 @@ struct stream_commands
         uint64_t trimmed = 0;
         ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
             st.append(id, a + fpos, pairs);
-            if (t.spec.by != stream_log::trim_by::none) trimmed = st.trim(t.spec);
+            if (t.spec.by != stream_log::trim_by::none) trimmed = run_trim(st, t);
         });
         char idb[stream_id::text_max];
         const sv ids(idb, id.format(idb));
@@ -335,11 +345,7 @@ struct stream_commands
             r.push_back(ids);
             r.insert(r.end(), a + fpos, a + argc);
             ci.stream_repl(key, r.data(), r.size());
-            if (trimmed)
-            {
-                const std::string len = std::to_string(s->size());
-                ci.stream_repl(key, { "XTRIM", key, "MAXLEN", "=", len });
-            }
+            if (trimmed) repl_trim(key, *s, t);
         }
         ci.stream_signal(key);
     }
@@ -398,12 +404,17 @@ struct stream_commands
 
     // One stream's part of an XREAD answer: its name and the entries past `gt`,
     // a group's deliveries recorded and replicated as they are made.
-    void serve(sv key, stream_inner& s, stream_id gt, uint64_t count, group* g, sv gname,
-               sv cname, bool noack, bool history, std::string& out)
+    // `budget` is MAXSIZE's: once the reply holds that many bytes no further entry is added, and `before` entries
+    // were already served by the streams ahead of this one; the answer is how many this stream served.
+    uint64_t serve(sv key, stream_inner& s, stream_id gt, uint64_t count, group* g, sv gname,
+                   sv cname, bool noack, bool history, std::string& out, size_t budget = 0, uint64_t before = 0)
     {
         std::string body;
         uint64_t n = 0;
-        const auto more = [&] { return count == 0 || n < count; };
+        const auto more = [&] {
+            if (budget && before + n > 0 && out.size() + body.size() + key.size() + 16 >= budget) return false;
+            return count == 0 || n < count;
+        };
         if (!g)
         {
             if (gt.incr())
@@ -467,13 +478,14 @@ struct stream_commands
         resp::encode_bulk_into(out, key);
         resp::encode_array_header_into(out, static_cast<int>(n));
         out.append(body);
+        return n;
     }
 
     void xread(client_connection* conn, sv* a, int argc, bool grp)
     {
         if (argc < (grp ? 7 : 4)) { err_arity(rb, grp ? "xreadgroup" : "xread"); return; }
         if (grp && readonly()) return;
-        int64_t timeout = -1, count = 0;
+        int64_t timeout = -1, count = 0, maxcount = 0, maxsize = 0;
         int sarg = 0, ns = 0;
         bool noack = false, has_group = false;
         sv gname, cname;
@@ -492,6 +504,20 @@ struct stream_commands
                 ++i;
                 if (!stream_strict_ll(a[i], count)) { err(rb, not_int); return; }
                 if (count < 0) count = 0;
+            }
+            // Caps over every stream of the read together: entries, and the reply's bytes past its first entry.
+            else if ((iequals(o, "maxcount") || iequals(o, "maxsize")) && more)
+            {
+                const bool mc = iequals(o, "maxcount");
+                ++i;
+                int64_t& v = mc ? maxcount : maxsize;
+                if (!stream_strict_ll(a[i], v)) { err(rb, not_int); return; }
+                if (v <= 0) { err(rb, mc ? "MAXCOUNT must be a positive integer" : "MAXSIZE must be a positive integer"); return; }
+            }
+            else if (iequals(o, "claim") && more && !grp)
+            {
+                err(rb, "The CLAIM option is only supported by XREADGROUP. You called XREAD instead.");
+                return;
             }
             else if (iequals(o, "streams") && more)
             {
@@ -525,6 +551,7 @@ struct stream_commands
         }
         if (sarg == 0) { err(rb, syntax); return; }
         if (grp && !has_group) { err(rb, "Missing GROUP option for XREADGROUP"); return; }
+        if (maxcount && count && maxcount < count) { err(rb, "MAXCOUNT must be greater than or equal to COUNT"); return; }
 
         std::vector<stream_id> ids(static_cast<size_t>(ns));
         std::vector<group*> groups(has_group ? static_cast<size_t>(ns) : 0);
@@ -595,8 +622,13 @@ struct stream_commands
 
         std::string body;
         int served = 0;
+        uint64_t total = 0;
+        const size_t budget = static_cast<size_t>(maxsize);
         for (int i = 0; i < ns; ++i)
         {
+            // The first stream is always served, so one entry past MAXSIZE still comes back.
+            if (maxcount && total >= static_cast<uint64_t>(maxcount)) break;
+            if (budget && total > 0 && body.size() >= budget) break;
             const sv key = a[sarg + i];
             stream_inner* s = ci.m_store.stream_find(key);
             if (!s) continue;
@@ -624,7 +656,13 @@ struct stream_commands
             if (!sync) continue;
             ++served;
             ci.m_store.stream_get(key);
-            serve(key, *s, gt, static_cast<uint64_t>(count), g, gname, cname, noack, history, body);
+            uint64_t want = static_cast<uint64_t>(count);
+            if (maxcount)
+            {
+                const uint64_t left = static_cast<uint64_t>(maxcount) - total;
+                if (want == 0 || left < want) want = left;
+            }
+            total += serve(key, *s, gt, want, g, gname, cname, noack, history, body, budget, total);
         }
         if (served)
         {
@@ -641,6 +679,7 @@ struct stream_commands
             rb.append(" BLOCK needs a connection to wait on, and a cross-runtime request has none\r\n");
             return;
         }
+        if (maxcount && (count == 0 || maxcount < count)) count = maxcount;
         ci.block_stream(conn, a + sarg, ids.data(), static_cast<size_t>(ns), gname, cname,
                         static_cast<uint64_t>(count), noack, timeout);
     }
@@ -682,12 +721,148 @@ struct stream_commands
         if (bad) return;
         if (!s) { resp::encode_integer_into(rb, 0); return; }
         uint64_t deleted = 0;
-        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) { deleted = st.trim(t.spec); });
+        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) { deleted = run_trim(st, t); });
         resp::encode_integer_into(rb, static_cast<int64_t>(deleted));
-        if (deleted && logging())
+        if (deleted && logging()) repl_trim(a[1], *s, t);
+    }
+
+    // A trim to the followers as the exact one that leaves the length it left: a follower walking the same entries
+    // in the same order under the same strategy stops where this one did.
+    void repl_trim(sv key, const stream_inner& s, const trim_args& t)
+    {
+        const std::string len = std::to_string(s.size());
+        if (t.strategy > 0) ci.stream_repl(key, { "XTRIM", key, "MAXLEN", "=", len, t.strategy == 2 ? "ACKED" : "DELREF" });
+        else ci.stream_repl(key, { "XTRIM", key, "MAXLEN", "=", len });
+    }
+
+    // ─── XDELEX, XACKDEL ────────────────────────────────────────────────────
+
+    // Their options from a[from]: the strategy and where the IDS block's ids start; false when answered.
+    bool parse_delete(sv* a, int argc, int from, int& strategy, int& start, int64_t& numids)
+    {
+        strategy = -1;
+        start = -1;
+        for (int j = from; j < argc;)
         {
-            const std::string len = std::to_string(s->size());
-            ci.stream_repl(a[1], { "XTRIM", a[1], "MAXLEN", "=", len });
+            const sv o = a[j];
+            if (strategy < 0 && (iequals(o, "keepref") || iequals(o, "delref") || iequals(o, "acked")))
+            {
+                strategy = iequals(o, "keepref") ? 0 : iequals(o, "delref") ? 1 : 2;
+                ++j;
+            }
+            else if (iequals(o, "ids") && j + 1 < argc)
+            {
+                if (!stream_strict_ll(a[j + 1], numids) || numids < 1)
+                {
+                    err(rb, "Number of IDs must be a positive integer");
+                    return false;
+                }
+                if (numids > argc - j - 2)
+                {
+                    err(rb, "The `numids` parameter must match the number of arguments");
+                    return false;
+                }
+                start = j + 2;
+                j = start + static_cast<int>(numids);
+            }
+            else
+            {
+                err(rb, syntax);
+                return false;
+            }
+        }
+        if (start < 0)
+        {
+            err(rb, "IDS option is required");
+            return false;
+        }
+        if (strategy < 0) strategy = 0;
+        return true;
+    }
+
+    // An answer of "not there" for every id, as both answer a missing key.
+    void all_missing(int64_t numids)
+    {
+        resp::encode_array_header_into(rb, static_cast<int>(numids));
+        for (int64_t i = 0; i < numids; ++i) resp::encode_integer_into(rb, -1);
+    }
+
+    // XDELEX key [KEEPREF|DELREF|ACKED] IDS numids id...: per id -1 not there, 1 deleted, 2 kept for a group.
+    void xdelex(sv* a, int argc)
+    {
+        if (argc < 5) { err_arity(rb, "xdelex"); return; }
+        if (readonly()) return;
+        bool bad = false;
+        stream_inner* s = lookup(a[1], bad);
+        if (bad) return;
+        int strategy = 0, start = 0;
+        int64_t numids = 0;
+        if (!parse_delete(a, argc, 2, strategy, start, numids)) return;
+        if (!s) return all_missing(numids);
+        std::vector<stream_id> ids(static_cast<size_t>(numids));
+        for (int64_t j = 0; j < numids; ++j)
+            if (!stream_parse_id(a[start + j], ids[static_cast<size_t>(j)], 0, true, nullptr)) { err(rb, bad_id); return; }
+        std::vector<int> res;
+        int64_t deleted = 0;
+        bool changed = false;
+        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) {
+            for (const stream_id& id : ids)
+            {
+                if (strategy == 2 && st.referenced(id)) { res.push_back(2); continue; }
+                if (strategy == 1) changed |= st.drop_refs(id);
+                const bool gone = st.erase(id);
+                deleted += gone;
+                res.push_back(gone ? 1 : -1);
+            }
+        });
+        resp::encode_array_header_into(rb, static_cast<int>(res.size()));
+        for (int r : res) resp::encode_integer_into(rb, r);
+        if (deleted) ci.keyspace_notify(nk_stream, "xdel", a[1]);
+        if ((deleted || changed) && logging())
+        {
+            std::vector<sv> r(a, a + argc);
+            r[0] = "XDELEX";
+            ci.stream_repl(a[1], r.data(), r.size());
+        }
+    }
+
+    // XACKDEL key group [KEEPREF|DELREF|ACKED] IDS numids id...: each pending id acknowledged, then deleted as XDELEX.
+    void xackdel(sv* a, int argc)
+    {
+        if (argc < 6) { err_arity(rb, "xackdel"); return; }
+        if (readonly()) return;
+        bool bad = false;
+        stream_inner* s = lookup(a[1], bad);
+        if (bad) return;
+        int strategy = 0, start = 0;
+        int64_t numids = 0;
+        if (!parse_delete(a, argc, 3, strategy, start, numids)) return;
+        group* g = s ? s->find_group(a[2]) : nullptr;
+        if (!g) return all_missing(numids);
+        std::vector<stream_id> ids(static_cast<size_t>(numids));
+        for (int64_t j = 0; j < numids; ++j)
+            if (!stream_parse_id(a[start + j], ids[static_cast<size_t>(j)], 0, true, nullptr)) { err(rb, bad_id); return; }
+        std::vector<int> res;
+        int64_t deleted = 0, acked = 0;
+        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) {
+            for (const stream_id& id : ids)
+            {
+                if (!st.ack(*g, id)) { res.push_back(-1); continue; }
+                ++acked;
+                if (strategy == 2 && st.referenced(id)) { res.push_back(2); continue; }
+                if (strategy == 1) st.drop_refs(id);
+                deleted += st.erase(id);
+                res.push_back(1);
+            }
+        });
+        resp::encode_array_header_into(rb, static_cast<int>(res.size()));
+        for (int r : res) resp::encode_integer_into(rb, r);
+        if (deleted) ci.keyspace_notify(nk_stream, "xdel", a[1]);
+        if (acked && logging())
+        {
+            std::vector<sv> r(a, a + argc);
+            r[0] = "XACKDEL";
+            ci.stream_repl(a[1], r.data(), r.size());
         }
     }
 
@@ -1338,7 +1513,7 @@ struct stream_commands
         }
         const uint64_t cap = static_cast<uint64_t>(count);
         const size_t keys = s->block_count();
-        resp::encode_array_header_into(rb, full ? 18 : 20);
+        resp::encode_array_header_into(rb, full ? 30 : 32);
         resp::encode_bulk_into(rb, "length");
         resp::encode_integer_into(rb, static_cast<int64_t>(s->size()));
         resp::encode_bulk_into(rb, "radix-tree-keys");
@@ -1353,6 +1528,13 @@ struct stream_commands
         resp::encode_integer_into(rb, static_cast<int64_t>(s->entries_added()));
         resp::encode_bulk_into(rb, "recorded-first-entry-id");
         put_id(rb, s->first_id());
+        // Redis 8.6's idempotent producers, at the defaults and with nothing tracked, as IDMP is not taken here.
+        for (const sv f : { sv("idmp-duration"), sv("idmp-maxsize"), sv("pids-tracked"), sv("iids-tracked"),
+                            sv("iids-added"), sv("iids-duplicates") })
+        {
+            resp::encode_bulk_into(rb, f);
+            resp::encode_integer_into(rb, f == "idmp-duration" || f == "idmp-maxsize" ? 100 : 0);
+        }
         if (!full)
         {
             resp::encode_bulk_into(rb, "groups");
@@ -1385,7 +1567,7 @@ struct stream_commands
         if (!s->groups()) return;
         for (const auto& [name, g] : *s->groups())
         {
-            rb.append("*14\r\n", 5);
+            rb.append("*16\r\n", 5);
             resp::encode_bulk_into(rb, "name");
             resp::encode_bulk_into(rb, name);
             resp::encode_bulk_into(rb, "last-delivered-id");
@@ -1396,6 +1578,9 @@ struct stream_commands
             put_group_lag(rb, *s, g);
             resp::encode_bulk_into(rb, "pel-count");
             resp::encode_integer_into(rb, static_cast<int64_t>(g.pel.size()));
+            // XNACK's count (Redis 8.8), which nothing here raises.
+            resp::encode_bulk_into(rb, "nacked-count");
+            resp::encode_integer_into(rb, 0);
             resp::encode_bulk_into(rb, "pending");
             const uint64_t pn = cap && g.pel.size() > cap ? cap : g.pel.size();
             resp::encode_array_header_into(rb, static_cast<int>(pn));
@@ -1503,6 +1688,8 @@ void cache_instance::stream_command(client_connection* conn, uint32_t h, std::st
         case fnv1a("xclaim"):     x.xclaim(args, argc); break;
         case fnv1a("xautoclaim"): x.xautoclaim(args, argc); break;
         case fnv1a("xinfo"):      x.xinfo(args, argc); break;
+        case fnv1a("xdelex"):     x.xdelex(args, argc); break;
+        case fnv1a("xackdel"):    x.xackdel(args, argc); break;
         case fnv1a("xnack"):
         case fnv1a("xconsumer"):
             if (m_stream_internal)

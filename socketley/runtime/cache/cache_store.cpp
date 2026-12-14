@@ -114,6 +114,16 @@ int cache_store::zadd(std::string_view key, double score, std::string_view membe
     return 1;
 }
 
+void cache_store::zset_widen(std::string_view key)
+{
+    auto it = m_zsets.find(key);
+    if (it == m_zsets.end() || it->second.order.big())
+        return;
+    const size_t shape = shape_cost(it->second);
+    it->second.order.widen();
+    reshape(shape, shape_cost(it->second));
+}
+
 void cache_store::rescore(zset_inner& z, std::string_view member, double old, double score)
 {
     // Not refused for room: the member is already paid for, and what can grow
@@ -4315,8 +4325,58 @@ void cache_store::punsubscribe_all(int fd)
     m_fd_patterns.erase(mine);
 }
 
+bool cache_store::ssubscribe(int fd, std::string_view channel)
+{
+    const bool added = m_schannels[std::string(channel)].insert(fd).second;
+    if (added)
+        m_fd_schannels[fd].emplace(channel);
+    return added;
+}
+
+bool cache_store::sunsubscribe(int fd, std::string_view channel)
+{
+    auto it = m_schannels.find(channel);
+    if (it == m_schannels.end()) return false;
+    const bool removed = it->second.erase(fd) > 0;
+    if (removed)
+        forget(m_fd_schannels, fd, channel);
+    if (it->second.empty()) m_schannels.erase(it);
+    return removed;
+}
+
+std::vector<std::string> cache_store::ssubscriptions_of(int fd) const
+{
+    std::vector<std::string> out;
+    if (const auto it = m_fd_schannels.find(fd); it != m_fd_schannels.end())
+        out.assign(it->second.begin(), it->second.end());
+    return out;
+}
+
+size_t cache_store::ssubscription_count(int fd) const
+{
+    const auto it = m_fd_schannels.find(fd);
+    return it == m_fd_schannels.end() ? 0 : it->second.size();
+}
+
+const std::unordered_set<int>* cache_store::get_ssubscribers(std::string_view channel) const
+{
+    auto it = m_schannels.find(channel);
+    return it == m_schannels.end() ? nullptr : &it->second;
+}
+
 void cache_store::unsubscribe_all(int fd)
 {
+    // The shard channels go with the channels: every caller is a connection leaving pub/sub altogether.
+    if (const auto sh = m_fd_schannels.find(fd); sh != m_fd_schannels.end())
+    {
+        for (const std::string& name : sh->second)
+            if (auto it = m_schannels.find(name); it != m_schannels.end())
+            {
+                it->second.erase(fd);
+                if (it->second.empty()) m_schannels.erase(it);
+            }
+        m_fd_schannels.erase(sh);
+    }
     const auto mine = m_fd_channels.find(fd);
     if (mine == m_fd_channels.end())
         return;

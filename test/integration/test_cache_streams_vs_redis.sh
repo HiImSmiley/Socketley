@@ -116,11 +116,15 @@ MS_ID = re.compile(r'^1[0-9]{12}-[0-9]+$')
 CLOCKS = ('idle', 'seen-time', 'radix-tree-nodes')
 # A consumer's time since it last read or claimed, and when that was: clocks, but -1 says it never has.
 ACTIVE = ('inactive', 'active-time')
+# Fields XINFO gained after Redis 8.0 (8.6's idempotent producers, 8.8's XNACK), dropped on both sides for an older reference.
+LATER = ('idmp-duration', 'idmp-maxsize', 'pids-tracked', 'iids-tracked', 'iids-added', 'iids-duplicates', 'nacked-count')
 
 def norm(v):
     if isinstance(v, list):
         out, i = [], 0
         while i < len(v):
+            if isinstance(v[i], str) and v[i] in LATER and i + 1 < len(v):
+                i += 2; continue
             if isinstance(v[i], str) and v[i] in CLOCKS and i + 1 < len(v):
                 out += [v[i], '<t>']; i += 2; continue
             if isinstance(v[i], str) and v[i] in ACTIVE and i + 1 < len(v):
