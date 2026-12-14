@@ -308,6 +308,7 @@ fuzz_corpus_of() {
         fuzz_metrics_query)  corpus=metrics_query ;;
         fuzz_metrics_rules)  corpus=metrics_rules ;;
         fuzz_metrics_remote) corpus=metrics_remote ;;
+        fuzz_metrics_statsd) corpus=metrics_statsd ;;
         fuzz_mqtt)           corpus=mqtt ;;
         fuzz_mail)           corpus=mail ;;
         fuzz_mail_sessions)  corpus=mailsessions ;;
