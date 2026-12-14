@@ -88,6 +88,7 @@ for name, args in ((b"d1", (b"EXPIRE",    b"d1", b"0")),
                    (b"d3", (b"PEXPIRE",   b"d3", b"0")),
                    (b"d4", (b"EXPIREAT",  b"d4", b"1")),
                    (b"d5", (b"PEXPIREAT", b"d5", b"1")),
+                   # Seconds that do not fit as milliseconds are refused, and the key keeps its value.
                    (b"d6", (b"EXPIREAT",  b"d6", MIN)),
                    (b"d7", (b"PEXPIREAT", b"d7", MIN))):
     cmd(b"SET", name, b"v")
@@ -108,7 +109,7 @@ PY
 )
 for k in ghost_expireat::0 ghost_pexpireat::0 ghost_expire0::0 ghost_pexpire0::0 ghost_future::0 \
          d1_said::1 d1_gone::0 d2_said::1 d2_gone::0 d3_said::1 d3_gone::0 \
-         d4_said::1 d4_gone::0 d5_said::1 d5_gone::0 d6_said::1 d6_gone::0 d7_said::1 d7_gone::0 \
+         d4_said::1 d4_gone::0 d5_said::1 d5_gone::0 "d6_said:-ERR invalid expire time in 'expireat' command" d6_gone::1 d7_said::1 d7_gone::0 \
          keep_said::1 keep_value:v keep_ttl:yes keep2_said::1 keep2_value:v alive:yes; do
     want=${k#*:}; key=${k%%:*}
     ok "$(echo "$OUT" | sed -n "s/^$key=//p")" "$want" "resp $key"
