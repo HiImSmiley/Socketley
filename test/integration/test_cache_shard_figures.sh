@@ -73,7 +73,7 @@ get() { printf '%s\n' "$OUT" | awk -v k="$1" '$1==k {print $2}'; }
 check "a DBSIZE on any shard counts every write already answered on another" "$(get behind)" "0"
 check "INFO says one used_memory whichever shard answers it" "$(get used)" "1"
 check "INFO's maxmemory is the runtime's, as CONFIG GET says" "$(get maxmemory)" "$(get config)"
-check "INFO's keyspace counts every shard's keys" "$(get keys)" "keys=60,expires=0,avg_ttl=0"
+check "INFO's keyspace counts every shard's keys" "$(get keys)" "keys=60,expires=0,avg_ttl=0,subexpiry=0"
 
 # The figures are published at most every stats interval, so the writes above are counted before this is read.
 sleep 1.5

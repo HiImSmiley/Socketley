@@ -8,6 +8,7 @@
 #include "resp_command_table.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -628,6 +629,82 @@ const resp_command_info* cache_command_info(std::string_view name)
     const uint32_t h = fnv1a_lower(name);
     auto it = std::lower_bound(index.begin(), index.end(), h, [](const auto& e, uint32_t v) { return e.first < v; });
     return it != index.end() && it->first == h ? it->second : nullptr;
+}
+
+int cache_command_arity(uint32_t h)
+{
+    // Open addressing on the hash the dispatcher already has, so the check costs one probe and no string work.
+    struct entry
+    {
+        uint32_t h;
+        int32_t arity;
+    };
+    static constexpr uint32_t mask = 2047;
+    static const auto table = [] {
+        std::array<entry, mask + 1> t{};
+        for (const auto& c : resp_command_table)
+        {
+            if (c.name.find('|') != std::string_view::npos || c.arity == 0) continue;
+            uint32_t i = fnv1a(c.name) & mask;
+            while (t[i].arity != 0) i = (i + 1) & mask;
+            // A container's count is its subcommand's to judge, so no count of arguments passes its entry.
+            t[i] = {fnv1a(c.name), c.help3.empty() ? c.arity : cache_arity_container};
+        }
+        return t;
+    }();
+    for (uint32_t i = h & mask;; i = (i + 1) & mask)
+    {
+        if (table[i].arity == 0) return 0;
+        if (table[i].h == h) return table[i].arity;
+    }
+}
+
+namespace
+{
+// The name a command was registered under, as COMMAND INFO gives it: a module's may be upper case.
+std::string_view registered_name(const resp_command_info& c)
+{
+    const std::string_view i = c.info3;
+    const size_t a = i.find("\r\n$");
+    const size_t b = a == std::string_view::npos ? a : i.find("\r\n", a + 2);
+    const size_t e = b == std::string_view::npos ? b : i.find("\r\n", b + 2);
+    return e == std::string_view::npos ? c.name : i.substr(b + 2, e - b - 2);
+}
+}   // namespace
+
+void cache_arity_error(std::string& rb, std::string_view name)
+{
+    rb.append("-ERR wrong number of arguments for '");
+    const size_t at = rb.size();
+    resp::append_one_line(rb, name);
+    for (size_t k = at; k < rb.size(); ++k)
+        if (rb[k] >= 'A' && rb[k] <= 'Z') rb[k] = static_cast<char>(rb[k] + 32);
+    rb.append("' command\r\n");
+}
+
+bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc)
+{
+    const resp_command_info* c = cache_command_info(args[0]);
+    if (!c) return false;
+    // This cache's own forms of a Redis command, which Redis's count does not allow: DBSIZE TYPE <type>.
+    if (c->name == "dbsize" && argc == 3 && fnv1a_lower(args[1]) == fnv1a("type")) return false;
+    const auto fits = [&](const resp_command_info& x) { return x.arity >= 0 ? argc == x.arity : argc >= -x.arity; };
+    if (!c->help3.empty() && argc >= 2)
+    {
+        // A subcommand is judged by its own count, and one the table does not know is the container's to refuse.
+        std::string full = lower(args[0]);
+        full += '|';
+        full += lower(args[1]);
+        c = cache_command_info(full);
+        if (!c || fits(*c)) return false;
+        cache_arity_error(rb, c->name);
+        return true;
+    }
+    if (fits(*c)) return false;
+    rb.append("-ERR wrong number of arguments for '");
+    resp::append_one_line(rb, registered_name(*c));
+    rb.append("' command\r\n");
+    return true;
 }
 
 // The keys `args` names by its command's key specs (a container's subcommand by its own), appended to `out`; with

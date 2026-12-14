@@ -8,6 +8,7 @@
 #include "resp_command_table.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -18,6 +19,8 @@
 #include "../../shared/util/crc.h"
 #include "../../shared/util/wall_clock.h"
 
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // ─── RESP3 to RESP2 ────────────────────────────────────────────────────────
@@ -581,6 +584,10 @@ void cmd_config(ext_ctx& c)
     {
         c.ci.m_stat_commands = 0;
         c.ci.m_stat_error_replies = 0;
+        c.ci.m_stat_get_hits = 0;
+        c.ci.m_stat_get_misses = 0;
+        c.ci.m_stat_keys_expired = 0;
+        c.ci.m_evicted_base = c.st.evicted();
         c.ci.m_error_codes.clear();
         auto& x = c.xs();
         x.cmd_stats.clear();
@@ -1139,6 +1146,113 @@ void cmd_save(ext_ctx& c)
     c.out.ok();
 }
 
+// The modules' own cluster coordination, which this cache does without: its shards place keys themselves.
+void cmd_module_cluster(ext_ctx& c)
+{
+    c.out.err("ERR " + std::string(c.a[0]) +
+              " is the modules' coordination of a Redis Cluster, which this cache does without: its shards place "
+              "keys themselves");
+}
+
+// ─── BACKUP ────────────────────────────────────────────────────────────────
+
+void cmd_backup(ext_ctx& c)
+{
+    const std::string_view sub = c.a[1];
+    if (ieq(sub, "help")) return help_of(c, "backup");
+    auto& x = c.xs();
+    const bool busy = x.backup_state == ext_state::backup_pending || x.backup_state == ext_state::backup_incrementing;
+    if (ieq(sub, "start"))
+    {
+        if (busy) return c.out.err("ERR A backup is already in progress, ABORT it first");
+        if (x.backup_state == ext_state::backup_sealed) return c.out.err("ERR A sealed backup exists, CLEANUP it first");
+        if (c.server().dump_path.empty())
+            return c.out.err("ERR this cache keeps no dump: start it with --persistent <file> to back it up");
+        const auto it = x.config.find("backupdirname");
+        const std::string dir = c.ci.backup_dir(it != x.config.end() ? std::string_view(it->second) : "backupdir");
+        // The directory made as `mkdir -p` would, then refused when anything is in it, as Redis never reuses files.
+        for (size_t at = 1; at != std::string::npos; at = dir.find('/', at + 1))
+            ::mkdir(dir.substr(0, at).c_str(), 0755);
+        if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
+            return c.out.err("ERR Can't create backup directory " + dir + ": " + std::strerror(errno));
+        if (DIR* dp = ::opendir(dir.c_str()))
+        {
+            bool empty = true;
+            while (const dirent* e = ::readdir(dp))
+                if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) empty = false;
+            ::closedir(dp);
+            if (!empty) return c.out.err("ERR Backup directory " + dir + " is not empty, CLEANUP it first");
+        }
+        c.ci.backup_cleanup();
+        x.backup_dir = dir;
+        x.backup_state = ext_state::backup_pending;
+        // Inside EXEC the BASE waits for the end of the turn, so it holds the whole transaction and not half of it.
+        if (c.conn && c.conn->in_exec)
+        {
+            x.backup_start_s = c.now_ms() / 1000;
+            c.ci.backup_defer(dir);
+            return c.out.ok();
+        }
+        std::string err;
+        if (!c.ci.backup_begin(dir, err))
+        {
+            c.ci.backup_fail(err);
+            return c.out.err("ERR Can't start the AOF rewrite for the backup");
+        }
+        return c.out.ok();
+    }
+    if (ieq(sub, "seal"))
+    {
+        if (x.backup_state != ext_state::backup_incrementing)
+            return c.out.err("ERR No backup ready to seal (must be in the incrementing state)");
+        std::string err;
+        if (!c.ci.backup_seal(err))
+        {
+            c.ci.backup_fail(err);
+            return c.out.err(err == "failed to write backup manifest" ? "ERR Can't write the backup manifest"
+                                                                        : "ERR Can't fsync the INCR file for the backup");
+        }
+        return c.out.ok();
+    }
+    if (ieq(sub, "abort"))
+    {
+        if (!busy) return c.out.err("ERR No backup in progress");
+        c.ci.backup_fail("aborted by user");
+        return c.out.ok();
+    }
+    if (ieq(sub, "cleanup"))
+    {
+        if (busy) return c.out.err("ERR Backup is in progress");
+        c.ci.backup_cleanup();
+        return c.out.ok();
+    }
+    if (ieq(sub, "status"))
+    {
+        static constexpr const char* names[] = {"idle", "pending", "incrementing", "sealed", "failed"};
+        c.out.map(4);
+        c.out.bulk("state");
+        c.out.bulk(names[x.backup_state]);
+        c.out.bulk("error");
+        c.out.bulk(x.backup_error);
+        c.out.bulk("start_time");
+        c.out.integer(x.backup_start_s);
+        c.out.bulk("end_time");
+        c.out.integer(x.backup_end_s);
+        return;
+    }
+    if (ieq(sub, "list"))
+    {
+        const std::string* files[] = {&x.backup_base, &x.backup_incr, &x.backup_manifest};
+        size_t n = 0;
+        for (const auto* f : files) n += !f->empty();
+        c.out.arr(n);
+        for (const auto* f : files)
+            if (!f->empty()) c.out.bulk(*f);
+        return;
+    }
+    unknown_sub(c, "backup");
+}
+
 void cmd_bgrewriteaof(ext_ctx& c)
 {
     c.out.simple("Background append only file rewriting started");
@@ -1286,6 +1400,11 @@ constexpr ext_cmd cmds[] = {
     {"save", cmd_save, xf_admin},
     {"bgsave", cmd_save, xf_admin},
     {"bgrewriteaof", cmd_bgrewriteaof, xf_admin},
+    {"backup", cmd_backup, xf_admin},
+    {"search.clusterinfo", cmd_module_cluster, xf_admin},
+    {"search.clusterrefresh", cmd_module_cluster, xf_admin},
+    {"timeseries.clusterset", cmd_module_cluster, xf_admin},
+    {"timeseries.refreshcluster", cmd_module_cluster, xf_admin},
     {"role", cmd_role, 0},
     {"lolwut", cmd_lolwut, 0},
     {"wait", cmd_wait, 0},

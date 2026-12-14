@@ -7,6 +7,7 @@
 #include "cache_ext_state.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -122,7 +123,23 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
                 keys += tbl.word_at(sh, 0);
                 used += tbl.word_at(sh, 1);
             }
-    const auto fig = i.worker_figures();
+    auto fig = i.worker_figures();
+    // Counters every shard keeps for itself, added up from what the siblings published at the end of their last turn.
+    std::array<uint64_t, cache_instance::info_words> cnt{};
+    i.info_figures(cnt);
+    if (summed)
+        for (uint32_t sh = 0; sh < i.m_shard_n; ++sh)
+            if (sh != i.m_shard_i)
+            {
+                for (uint32_t k = 0; k < cache_instance::info_words; ++k)
+                    cnt[k] += tbl.common_at(cache_instance::info_word(sh, k));
+                const auto f = tbl.at(sh);
+                fig.total_connections += f.total_connections;
+                fig.bytes_in += f.bytes_in;
+                fig.bytes_out += f.bytes_out;
+            }
+    const uint64_t commands = cnt[0], hits = cnt[1], misses = cnt[2], expired = cnt[3], evicted = cnt[4],
+                   errors = cnt[5], expires = cnt[6];
     const auto now_wall = std::chrono::system_clock::now();
     const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(now_wall.time_since_epoch()).count();
     if (used > x.mem_peak)
@@ -136,12 +153,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         const double dt = static_cast<double>(now_us - x.rate_at_us) / 1e6;
         if (x.rate_at_us != 0 && dt > 0)
         {
-            x.ops_per_sec = static_cast<double>(i.m_stat_commands - x.rate_cmds) / dt;
+            x.ops_per_sec = static_cast<double>(commands - x.rate_cmds) / dt;
             x.in_kbps = static_cast<double>(fig.bytes_in - x.rate_in) / dt / 1024;
             x.out_kbps = static_cast<double>(fig.bytes_out - x.rate_out) / dt / 1024;
         }
         x.rate_at_us = now_us;
-        x.rate_cmds = i.m_stat_commands;
+        x.rate_cmds = commands;
         x.rate_in = fig.bytes_in;
         x.rate_out = fig.bytes_out;
     }
@@ -270,24 +287,27 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "aof_rewrite_scheduled", "0");
         kv(o, "aof_last_bgrewrite_status", "ok");
         kv(o, "aof_last_write_status", "ok");
+        kv(o, "backup_in_progress",
+           x.backup_state == ext_state::backup_pending || x.backup_state == ext_state::backup_incrementing ? "1" : "0");
     }
     if (on("stats", false))
     {
         section("Stats");
         kv(o, "total_connections_received", fig.total_connections);
-        kv(o, "total_commands_processed", i.m_stat_commands);
+        kv(o, "total_commands_processed", commands);
         kvi(o, "instantaneous_ops_per_sec", static_cast<int64_t>(x.ops_per_sec));
         kv(o, "total_net_input_bytes", fig.bytes_in);
         kv(o, "total_net_output_bytes", fig.bytes_out);
         kvf(o, "instantaneous_input_kbps", x.in_kbps);
         kvf(o, "instantaneous_output_kbps", x.out_kbps);
-        kv(o, "expired_keys", i.m_stat_keys_expired);
-        kv(o, "evicted_keys", i.m_store.evicted());
-        kv(o, "keyspace_hits", i.m_stat_get_hits);
-        kv(o, "keyspace_misses", i.m_stat_get_misses);
+        kv(o, "expired_keys", expired);
+        kv(o, "evicted_keys", evicted);
+        kv(o, "blessed_keys", i.m_store.blessed_keys().size());
+        kv(o, "keyspace_hits", hits);
+        kv(o, "keyspace_misses", misses);
         kv(o, "pubsub_channels", i.m_store.channel_count());
         kv(o, "pubsub_patterns", i.m_store.patterns().size());
-        kv(o, "total_error_replies", i.m_stat_error_replies);
+        kv(o, "total_error_replies", errors);
         kv(o, "slowlog_commands_count", x.slow_logged);
         kv(o, "slow_command_off_cpu_events", x.off_cpu_events);
     }
@@ -396,14 +416,11 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         if (keys > 0)
         {
             std::string line = "keys=" + std::to_string(keys);
-            // Deadlines are this shard's to count; on the shared port of several the keys alone are summed.
-            if (!whole)
-            {
-                size_t seen = 0;
-                const int64_t sum = i.m_store.ttl_sample_ms(64, seen);
-                line += ",expires=" + std::to_string(i.m_store.expires_count()) +
-                        ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=0";
-            }
+            // avg_ttl is an estimate, and this shard's sample stands for all, since keys spread evenly by slot.
+            size_t seen = 0;
+            const int64_t sum = i.m_store.ttl_sample_ms(64, seen);
+            line += ",expires=" + std::to_string(expires) +
+                    ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=0";
             kv(o, "db0", line);
         }
     }
@@ -436,4 +453,23 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         }
     }
     return o;
+}
+
+void cache_instance::info_figures(std::array<uint64_t, info_words>& out) const
+{
+    out = {m_stat_commands,      m_stat_get_hits,     m_stat_get_misses,      m_stat_keys_expired,
+           m_store.evicted() - m_evicted_base, m_stat_error_replies, m_store.expires_count()};
+}
+
+void cache_instance::publish_info_words()
+{
+    std::array<uint64_t, info_words> now;
+    info_figures(now);
+    if (now == m_pub_info)
+        return;
+    m_pub_info = now;
+    auto& tbl = shard_stats_table();
+    for (uint32_t k = 0; k < info_words; ++k)
+        if (auto* w = tbl.common_word(info_word(m_shard_i, k)))
+            w->store(now[k], std::memory_order_relaxed);
 }

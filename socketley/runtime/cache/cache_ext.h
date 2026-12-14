@@ -206,6 +206,15 @@ struct rw
 #include <vector>
 struct resp_command_info;
 const resp_command_info* cache_command_info(std::string_view name);
+// Redis's arity of the command whose lower-case name hashes to `h` (fnv1a), 0 when the table has no such command,
+// and cache_arity_container for a command with subcommands.
+inline constexpr int cache_arity_container = 0x7fffffff;
+int cache_command_arity(uint32_t h);
+// Redis's refusal of a command whose count of arguments its entry, or its subcommand's, does not allow; false when
+// the count is allowed or the table does not know it.
+bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc);
+// Redis's reply to a command given the wrong number of arguments, naming it in lower case.
+void cache_arity_error(std::string& rb, std::string_view name);
 struct resp_key_spec;
 // The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,

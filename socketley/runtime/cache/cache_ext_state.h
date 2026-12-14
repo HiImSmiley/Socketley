@@ -75,6 +75,11 @@ struct ext_state
 
     // Unix ms of the last dump this runtime wrote (LASTSAVE).
     int64_t last_save_s{0};
+    // BACKUP: Redis's state, the reason a backup failed, when it started and was sealed (s), and the files pinned.
+    enum backup_states : int { backup_idle, backup_pending, backup_incrementing, backup_sealed, backup_failed };
+    int backup_state{backup_idle};
+    std::string backup_error, backup_dir, backup_base, backup_incr, backup_manifest;
+    int64_t backup_start_s{0}, backup_end_s{0};
     // Family settings and their state, owned by each family's file.
     std::shared_ptr<void> functions;
     std::shared_ptr<void> json_cfg, ts_cfg, bf_cfg, vset_cfg;

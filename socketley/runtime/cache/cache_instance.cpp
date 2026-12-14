@@ -2009,6 +2009,10 @@ void cache_instance::on_loop_turn()
     if (SOCKETLEY_UNLIKELY(m_cluster_ports && m_shard_i == 0 && !m_relay_said))
         relay_watch();
     publish_keyspace();
+    if (m_shard_n > 1)
+        publish_info_words();
+    if (SOCKETLEY_UNLIKELY(!m_backup_pending.empty() || m_backup_sealed_s != 0))
+        backup_turn();
     if (SOCKETLEY_UNLIKELY(!m_lua_pub.empty()))
         flush_lua_publishes();
     // Readers an XADD has woken this turn, served now the commands are done.
@@ -3785,7 +3789,12 @@ void cache_instance::run_local_raw(client_connection* conn, std::string_view raw
             args = wide.data();
         }
         if (pr == resp::parse_result::ok && argc > 0)
+        {
             process_resp_command_local(conn, args, argc);
+            // A part run apart from the client's own command is counted where it ran, for INFO's error figures.
+            if (SOCKETLEY_UNLIKELY(!conn->response_buf.empty() && conn->response_buf[0] == '-'))
+                note_error_reply(conn->response_buf);
+        }
         else if (pr == resp::parse_result::too_many_args)
             resp::encode_error_into(conn->response_buf,
                                     "too many arguments in one command");
@@ -4363,7 +4372,22 @@ bool cache_instance::journal_recover()
 // One accepted write into the buffer, with the relative-TTL spellings
 // rewritten to pexpireat, because "pexpire k 5000" replayed an hour later
 // grants an hour and the absolute deadline is what the write meant.
+std::string cache_instance::dump_header() const
+{
+    return encode_shard_dump_header(m_shard_n, m_shard_i);
+}
+
 void cache_instance::journal_mutation(std::string_view cmd)
+{
+    journal_records(m_journal, cmd);
+    if (m_journal.pending_bytes() >= journal_flush_bytes)
+        journal_flush_now();
+    else
+        arm_journal_timer();
+}
+
+// One accepted write as the records a journal keeps of it, into `j`: the journal's or a backup's INCR.
+void cache_instance::journal_records(mutation_journal& j, std::string_view cmd)
 {
     const cache_text_parts parts = cache_split_text(cmd);
     const uint32_t         h     = fnv1a_lower(parts.cmd);
@@ -4388,7 +4412,7 @@ void cache_instance::journal_mutation(std::string_view cmd)
         rec.append(key.data(), key.size());
         rec += ' ';
         rec += std::to_string(at);
-        m_journal.append(rec);
+        j.append(rec);
     };
 
     bool rewritten = false;
@@ -4429,7 +4453,7 @@ void cache_instance::journal_mutation(std::string_view cmd)
                 rec.append(key.data(), key.size());
                 rec += ' ';
                 rec.append(val.data(), val.size());
-                m_journal.append(rec);
+                j.append(rec);
                 put_pexpireat(key, deadline_of(n, h == fnv1a("setex")));
                 rewritten = true;
             }
@@ -4440,12 +4464,7 @@ void cache_instance::journal_mutation(std::string_view cmd)
     }
 
     if (!rewritten)
-        m_journal.append(cmd);
-
-    if (m_journal.pending_bytes() >= journal_flush_bytes)
-        journal_flush_now();
-    else
-        arm_journal_timer();
+        j.append(cmd);
 
     if (SOCKETLEY_UNLIKELY(m_journal.bytes() >= m_snap_at))
         snapshot_start();
@@ -5717,6 +5736,8 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                     }
                     const uint32_t rl = static_cast<uint32_t>(o.size() - la - 4);
                     std::memcpy(o.data() + la, &rl, 4);
+                    if (SOCKETLEY_UNLIKELY(rl != 0 && o[la + 4] == '-'))
+                        note_error_reply(std::string_view(o).substr(la + 4, rl));
                 }
                 size_t n = o.size() - at - 11;
                 char* d = o.data() + at + 10;
@@ -5765,6 +5786,8 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                     }
                     const uint32_t rl = static_cast<uint32_t>(o.size() - la - 4);
                     std::memcpy(o.data() + la, &rl, 4);
+                    if (SOCKETLEY_UNLIKELY(rl != 0 && o[la + 4] == '-'))
+                        note_error_reply(std::string_view(o).substr(la + 4, rl));
                 }
                 size_t n = o.size() - at - 11;
                 char* d = o.data() + at + 10;
@@ -5777,6 +5800,8 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                 fc.h = cache_store::key_hash(fc.key);
                 if (resp_fast_serve(fc, o))
                 {
+                    if (SOCKETLEY_UNLIKELY(o.size() > at + 11 && o[at + 11] == '-'))
+                        note_error_reply(std::string_view(o).substr(at + 11));
                     size_t n = o.size() - at - 11;
                     char* d = o.data() + at + 10;
                     for (int i = 0; i < 10; ++i, n /= 10)
@@ -5803,6 +5828,9 @@ bool cache_instance::serve_shard_batch(std::string_view payload, std::string& ou
                 resp::encode_error_into(o, "value is larger than this cache accepts");
             else
                 resp::encode_error_into(o, "protocol error");
+            // A sibling's command is counted here, where it ran, and INFO adds the shards' counts up.
+            if (SOCKETLEY_UNLIKELY(conn->response_buf.size() > at + 11 && conn->response_buf[at + 11] == '-'))
+                note_error_reply(std::string_view(conn->response_buf).substr(at + 11));
             size_t n = conn->response_buf.size() - at - 11;
             char* d = conn->response_buf.data() + at + 10;
             for (int i = 0; i < 10; ++i, n /= 10)
@@ -10647,6 +10675,18 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
 
     const uint32_t h = fnv1a_lower(args[0]);
 
+    // A count Redis refuses is refused here, before shards that would each refuse it are asked.
+    if (const int ar = cache_command_arity(h); SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar))
+    {
+        std::string refusal;
+        if (cache_arity_refused(refusal, args, argc))
+        {
+            if (conn->in_multi) conn->multi_broken = true;
+            run_in_reply_order(conn, [&] { conn->response_buf.append(refusal); });
+            return;
+        }
+    }
+
     // Redis 8's newer commands go where their keys are, by Redis's key specs; keyless ones run here.
     if (SOCKETLEY_UNLIKELY(ext_owns(h)) && !conn->in_multi)
     {
@@ -10658,6 +10698,18 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
             rebuild_resp(raw, args, argc);
             fan_all_shards(conn, h, raw, true);
             return;
+        }
+        // A backup is every shard's: each pins its own files, LIST gathers them, and the rest is OK when all took it.
+        if (h == fnv1a("backup") && argc == 2 && can_cross(conn) && !conn->cluster_port)
+        {
+            const uint32_t sub = fnv1a_lower(args[1]);
+            if (sub != fnv1a("status") && sub != fnv1a("help"))
+            {
+                std::string raw;
+                rebuild_resp(raw, args, argc);
+                fan_all_shards(conn, sub == fnv1a("list") ? fnv1a("keys") : fnv1a("config"), raw, true);
+                return;
+            }
         }
         if (!ext_route(conn, args, argc))
             run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
@@ -11017,6 +11069,24 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         return;
     }
 
+    // Redis's arity, refused before anything runs and before it counts as processed, as Redis refuses it.
+    if (const int ar = cache_command_arity(verb);
+        SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar) && cache_arity_refused(conn->response_buf, args, argc))
+    {
+#ifndef SOCKETLEY_NO_LUA
+        // A script's call is refused in the words Redis gives a script.
+        if (m_script_depth > 0)
+        {
+            const size_t at = conn->response_buf.rfind("-ERR wrong number of arguments");
+            conn->response_buf.resize(at);
+            conn->response_buf.append("-ERR Wrong number of args calling Redis command from script\r\n");
+        }
+#endif
+        // Inside MULTI the refusal also dooms the transaction, which EXEC then aborts.
+        if (conn->in_multi) conn->multi_broken = true;
+        return;
+    }
+
     m_stat_commands++;
     stat_add(m_stat_total_messages, 1);
 
@@ -11245,7 +11315,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // queue started could not be checked against the reads that
             // decided what to queue.
             if (conn->in_multi) { resp::encode_error_into(rb, "WATCH inside MULTI is not allowed"); return; }
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             watch_keys(conn, args, argc);
             resp::encode_ok_into(rb);
             return;
@@ -11481,7 +11551,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     {
         case fnv1a("set"):
         {
-            if (SOCKETLEY_UNLIKELY(argc < 3)) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (SOCKETLEY_UNLIKELY(argc < 3)) { cache_arity_error(rb, args[0]); return; }
             if (SOCKETLEY_UNLIKELY(m_mode == cache_mode_readonly)) { resp::encode_error_into(rb, "readonly mode"); return; }
 
             // Fast-path: plain SET key value (argc == 3, no options)
@@ -11525,7 +11595,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("get"):
         {
-            if (SOCKETLEY_UNLIKELY(argc < 2)) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (SOCKETLEY_UNLIKELY(argc < 2)) { cache_arity_error(rb, args[0]); return; }
             // Combined expiry check + lookup — one hash probe instead of two
             const std::string* val = m_store.check_expiry_and_get_ptr(args[1]);
             if (SOCKETLEY_LIKELY(val != nullptr))
@@ -11579,7 +11649,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("del"):
         case fnv1a("unlink"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int deleted = 0;
             for (int i = 1; i < argc; i++)
@@ -11623,7 +11693,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("exists"):
         case fnv1a("touch"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             int64_t found = 0;
             for (int i = 1; i < argc; ++i)
             {
@@ -11635,7 +11705,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("incr"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t result = 0;
             const auto st = m_store.incr(args[1], 1, result);
@@ -11644,7 +11714,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("decr"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t result = 0;
             const auto st = m_store.incr(args[1], -1, result);
@@ -11653,7 +11723,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("incrby"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t delta = 0;
             if (!parse_int_sv(args[2], delta)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -11664,7 +11734,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("decrby"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t delta = 0;
             if (!parse_int_sv(args[2], delta)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -11680,7 +11750,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("append"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             size_t newlen = m_store.append(args[1], args[2]);
             if (newlen == cache_store::append_wrong_type)
@@ -11693,7 +11763,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("strlen"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             {
                 const size_t n = m_store.strlen_key(args[1]);
@@ -11705,7 +11775,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("getset"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             // GETSET must return nil for an expired key, not its stale value.
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
@@ -11723,7 +11793,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("mget"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             resp::encode_array_header_into(rb, argc - 1);
             for (int i = 1; i < argc; i++)
             {
@@ -11738,7 +11808,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("mset"):
         {
-            if (argc < 3 || (argc - 1) % 2 != 0) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3 || (argc - 1) % 2 != 0) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             // Pairs go in order up to the first the store refuses, and only those reach a follower.
             int applied = argc;
@@ -11772,14 +11842,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("type"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             resp::encode_simple_into(rb, m_store.type(args[1]));
             break;
         }
         case fnv1a("keys"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             std::vector<std::string_view> result;
             m_store.keys(args[1], result);
             resp::encode_array_header_into(rb, static_cast<int>(result.size()));
@@ -11801,7 +11871,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // holds.
         case fnv1a("cluster"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             emit_cluster(conn, args[1], argc >= 3 ? args[2] : std::string_view{}, true);
             break;
         }
@@ -11828,7 +11898,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("lpush"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             size_t len = 0;
             for (int i = 2; i < argc; i++)
@@ -11861,7 +11931,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("rpush"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             size_t len = 0;
             for (int i = 2; i < argc; i++)
@@ -11894,7 +11964,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("lpop"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             if (argc >= 3)
@@ -11911,7 +11981,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("rpop"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             if (argc >= 3)
@@ -11928,7 +11998,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("llen"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             {
                 const int n = m_store.llen(args[1]);
@@ -11940,7 +12010,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("lrange"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             int start = 0, stop = 0;
             if (!parse_int_sv(args[2], start) || !parse_int_sv(args[3], stop)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -11968,7 +12038,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("lindex"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             int idx = 0;
             if (!parse_int_sv(args[2], idx)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -12003,7 +12073,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if ((znx && zxx) || (zgt && zlt) || (znx && (zgt || zlt)))
             { resp::encode_error_into(rb, "GT, LT, and/or NX options at the same time are not compatible"); return; }
             if (argc - zfirst < 2 || ((argc - zfirst) % 2) != 0)
-            { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            { cache_arity_error(rb, args[0]); return; }
             if (zincr && argc - zfirst != 2)
             { resp::encode_error_into(rb, "INCR option supports a single increment-element pair"); return; }
             if (m_mode == cache_mode_readonly)
@@ -12104,7 +12174,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zrem"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly)
             { resp::encode_error_into(rb, "readonly mode"); return; }
             m_store.check_expiry(args[1]);
@@ -12122,7 +12192,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zscore"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             m_store.check_expiry(args[1]);
             double zsc = 0.0;
             if (!m_store.zscore(args[1], args[2], zsc))
@@ -12138,7 +12208,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zcard"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             m_store.check_expiry(args[1]);
             {
                 const size_t n = m_store.zcard(args[1]);
@@ -12151,7 +12221,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zrank"):
         case fnv1a("zrevrank"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             m_store.check_expiry(args[1]);
             size_t zr = 0;
             if (!m_store.zrank(args[1], args[2], zr, fnv1a_lower(args[0]) == fnv1a("zrevrank")))
@@ -12168,7 +12238,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zrange"):
         case fnv1a("zrevrange"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             // Every option parsed or refused, because the ones this read past
             // -- REV, BYSCORE, LIMIT -- came back as an ascending rank range
             // with no error, which is wrong data a client cannot tell apart.
@@ -12228,7 +12298,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zincrby"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly)
             { resp::encode_error_into(rb, "readonly mode"); return; }
             double zd = 0.0;
@@ -12253,7 +12323,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("sadd"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int added = 0;
             for (int i = 2; i < argc; i++)
@@ -12276,7 +12346,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("srem"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             int removed = 0;
@@ -12293,7 +12363,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("sismember"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             if (SOCKETLEY_UNLIKELY(!m_store.sismember(args[1], args[2])
                                    && m_store.holds_other_type(args[1], 't')))
@@ -12303,7 +12373,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("scard"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             {
                 const int n = m_store.scard(args[1]);
@@ -12315,7 +12385,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("smembers"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const auto* s = m_store.set_ptr(args[1]);
             if (!s)
@@ -12348,7 +12418,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("rename"):
         case fnv1a("renamenx"):
         {
-            if (argc != 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc != 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) { m_store.check_expiry(args[1]); m_store.check_expiry(args[2]); }
             const bool nx = (cmd_hash == fnv1a("renamenx"));
@@ -12364,7 +12434,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("copy"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             // COPY ... [DB n] [REPLACE]: cache_core_a.cpp.
             core_a_copy(conn, args, argc);
@@ -12383,7 +12453,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("expiretime"):
         case fnv1a("pexpiretime"):
         {
-            if (argc != 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc != 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             resp::encode_integer_into(rb,
                 m_store.expire_time(args[1], cmd_hash == fnv1a("pexpiretime")));
@@ -12402,7 +12472,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                              || cmd_hash == fnv1a("sunionstore")
                              || cmd_hash == fnv1a("sdiffstore"));
             const int first = store ? 2 : 1;
-            if (argc < first + 1) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < first + 1) { cache_arity_error(rb, args[0]); return; }
             if (store && m_mode == cache_mode_readonly)
             { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys)
@@ -12436,7 +12506,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("smove"):
         {
-            if (argc != 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc != 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) { m_store.check_expiry(args[1]); m_store.check_expiry(args[2]); }
             const int r = m_store.smove(args[1], args[2], args[3]);
@@ -12453,7 +12523,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             const bool answer_ok = args[0].size() == 5;
             if (argc < 4 || (argc - 2) % 2 != 0)
             {
-                resp::encode_error_into(rb, "wrong number of arguments");
+                cache_arity_error(rb, args[0]);
                 return;
             }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
@@ -12491,7 +12561,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hget"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const auto val = m_store.hget(args[1], args[2]);
             if (val) resp::encode_bulk_into(rb, *val);
@@ -12502,7 +12572,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hdel"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             int removed = 0;
@@ -12519,7 +12589,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hlen"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             {
                 const int n = m_store.hlen(args[1]);
@@ -12531,7 +12601,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hgetall"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const auto* h = m_store.hash_ptr(args[1]);
             if (!h)
@@ -12550,7 +12620,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("expire"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             // Zero and negative are not refused: Redis deletes the key and
             // says 1, and a caller whose TTL arithmetic came out at zero means
@@ -12563,14 +12633,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("ttl"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             const int64_t ms = m_store.expire_then_pttl(args[1]);
             resp::encode_integer_into(rb, ms < 0 ? ms : (ms + 500) / 1000);
             break;
         }
         case fnv1a("persist"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (m_store.persist(args[1]))
             { repl(args, argc); resp::encode_integer_into(rb, 1); }
@@ -12580,7 +12650,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("setnx"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             bool did_set = m_store.setnx(args[1], args[2]);
             if (did_set) repl(args, argc);
@@ -12598,7 +12668,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("setex"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t sec = 0;
             if (!parse_int_sv(args[2], sec)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -12624,7 +12694,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("psetex"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
             if (!parse_int_sv(args[2], ms)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
@@ -12649,7 +12719,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("pexpire"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
             if (!parse_int_sv(args[2], ms)) { resp::encode_error_into(rb, "invalid expire time"); return; }
@@ -12659,13 +12729,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("pttl"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             resp::encode_integer_into(rb, m_store.expire_then_pttl(args[1]));
             break;
         }
         case fnv1a("expireat"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t unix_s = 0;
             if (!parse_int_sv(args[2], unix_s)) { resp::encode_error_into(rb, "invalid timestamp"); return; }
@@ -12679,7 +12749,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("pexpireat"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t unix_ms = 0;
             if (!parse_int_sv(args[2], unix_ms)) { resp::encode_error_into(rb, "invalid timestamp"); return; }
@@ -12693,7 +12763,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("scan"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             uint64_t scan_cursor = 0;
             {
                 if (!parse_int_sv(args[1], scan_cursor)) { resp::encode_error_into(rb, "invalid cursor"); return; }
@@ -12809,7 +12879,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("subscribe"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             for (int i = 1; i < argc; i++)
             {
                 if (m_store.subscribe(conn->fd, args[i])) ++conn->sub_count;
@@ -12822,7 +12892,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("psubscribe"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             const bool first = !m_store.has_patterns();
             for (int i = 1; i < argc; i++)
             {
@@ -12849,7 +12919,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("publish"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             // Refused as the text protocol refuses it, so readonly means the same on both wires.
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int count = publish(args[1], args[2]);
@@ -12931,7 +13001,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("echo"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             resp::encode_bulk_into(rb, args[1]);
             break;
         }
@@ -12971,7 +13041,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("client"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             switch (fnv1a_lower(args[1]))
             {
                 case fnv1a("id"):      resp::encode_integer_into(rb, conn->fd); break;
@@ -13037,7 +13107,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("getrange"):
         case fnv1a("substr"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             int64_t s = 0, e = 0;
             if (!parse_int_sv(args[2], s) || !parse_int_sv(args[3], e))
             { resp::encode_error_code_into(rb, "ERR value is not an integer or out of range"); break; }
@@ -13051,7 +13121,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("setrange"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t off = 0;
             if (!parse_int_sv(args[2], off) || off < 0)
@@ -13068,7 +13138,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // round the same addition differently and the follower would drift.
         case fnv1a("incrbyfloat"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             double d = 0;
             if (!parse_double_sv(args[2], d))
@@ -13083,7 +13153,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("getdel"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             std::string val;
             if (m_store.getdel(args[1], val))
@@ -13099,7 +13169,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // ─── Lists, the positional spellings ───
         case fnv1a("lset"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t idx = 0;
             if (!parse_int_sv(args[2], idx))
@@ -13113,7 +13183,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("lrem"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t cnt = 0;
             if (!parse_int_sv(args[2], cnt))
@@ -13125,7 +13195,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("ltrim"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t s = 0, e = 0;
             if (!parse_int_sv(args[2], s) || !parse_int_sv(args[3], e))
@@ -13140,7 +13210,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("linsert"):
         {
-            if (argc < 5) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 5) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             const uint32_t where = fnv1a_lower(args[2]);
             if (where != fnv1a("before") && where != fnv1a("after"))
@@ -13158,7 +13228,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("blpop"):
         case fnv1a("brpop"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             // Every shard is a process of its own, so a key another shard owns
             // would have to wake this one across a boundary the crossing
@@ -13236,7 +13306,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             const bool three = (cmd_hash == fnv1a("rpoplpush"));
             if (argc < (three ? 3 : 5))
-            { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
 
             bool from_head = false, to_head = true;   // RPOPLPUSH's directions
@@ -13289,7 +13359,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // turned out to be rather than as itself.
         case fnv1a("spop"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             if (argc >= 3)
             {
@@ -13313,7 +13383,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("srandmember"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (argc >= 3)
             {
                 resp_srandmember_count(args, argc, rb);
@@ -13327,7 +13397,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("smismember"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             resp::encode_array_header_into(rb, argc - 2);
             for (int i = 2; i < argc; ++i)
                 resp::encode_integer_into(rb, m_store.sismember(args[1], args[i]) ? 1 : 0);
@@ -13337,14 +13407,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // ─── Hashes, the field spellings ───
         case fnv1a("hexists"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             resp::encode_integer_into(rb, m_store.hexists(args[1], args[2]) ? 1 : 0);
             break;
         }
         case fnv1a("hincrby"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t d = 0;
             if (!parse_int_sv(args[3], d))
@@ -13364,7 +13434,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hsetnx"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             const int rc = m_store.hsetnx(args[1], args[2], args[3]);
             if (rc < 0) { encode_refusal(rb, m_store.type(args[1]), "hash"); break; }
@@ -13374,7 +13444,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hmget"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             resp::encode_array_header_into(rb, argc - 2);
             for (int i = 2; i < argc; ++i)
@@ -13388,7 +13458,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("hkeys"):
         case fnv1a("hvals"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const hash_inner* h = m_store.hash_ptr(args[1]);
             const bool want_keys = (cmd_hash == fnv1a("hkeys"));
@@ -13399,7 +13469,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("hstrlen"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const auto v = m_store.hget(args[1], args[2]);
             resp::encode_integer_into(rb, v ? static_cast<int64_t>(v->size()) : 0);
@@ -13410,7 +13480,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("eval"):
         case fnv1a("evalsha"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             int64_t nkeys = 0;
             if (!parse_int_sv(args[2], nkeys) || nkeys < 0 || nkeys > argc - 3)
             { resp::encode_error_code_into(rb,
@@ -13465,11 +13535,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("script"):
         {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             switch (fnv1a_lower(args[1]))
             {
                 case fnv1a("load"):
-                    if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+                    if (argc < 3) { cache_arity_error(rb, "script|load"); return; }
                 {
                     std::string why;
                     const std::string sha = m_scripts.load(args[2], why);
@@ -13498,7 +13568,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("sscan"):
         case fnv1a("zscan"):
         {
-            if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             uint64_t cur = 0;
             if (!parse_int_sv(args[2], cur))
             { resp::encode_error_into(rb, "invalid cursor"); break; }
@@ -13566,7 +13636,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zrangebyscore"):
         case fnv1a("zrevrangebyscore"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             const bool rev = (cmd_hash == fnv1a("zrevrangebyscore"));
             // The reverse spelling takes max before min, which is the one place
             // the two differ apart from the direction of the walk.
@@ -13599,7 +13669,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zcount"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             double lo = 0, hi = 0; bool lo_in = true, hi_in = true;
             if (!parse_score_bound(args[2], lo, lo_in) || !parse_score_bound(args[3], hi, hi_in))
             { resp::encode_error_code_into(rb, "ERR min or max is not a float"); break; }
@@ -13612,7 +13682,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zpopmin"):
         case fnv1a("zpopmax"):
         {
-            if (argc < 2 || argc > 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 2) { cache_arity_error(rb, args[0]); return; }
+            if (argc > 3) { resp::encode_error_code_into(rb, "ERR syntax error"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t zcount_want = 1;
             if (argc == 3 && (!parse_int_sv(args[2], zcount_want) || zcount_want < 0))
@@ -13640,7 +13711,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zremrangebyrank"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t s = 0, e = 0;
             if (!parse_int_sv(args[2], s) || !parse_int_sv(args[3], e))
@@ -13652,7 +13723,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zremrangebyscore"):
         {
-            if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             double lo = 0, hi = 0; bool lo_in = true, hi_in = true;
             if (!parse_score_bound(args[2], lo, lo_in) || !parse_score_bound(args[3], hi, hi_in))
@@ -14914,6 +14985,12 @@ void cache_instance::replicate_command(std::string_view cmd)
     // cannot reach one and miss the other.
     if (SOCKETLEY_UNLIKELY(m_journal.is_open() && !m_journal_replaying))
         journal_mutation(cmd);
+    if (SOCKETLEY_UNLIKELY(m_backup_on) && !m_journal_replaying)
+    {
+        journal_records(m_backup_journal, cmd);
+        if (m_backup_journal.pending_bytes() >= journal_flush_bytes)
+            m_backup_journal.flush();
+    }
 
     // The position in the stream, counted whether or not anybody is listening, so that two followers that joined at
     // different moments can be told apart by how far into it each has come.

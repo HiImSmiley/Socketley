@@ -15,7 +15,9 @@
 # Every name COMMAND LIST reports is sent, bare, on a connection of its own,
 # and none may come back "unknown command" -- so the table cannot claim a
 # command the cache does not serve.  The key positions a router reads are
-# checked on the shapes that differ: one key, every key, every other key.
+# checked on the shapes that differ: one key, every key, every other key, as
+# the first fields of Redis 8.12's entry, whose ACL categories, tips and key
+# specs follow them.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -43,11 +45,11 @@ N=$(redis-cli -p "$P" command count 2>/dev/null)
 ok "$([ "${N:-0}" -gt 100 ] 2>/dev/null && echo many || echo "$N")" "many" "COMMAND COUNT names the table (${N:-0})"
 
 info() { redis-cli -p "$P" command info "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
-case "$(info get)" in "get 2 readonly fast 1 1 1") ok y y "GET: arity 2, one key at 1" ;;
+case "$(info get)" in "get 2 readonly fast 1 1 1 "*) ok y y "GET: arity 2, one key at 1" ;;
     *) ok "$(info get)" "get 2 readonly fast 1 1 1" "COMMAND INFO get" ;; esac
-case "$(info mset)" in "mset -3 write denyoom 1 -1 2") ok y y "MSET: every other argument is a key" ;;
+case "$(info mset)" in "mset -3 write denyoom 1 -1 2 "*) ok y y "MSET: every other argument is a key" ;;
     *) ok "$(info mset)" "mset -3 write denyoom 1 -1 2" "COMMAND INFO mset" ;; esac
-case "$(info del)" in "del -2 write 1 -1 1") ok y y "DEL: every argument is a key" ;;
+case "$(info del)" in "del -2 write 1 -1 1 "*) ok y y "DEL: every argument is a key" ;;
     *) ok "$(info del)" "del -2 write 1 -1 1" "COMMAND INFO del" ;; esac
 
 UNKNOWN=$(python3 - "$P" "$(redis-cli -p "$P" command list 2>/dev/null | tr '\n' ' ')" <<'PYEOF'

@@ -202,7 +202,7 @@ void cache_instance::client_tracking(client_connection* conn, std::string_view* 
 
 void cache_instance::client_caching(client_connection* conn, std::string_view* args, int argc, std::string& rb)
 {
-    if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
+    if (argc < 3) { cache_arity_error(rb, "client|caching"); return; }
     if (!conn->tracking)
     {
         resp::encode_error_code_into(rb, "ERR CLIENT CACHING can be called only when the client is in tracking mode "

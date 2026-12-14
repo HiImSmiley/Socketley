@@ -307,7 +307,7 @@ want "a blocking pop in a script answers at once" "+PONG" \
 # The arguments reach the dispatch as they are, so the parser's limit is kept.
 want "a call with more arguments than a command takes is refused" "too many arguments" \
   '[["EVAL","local t = {\"del\"} for i = 1, 1100 do t[#t+1] = \"k\" .. i end return redis.call(unpack(t))","0"]]'
-want "an error caught in the script is the cache's own text" '$29 | ERR wrong number of arguments' \
+want "an error caught in the script is the cache's own text" '$58 | ERR Wrong number of args calling Redis command from script' \
   '[["EVAL","local ok, e = pcall(redis.call, \"set\", \"k\") return e","0"]]'
 # What a script returns is read after its pcall has ended, so an error raised
 # there had nothing to catch it: one EVAL ended the worker, for every client.

@@ -398,6 +398,16 @@ public:
     // Seconds between journal flushes, 0 meaning no journal at all, which is
     // exactly what every cache before this flag existed had.
     void set_persist_interval(uint32_t seconds);
+
+    // BACKUP (cache_backup.cpp): its files' directory under `name` beside this shard's dump; the BASE written there
+    // with the INCR journal opened behind it; START inside a transaction, taken once the turn has run; the INCR
+    // made durable and the manifest written; a failure, which removes the files; and CLEANUP.
+    std::string backup_dir(std::string_view name) const;
+    bool backup_begin(const std::string& dir, std::string& err);
+    void backup_defer(const std::string& dir);
+    bool backup_seal(std::string& err);
+    void backup_fail(std::string_view why);
+    void backup_cleanup();
     uint32_t get_persist_interval() const;
 
     void set_mode(cache_mode mode);
@@ -637,6 +647,8 @@ public:
     // Stats
     std::string stats_lines() const override;
     uint64_t m_stat_commands{0};
+    // CONFIG RESETSTAT's zero for evicted_keys, since the store's own count also feeds the runtime's stats.
+    uint64_t m_evicted_base{0};
     // Above one shard: commands a client sent to the shared port, and those of them that named a key another shard
     // owns and were relayed there, counted where they arrived.
     uint64_t m_stat_shared_cmds{0};
@@ -1020,6 +1032,12 @@ private:
     void publish_keyspace();
     uint64_t m_pub_keys{~uint64_t{0}};
     uint64_t m_pub_memory{~uint64_t{0}};
+    // INFO's counters for the siblings, in the words after this shard's load word, stored at the end of a turn.
+    static constexpr uint32_t info_words = 7;
+    static constexpr uint32_t info_word(uint32_t shard, uint32_t k) { return shard * 8 + 1 + k; }
+    void publish_info_words();
+    void info_figures(std::array<uint64_t, info_words>& out) const;
+    std::array<uint64_t, info_words> m_pub_info{};
     void fan_all_shards(client_connection* conn, uint32_t h,
                         std::string_view raw, bool resp);
 
@@ -1066,7 +1084,11 @@ private:
         {
             const uint32_t rs = m_run_slot;
             conn->response_buf.swap(m_collect->slots[rs].parts[0]);
+            const size_t at = conn->response_buf.size();
             fn();
+            // Counted here for INFO, since the reply is out of the buffer the caller would have looked at.
+            if (SOCKETLEY_UNLIKELY(conn->response_buf.size() > at && conn->response_buf[at] == '-'))
+                note_error_reply(std::string_view(conn->response_buf).substr(at));
             conn->response_buf.swap(m_collect->slots[rs].parts[0]);
             return;
         }
@@ -1080,6 +1102,8 @@ private:
         std::string produced;
         produced.swap(conn->response_buf);
         conn->response_buf.swap(held);
+        if (SOCKETLEY_UNLIKELY(!produced.empty() && produced[0] == '-'))
+            note_error_reply(produced);
         m_collect->answered(slot_tag{cache_merge::single, false, m_r3_active, m_r3_shape}, std::move(produced));
     }
 
@@ -1442,7 +1466,7 @@ private:
     {
         return (m_repl_role == repl_leader && !m_followers.empty())
             || (m_journal.is_open() && !m_journal_replaying)
-            || m_leads_cluster;
+            || m_leads_cluster || m_backup_on;
     }
 
     // One Lua-facing mutation into the chokepoint, spelled as the text
@@ -1708,6 +1732,14 @@ private:
     uint32_t m_persist_interval{0};
 
     mutation_journal m_journal;
+    // BACKUP's INCR, which every write reaches while a backup is incrementing, and a START a transaction deferred.
+    mutation_journal m_backup_journal;
+    bool m_backup_on{false};
+    std::string m_backup_pending;
+    int64_t m_backup_sealed_s{0};
+    void backup_turn();
+    std::string dump_header() const;
+    void journal_records(mutation_journal& j, std::string_view cmd);
     std::unique_ptr<timer_op> m_journal_timer;
     bool m_journal_timer_armed{false};
     // Replayed commands go through the interpreter, whose write paths would
