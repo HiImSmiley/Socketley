@@ -263,6 +263,24 @@ RS rpush '{t}e' z >/dev/null
 wait $S1
 eq "a push on a shard wakes BLMOVE" "$(paste -sd'|' "$WORK/s1")|$(RS lrange '{t}f' 0 -1)" "z|z"
 
+echo "--- 5. LPOP and RPOP with a count, as Redis 8.12.2 answers them ---"
+# The first reply line as it came, since redis-cli prints a null array and an empty one alike.
+RAW() {
+    exec 3<>"/dev/tcp/127.0.0.1/$P"
+    local a l
+    printf '*%d\r\n' $# >&3
+    for a; do printf '$%d\r\n%s\r\n' ${#a} "$a" >&3; done
+    IFS= read -r -t 2 l <&3
+    exec 3>&-
+    printf '%s' "${l%$'\r'}"
+}
+eq "LPOP of no key with count 0 is a null array" "$(RAW lpop nolist 0)" '*-1'
+eq "RPOP of no key with count 3 is a null array" "$(RAW rpop nolist 3)" '*-1'
+R rpush cl a >/dev/null
+eq "LPOP count 0 of a list is an empty array" "$(RAW lpop cl 0)" '*0'
+eq "LPOP with two counts" "$(R lpop cl 1 2)" "ERR wrong number of arguments for 'lpop' command"
+eq "LPOP count -1" "$(R lpop cl -1)" "ERR value is out of range, must be positive"
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

@@ -2330,12 +2330,19 @@ bool cache_store::getrange(std::string_view key, int64_t start, int64_t end,
     auto it = m_data.find(key);
     if (it == m_data.end())
         return false;
+    // Redis 8 clamps an end before the start of the string to its first byte, unless both ends count from the back
+    // and cross.
+    const int64_t len = static_cast<int64_t>(it->second.size());
     int64_t s = start, e = end;
-    if (!resolve_range(static_cast<int64_t>(it->second.size()), s, e))
-    {
-        out.clear();
-        return true;    // an empty range over a key that exists is still ""
-    }
+    out.clear();
+    if (s < 0 && e < 0 && s > e)
+        return true;
+    if (s < 0) s = std::max<int64_t>(s + len, 0);
+    if (e < 0) e = std::max<int64_t>(e + len, 0);
+    if (e >= len) e = len - 1;
+    // An empty range over a key that exists is still "".
+    if (s > e || len == 0)
+        return true;
     out.assign(it->second, static_cast<size_t>(s), static_cast<size_t>(e - s + 1));
     return true;
 }

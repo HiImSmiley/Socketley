@@ -373,6 +373,23 @@ eq "BITRANGEINTARRAY LIMIT 9" "$(R bitrangeintarray bra 0 -1 limit 9)" "0|1|2|3|
 eq "BITRANGEINTARRAY BIT LIMIT 9" "$(R bitrangeintarray bra 0 -1 bit limit 9)" "0|1|2|3|4|5|6|7|8"
 eq "BITRANGEINTARRAY LIMIT 0 is an empty page" "$(R bitrangeintarray bra 0 -1 limit 0)" ""
 eq "BITRANGEINTARRAY LIMIT -1" "$(R bitrangeintarray bra 0 -1 limit -1)" "ERR LIMIT can't be negative"
+echo "--- GETRANGE's ends and INCRBYFLOAT's refusals, as Redis 8.12.2 gives them ---"
+R set gr Hello >/dev/null; R set grn 1234 >/dev/null
+eq "GETRANGE 0 -100 clamps the end to the first byte" "$(R getrange gr 0 -100)" "H"
+eq "GETRANGE -1 -100 crosses and is empty" "$(R getrange gr -1 -100)" ""
+eq "GETRANGE 0 -6" "$(R getrange gr 0 -6)" "H"
+eq "GETRANGE -100 -100" "$(R getrange gr -100 -100)" "H"
+eq "GETRANGE 3 1" "$(R getrange gr 3 1)" ""
+eq "GETRANGE of an integer 0 -100" "$(R getrange grn 0 -100)" "1"
+R rpush ifl a >/dev/null; R set ifs 1 >/dev/null; R set ifa abc >/dev/null
+eq "INCRBYFLOAT on a list is WRONGTYPE before its increment is read" "$(R incrbyfloat ifl 1)" "WRONGTYPE Operation against a key holding the wrong kind of value"
+eq "INCRBYFLOAT +inf" "$(R incrbyfloat ifs +inf)" "ERR increment would produce NaN or Infinity"
+eq "INCRBYFLOAT -Infinity" "$(R incrbyfloat ifs -Infinity)" "ERR increment would produce NaN or Infinity"
+eq "INCRBYFLOAT nan" "$(R incrbyfloat ifs nan)" "ERR value is not a valid float"
+eq "INCRBYFLOAT on no float" "$(R incrbyfloat ifa 1)" "ERR value is not a valid float"
+R set ifw "    11" >/dev/null
+eq "INCRBYFLOAT on a value with leading spaces" "$(R incrbyfloat ifw 1)" "ERR value is not a valid float"
+eq "INCRBYFLOAT after the refusals" "$(R incrbyfloat ifs 1.5)" "2.5"
 eq "the cache is still there" "$(R ping)" "PONG"
 
 echo ""
