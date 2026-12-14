@@ -4,11 +4,12 @@
 # ─── WHY THIS EXISTS ────────────────────────────────────────────────────────
 #
 # libstdc++ 12, which the release packages are built with, hands resize_and_overwrite's operation the capacity the
-# string grew to instead of the size asked for.  An operation that returned or wrote by that size left the string
-# longer than asked, its tail never written: a buffer meant for one read came out longer than the read, and an append
-# grew the string to twice its capacity on every call.  None of it shows with GCC 13 or later, where every test of
-# the pair runs.  string_fill and string_room hand the operation the size asked for on every library, so a call
-# anywhere else is the defect waiting for the package build.
+# string grew to instead of the size asked for.  Thirty-two calls returned or wrote by that size: a sharded cache's
+# crossing frame doubled on every append until its shard hung in swap, a WebDAV listing wrote each entry at the end
+# of the grown capacity and kept the unwritten bytes before it, and a buffer meant for one read came out longer than
+# the read.  None of it shows with GCC 13 or later, where every test of the pair runs.  string_fill and string_room
+# hand the operation the size asked for on every library, so a call anywhere else is the defect waiting for the
+# package build.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)

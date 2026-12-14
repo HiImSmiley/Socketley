@@ -1,4 +1,5 @@
 #include "sftp_server.h"
+#include "../../../shared/util/string_fill.h"
 
 #include <openssl/evp.h>
 
@@ -739,7 +740,7 @@ void session::do_read(const req_ptr& q)
     auto buf = std::make_shared<std::string>(std::move(m_spare));
     m_spare.clear();
     constexpr size_t at = 4 + 1 + 4 + 4;
-    buf->resize_and_overwrite(at + len, [](char*, size_t n) { return n; });
+    socketley::string_room(*buf, at + len);
     (*buf)[4] = static_cast<char>(fxp_data);
     bytes::store_be32(buf->data() + 5, q->id);
     auto alive = m_alive;

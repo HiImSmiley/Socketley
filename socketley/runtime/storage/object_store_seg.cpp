@@ -6,6 +6,7 @@
 // a file replacing a record writes the record's tombstone before it, and a start that finds both (a write a crash cut
 // before its answer) keeps the record.
 #include "object_store.h"
+#include "../../shared/util/string_fill.h"
 
 #include <cerrno>
 #include <cstring>
@@ -783,7 +784,7 @@ void object_store::open_seg(bucket& b, const std::string& key, seg_loc& at, size
     s->fd = s->own >= 0 ? s->own : fd;
     s->gen = b.seg_gen;
     s->pos = at.pos;
-    s->buf.resize_and_overwrite(at.len, [](char*, size_t n) { return n; });
+    socketley::string_room(s->buf, at.len);
     auto alive = m_alive;
     // The log keeps a descriptor a compaction replaced open for its delete delay, past any read queued in its turn; a
     // bucket gone meanwhile took its log's, so what was read then is no answer.
@@ -893,7 +894,7 @@ void object_store::read_seg_file(std::shared_ptr<seg_file> f, std::string key, u
     r->pos = pos;
     r->fd = *f->fd;
     r->held = f->fd;
-    r->buf.resize_and_overwrite(len, [](char*, size_t n) { return n; });
+    socketley::string_room(r->buf, len);
     auto alive = m_alive;
     const bool q = m_io->pread(r->fd, r->buf.data(), len, pos, [alive, r, done](int64_t n)
     {

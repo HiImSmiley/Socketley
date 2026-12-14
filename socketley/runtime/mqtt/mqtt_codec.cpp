@@ -1,4 +1,5 @@
 #include "mqtt_codec.h"
+#include "../../shared/util/string_fill.h"
 
 #include "../../shared/util/byte_codec.h"
 
@@ -1013,7 +1014,7 @@ void write_publish_head(std::string& out, uint8_t level, const publish_parts& p)
     // Written in place at its size, as each subscriber's copy is, rather than a byte at a time.
     const size_t at = out.size();
     const size_t head = 1 + varint_size(static_cast<uint32_t>(body)) + body - p.payload.size();
-    out.resize_and_overwrite(at + head, [&](char* d, size_t) {
+    socketley::string_fill(out, at + head, [&](char* d, size_t) {
         char* w = d + at;
         *w++ = static_cast<char>(first);
         w = socketley::bytes::store_uvarint(w, body);

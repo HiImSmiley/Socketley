@@ -1,4 +1,5 @@
 #include "ssh_cipher.h"
+#include "../util/string_fill.h"
 
 #include <cstring>
 
@@ -64,7 +65,7 @@ size_t put_packet(std::string& out, std::string_view head, std::string_view body
         pad += block;
     const size_t n = 4 + 1 + len + pad;
     const size_t at = out.size();
-    out.resize_and_overwrite(at + n + trailer, [](char*, size_t k) { return k; });
+    socketley::string_room(out, at + n + trailer);
     char* p = out.data() + at;
     put_be32(p, static_cast<uint32_t>(1 + len + pad));
     p[4] = static_cast<char>(pad);
@@ -109,7 +110,7 @@ bool open_into(const unsigned char* in, uint32_t len, Crypt&& crypt, std::string
     if (len < 1 || !crypt(in, head, k))
         return false;
     pad = head[0];
-    payload.resize_and_overwrite(len - 1, [](char*, size_t n) { return n; });
+    socketley::string_room(payload, len - 1);
     std::memcpy(payload.data(), head + 1, k - 1);
     return k == len || crypt(in + k, reinterpret_cast<unsigned char*>(payload.data()) + k - 1, len - k);
 }

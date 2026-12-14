@@ -1820,7 +1820,7 @@ private:
             const size_t room = static_cast<size_t>(std::min<uint64_t>(md5_read, len));
             std::vector<std::string> buf(lanes);
             for (std::string& b : buf)
-                b.resize_and_overwrite(room, [](char*, size_t k) { return k; });
+                socketley::string_room(b, room);
             std::vector<crypto::md5_state> state(lanes);
             std::vector<uint64_t> crc(lanes, 0);
             std::vector<const uint8_t*> at(lanes);

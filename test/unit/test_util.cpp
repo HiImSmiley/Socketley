@@ -791,3 +791,35 @@ TEST_CASE("ring_queue: erase_if keeps the rest in order across the wrap, and the
     }
     CHECK(runs == 50);
 }
+
+#include "shared/util/string_fill.h"
+
+#include <cstring>
+
+TEST_CASE("string_fill hands its operation the size asked for, past a growth that libstdc++ 12 doubles too")
+{
+    std::string s(100, 'a');
+    s.shrink_to_fit();
+    // Grown by less than twice its capacity, where libstdc++ 12 allocates twice and hands that over.
+    const size_t want = s.capacity() + 9;
+    size_t seen = 0;
+    socketley::string_fill(s, want, [&](char* p, size_t n) {
+        seen = n;
+        std::memset(p + 100, 'b', n - 100);
+        return n;
+    });
+    CHECK(seen == want);
+    CHECK(s.size() == want);
+    CHECK(s.find_first_not_of('a') == 100);
+    CHECK(s.find_first_not_of('b', 100) == std::string::npos);
+
+    // An operation may keep less than it was given.
+    socketley::string_fill(s, s.capacity() + 9, [](char*, size_t) { return size_t{50}; });
+    CHECK(s.size() == 50);
+    CHECK(s == std::string(50, 'a'));
+
+    const size_t room = s.capacity() + 9;
+    socketley::string_room(s, room);
+    CHECK(s.size() == room);
+    CHECK(s.compare(0, 50, std::string(50, 'a')) == 0);
+}

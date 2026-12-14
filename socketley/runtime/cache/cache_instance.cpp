@@ -1,4 +1,5 @@
 #include "../../shared/net/mesh_whois.h"
+#include "../../shared/util/string_fill.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
 #include "cache_instance.h"
@@ -180,7 +181,7 @@ static void parsed_append(std::string& out, uint32_t h, const std::string_view* 
         bytes += args[i].size();
     const size_t at = out.size();
     const size_t n  = static_cast<size_t>(argc);
-    out.resize_and_overwrite(at + 8 + 4 * n + bytes, [&](char* p, size_t len) {
+    socketley::string_fill(out, at + 8 + 4 * n + bytes, [&](char* p, size_t len) {
         char* w = p + at;
         const uint32_t c = static_cast<uint32_t>(argc);
         std::memcpy(w, &h, 4);
@@ -9921,7 +9922,7 @@ size_t cache_instance::resp_fast_lane_t(client_connection* conn, size_t off)
         stop why = stop::none;
         const size_t at = out.size();
         room = std::max(room, out.capacity() - at);
-        out.resize_and_overwrite(at + room, [&](char* const p, size_t n) -> size_t {
+        socketley::string_fill(out, at + room, [&](char* const p, size_t n) -> size_t {
             char* w = p + at;
             char* const end = p + n - SLACK;
             lane_state l = st;

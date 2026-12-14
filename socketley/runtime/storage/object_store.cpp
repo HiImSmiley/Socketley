@@ -1,4 +1,5 @@
 #include "object_store.h"
+#include "../../shared/util/string_fill.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -4071,7 +4072,7 @@ struct object_store::open_file_state
     {
         spare::take(buf, std::max(n, kept_read));
         buf.reserve(std::max(n, kept_read));
-        buf.resize_and_overwrite(n, [](char*, size_t len) { return len; });
+        socketley::string_room(buf, n);
     }
     // The size the thread's kept buffers come in, which covers the header and the largest object read whole.
     static constexpr size_t kept_read = 64u << 10;

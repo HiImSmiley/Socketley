@@ -1,4 +1,5 @@
 #include "dav_xml.h"
+#include "../util/string_fill.h"
 
 #include <algorithm>
 #include <charconv>
@@ -210,7 +211,7 @@ void collection_response(std::string& x, std::string_view href, std::string_view
     const size_t dated = mtime_ms > 0 ? c_mod.size() + http_date_len + c_mod_end.size() : 0;
     const size_t n = r_open.size() + href.size() + r_name.size() + name.size() + c_type.size() + dated + extra.size() +
                      r_close.size();
-    x.resize_and_overwrite(x.size() + n, [&](char* b, size_t len)
+    socketley::string_fill(x, x.size() + n, [&](char* b, size_t len)
     {
         char* p = put(put(put(put(b + len - n, r_open), href), r_name), name);
         p = put(p, c_type);
@@ -236,7 +237,7 @@ void file_response(std::string& x, std::string_view href, std::string_view name,
     const size_t n = r_open.size() + href.size() + r_name.size() + name.size() + f_len.size() + len.size() + f_type.size() +
                      type.size() + f_etag.size() + etag.size() + f_mod.size() + http_date_len + f_created.size() +
                      iso8601_len + f_end.size() + extra.size() + r_close.size();
-    x.resize_and_overwrite(x.size() + n, [&](char* b, size_t total)
+    socketley::string_fill(x, x.size() + n, [&](char* b, size_t total)
     {
         char* p = put(put(put(put(b + total - n, r_open), href), r_name), name);
         p = put(put(put(put(put(put(p, f_len), len), f_type), type), f_etag), etag);

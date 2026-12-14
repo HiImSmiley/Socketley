@@ -1,4 +1,5 @@
 #include "sync_run.h"
+#include "../../shared/util/string_fill.h"
 #include "sync_instance.h"
 
 #include <cerrno>
@@ -181,7 +182,7 @@ bool append_cached(std::string& out, int fd, uint64_t n)
         return true;
     const size_t at = out.size();
     bool whole = false;
-    out.resize_and_overwrite(at + n, [&](char* p, size_t len) {
+    socketley::string_fill(out, at + n, [&](char* p, size_t len) {
         iovec v{p + at, n};
         whole = ::preadv2(fd, &v, 1, 0, RWF_NOWAIT) == static_cast<ssize_t>(n);
         return whole ? len : at;
