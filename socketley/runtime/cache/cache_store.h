@@ -707,6 +707,13 @@ public:
     // How many keys carry a deadline, and a sample of up to `n` of their remaining milliseconds summed.
     size_t expires_count() const { return m_expiry.size(); }
     int64_t ttl_sample_ms(size_t n, size_t& seen) const;
+    // INFO keysizes: per type (strings by length; lists, sets, sorted sets, hashes, streams by items), how many
+    // values fall in each power of two, bin 0 holding the empty ones and bin i+1 those from 2^i to 2^(i+1)-1.
+    struct key_size_bins
+    {
+        uint64_t v[6][65]{};
+    };
+    void key_sizes(key_size_bins& out) const;
     // Each evicted key's name appended to `log` while one is given and it holds fewer than evict_log_max, for an owner
     // that keeps something a key outside the store; a count ahead of the log says names were left out.
     static constexpr size_t evict_log_max = 65536;

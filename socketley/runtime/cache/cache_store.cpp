@@ -1411,6 +1411,17 @@ int64_t cache_store::get_pttl(std::string_view key) const
         it->second - std::chrono::steady_clock::now()).count());
 }
 
+void cache_store::key_sizes(key_size_bins& out) const
+{
+    const auto bin = [](uint64_t n) { return n == 0 ? 0 : 64 - __builtin_clzll(n); };
+    for (const auto& kv : m_data) ++out.v[0][bin(kv.second.size())];
+    for (const auto& kv : m_lists) ++out.v[1][bin(kv.second.size())];
+    for (const auto& kv : m_sets) ++out.v[2][bin(kv.second.size())];
+    for (const auto& kv : m_zsets) ++out.v[3][bin(kv.second.size())];
+    for (const auto& kv : m_hashes) ++out.v[4][bin(kv.second.size())];
+    for (const auto& kv : m_streams) ++out.v[5][bin(kv.second.size())];
+}
+
 int64_t cache_store::ttl_sample_ms(size_t n, size_t& seen) const
 {
     seen = 0;

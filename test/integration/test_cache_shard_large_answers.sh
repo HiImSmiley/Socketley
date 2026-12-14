@@ -205,7 +205,7 @@ try:
         pub.s.sendall(cmd("SET", "{t}i", b"I" * (10 << 20)))
         check("an edit while 80 MiB of requests wait for a stopped shard reaches that shard",
               [edited, got, pub.reply(30)],
-              [0, [b"+OK"] * 4, b"-ERR value is larger than this cache accepts (limit 8388608 bytes)"])
+              [0, [b"+OK"] * 4, b"-ERR Protocol error: invalid bulk length (value is larger than this cache accepts, limit 8388608 bytes)"])
     for x in kept:
         x.s.close()
 except Exception as e:

@@ -5206,6 +5206,30 @@ reparse:
                                                     consumed, read_bulk_limit());
 
             if (result == resp::parse_result::incomplete) break;
+            // A quoted inline line, its words decoded as Redis decodes them; an unbalanced one ends the conversation.
+            if (result == resp::parse_result::inline_quoted)
+            {
+                std::vector<std::string> words;
+                if (!resp::parse_inline_quoted(buf.substr(0, consumed), words))
+                {
+                    conn->closing = true;
+                    break;
+                }
+                offset += consumed;
+                if (!words.empty())
+                {
+                    std::string cmd;
+                    for (size_t i = 0; i < words.size(); i++)
+                    {
+                        if (i > 0) cmd += ' ';
+                        cmd.append(words[i]);
+                    }
+                    process_message(conn, cmd);
+                }
+                if (conn->closing)
+                    break;
+                continue;
+            }
             // Anything that is not ok, and not a test against the one failure
             // that existed when this was written: a new parse_result would
             // otherwise fall through to `offset += consumed` with a consumed

@@ -217,6 +217,65 @@ TEST_CASE("RESP parsing — parse_message_views, the parser the runtimes call")
         CHECK(consumed == buf.size());
     }
 
+    // Redis passes over an array of no elements or a negative count, and so do we: no command, the line consumed.
+    SUBCASE("an empty or negative array count is no command")
+    {
+        for (const char* b : {"*0\r\n", "*-10\r\n"})
+        {
+            const std::string buf = b;
+            CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed) == resp::parse_result::ok);
+            CHECK(argc == 0);
+            CHECK(consumed == buf.size());
+            std::vector<std::string> ref;
+            CHECK(resp::parse_message(buf, ref, consumed) == resp::parse_result::ok);
+            CHECK(ref.empty());
+        }
+        CHECK(resp::parse_message_views("*3000000000\r\n", views, MAX_ARGS, argc, consumed) == resp::parse_result::error);
+        CHECK(resp::protocol_error_text("*3000000000\r\n") == "invalid multibulk length");
+    }
+
+    // Redis ends an inline line at its newline with or without the \r, and splits on any blank.
+    SUBCASE("inline lines end at a bare newline and split on tabs")
+    {
+        std::string buf = "set\tk  v\nget k\r\n";
+        CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed) == resp::parse_result::ok);
+        REQUIRE(argc == 3);
+        CHECK(views[2] == "v");
+        CHECK(consumed == 9);
+        CHECK(resp::parse_message_views("  \t\r\n", views, MAX_ARGS, argc, consumed) == resp::parse_result::ok);
+        CHECK(argc == 0);
+    }
+
+    // A quoted line's words are decoded, which a view of the bytes cannot be, so the parser says so and the caller
+    // decodes them with parse_inline_quoted().
+    SUBCASE("quoted inline words are decoded as Redis decodes them")
+    {
+        std::string buf = "set \"a\\x41\\n\" 'it\\'s' plain\r\n";
+        CHECK(resp::parse_message_views(buf, views, MAX_ARGS, argc, consumed) == resp::parse_result::inline_quoted);
+        CHECK(consumed == buf.size());
+        std::vector<std::string> w;
+        REQUIRE(resp::parse_inline_quoted(std::string_view(buf).substr(0, consumed), w));
+        REQUIRE(w.size() == 4);
+        CHECK(w[1] == "aA\n");
+        CHECK(w[2] == "it's");
+        CHECK(w[3] == "plain");
+        CHECK_FALSE(resp::parse_inline_quoted("set \"\"\"x\"\"\" y", w));
+        CHECK_FALSE(resp::parse_inline_quoted("set \"open", w));
+        CHECK(resp::protocol_error_text("set \"open\r\n") == "unbalanced quotes in request");
+    }
+
+    // Redis's words for each way a request is malformed, which a client matches on.
+    SUBCASE("protocol errors are named as Redis names them")
+    {
+        CHECK(resp::protocol_error_text("*1\r\nfoo\r\n") == "expected '$', got 'f'");
+        CHECK(resp::protocol_error_text("*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$-10\r\n") == "invalid bulk length");
+        CHECK(resp::protocol_error_text("*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$blabla\r\n") == "invalid bulk length");
+        CHECK(resp::protocol_error_text("*1\r\n$" + std::string(70000, '1')) == "too big bulk count string");
+        CHECK(resp::protocol_error_text("*" + std::string(70000, '1')) == "too big mbulk count string");
+        CHECK(resp::protocol_error_text(std::string(70000, 'A')) == "too big inline request");
+        CHECK(resp::protocol_error_text("*2\r\n$3\r\nGET\r\n").empty());
+    }
+
     // redis-cli --pipe ends with "\r\n*2\r\n$4\r\nECHO...", and Redis reads a blank line as nothing.
     SUBCASE("blank lines between commands are skipped, as Redis skips them")
     {

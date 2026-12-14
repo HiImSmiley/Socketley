@@ -146,7 +146,7 @@ except Exception: print("CLOSED")
 s.close()
 PYEOF
 )
-case "$BROKEN" in *"protocol error"*) ok ;;
+case "$BROKEN" in *"protocol error"*|*"Protocol error"*) ok ;;
     *) bad "a malformed length is still a protocol error" \
            "got '$BROKEN' -- a length that does not parse really is broken framing" ;; esac
 

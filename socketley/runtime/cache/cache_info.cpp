@@ -407,5 +407,33 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             kv(o, "db0", line);
         }
     }
+    // Every value walked, so only when asked for by name, by `all` or by `everything`: the default INFO a monitor
+    // polls stays as cheap as it was on a large keyspace.
+    if (extra("keysizes"))
+    {
+        section("Keysizes");
+        cache_store::key_size_bins k;
+        i.m_store.key_sizes(k);
+        static constexpr const char* names[] = {"strings_sizes", "lists_items", "sets_items",
+                                                "zsets_items", "hashes_items", "streams_items"};
+        for (int t = 0; t < 6; ++t)
+        {
+            std::string line;
+            for (int b = 0; b < 65; ++b)
+            {
+                if (!k.v[t][b]) continue;
+                // The bin's lower bound, with K, M, G, T, P for powers of 1024 as Redis writes them.
+                std::string label = "0";
+                if (b > 0)
+                {
+                    const int e = b - 1;
+                    static constexpr const char* unit[] = {"", "K", "M", "G", "T", "P", "E"};
+                    label = std::to_string(uint64_t{1} << (e % 10)) + unit[e / 10];
+                }
+                line += (line.empty() ? "" : ",") + label + "=" + std::to_string(k.v[t][b]);
+            }
+            if (!line.empty()) kv(o, std::string("db0_distrib_") + names[t], line);
+        }
+    }
     return o;
 }

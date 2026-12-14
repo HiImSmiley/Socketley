@@ -246,7 +246,106 @@ inline std::string encode_simple(std::string_view msg)
 // own framing was broken, reconnected, and sent the same oversized value
 // again.  The declared length parsed cleanly -- it was simply larger than this
 // build accepts, and the words have to say which of those two it was.
-enum class parse_result { ok, incomplete, error, too_many_args, value_too_large };
+// inline_quoted: an inline line with quotes, whose words parse_inline_quoted() decodes into strings of their own, since
+// an escape cannot be a view of the bytes it came in; `consumed` covers the line.
+enum class parse_result { ok, incomplete, error, too_many_args, value_too_large, inline_quoted };
+
+// Redis's bound on a line: an inline command, or an array's or a bulk's count, longer than this without its end is
+// refused rather than waited for.
+inline constexpr size_t RESP_INLINE_MAX = 64 * 1024;
+
+// The words of an inline line, split as Redis splits them: blanks between words, and quotes only where the line has
+// none -- a quoted line is parse_inline_quoted()'s.  `emit` takes each word; answers inline_quoted, or ok.
+template <typename Emit>
+inline parse_result split_inline_plain(const char* p, const char* end, Emit&& emit)
+{
+    if (std::memchr(p, '"', static_cast<size_t>(end - p)) || std::memchr(p, '\'', static_cast<size_t>(end - p)))
+        return parse_result::inline_quoted;
+    const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+    while (p < end)
+    {
+        while (p < end && blank(*p)) ++p;
+        if (p >= end) break;
+        const char* w = p;
+        while (p < end && !blank(*p)) ++p;
+        if (!emit(std::string_view(w, static_cast<size_t>(p - w)))) return parse_result::too_many_args;
+    }
+    return parse_result::ok;
+}
+
+// A quoted inline line's words, decoded as Redis decodes them: in double quotes \xHH, \n, \r, \t, \b, \a and a
+// backslash before anything else is that thing; in single quotes only \' is an escape; a closing quote must end its
+// word.  False for an unbalanced line, which Redis refuses.
+inline bool parse_inline_quoted(std::string_view line, std::vector<std::string>& out)
+{
+    out.clear();
+    const char* p = line.data();
+    const char* const end = p + line.size();
+    const auto hex = [](char c) -> int {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+    for (;;)
+    {
+        while (p < end && space(*p)) ++p;
+        if (p >= end) return true;
+        std::string cur;
+        bool dq = false, sq = false;
+        for (;;)
+        {
+            if (dq)
+            {
+                if (p >= end) return false;
+                if (*p == '\\' && p + 3 < end && p[1] == 'x' && hex(p[2]) >= 0 && hex(p[3]) >= 0)
+                {
+                    cur.push_back(static_cast<char>(hex(p[2]) * 16 + hex(p[3])));
+                    p += 4;
+                    continue;
+                }
+                if (*p == '\\' && p + 1 < end)
+                {
+                    const char c = p[1];
+                    cur.push_back(c == 'n' ? '\n' : c == 'r' ? '\r' : c == 't' ? '\t' : c == 'b' ? '\b' : c == 'a' ? '\a' : c);
+                    p += 2;
+                    continue;
+                }
+                if (*p == '"')
+                {
+                    ++p;
+                    if (p < end && !space(*p)) return false;
+                    break;
+                }
+                cur.push_back(*p++);
+            }
+            else if (sq)
+            {
+                if (p >= end) return false;
+                if (*p == '\\' && p + 1 < end && p[1] == '\'')
+                {
+                    cur.push_back('\'');
+                    p += 2;
+                    continue;
+                }
+                if (*p == '\'')
+                {
+                    ++p;
+                    if (p < end && !space(*p)) return false;
+                    break;
+                }
+                cur.push_back(*p++);
+            }
+            else
+            {
+                if (p >= end || space(*p)) break;
+                if (*p == '"') dq = true;
+                else if (*p == '\'') sq = true;
+                else cur.push_back(*p);
+                ++p;
+            }
+        }
+        out.push_back(std::move(cur));
+    }
+}
 
 // Parse a single RESP message from a partial buffer, filling `args` and
 // setting `consumed` to how many bytes were taken.
@@ -283,65 +382,43 @@ inline parse_result parse_message(std::string_view buf, std::vector<std::string>
     if (const size_t blank = (buf[0] == ' ' || buf[0] == '\r') ? blank_lines(buf) : 0; blank > 0)
     {
         const parse_result r = parse_message(buf.substr(blank), args, consumed, max_bulk);
-        if (r == parse_result::ok)
+        if (r == parse_result::ok || r == parse_result::inline_quoted)
             consumed += blank;
         return r;
     }
 
     if (__builtin_expect(data[0] != '*', 0))
     {
-        // Inline command format: "COMMAND arg1 arg2\r\n"
-        const char* crlf = find_crlf(data, sz);
-        if (!crlf)
+        // Inline command format: "COMMAND arg1 arg2\r\n", ended by a newline with or without its \r, as Redis ends it.
+        const char* nl = static_cast<const char*>(std::memchr(data, '\n', sz));
+        if (!nl)
             return parse_result::incomplete;
-
-        size_t line_len = static_cast<size_t>(crlf - data);
-        const char* p = data;
-        const char* end = data + line_len;
-
-        while (p < end)
-        {
-            while (p < end && *p == ' ') ++p;
-            if (p >= end) break;
-
-            const char* tok_start = p;
-            if (*p == '"')
-            {
-                ++tok_start; ++p;
-                while (p < end && *p != '"') ++p;
-                args.emplace_back(tok_start, static_cast<size_t>(p - tok_start));
-                if (p < end) ++p;
-            }
-            else
-            {
-                while (p < end && *p != ' ') ++p;
-                args.emplace_back(tok_start, static_cast<size_t>(p - tok_start));
-            }
-        }
-
-        if (args.empty())
-            return parse_result::error;
-
-        consumed = static_cast<size_t>(crlf - data) + 2;
-        return parse_result::ok;
+        const char* end = (nl > data && nl[-1] == '\r') ? nl - 1 : nl;
+        consumed = static_cast<size_t>(nl - data) + 1;
+        const parse_result r = split_inline_plain(data, end, [&](std::string_view w) {
+            args.emplace_back(w);
+            return true;
+        });
+        if (r != parse_result::ok)
+            args.clear();
+        return r;
     }
 
     const char* crlf = find_crlf(data + 1, sz - 1);
     if (__builtin_expect(!crlf, 0))
         return parse_result::incomplete;
 
-    int count = 0;
+    int64_t count = 0;
     // Digits and then the CRLF, nothing between: `*3x\r\n` read as three.
     auto [ptr, ec] = std::from_chars(data + 1, crlf, count);
-    if (ec != std::errc{} || ptr != crlf || count < 0)
-    {
-        // An all-digit count too big for int is a refusal like one above the cap.
-        if (ec == std::errc::result_out_of_range && ptr == crlf && data[1] >= '0' && data[1] <= '9')
-            return parse_result::too_many_args;
+    if (ec != std::errc{} || ptr != crlf || count > RESP_MAX_ARRAY_HARD)
         return parse_result::error;
+    // An empty or negative count is no command at all, which Redis passes over.
+    if (count <= 0)
+    {
+        consumed = static_cast<size_t>(crlf - data) + 2;
+        return parse_result::ok;
     }
-    if (count > RESP_MAX_ARRAY_HARD)
-        return parse_result::too_many_args;
 
     size_t offset = static_cast<size_t>(crlf - data) + 2;
 
@@ -389,6 +466,44 @@ inline parse_result parse_message(std::string_view buf, std::vector<std::string>
     return parse_result::ok;
 }
 
+// What Redis says, after "Protocol error: ", about the bytes at the front of `buf`: called when a parse failed, and when
+// one is still incomplete past RESP_INLINE_MAX, where it is empty while nothing is wrong yet.
+inline std::string protocol_error_text(std::string_view buf, int max_bulk = RESP_MAX_BULK_LEN)
+{
+    size_t i = 0;
+    while (i < buf.size() && (buf[i] == ' ' || buf[i] == '\r' || buf[i] == '\n')) ++i;
+    buf = buf.substr(i);
+    if (buf.empty()) return {};
+    if (buf[0] != '*')
+    {
+        const size_t nl = buf.find('\n');
+        if (nl == std::string_view::npos) return buf.size() > RESP_INLINE_MAX ? "too big inline request" : "";
+        std::vector<std::string> words;
+        return parse_inline_quoted(buf.substr(0, nl), words) ? "" : "unbalanced quotes in request";
+    }
+    size_t nl = buf.find("\r\n", 1);
+    if (nl == std::string_view::npos) return buf.size() > RESP_INLINE_MAX ? "too big mbulk count string" : "";
+    int64_t count = 0;
+    auto [cp, ce] = std::from_chars(buf.data() + 1, buf.data() + nl, count);
+    if (ce != std::errc{} || cp != buf.data() + nl || count > RESP_MAX_ARRAY_HARD) return "invalid multibulk length";
+    size_t pos = nl + 2;
+    for (int64_t k = 0; k < count; ++k)
+    {
+        if (pos >= buf.size()) return {};
+        if (buf[pos] != '$') return std::string("expected '$', got '") + buf[pos] + "'";
+        nl = buf.find("\r\n", pos + 1);
+        if (nl == std::string_view::npos) return buf.size() - pos > RESP_INLINE_MAX ? "too big bulk count string" : "";
+        int64_t len = 0;
+        auto [lp, le] = std::from_chars(buf.data() + pos + 1, buf.data() + nl, len);
+        if (le != std::errc{} || lp != buf.data() + nl || len < 0 || len > max_bulk) return "invalid bulk length";
+        pos = nl + 2 + static_cast<size_t>(len);
+        if (pos + 2 > buf.size()) return {};
+        if (buf[pos] != '\r' || buf[pos + 1] != '\n') return "expected '\\r\\n'";
+        pos += 2;
+    }
+    return {};
+}
+
 // Zero-allocation RESP parser filling string_views into buf, safe in a tight
 // loop, with args[] needing room for max_args entries.
 inline parse_result parse_message_views(std::string_view buf,
@@ -407,65 +522,30 @@ inline parse_result parse_message_views(std::string_view buf,
     if (const size_t blank = (buf[0] == ' ' || buf[0] == '\r') ? blank_lines(buf) : 0; blank > 0)
     {
         const parse_result r = parse_message_views(buf.substr(blank), args, max_args, argc, consumed, max_bulk);
-        if (r == parse_result::ok)
+        if (r == parse_result::ok || r == parse_result::inline_quoted)
             consumed += blank;
         return r;
     }
 
     if (__builtin_expect(data[0] != '*', 0))
     {
-        // Inline command format: "COMMAND arg1 arg2\r\n"
-        // Redis supports this alongside RESP arrays.
-        const char* crlf = find_crlf(data, sz);
-        if (!crlf)
+        // Inline command format: "COMMAND arg1 arg2\r\n", ended by a newline with or without its \r, as Redis ends it.
+        // More words than there is room for is a refusal, as the array form of the same command answers, and not a
+        // command run short.
+        const char* nl = static_cast<const char*>(std::memchr(data, '\n', sz));
+        if (!nl)
             return parse_result::incomplete;
-
-        size_t line_len = static_cast<size_t>(crlf - data);
-        const char* p = data;
-        const char* end = data + line_len;
+        const char* end = (nl > data && nl[-1] == '\r') ? nl - 1 : nl;
         int count = 0;
-
-        while (p < end && count < max_args)
-        {
-            while (p < end && *p == ' ') ++p;
-            if (p >= end) break;
-
-            const char* tok_start = p;
-            if (*p == '"')
-            {
-                ++tok_start; ++p;
-                while (p < end && *p != '"') ++p;
-                args[count++] = std::string_view(tok_start, static_cast<size_t>(p - tok_start));
-                if (p < end) ++p;
-            }
-            else
-            {
-                while (p < end && *p != ' ') ++p;
-                args[count++] = std::string_view(tok_start, static_cast<size_t>(p - tok_start));
-            }
-        }
-
-        if (count == 0)
-            return parse_result::error;
-
-        // More words than there is room for is a REFUSAL, which is what the
-        // array form of the same command already answers -- "too many
-        // arguments in one command (limit N)".  The loop above stops AT
-        // max_args and fell through to ok, so the command ran short and
-        // nothing said so.
-        //
-        // Measured on a RESP connection, an inline DEL of 1200 keys: reply
-        // :1023, an integer and not an error, and DBSIZE 177 -- a hundred and
-        // seventy-seven keys the caller had asked to delete, still there.  The
-        // same DEL as a RESP array is refused outright.  MSET happens to be
-        // caught, but only because truncating an even list leaves an odd one.
-        while (p < end && *p == ' ')
-            ++p;
-        if (p < end)
-            return parse_result::too_many_args;
-
+        const parse_result r = split_inline_plain(data, end, [&](std::string_view w) {
+            if (count >= max_args) return false;
+            args[count++] = w;
+            return true;
+        });
+        consumed = static_cast<size_t>(nl - data) + 1;
+        if (r != parse_result::ok)
+            return r;
         argc = count;
-        consumed = static_cast<size_t>(crlf - data) + 2;
         return parse_result::ok;
     }
 
@@ -484,21 +564,19 @@ inline parse_result parse_message_views(std::string_view buf,
         if (__builtin_expect(!crlf, 0))
             return parse_result::incomplete;
 
-        auto [ptr, ec] = std::from_chars(data + 1, crlf, count);
-        if (__builtin_expect(ec != std::errc{} || ptr != crlf || count < 0, 0))
-        {
-            if (ec == std::errc::result_out_of_range && ptr == crlf && data[1] >= '0' && data[1] <= '9')
-                return parse_result::too_many_args;
+        int64_t wide = 0;
+        auto [ptr, ec] = std::from_chars(data + 1, crlf, wide);
+        // Past Redis's bound of 1024*1024 elements, or not a number, is the protocol error Redis answers.
+        if (__builtin_expect(ec != std::errc{} || ptr != crlf || wide > RESP_MAX_ARRAY_HARD, 0))
             return parse_result::error;
-        }
-        // A well-formed header asking for more elements than we hold room for
-        // is a REFUSAL and not a framing failure, and the two get different
-        // words further up.  Checked here as well as against max_args below,
-        // because this test comes first and reported the wrong one.
-        if (__builtin_expect(count > RESP_MAX_ARRAY_HARD, 0))
-            return parse_result::too_many_args;
-
         offset = static_cast<size_t>(crlf - data) + 2;
+        // An empty or negative count is no command at all, which Redis passes over.
+        if (__builtin_expect(wide <= 0, 0))
+        {
+            consumed = offset;
+            return parse_result::ok;
+        }
+        count = static_cast<int>(wide);
     }
 
     if (__builtin_expect(count > max_args, 0))

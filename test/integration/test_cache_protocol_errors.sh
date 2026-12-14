@@ -16,13 +16,11 @@
 #   that cannot strand it" -- which is what made the silence a regression
 #   against a stated invariant rather than a missing feature.
 #
-#   THE WALL WITH NO SIGN ON IT.  args[] is a stack array of 1024 views, so a
-#   command with more arguments than that is refused.  Redis accepts up to
-#   1024*1024, so DEL or MGET over a thousand keys is a legal thing for a
-#   client to send and an unusual thing to be cut off for.  It is still
-#   refused -- 1024 views is 16 KB of stack and a million would be 16 MB -- but
-#   it now says which limit was met and what the limit is, because "protocol
-#   error" sends a client looking for a framing bug it does not have.
+#   THE WALL WITH NO SIGN ON IT.  args[] was a stack array of 1024 views, so a
+#   command with more arguments than that was refused where Redis accepts up to
+#   1024*1024.  A command past the stack now takes room on the heap, so DEL or
+#   MGET over a thousand keys runs as it does in Redis, by array or inline; past
+#   Redis's own bound the refusal is Redis's, "invalid multibulk length".
 #
 #   Both are checked as BYTES ON THE WIRE and not as an exit code: the whole
 #   defect was that the reply existed everywhere except on the socket.
@@ -74,8 +72,9 @@ out = {}
 out['badtype']  = probe(b'*2\r\n$3\r\nGET\r\n+oops\r\n')
 out['badcount'] = probe(b'*abc\r\n')
 out['overarity'] = probe(enc(['DEL'] + ['d:%d' % i for i in range(2000)]))
-# One under the ceiling still works, so the refusal is a ceiling and not a
-# wholesale rejection of long commands.
+# Past Redis's bound, which only the header needs to say.
+out['overbound'] = probe(b'*1048577\r\n')
+# And under the stack's 1024 as before.
 out['atlimit']  = probe(enc(['DEL'] + ['d:%d' % i for i in range(1000)]))
 # The SAME ceiling, asked the other way the protocol allows.  An inline command
 # -- words on one line, which RESP accepts alongside arrays -- was parsed with a
@@ -84,8 +83,8 @@ out['atlimit']  = probe(enc(['DEL'] + ['d:%d' % i for i in range(1000)]))
 # still a valid DEL.
 #
 # The keys have to BE there, or EXISTS below answers 0 whatever happened and the
-# assertion measures nothing.  In chunks, because 1200 pairs is 2401 arguments
-# and would hit the very ceiling this is about.
+# assertion measures nothing.  In chunks, as they were written when 2401
+# arguments was past the ceiling, which keeps the fixture the same.
 for base in range(0, 1200, 400):
     pairs = []
     for i in range(base, base + 400):
@@ -129,16 +128,11 @@ done
 case "$(val badtype)" in *'<still-open>'*) bad "close" "the connection stayed open after a protocol error" ;;
     *) ok "and the connection is closed afterwards, as Redis does" ;; esac
 
-echo "--- 2. the argument ceiling names itself ---"
-V=$(val overarity)
-case "$V" in
-    '') bad "overarity" "2000 arguments closed the connection silently" ;;
-    *"too many arguments"*) ok "too many arguments is said in those words" ;;
-    -ERR*) bad "overarity" "refused, but as an unnamed protocol error" "got: ${V:0:80}" ;;
-    *) bad "overarity" "unexpected reply" "got: ${V:0:80}" ;;
-esac
-case "$V" in *1024*) ok "and the limit itself is in the message" ;;
-    *) bad "overarity" "the message does not say what the limit is" "got: ${V:0:80}" ;; esac
+echo "--- 2. Redis's bound on arguments, and no lower one ---"
+case "$(val overarity)" in *':0'*) ok "2000 arguments are taken and answered, as Redis takes them" ;;
+    *) bad "overarity" "a command Redis accepts was refused" "got: $(val overarity | head -c 80)" ;; esac
+case "$(val overbound)" in *'invalid multibulk length'*) ok "past 1024*1024 the refusal is Redis's" ;;
+    *) bad "overbound" "unexpected reply" "got: $(val overbound | head -c 80)" ;; esac
 
 echo "--- 3. and it is a ceiling, not a dislike of long commands ---"
 case "$(val atlimit)" in *':0'*) ok "1000 arguments are accepted and answered" ;;
@@ -146,32 +140,28 @@ case "$(val atlimit)" in *':0'*) ok "1000 arguments are accepted and answered" ;
 case "$(val healthy)" in *'+OK'*'$1'*'1'*) ok "an ordinary conversation is unaffected" ;;
     *) bad "healthy" "SET/GET did not work" "got: $(val healthy | head -c 80)" ;; esac
 
-echo "--- 4. and the same ceiling the other way the protocol allows ---"
+echo "--- 4. and the same the other way the protocol allows ---"
 # RESP takes words on a line as well as arrays, and that path had its own loop:
-# it stopped AT the limit and returned ok, so the command ran short.  Measured
-# before the fix, an inline DEL of 1200 keys on a RESP connection answered
-# :1023 -- an integer, not an error -- and DBSIZE read 177.  A hundred and
-# seventy-seven keys the caller had asked to delete, still there, under a reply
-# that looked like success.  The array form of the same DEL is refused.
-# The fixture first: without the keys in the store, EXISTS answers 0 whether the
-# command was refused or ran, and the assertion below is about nothing.
+# it stopped AT the old limit and returned ok, so an inline DEL of 1200 keys ran
+# short under a reply that looked like success.  Now it takes all of them.
+# The fixture first: without the keys in the store, EXISTS answers 0 whatever
+# the command did, and the assertions below are about nothing.
 case "$(val inline_pre)" in *':1'*) ok "the 1200 keys are in the store to begin with" ;;
     *) bad "inline_pre" "the fixture never wrote them" \
            "EXISTS i:1199 said '$(val inline_pre | head -c 40)'" ;; esac
 
 V=$(val inline_over)
 case "$V" in
-    *"too many arguments"*) ok "an inline command past the ceiling is refused too" ;;
-    *':1023'*) bad "inline_over" "it ran short and answered an integer" \
-                   "got: ${V:0:80} -- the array form of this is refused" ;;
+    *':1200'*) ok "an inline DEL of 1200 keys deletes all 1200" ;;
+    *':1023'*) bad "inline_over" "it ran short and answered an integer" "got: ${V:0:80}" ;;
     '') bad "inline_over" "the connection closed with no reply" ;;
     *) bad "inline_over" "unexpected reply" "got: ${V:0:80}" ;;
 esac
-case "$(val inline_left)" in *':1'*) ok "and not one of its keys was deleted" ;;
-    *) bad "inline_left" "a refused command deleted part of what it named" \
+case "$(val inline_left)" in *':0'*) ok "and the first of its keys is gone with the rest" ;;
+    *) bad "inline_left" "a key the command named is still there" \
            "EXISTS i:0 said '$(val inline_left | head -c 40)'" ;; esac
 case "$(val inline_at)" in *':0'*) ok "while 1000 inline arguments still work" ;;
-    *) bad "inline_at" "an inline command under the ceiling was refused" \
+    *) bad "inline_at" "an inline command under the stack's size was refused" \
            "got: $(val inline_at | head -c 80)" ;; esac
 
 echo ""

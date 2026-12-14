@@ -92,6 +92,16 @@ void one_buffer(std::string_view buf, const uint8_t* raw, size_t raw_size)
                 FUZZ_CHECK(views[i] == std::string_view(args[static_cast<size_t>(i)]),
                            "the two RESP parsers accepted the same bytes but produced different arguments");
         }
+        else if (r_ref == resp::parse_result::inline_quoted || r_fast == resp::parse_result::inline_quoted)
+        {
+            // A quoted inline line is both parsers' to hand to parse_inline_quoted(), over the same line.
+            FUZZ_CHECK(r_ref == r_fast && consumed_fast == consumed_ref,
+                       "the two RESP parsers disagree about a quoted inline line");
+            std::vector<std::string> words;
+            if (resp::parse_inline_quoted(std::string_view(buf).substr(0, consumed_fast), words))
+                for (const auto& w : words)
+                    FUZZ_CHECK(w.size() <= consumed_fast, "a decoded inline word is longer than its line");
+        }
         else if (r_ref == resp::parse_result::ok || r_fast == resp::parse_result::ok)
         {
             // One accepted, the other did not.  A peer that can make the hot
@@ -114,6 +124,10 @@ void one_buffer(std::string_view buf, const uint8_t* raw, size_t raw_size)
             fuzz_observe("RESP parsers disagree on incomplete-vs-error for the same bytes", raw, raw_size);
         }
     }
+
+    // The error text is read on every refusal and on a long incomplete line: it must take any bytes.
+    if (r_fast != resp::parse_result::ok)
+        (void)resp::protocol_error_text(buf);
 
     // A message that parses must keep parsing the same way when the bytes that
     // follow it change: the parser is handed a live socket buffer that always

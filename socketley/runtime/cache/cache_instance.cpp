@@ -147,11 +147,24 @@ static bool read_shard_dump_header(const std::string& path,
 static resp::parse_result parse_wide(std::string_view buf, std::vector<std::string_view>& room, int& argc,
                                      size_t& consumed, size_t bulk_limit)
 {
-    const size_t crlf = buf.find("\r\n");
     int64_t want = 0;
-    if (crlf == std::string_view::npos || buf.size() < 2 || buf[0] != '*')
-        return resp::parse_result::too_many_args;
-    std::from_chars(buf.data() + 1, buf.data() + crlf, want);
+    if (!buf.empty() && buf[0] != '*')
+    {
+        // An inline line: its words counted first, as an array's header counts them.
+        const size_t nl = buf.find('\n');
+        if (nl == std::string_view::npos) return resp::parse_result::too_many_args;
+        resp::split_inline_plain(buf.data(), buf.data() + nl, [&](std::string_view) {
+            ++want;
+            return true;
+        });
+    }
+    else
+    {
+        const size_t crlf = buf.find("\r\n");
+        if (crlf == std::string_view::npos || buf.size() < 2)
+            return resp::parse_result::too_many_args;
+        std::from_chars(buf.data() + 1, buf.data() + crlf, want);
+    }
     if (want <= 0 || want > resp::RESP_MAX_ARRAY_HARD) return resp::parse_result::too_many_args;
     if (room.size() < static_cast<size_t>(want)) room.resize(static_cast<size_t>(want));
     return resp::parse_message_views(buf, room.data(), static_cast<int>(want), argc, consumed, bulk_limit);
@@ -10274,8 +10287,40 @@ bool cache_instance::process_resp(client_connection* conn)
             }
         }
 
+        // A quoted inline line: its words decoded into strings of their own, as Redis splits them.
+        std::string bad_protocol;
+        if (SOCKETLEY_UNLIKELY(result == resp::parse_result::inline_quoted))
+        {
+            thread_local std::vector<std::string> words;
+            thread_local std::vector<std::string_view> word_views;
+            const std::string_view line(conn->partial.data() + offset, consumed);
+            if (resp::parse_inline_quoted(line, words))
+            {
+                word_views.assign(words.begin(), words.end());
+                cargs = word_views.data();
+                argc = static_cast<int>(word_views.size());
+                result = resp::parse_result::ok;
+                scan = offset + consumed;
+                scan_stalled = false;
+            }
+            else
+            {
+                result = resp::parse_result::error;
+                bad_protocol = "unbalanced quotes in request";
+            }
+        }
+
         if (result == resp::parse_result::incomplete)
-            break;
+        {
+            // A line Redis would have ended by now -- an inline command, an array's or a bulk's count -- is refused
+            // rather than waited for until --read-buffer.
+            if (SOCKETLEY_UNLIKELY(conn->partial.size() - offset > resp::RESP_INLINE_MAX))
+                bad_protocol = resp::protocol_error_text(
+                    std::string_view(conn->partial.data() + offset, conn->partial.size() - offset), read_bulk_limit());
+            if (bad_protocol.empty())
+                break;
+            result = resp::parse_result::error;
+        }
 
         if (result == resp::parse_result::too_many_args)
         {
@@ -10311,7 +10356,8 @@ bool cache_instance::process_resp(client_connection* conn)
             // it will not take: the body was never read, so there is no
             // framed position to continue from.  What changes is that the
             // client is told which wall it met.
-            conn->response_buf.append("-ERR value is larger than this cache accepts (limit ");
+            conn->response_buf.append("-ERR Protocol error: invalid bulk length (value is larger than this cache "
+                                      "accepts, limit ");
             conn->response_buf.append(std::to_string(read_bulk_limit()));
             conn->response_buf.append(" bytes)\r\n");
             conn->partial.clear();
@@ -10333,7 +10379,13 @@ bool cache_instance::process_resp(client_connection* conn)
             // stayed open.  Answering and then closing is the only outcome
             // that cannot strand it: the stream is no longer framed, and
             // nothing after this point can be read as anything.
-            conn->response_buf.append("-ERR protocol error\r\n");
+            // In Redis's words, which name what was wrong with the bytes.
+            if (bad_protocol.empty())
+                bad_protocol = resp::protocol_error_text(
+                    std::string_view(conn->partial.data() + offset, conn->partial.size() - offset), read_bulk_limit());
+            conn->response_buf.append("-ERR Protocol error: ");
+            conn->response_buf.append(bad_protocol.empty() ? std::string("invalid request") : bad_protocol);
+            conn->response_buf.append("\r\n");
             conn->partial.clear();
             // Flushed BEFORE the flag and not after it.  flush_responses drops
             // a closing connection's buffer -- deliberately, and there is a
