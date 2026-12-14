@@ -346,6 +346,33 @@ eq "DEBUG SET-ACTIVE-EXPIRE 0 leaves expired keys to their lookups" "$(( $(R dbs
 R debug set-active-expire 1 >/dev/null
 eq "CONFIG RESETSTAT zeroes it" "$(R config resetstat >/dev/null; lazyfreed)" "0"
 
+echo "--- an unknown command, in MULTI too, and a flush against a watch, as Redis 8.12.2 answers ---"
+# The first reply line as it came.
+RAW() {
+    exec 3<>"/dev/tcp/127.0.0.1/$P"
+    local a l
+    printf '*%d\r\n' $# >&3
+    for a; do printf '$%d\r\n%s\r\n' ${#a} "$a" >&3; done
+    IFS= read -r -t 2 l <&3
+    exec 3>&-
+    printf '%s' "${l%$'\r'}"
+}
+eq "an unknown command alone" "$(RAW nosuchc)" "-ERR unknown command 'nosuchc'"
+eq "and with the arguments it began with" "$(RAW nosuchc a bc)" "-ERR unknown command 'nosuchc', with args beginning with: 'a' 'bc' "
+long=$(printf 'x%.0s' $(seq 1 130))
+eq "cut at 128 bytes of arguments" "$(RAW nosuchc "$long" b)" "-ERR unknown command 'nosuchc', with args beginning with: '${long:0:128}' "
+eq "inside MULTI it is refused and aborts the EXEC" \
+   "$(printf 'DEL mx1\r\nMULTI\r\nSET mx1 1\r\nNOSUCH a\r\nEXEC\r\nEXISTS mx1\r\n' | redis-cli -p "$P" | paste -sd'|')" \
+   "0|OK|QUEUED|ERR unknown command 'NOSUCH', with args beginning with: 'a' ||EXECABORT Transaction discarded because of previous errors.||0"
+eq "FLUSHALL leaves a watch on a missing key alone" \
+   "$(printf 'DEL wx\r\nWATCH wx\r\nFLUSHALL\r\nMULTI\r\nPING\r\nEXEC\r\n' | redis-cli -p "$P" | paste -sd'|')" "0|OK|OK|OK|QUEUED|PONG"
+R debug set-active-expire 0 >/dev/null
+eq "and FLUSHDB a watch on a key already past its deadline" \
+   "$(R set sx foo px 1 >/dev/null; sleep 0.05; printf 'WATCH sx\r\nFLUSHDB\r\nMULTI\r\nPING\r\nEXEC\r\n' | redis-cli -p "$P" | paste -sd'|')" "OK|OK|OK|QUEUED|PONG"
+R debug set-active-expire 1 >/dev/null
+eq "while a live watched key still aborts" \
+   "$(R set lx 1 >/dev/null; printf 'WATCH lx\r\nFLUSHALL\r\nMULTI\r\nPING\r\nEXEC\r\n' | redis-cli -p "$P" | paste -sd'|')" "OK|OK|OK|QUEUED|"
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

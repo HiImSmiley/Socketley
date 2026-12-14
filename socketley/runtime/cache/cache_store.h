@@ -394,6 +394,7 @@ public:
     // A deadline given as a unix millisecond, kept in the middle of that millisecond so it reads back as itself.
     bool set_expiry_unix_ms(std::string_view key, int64_t unix_ms);
     int64_t get_pttl(std::string_view key) const;  // ms; -1=no ttl, -2=not found
+    bool live(std::string_view key) const;
     // get_pttl() after check_expiry(), in one probe of the expiry map.
     int64_t expire_then_pttl(std::string_view key);
 

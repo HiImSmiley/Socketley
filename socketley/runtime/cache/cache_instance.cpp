@@ -3330,6 +3330,28 @@ static bool parse_int_sv(std::string_view sv, T& out)
 // where the plain forms answer one element, and were read as the plain forms --
 // so a client that asked for several got one bulk reply it could not parse.
 // Each removal is replicated as its own record, the way SPOP's already was.
+// Redis's words for a command it does not know: the name and the arguments it began with, each cut at 128 bytes.
+static void append_unknown_command(std::string& rb, const std::string_view* args, int argc)
+{
+    rb.append("-ERR unknown command '", 22);
+    resp::append_one_line(rb, args[0].substr(0, 128));
+    rb.push_back('\'');
+    if (argc >= 2)
+    {
+        std::string begun;
+        for (int i = 1; i < argc && begun.size() < 128; ++i)
+        {
+            const size_t room = 128 - begun.size();
+            begun.push_back('\'');
+            begun.append(args[i].substr(0, room));
+            begun.append("' ");
+        }
+        rb.append(", with args beginning with: ");
+        resp::append_one_line(rb, begun);
+    }
+    rb.append("\r\n", 2);
+}
+
 void cache_instance::resp_pop_count(client_connection* /*conn*/, std::string_view* args,
                                     int argc, bool left, std::string& rb)
 {
@@ -11462,6 +11484,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         if (conn->in_multi && mh != fnv1a("exec")
                            && mh != fnv1a("reset") && mh != fnv1a("quit"))
         {
+            // A command nobody here knows is refused at once, and the refusal aborts the EXEC, as in Redis.
+            if (SOCKETLEY_UNLIKELY(cache_classify(mh) == cache_cmd_class::unknown) && !ext_owns(mh) &&
+                !cache_command_info(args[0]))
+            {
+                conn->multi_broken = true;
+                append_unknown_command(rb, args, argc);
+                return;
+            }
             std::string framed;
             rebuild_resp(framed, args, argc);
             if (conn->multi_queue.size() >= client_connection::MULTI_MAX_CMDS
@@ -13782,12 +13812,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             stream_command(conn, cmd_hash, args, argc, rb);
             break;
         default:
-        {
-            rb.append("-ERR unknown command '", 22);
-            resp::append_one_line(rb, args[0]);
-            rb.append("'\r\n", 3);
+            append_unknown_command(rb, args, argc);
             break;
-        }
     }
 }
 
@@ -13971,6 +13997,13 @@ void cache_instance::note_write_watched(uint32_t h, std::string_view* args, int 
         return;
     if (cache_is_read_only(h))
         return;
+    // A flush touches only the watched keys it finds alive, so a watch on a missing or stale key survives it.
+    if (h == fnv1a("flushall") || h == fnv1a("flushdb"))
+    {
+        for (const auto& [k, fds] : m_watchers)
+            if (m_store.live(k)) watchers_dirty(fds);
+        return;
+    }
     // The newer commands name their keys by Redis's key specs, and a read among them changes nothing.
     if (ext_owns(h))
     {

@@ -1804,6 +1804,15 @@ int64_t cache_store::get_pttl(std::string_view key) const
     return std::max<int64_t>(0, left_ms(it->second, std::chrono::steady_clock::now()));
 }
 
+// A key that is there and not past its deadline, read without expiring anything.
+bool cache_store::live(std::string_view key) const
+{
+    if (!exists(key))
+        return false;
+    const auto it = m_expiry.find(key);
+    return it == m_expiry.end() || left_ms(it->second, std::chrono::steady_clock::now()) > 0;
+}
+
 void cache_store::key_sizes(key_size_bins& out) const
 {
     const auto bin = [](uint64_t n) { return n == 0 ? 0 : 64 - __builtin_clzll(n); };
