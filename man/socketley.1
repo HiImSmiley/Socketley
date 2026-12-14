@@ -4922,6 +4922,85 @@ those are published through the wildcard beneath the name. The names given to
 .B \-\-acme
 are published too.
 .TP
+.B \-\-no\-name\-check
+.TQ
+.B \-\-name\-check
+A runtime with names answers only a client that asks for one of them. Over TLS
+the server name of the client's hello (SNI) is checked before any certificate
+is sent: a hello with no server name, with an address as its name (which RFC
+6066 does not allow), or with a name that is none of the runtime's is answered
+with the
+.B unrecognized_name
+alert, and the connection ends. HTTP/3 and DNS over QUIC are checked the same
+way. Over HTTP without TLS the request's
+.B Host
+is checked, and a request that names another host, an address, or no host is
+closed without an answer, as nginx's
+.B return 444
+closes it. The names are those of
+.BR \-\-domain ,
+of
+.BR \-\-acme ,
+an idp's
+.BR \-\-issuer ,
+and a storage runtime's
+.B \-\-website\-domain
+and bucket names; a resolver's DoT and DoQ names cover the device label in front
+of them too.
+.BI *. name
+covers one label or more in front of
+.IR name ;
+a name without a dot covers itself and itself under any zone. Names are
+compared in lower case, without a trailing dot, with each label outside ASCII
+as its A\-label
+.RB ( xn\-\- ).
+An entrance, a proxy without
+.BR \-\-backend ,
+answers the names of its routes. A CA validating a name (TLS\-ALPN\-01,
+HTTP\-01) asks by that name and is answered.
+.B \-\-redirect\-https
+on a proxy without names of its own redirects a request that names a host and
+closes one that names an address. A runtime without names answers every client,
+as before; so do a storage runtime without
+.BR \-\-domain ,
+whose S3 API has no name, and an idp whose
+.B \-\-issuer
+names an address, since both are reached by their address. A mail runtime's own ports are not checked: see below.
+.IP
+.B \-\-no\-name\-check
+answers every client again, whatever it names: for clients that send no server
+name, such as a monitor that checks the address.
+.B \-\-name\-check
+takes it back. Both are kept, and
+.B edit
+applies them to a running runtime at once. Each client turned away is counted,
+not logged, as
+.B unknown_name
+in
+.B stats
+and as
+.B socketley_runtime_unknown_name_total
+in the metrics.
+.IP
+What a scanner that knows only the address sees of a runtime with names: a port
+that takes the connection and closes it, after a TLS alert or nothing at all.
+No certificate, page, redirect,
+.B Server
+field or error text names the runtime. What it still learns: that the port is
+open, and what DNS says of the address, since the A, AAAA, MX and NS records
+(and a dns runtime's
+.BR \-\-publish )
+point names at it anyway. A mail runtime greets on port 25 with its host name,
+as SMTP requires (RFC 5321), and its MX record names the address; its IMAP and
+POP3 greetings name no host, but its certificate does, since STARTTLS on port 25
+serves senders that ask for no name and its ports answer every client. An SFTP server's SSH host
+certificate names its principals to any SSH client, since SSH asks for no
+server name. To keep the address itself out of sight, serve through a
+.B tunnel
+runtime with
+.B \-\-mode edge
+on another machine: the origin then has no open port at all.
+.TP
 .BI "\-g " "name"
 .TQ
 .BI "\-\-group " "name"

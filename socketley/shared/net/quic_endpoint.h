@@ -19,6 +19,7 @@
 struct io_request;
 class io_handler;
 class event_loop;
+namespace socketley::net { class name_gate; }
 
 namespace socketley::quic
 {
@@ -56,6 +57,8 @@ struct options
     std::string cc{"bbr"};
     // The name of the shards' inboxes, which two endpoints of one port in one runtime must not share.
     std::string inbox_tag{"h3"};
+    // The names a client must ask for to be answered (tls_context::check_names), null for any.
+    std::shared_ptr<const socketley::net::name_gate> names;
 };
 
 struct endpoint_free { void operator()(endpoint* e) const; };

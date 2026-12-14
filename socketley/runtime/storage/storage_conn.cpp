@@ -27,6 +27,7 @@
 #include "lifecycle.h"
 #include "s3_names.h"
 #include "s3_vhost.h"
+#include "../../shared/net/name_gate.h"
 #include "s3_xml.h"
 #include "storage_instance.h"
 #include "smb/smb_listener.h"
@@ -112,7 +113,7 @@ unsigned hash_threads(uint32_t shards)
 }   // namespace
 
 storage_run::storage_run(storage_instance& owner, event_loop& loop, store_options opts, authenticator* auth)
-    : m_owner(owner), m_loop(loop), m_io(loop, this), m_hash(hash_threads(opts.nshards)),
+    : m_owner(owner), m_gate(owner.name_gate()), m_loop(loop), m_io(loop, this), m_hash(hash_threads(opts.nshards)),
       m_store(loop, m_io, std::move(opts)),
       m_mpu(loop, m_io, m_store),
       m_notify(loop, m_io, this, "storage"),
@@ -2196,6 +2197,13 @@ bool storage_run::parse_head(const std::shared_ptr<conn>& c, std::string_view he
 
     if (!http_eol_framing_ok(all, true))
         return bad("InvalidRequest");
+    // A cleartext request naming none of the runtime's names, or its address, is closed with no answer at all.
+    if (SOCKETLEY_UNLIKELY(m_gate != nullptr) && !c->ssl && !c->stream() && !m_gate->admits_head(all))
+    {
+        socketley::net::name_gate::count_turned_away();
+        close_conn(c);
+        return false;
+    }
 
     const size_t line_end = all.find("\r\n");
     const std::string_view line = all.substr(0, line_end);

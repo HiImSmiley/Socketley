@@ -718,6 +718,7 @@ bool cache_instance::setup(event_loop& loop)
                       "client CA could not be loaded");
             return false;
         }
+        ctx->check_names(name_gate());
         m_tls = std::move(ctx);
     }
 

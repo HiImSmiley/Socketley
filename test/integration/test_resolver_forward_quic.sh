@@ -135,8 +135,9 @@ for _ in $(seq 1 100); do
     route=$(find "$HOME" -name 'routes-*' -exec cat {} + 2>/dev/null | grep '^route doh.up.lab ')
     [ -n "$route" ] && break; sleep 0.1
 done
+# up answers its --domain alone (doh, doh.up.lab), so its DoQ is asked by that name.
 "$BIN" create dns rs -p 53 --bind 127.0.0.1 --recursion local --rrl 0 \
-    --forward "example.lab=quic://127.0.0.2:853#resolver.lab,other.lab=h3://127.0.0.1:8443/dns-query#doh.up.lab,fq.test=quic://127.0.0.60:8853#resolver.lab,fh.test=h3://127.0.0.60:4433/dns-query#resolver.lab,wrong.lab=quic://127.0.0.2:853#other.name" \
+    --forward "example.lab=quic://127.0.0.2:853#doh.up.lab,other.lab=h3://127.0.0.1:8443/dns-query#doh.up.lab,fq.test=quic://127.0.0.60:8853#resolver.lab,fh.test=h3://127.0.0.60:4433/dns-query#resolver.lab,wrong.lab=quic://127.0.0.2:853#other.name" \
     -s >/dev/null 2>&1
 lab_wait 127.0.0.1 53 || { echo "  FATAL: rs never bound"; exit 2; }
 sleep 1

@@ -7960,6 +7960,45 @@ project "test_http_framing"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: the name gate ───
+--
+-- Which TLS server names and HTTP Host fields a runtime with names answers (shared/net/name_gate.cpp).
+
+project "test_name_gate"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_name_gate.cpp",
+        "socketley/shared/net/name_gate.cpp",
+        "socketley/shared/net/idna.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 project "test_scrypt"
     kind "ConsoleApp"
     language "C++"

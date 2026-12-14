@@ -336,6 +336,7 @@ bool stream_run::start(std::string& why)
                   " do not make a certificate to present";
             return false;
         }
+        m_tls.check_names(m_owner.name_gate());
         m_mtls = !m_owner.get_ca_path().empty();
         if (const std::string_view rules = m_owner.get_principal_rules(); !rules.empty() &&
                                                                          !parse_principal_rules(rules, m_principal_rules, why))

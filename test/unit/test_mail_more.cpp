@@ -173,7 +173,8 @@ TEST_CASE("POP3: a sign-in, STAT, LIST, UIDL, RETR dot-stuffed, TOP, DELE taken 
     cfg.tls_offered = true;
     pop3_session s(cfg, h);
     s.greet();
-    CHECK(h.take().starts_with("+OK mx.test POP3"));
+    // The greeting names no host, which whoever connects to the address would learn.
+    CHECK(h.take() == "+OK POP3 ready\r\n");
     s.input("CAPA\r\n");
     std::string capa = h.take();
     CHECK(capa.find("STLS\r\n") != std::string::npos);
@@ -199,7 +200,7 @@ TEST_CASE("POP3: a sign-in, STAT, LIST, UIDL, RETR dot-stuffed, TOP, DELE taken 
     const std::string tail = h.take();
     CHECK(tail.find("-ERR no such message") != std::string::npos);
     CHECK(tail.find("+OK\r\n2 ") != std::string::npos);
-    CHECK(tail.ends_with("+OK mx.test closing\r\n"));
+    CHECK(tail.ends_with("+OK closing\r\n"));
     CHECK(h.removed == std::vector<uint32_t>{7});
     CHECK(h.closed);
 }

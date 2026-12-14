@@ -1,4 +1,5 @@
 #include "../../shared/net/reconnect_policy.h"
+#include "../../shared/net/name_gate.h"
 #include "../../shared/crypto/cert_keeper.h"
 #include "../../shared/net/socket_tuning.h"
 #include "../../shared/loop/conn_alloc.h"
@@ -2074,6 +2075,15 @@ void server_instance::http_answered(const server_connection* conn)
     m_lat_http.observe(conn->http_began_ns, socketley::turn_clock::now_ns());
 }
 
+bool server_instance::http_turned_away(const server_connection* conn, std::string_view head) const
+{
+    // Over TLS the server name was judged at the handshake.
+    if (SOCKETLEY_LIKELY(!m_gate) || conn->ssl != nullptr || m_gate->admits_head(head))
+        return false;
+    socketley::net::name_gate::count_turned_away();
+    return true;
+}
+
 void server_instance::refuse_http_request(server_connection* conn,
                                           const std::shared_ptr<const std::string>& resp,
                                           bool drain)
@@ -2468,6 +2478,7 @@ bool server_instance::setup(event_loop& loop)
     // renewed one -- and every refusal returns false rather than falling
     // through to a plaintext listener.
     m_tls.reset();
+    m_gate = name_gate();
     if (get_tls())
     {
         if (!m_upstream_targets.empty())
@@ -2486,6 +2497,7 @@ bool server_instance::setup(event_loop& loop)
                       "client CA could not be loaded");
             return false;
         }
+        ctx->check_names(m_gate);
         m_tls = std::move(ctx);
     }
 
@@ -4589,6 +4601,14 @@ reparse:
                 line_start = line_end + 2;
             }
 
+            // Closed unanswered, as the plain HTTP branch below is, for a name not the runtime's.
+            if (SOCKETLEY_UNLIKELY(http_turned_away(conn, hdrs)))
+            {
+                conn->partial.clear();
+                conn->closing = true;
+                return;
+            }
+
             // A nonce this end can hash, which an absent field and a field
             // whose whole value was whitespace both fail to be.
             const bool ws_key_present =
@@ -4930,6 +4950,14 @@ reparse:
                 std::string_view(conn->partial.data(), hdr_end), true)))
         {
             refuse_http_request(conn, http_400_response());
+            return;
+        }
+
+        // A request naming none of the runtime's names, or its address, is closed with no answer at all.
+        if (SOCKETLEY_UNLIKELY(http_turned_away(conn, std::string_view(conn->partial.data(), hdr_end + 2))))
+        {
+            conn->partial.clear();
+            conn->closing = true;
             return;
         }
 

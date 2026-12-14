@@ -1126,6 +1126,8 @@ constexpr family rt_cg_oom{"socketley_runtime_oom_kills_total", kind::counter,
                            "Processes of a runtime the kernel killed at its --memory."};
 constexpr family rt_shed{"socketley_runtime_shed_total", kind::counter,
                          "What a runtime refused under load, by reason: connections, network, rate, global_rate, queue, pressure."};
+constexpr family rt_unknown_name{"socketley_runtime_unknown_name_total", kind::counter,
+                                 "Strangers a runtime turned away, unanswered, for naming none of its --domain names (TLS server name or HTTP Host)."};
 constexpr family rt_cg_pressure{"socketley_runtime_pressure_some_ratio", kind::gauge,
                                 "The share of the last ten seconds some of a runtime's work waited for memory or CPU (PSI)."};
 
@@ -1294,6 +1296,19 @@ void metrics_endpoint::walk_series(const runtime_manager& manager, fact_cache& c
             ls[0] = {"name", s.name};
             ls[1] = {"reason", std::string_view(s.detail).substr(from + 5, colon - from - 5)};
             out(series::of(top::rt_shed, std::span<const label>(ls, 2), n));
+        }
+
+    // The strangers each runtime turned away for a name not its own, from the unknown_name line its figures carry.
+    for (const auto& s : snapshots)
+        if (const size_t at = s.detail.starts_with("unknown_name:") ? 0 : s.detail.find("\nunknown_name:");
+            at != std::string::npos)
+        {
+            const size_t from = s.detail.find(':', at) + 1;
+            const size_t end = std::min(s.detail.find('\n', from), s.detail.size());
+            uint64_t n = 0;
+            std::from_chars(s.detail.data() + from, s.detail.data() + end, n);
+            ls[0] = {"name", s.name};
+            out(series::of(top::rt_unknown_name, std::span<const label>(ls, 1), n));
         }
 
     // Each running runtime's own figures, read once, then written type by type through the catalog.

@@ -54,9 +54,10 @@ SUM=$(sha256sum <"$T/v.bin" | cut -d' ' -f1)
 
 "$BIN" create storage vid -p "$P" --dir "$T/st" --anonymous --domain vid.example.com -s >/dev/null 2>&1
 "$BIN" create proxy ent -p "$E" --tls --cert "$T/e.pem" --key "$T/e.key" -s >/dev/null 2>&1
-for _ in $(seq 1 100); do curl -s -o /dev/null "http://127.0.0.1:$P/" && break; sleep 0.1; done
-curl -s -X PUT "http://127.0.0.1:$P/bkt" >/dev/null
-curl -s -T "$T/v.bin" "http://127.0.0.1:$P/bkt/v.bin" >/dev/null
+# The storage answers its --domain alone, so the requests that fill it name it.
+for _ in $(seq 1 100); do curl -s -o /dev/null -H "Host: vid.example.com" "http://127.0.0.1:$P/" && break; sleep 0.1; done
+curl -s -X PUT -H "Host: vid.example.com" "http://127.0.0.1:$P/bkt" >/dev/null
+curl -s -T "$T/v.bin" -H "Host: vid.example.com" "http://127.0.0.1:$P/bkt/v.bin" >/dev/null
 H=vid.example.com
 code=""
 for _ in $(seq 1 100); do

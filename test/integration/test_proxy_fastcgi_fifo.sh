@@ -48,8 +48,9 @@ mkfifo "$W/swap"
 mkfifo "$W/f.css"
 # No index.php: an address with no file behind it is 404 here, never the FastCGI server's, which is not running.
 out=$("$BIN" create proxy site -p "$P" --domain site --backend "fastcgi://unix:$T/none.sock" --root "$W" -s 2>&1) || echo "  create: $out"
-for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$P/ok.css" && break; sleep 0.1; done
-code() { curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P/$1"; }
+# The proxy answers its --domain alone, so every request names it.
+for _ in $(seq 1 50); do curl -s -o /dev/null -H "Host: site" "http://127.0.0.1:$P/ok.css" && break; sleep 0.1; done
+code() { curl -s -m 3 -o /dev/null -w '%{http_code}' -H "Host: site" "http://127.0.0.1:$P/$1"; }
 
 expect "a static file is served" "$(code ok.css)" 200
 expect "a FIFO is not found, at once" "$(code f.css)" 404
@@ -68,7 +69,7 @@ EOF
 cat > "$T/ask.py" <<'EOF'
 import socket, sys, time
 port, secs = int(sys.argv[1]), float(sys.argv[2])
-req = b"GET /s.css HTTP/1.1\r\nHost: x\r\n\r\n"
+req = b"GET /s.css HTTP/1.1\r\nHost: site\r\n\r\n"
 end, n, seen = time.time() + secs, 0, {}
 while time.time() < end:
     s = socket.create_connection(("127.0.0.1", port), timeout=3)

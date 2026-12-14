@@ -53,6 +53,8 @@ struct runtime_config
     size_t   read_buffer  = 0;
     bool drain = false;
     bool lua_ffi = false;
+    // --no-name-check: strangers naming none of its names are answered too.
+    bool no_name_check = false;
     int reconnect = -1;
     // A client's --connections, held to the one target; 1 is not written.
     int connections = 1;

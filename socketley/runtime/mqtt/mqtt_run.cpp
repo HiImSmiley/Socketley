@@ -233,6 +233,7 @@ bool mqtt_run::start(std::string& why)
             why = "the certificate, key or client CA could not be loaded";
             return false;
         }
+        m_tls->check_names(m_owner.name_gate());
     }
     if (!m_owner.get_idp().empty())
     {

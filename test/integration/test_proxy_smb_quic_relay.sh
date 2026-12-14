@@ -49,7 +49,9 @@ check "--smb quic with neither --tls nor --domain is refused, saying why" "$(ech
     || { echo "  FAIL [entrance]: not created"; exit 1; }
 "$BIN" create storage files -p "$P1" --dir "$T/d" --credentials "$T/creds" --domain files.example.com --smb quic -s \
     >"$T/create.out" 2>&1 || { echo "  FAIL [create]: $(cat "$T/create.out")"; exit 1; }
-U="http://127.0.0.1:$P1"
+# The storage answers its --domain alone, so a request to it names it.
+curl() { command curl --resolve "files.example.com:$P1:127.0.0.1" "$@"; }
+U="http://files.example.com:$P1"
 for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/")" != 000 ] && break; sleep 0.1; done
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 s3 "$ANN" -o /dev/null -X PUT --data-binary 'through the entrance' "$U/fotos/a.txt"

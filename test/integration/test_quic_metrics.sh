@@ -42,8 +42,9 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$T/key.pem" -out "$T/
 
 "$BIN" create storage st -p "$PS" --dir "$T/data" --anonymous --tls --cert "$T/cert.pem" --key "$T/key.pem" \
     --shards 1 -s >/dev/null 2>&1
-# An entrance, the proxy that offers HTTP/3, whose request finds no route and is answered all the same.
-"$BIN" create proxy px -p "$PX" --tls --cert "$T/cert.pem" --key "$T/key.pem" -s >/dev/null 2>&1
+# An entrance, the proxy that offers HTTP/3, whose request finds no route and is answered all the same: under
+# --no-name-check, since a name it does not route is otherwise turned away at the hello.
+"$BIN" create proxy px -p "$PX" --tls --cert "$T/cert.pem" --key "$T/key.pem" --no-name-check -s >/dev/null 2>&1
 "$BIN" create dns ns -p "$PD" --bind 127.0.0.1 --recursion local --forward 127.0.0.99 --doq "$PQ" --tls \
     --cert "$T/cert.pem" --key "$T/key.pem" --shards 1 -s >/dev/null 2>&1
 # Each answering over TCP and listening over UDP, since HTTP/3's socket may open a moment after the TCP listener.

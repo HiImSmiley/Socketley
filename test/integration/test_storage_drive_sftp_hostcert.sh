@@ -27,7 +27,9 @@ daemon_isolate drsftphost
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 T="$SOCKETLEY_TMPD"
-PI=$((SL_PORT_BASE + 1985)); PF=$((SL_PORT_BASE + 1986)); P1=$((SL_PORT_BASE + 1987)); U="http://127.0.0.1:$P1"
+PI=$((SL_PORT_BASE + 1985)); PF=$((SL_PORT_BASE + 1986)); P1=$((SL_PORT_BASE + 1987)); U="http://files.drive.test:$P1"
+# The storage answers its --domain alone, so a request to it names it.
+curl() { command curl --resolve "files.drive.test:$P1:127.0.0.1" "$@"; }
 I="http://127.0.0.1:$PI"
 printf 'cli - device ssh\n' > "$T/clients"
 # The sign-in shared under drive.test (--cookie-domain): a runtime of it, as files.drive.test is, may ask for its own host

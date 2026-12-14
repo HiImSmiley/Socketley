@@ -122,6 +122,7 @@ constexpr config_key config_keys[] = {
     { "sse_key_file",       "--sse-key-file",       key_kind::text    },
     // A list, as a proxy names several; one name is the list of one.
     { "domain",             "--domain",             key_kind::list    },
+    { "no_name_check",      "--no-name-check",      key_kind::boolean },
     { "website_domain",     "--website-domain",     key_kind::text    },
     { "notify_targets",     "--notify-targets",     key_kind::text    },
     { "replication_targets", "--replication-targets", key_kind::text   },

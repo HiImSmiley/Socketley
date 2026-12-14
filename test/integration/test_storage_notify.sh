@@ -159,8 +159,9 @@ mout=$("$BIN" create mail mbad -p $((P1 + 40)) --notify-targets 2>&1)
 
 # ── one shard ───────────────────────────────────────────────────────────────
 DATA="$SOCKETLEY_TMPD/objects"
+# --no-name-check: the S3 clients here are given the address, which a runtime with --domain otherwise turns away.
 if ! "$BIN" create storage nt -p "$P1" --dir "$DATA" --anonymous --notify-targets "$TARGETS" \
-     --domain s3.notify.test -s >/dev/null 2>&1; then
+     --domain s3.notify.test --no-name-check -s >/dev/null 2>&1; then
     echo "  FAIL [create]: the runtime was not created"
     exit 1
 fi

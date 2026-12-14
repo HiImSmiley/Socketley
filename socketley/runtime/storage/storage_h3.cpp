@@ -76,6 +76,7 @@ bool storage_run::h3_open(uint16_t port, uint16_t advertise, uint32_t shard, uin
     o.max_head  = max_head;
     o.who       = "storage " + std::string(m_owner.get_name());
     o.beside    = smb && m_smb ? &m_smb->quic_app() : nullptr;
+    o.names     = m_owner.name_gate();
     m_h3_host = std::make_unique<storage_h3_host>(*this);
     std::string err;
     m_h3 = h3::open(o, *m_h3_host, m_loop, err);

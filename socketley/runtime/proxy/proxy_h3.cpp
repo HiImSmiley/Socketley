@@ -80,6 +80,7 @@ bool proxy_instance::h3_open(uint16_t port)
     o.max_head   = proxy_client_connection::MAX_HEADER_SIZE;
     o.max_streams = h3_max_live;
     o.who        = "proxy " + std::string(get_name());
+    o.names      = m_gate;
     // SMB over QUIC beside HTTP/3 (share_P76 5.3): a connection under ALPN smb whose server name the table relays to a
     // storage gets its stream handed to that storage's node; any other is refused at its handshake's end.
     if (!m_smb_relay)

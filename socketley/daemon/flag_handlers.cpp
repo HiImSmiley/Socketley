@@ -690,6 +690,11 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
 
         case fnv1a("--domain"):
             return parse_domain_flag(instance, pa, i);
+        // A stranger naming none of the names, or only the address, is answered too; --name-check takes it back.
+        case fnv1a("--no-name-check"):
+        case fnv1a("--name-check"):
+            instance->set_name_check(pa.hashes[i] == fnv1a("--name-check"));
+            return 0;
 
         case fnv1a("--cert"):
         case fnv1a("--key"):

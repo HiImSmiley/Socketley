@@ -1301,6 +1301,10 @@ private:
     // a renewed certificate, with existing sessions holding their own
     // reference.
     std::unique_ptr<tls_context> m_tls;
+    // What a stranger must name to be answered: the TLS server name, and over cleartext an HTTP request's Host.
+    std::shared_ptr<socketley::net::name_gate> m_gate;
+    // A cleartext HTTP request whose head's Host is none of the gate's names: counted, and true to close it unanswered.
+    bool http_turned_away(const server_connection* conn, std::string_view head) const;
     void submit_conn_read(server_connection* conn);
     // True when `conn` is still there to be used.  submit_conn_read() reports a
     // refused submission on the connection itself and leaves nothing in the

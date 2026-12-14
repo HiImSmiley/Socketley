@@ -77,8 +77,9 @@ curl -s --max-time 5 --cacert "$T/ca.pem" -o /dev/null -X POST -H 'Content-Type:
     "https://doh.home.lab:$GATE/dns-query/$ID"
 curl -s --max-time 5 --cacert "$T/ca.pem" -o /dev/null "https://doh.home.lab:$GATE/dns-query/$ID/more?dns=$b64"
 curl -s --max-time 5 --cacert "$T/ca.pem" -o /dev/null -X PUT "https://doh.home.lab:$GATE/dns-query/${ID}x"
-curl -s --max-time 5 -o /dev/null "http://127.0.0.1:$DOH/dns-query/$ID?dns=$b64"
-curl -s --max-time 5 -o /dev/null "http://127.0.0.1:$DOH/dns-query/$ID?dns=%%%"
+# The resolver's own DoH port answers its --domain alone, as the entrance asks it.
+curl -s --max-time 5 -o /dev/null -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query/$ID?dns=$b64"
+curl -s --max-time 5 -o /dev/null -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query/$ID?dns=%%%"
 if python3 -c 'import aioquic.h3.connection' 2>/dev/null; then
     python3 - "$T/ca.pem" "$GATE" "$ID" "$b64" <<'PY' >/dev/null 2>&1
 import asyncio, sys

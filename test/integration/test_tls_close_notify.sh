@@ -61,10 +61,10 @@ def context(version=ssl.TLSVersion.TLSv1_3):
     c.minimum_version = c.maximum_version = version
     return c
 
-def connect(ctx=None, session=None):
+def connect(ctx=None, session=None, host="localhost"):
     # suppress_ragged_eofs off, or a bare FIN reads as the same b"" a close_notify does.
     return (ctx or context()).wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=10),
-                                          server_hostname="localhost", session=session, suppress_ragged_eofs=False)
+                                          server_hostname=host, session=session, suppress_ragged_eofs=False)
 
 def drain(s, got=b""):
     try:
@@ -88,7 +88,8 @@ def until(s, mark):
     return got
 
 def http_close(path, host="localhost"):
-    s = connect()
+    # The hello names the host the request does: a runtime with --domain answers no other.
+    s = connect(host=host)
     s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (path, host)).encode())
     got, how = drain(s)
     head, _, body = got.partition(b"\r\n\r\n")
@@ -156,7 +157,7 @@ elif mode == "stalled":
         raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
         raw.settimeout(15)
         raw.connect(("127.0.0.1", port))
-        s = context().wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False)
+        s = context().wrap_socket(raw, server_hostname=host, suppress_ragged_eofs=False)
         s.sendall(("GET %s%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (path, size, host)).encode())
         time.sleep(0.7)
         got, how = drain(s)

@@ -427,6 +427,7 @@ want fuzz_decoders && build fuzz_decoders "$ROOT/test/fuzz/fuzz_decoders.cpp" "$
     "$ROOT/socketley/runtime/mail/imap_utf7.cpp" "$ROOT/socketley/runtime/mail/mail_mime.cpp" \
     "$ROOT/socketley/runtime/mail/mail_html.cpp" "$ROOT/socketley/runtime/mail/mail_compose.cpp" \
     "$ROOT/socketley/runtime/mail/smtp_session.cpp" "$ROOT/socketley/shared/net/idna.cpp" \
+    "$ROOT/socketley/shared/net/name_gate.cpp" \
     "$ROOT/socketley/shared/net/public_suffix.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
     "$ROOT/socketley/shared/persist/tar_archive.cpp" "$ROOT/socketley/shared/util/gzip.cpp" \
     "$ROOT/socketley/shared/util/inflate.cpp" "$ROOT/socketley/shared/util/deflate.cpp" \

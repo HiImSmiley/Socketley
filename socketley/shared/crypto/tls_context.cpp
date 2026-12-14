@@ -1,5 +1,7 @@
 #include "tls_context.h"
 
+#include <sys/socket.h>
+
 #include <unistd.h>
 
 // Conditionally compile TLS support only if OpenSSL is available
@@ -45,6 +47,7 @@
 #include "mac.h"
 #include "ticket_keys.h"
 #include "../persist/file_stamp.h"
+#include "../net/name_gate.h"
 #include "../util/spare_buffers.h"
 #include "../util/logging.h"
 #include "../loop/coarse_clock.h"
@@ -812,43 +815,82 @@ int acme_ex_index()
     return idx;
 }
 
-// A CA asking for acme-tls/1 by a name whose challenge certificate is on disk is shown that one, on that handshake.
-int acme_client_hello(SSL* ssl, int* /*alert*/, void* /*arg*/)
+// The gate a server context checks every client's server name against, kept by the context.
+int gate_ex_index()
 {
-    const unsigned char* alpn = nullptr;
-    size_t alpn_len = 0;
-    if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &alpn, &alpn_len) != 1 ||
-        alpn_len < 2)
-        return SSL_CLIENT_HELLO_SUCCESS;
-    bool offered = false;
-    for (size_t p = 2; p < alpn_len && !offered;)
-    {
-        const size_t n = alpn[p];
-        offered = n == sizeof acme_tls_alpn - 1 && p + 1 + n <= alpn_len &&
-                  std::memcmp(alpn + p, acme_tls_alpn, sizeof acme_tls_alpn) == 0;
-        p += 1 + n;
-    }
+    static const int idx = SSL_CTX_get_ex_new_index(
+        0, nullptr, nullptr, nullptr, [](void*, void* p, CRYPTO_EX_DATA*, int, long, void*) {
+            delete static_cast<std::shared_ptr<const socketley::net::name_gate>*>(p);
+        });
+    return idx;
+}
+
+// Set on a connection the gate turned away, so its failed handshake is counted as that and not as a failure.
+int turned_away_ex_index()
+{
+    static const int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return idx;
+}
+
+// The host_name of a ClientHello's server_name extension, empty when it has none.
+std::string_view hello_server_name(SSL* ssl)
+{
     const unsigned char* sni = nullptr;
     size_t sni_len = 0;
-    if (!offered || SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &sni, &sni_len) != 1 || sni_len < 5)
-        return SSL_CLIENT_HELLO_SUCCESS;
+    if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &sni, &sni_len) != 1 || sni_len < 5)
+        return {};
     // server_name_list: a two-byte length, then a type byte and a two-byte length before the name.
     const size_t name_len = (size_t(sni[3]) << 8) | sni[4];
     if (sni[2] != 0 || 5 + name_len > sni_len)
-        return SSL_CLIENT_HELLO_SUCCESS;
-    const std::string name(reinterpret_cast<const char*>(sni + 5), name_len);
-    const std::string pem = cert_keeper::tls_alpn_answer(name);
-    if (pem.empty())
-        return SSL_CLIENT_HELLO_SUCCESS;
-    BIO* b = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    X509* x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
-    EVP_PKEY* k = b ? PEM_read_bio_PrivateKey(b, nullptr, nullptr, nullptr) : nullptr;
-    if (x && k && SSL_use_cert_and_key(ssl, x, k, nullptr, 1) == 1)
-        SSL_set_ex_data(ssl, acme_ex_index(), reinterpret_cast<void*>(1));
-    if (x) X509_free(x);
-    if (k) EVP_PKEY_free(k);
-    if (b) BIO_free(b);
-    ERR_clear_error();
+        return {};
+    return {reinterpret_cast<const char*>(sni + 5), name_len};
+}
+
+// A CA asking for acme-tls/1 by a name whose challenge certificate is on disk is shown that one, on that handshake;
+// any other client whose server name the context's gate does not admit is turned away before a certificate is sent.
+int server_client_hello(SSL* ssl, int* alert, void* /*arg*/)
+{
+    const std::string_view name = hello_server_name(ssl);
+    const unsigned char* alpn = nullptr;
+    size_t alpn_len = 0;
+    if (!name.empty() &&
+        SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &alpn, &alpn_len) == 1 &&
+        alpn_len >= 2)
+    {
+        bool offered = false;
+        for (size_t p = 2; p < alpn_len && !offered;)
+        {
+            const size_t n = alpn[p];
+            offered = n == sizeof acme_tls_alpn - 1 && p + 1 + n <= alpn_len &&
+                      std::memcmp(alpn + p, acme_tls_alpn, sizeof acme_tls_alpn) == 0;
+            p += 1 + n;
+        }
+        if (const std::string pem = offered ? cert_keeper::tls_alpn_answer(std::string(name)) : std::string();
+            !pem.empty())
+        {
+            BIO* b = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+            X509* x = b ? PEM_read_bio_X509(b, nullptr, nullptr, nullptr) : nullptr;
+            EVP_PKEY* k = b ? PEM_read_bio_PrivateKey(b, nullptr, nullptr, nullptr) : nullptr;
+            const bool shown = x && k && SSL_use_cert_and_key(ssl, x, k, nullptr, 1) == 1;
+            if (shown)
+                SSL_set_ex_data(ssl, acme_ex_index(), reinterpret_cast<void*>(1));
+            if (x) X509_free(x);
+            if (k) EVP_PKEY_free(k);
+            if (b) BIO_free(b);
+            ERR_clear_error();
+            if (shown)
+                return SSL_CLIENT_HELLO_SUCCESS;
+        }
+    }
+    const auto* gate = static_cast<const std::shared_ptr<const socketley::net::name_gate>*>(
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), gate_ex_index()));
+    if (gate && *gate && !(*gate)->admits(name))
+    {
+        socketley::net::name_gate::count_turned_away();
+        SSL_set_ex_data(ssl, turned_away_ex_index(), reinterpret_cast<void*>(1));
+        *alert = SSL_AD_UNRECOGNIZED_NAME;
+        return SSL_CLIENT_HELLO_ERROR;
+    }
     return SSL_CLIENT_HELLO_SUCCESS;
 }
 
@@ -950,7 +992,7 @@ bool tls_context::init_server(std::string_view cert_path, std::string_view key_p
     // port hands it, and rotated, so a key learned opens two periods of sessions and not every one ever sealed.
     if (!ticket_keys::install(m_ctx))
         SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
-    SSL_CTX_set_client_hello_cb(m_ctx, acme_client_hello, nullptr);
+    SSL_CTX_set_client_hello_cb(m_ctx, server_client_hello, nullptr);
     SSL_CTX_set_alpn_select_cb(m_ctx, acme_alpn_select, nullptr);
 
     // The chain, so a client is sent the intermediates a CA's certificate needs as well as the leaf.
@@ -1012,6 +1054,20 @@ bool tls_context::init_server(std::string_view cert_path, std::string_view key_p
 #else
     LOG_ERROR("tls: OpenSSL not available -- rebuild with OpenSSL development headers");
     return false;
+#endif
+}
+
+void tls_context::check_names(std::shared_ptr<const socketley::net::name_gate> gate)
+{
+#if SOCKETLEY_HAS_TLS
+    if (!m_ctx)
+        return;
+    auto* old = static_cast<std::shared_ptr<const socketley::net::name_gate>*>(SSL_CTX_get_ex_data(m_ctx, gate_ex_index()));
+    SSL_CTX_set_ex_data(m_ctx, gate_ex_index(),
+                        gate ? new std::shared_ptr<const socketley::net::name_gate>(std::move(gate)) : nullptr);
+    delete old;
+#else
+    (void)gate;
 #endif
 }
 
@@ -1327,6 +1383,9 @@ int tls_context::do_handshake(SSL* ssl)
     // One a stranger failed against a listener of ours is counted; one this side began is ours to fix and said now.
     if (SSL_is_server(ssl))
     {
+        // Turned away for its name, which is counted where it was decided and is no failure of the handshake.
+        if (SSL_get_ex_data(ssl, turned_away_ex_index()))
+            return -1;
         LOG_DEBUG(("tls: inbound handshake failed: " + rejected + f.detail).c_str());
         note_inbound_failure(verify != X509_V_OK ? std::string("client certificate rejected") : f.brief);
         return -1;
@@ -2216,6 +2275,29 @@ bool tls_context::peer_closed(SSL* ssl)
 #else
     (void)ssl;
     return false;
+#endif
+}
+
+bool tls_context::turned_away(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    return ssl && SSL_get_ex_data(ssl, turned_away_ex_index()) != nullptr;
+#else
+    (void)ssl;
+    return false;
+#endif
+}
+
+void tls_context::send_refusal(SSL* ssl, int fd)
+{
+#if SOCKETLEY_HAS_TLS
+    std::string alert;
+    if (!turned_away(ssl) || take_out(ssl, alert) == 0)
+        return;
+    [[maybe_unused]] const ssize_t n = ::send(fd, alert.data(), alert.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+#else
+    (void)ssl;
+    (void)fd;
 #endif
 }
 

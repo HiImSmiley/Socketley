@@ -11,6 +11,7 @@
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
 typedef struct ssl_session_st SSL_SESSION;
+namespace socketley::net { class name_gate; }
 
 // There is deliberately no way back to tls_conn_none: "give up and carry on in
 // cleartext" is the one outcome a TLS transport must never produce.
@@ -76,6 +77,11 @@ public:
     // If client_ca is non-empty, enables mTLS (mutual TLS): clients must present a valid cert
     bool init_server(std::string_view cert_path, std::string_view key_path,
                      std::string_view client_ca = {});
+
+    // A server context answers a client whose server name `gate` admits and no other: one that names none, an
+    // address, or a name not the runtime's is sent unrecognized_name before any certificate (a CA's TLS-ALPN-01 for a
+    // name whose challenge is held aside). Null, or a gate not checking, answers every client as before.
+    void check_names(std::shared_ptr<const socketley::net::name_gate> gate);
 
     // Initialize as client (connect to server)
     // If client_cert/client_key are non-empty, presents a client certificate (for mTLS)
@@ -157,6 +163,10 @@ public:
     static bool close_notify_queued(SSL* ssl);
     // Whether the peer's close_notify was read, which ends its side in order behind the records before it.
     static bool peer_closed(SSL* ssl);
+    // Whether the ClientHello was turned away for a server name this side does not serve, its alert still queued.
+    static bool turned_away(SSL* ssl);
+    // A hello turned away for its name: its queued alert is sent on fd at once, before the caller closes it.
+    static void send_refusal(SSL* ssl, int fd);
 
     // ─── Kernel TLS, on a socket a runtime lends ────────────────────────────
     // start_kernel_tls changes a TLS 1.3 connection's send key and OpenSSL hands the new one to the kernel, which

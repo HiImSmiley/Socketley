@@ -8,6 +8,7 @@
 #include "../../runtime/tunnel/tunnel_instance.h"
 #include "../../runtime/mesh/mesh_instance.h"
 #include "../../runtime/sql/sql_instance.h"
+#include "../../runtime/idp/idp_instance.h"
 #include "../util/text_list.h"
 
 #include <algorithm>
@@ -116,6 +117,36 @@ bool is_entrance(const runtime_instance& rt)
         return false;
     const auto& prx = static_cast<const proxy_instance&>(rt);
     return prx.get_protocol() == protocol_http && prx.get_backends().empty();
+}
+
+std::string issuer_host(const runtime_instance& rt)
+{
+    if (rt.get_type() != runtime_idp)
+        return {};
+    const std::string url = static_cast<const idp_instance&>(rt).issuer();
+    std::string_view h(url);
+    if (const size_t s = h.find("://"); s != std::string_view::npos)
+        h.remove_prefix(s + 3);
+    h = h.substr(0, h.find_first_of("/?#"));
+    if (const size_t at = h.rfind('@'); at != std::string_view::npos)
+        h.remove_prefix(at + 1);
+    if (h.starts_with('['))
+        h = h.substr(1, h.find(']') == std::string_view::npos ? h.size() - 1 : h.find(']') - 1);
+    else if (const size_t colon = h.rfind(':'); colon != std::string_view::npos)
+        h = h.substr(0, colon);
+    return normal(h);
+}
+
+bool reached_by_address(const runtime_instance& rt)
+{
+    if (rt.get_type() == runtime_storage)
+        return static_cast<const storage_instance&>(rt).get_domain().empty();
+    const std::string host = issuer_host(rt);
+    if (host.empty())
+        return false;
+    // An address is all digits and dots, or has a colon; a name has neither.
+    return host.find(':') != std::string::npos ||
+           std::all_of(host.begin(), host.end(), [](char c) { return (c >= '0' && c <= '9') || c == '.'; });
 }
 
 bool speaks_http(const runtime_instance& rt)

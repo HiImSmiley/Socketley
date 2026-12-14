@@ -860,6 +860,7 @@ endpoint_ptr open(const options& o, host& h, event_loop& loop, std::string& err)
     q.retry_after = o.retry_after;
     q.cc = o.cc;
     q.inbox_tag = "socketley-h3";
+    q.names = o.names;
     if (o.beside)
     {
         e->mx = std::make_unique<quic::mux>(*e, *o.beside);

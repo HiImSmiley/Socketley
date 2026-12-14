@@ -54,10 +54,12 @@ sha() { sha256sum < "$1" | cut -c1-16; }
     || bad "a proxy without --compress is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" create proxy packed -p $((P+1)) --domain packed --backend "fastcgi://unix:$T/none.sock" --root "$W" --compress -s >/dev/null 2>&1 \
     || bad "a proxy with --compress is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-for port in "$P" $((P+1)); do
-    for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$port/old.txt" && break; sleep 0.1; done
+# Each proxy answers its --domain alone, so every request names it.
+curl() { command curl --resolve "plain:$P:127.0.0.1" --resolve "packed:$((P+1)):127.0.0.1" "$@"; }
+U0="http://plain:$P"; U="http://packed:$((P+1))"
+for u in "$U0" "$U"; do
+    for _ in $(seq 1 50); do curl -s -o /dev/null "$u/old.txt" && break; sleep 0.1; done
 done
-U0="http://127.0.0.1:$P"; U="http://127.0.0.1:$((P+1))"
 get() { curl -s -D "$T/h" -o "$T/b" "$@"; sha256sum < "$T/b" | cut -c1-16; }
 hdr() { tr -d '\r' < "$T/h"; }
 

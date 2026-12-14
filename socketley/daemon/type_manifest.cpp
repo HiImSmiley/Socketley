@@ -105,7 +105,7 @@ constexpr std::string_view reserved_keys[] = {
     "cookie_domain", "default_quota", "dkim_next", "dkim_selector", "dmarc_policy", "dmarc_rua", "dnsbl", "dnssec",
     "dnstap", "doh", "doh_unix", "doq", "dot", "dot_probe", "downsample", "durable", "every", "exclude",
     "federation", "forward", "greylist", "health", "hostname", "imap", "imaps", "instructions", "issuer", "jmap",
-    "join", "keepalive_max", "lmtp", "local_root", "logs", "logs_keep", "lua_ffi", "mail_domain", "max_recipients",
+    "join", "keepalive_max", "lmtp", "local_root", "logs", "logs_keep", "lua_ffi", "mail_domain", "no_name_check", "max_recipients",
     "max_series", "max_sessions", "max_size", "mdns", "mpu_expire", "mta_sts", "mta_sts_port", "no_local",
     "no_reply", "notify", "offer", "policy", "prefix", "providers", "proxy", "public", "publish", "query_timeout",
     "queue_lifetime", "queue_max", "quota_warn", "receive", "recipient_delimiter", "recursion",

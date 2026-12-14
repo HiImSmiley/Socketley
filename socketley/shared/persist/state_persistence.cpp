@@ -815,6 +815,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
     cfg.read_buffer  = instance->get_read_buffer();
     cfg.drain = instance->get_drain();
     cfg.lua_ffi = instance->get_lua_ffi();
+    cfg.no_name_check = !instance->get_name_check();
     cfg.reconnect = instance->get_reconnect();
     cfg.tls = instance->get_tls();
     cfg.cert_path = instance->get_cert_path();
@@ -1412,6 +1413,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         append_bool_field("drain", true);
     if (cfg.lua_ffi)
         append_bool_field("lua_ffi", true);
+    if (cfg.no_name_check)
+        append_bool_field("no_name_check", true);
     if (cfg.reconnect >= 0)
         append_int_field("reconnect", cfg.reconnect);
     if (cfg.tls)
@@ -2253,6 +2256,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
     cfg.read_buffer  = json_get_size(d, "read_buffer");
     cfg.drain = json_get_bool(d, "drain");
     cfg.lua_ffi = json_get_bool(d, "lua_ffi");
+    cfg.no_name_check = json_get_bool(d, "no_name_check");
     cfg.reconnect = json_get_int(d, "reconnect", -1);
     cfg.tls = json_get_bool(d, "tls");
     cfg.cert_path = json_get_string(d, "cert_path");

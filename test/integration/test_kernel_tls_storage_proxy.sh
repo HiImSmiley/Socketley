@@ -39,7 +39,9 @@ daemon_start "$BIN"
 "$BIN" create storage objs -p "$P" --dir "$W/st" --anonymous --tls --cert "$W/c.pem" --key "$W/k.pem" -s >/dev/null 2>&1
 "$BIN" create proxy fc -p "$PF" --domain fc.test --backend "fastcgi://unix:$W/none.sock" --root "$W/www" \
     --tls --cert "$W/c.pem" --key "$W/k.pem" -s >/dev/null 2>&1
-for port in "$P" "$PF"; do for _ in $(seq 1 50); do curl -sk -o /dev/null "https://127.0.0.1:$port/" && break; sleep 0.1; done; done
+# The proxy answers its --domain alone, so a request to it names it.
+curl() { command curl --resolve "fc.test:$PF:127.0.0.1" "$@"; }
+for u in "https://127.0.0.1:$P/" "https://fc.test:$PF/"; do for _ in $(seq 1 50); do curl -sk -o /dev/null "$u" && break; sleep 0.1; done; done
 curl -sk -X PUT "https://127.0.0.1:$P/bkt" >/dev/null
 for f in small big huge; do curl -sk -T "$W/www/$f.bin" "https://127.0.0.1:$P/bkt/$f.bin" >/dev/null; done
 tx() { awk '$1=="TlsTxSw" {print $2}' /proc/net/tls_stat; }
@@ -55,7 +57,8 @@ PY
 }
 
 for side in storage proxy; do
-    if [ $side = storage ]; then U="https://127.0.0.1:$P/bkt"; else U="https://127.0.0.1:$PF"; fi
+    if [ $side = storage ]; then U="https://127.0.0.1:$P/bkt"; else U="https://fc.test:$PF"; fi
+    rm -f "$W"/got/*
 
     t0=$(tx)
     curl -sk --http1.1 -o "$W/got/s" "$U/small.bin"

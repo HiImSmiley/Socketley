@@ -5,7 +5,8 @@
 // The first input byte picks the decoder, and the rest is its input:
 //   0  IMAP's modified UTF-7 (runtime/mail/imap_utf7.cpp), a mailbox name any IMAP client sends
 //   1  a name as IDNA's A-labels and its registrable domain (shared/net/idna.cpp, public_suffix.cpp), which a
-//      stranger's From, MAIL FROM and every DKIM d= are read as
+//      stranger's From, MAIL FROM and every DKIM d= are read as; and the name gate's verdict on it as a TLS server
+//      name, a Host field and a request head (shared/net/name_gate.cpp), which every stranger's hello is judged by
 //   2  a header value's RFC 2047 words, a body's quoted-printable and base64, and an RFC 2231 parameter
 //      (runtime/mail/mail_mime.cpp), as every message a sender writes is read
 //   3  base64 and base64url (shared/util/base64.cpp), as JWS, cookies, SASL and S3 checksums carry it
@@ -19,6 +20,8 @@
 //   * modified UTF-7 decodes to UTF-8 that encodes to what decodes to it again, and encodes UTF-8 to what decodes
 //     to it;
 //   * an A-label name is ASCII with no label past 63 bytes, and a registrable domain is a suffix of the name;
+//   * the name gate admits a name in any case and with a trailing dot alike, never an address, and nothing that
+//     normalises to no name;
 //   * decoded text is never longer than its input allows (base64 three bytes of four, quoted-printable one of one);
 //   * base64 decodes only the one spelling an encoder writes, so what it took encodes back to the same input;
 //   * %XX decoding is never longer than its input;
@@ -37,6 +40,7 @@
 #include "runtime/storage/zip_layout.h"
 #include "shared/http/url.h"
 #include "shared/net/idna.h"
+#include "shared/net/name_gate.h"
 #include "shared/net/public_suffix.h"
 #include "shared/persist/tar_archive.h"
 #include "shared/util/base64.h"
@@ -113,6 +117,27 @@ void names(std::string_view in)
         lowered.pop_back();
     if (!r.empty() && valid_utf8(in))
         FUZZ_CHECK(lowered.ends_with(r), "a registrable domain is not a suffix of its name");
+
+    using socketley::net::name_gate;
+    static const name_gate gate({"example.com", "*.wild.example.com", "relative", "xn--mnchen-3ya.de"});
+    std::string n;
+    if (name_gate::normal(in, n))
+    {
+        FUZZ_CHECK(!name_gate::is_address(n), "an address normalised to a name");
+        for (const char c : n)
+            FUZZ_CHECK(static_cast<unsigned char>(c) < 0x80 && !(c >= 'A' && c <= 'Z'), "a normal name is not lower ASCII");
+        FUZZ_CHECK(gate.admits(in) == gate.covers(n), "the gate's verdict is not its names' on the normal name");
+        std::string loud = n;
+        for (char& c : loud)
+            if (c >= 'a' && c <= 'z')
+                c = static_cast<char>(c - 'a' + 'A');
+        FUZZ_CHECK(gate.admits(loud + ".") == gate.admits(in), "capitals or a trailing dot changed the gate's verdict");
+    }
+    else
+        FUZZ_CHECK(!gate.admits(in), "the gate admitted what is no name");
+    if (gate.admits_host(in))
+        FUZZ_CHECK(in.find('[') == std::string_view::npos, "the gate admitted an IPv6 literal as a Host");
+    (void)gate.admits_head(in);
 }
 
 void mime(std::string_view in)

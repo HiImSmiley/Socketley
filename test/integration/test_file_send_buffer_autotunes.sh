@@ -56,7 +56,9 @@ curl -s -X PUT --data-binary @"$T/www/big.bin" "http://127.0.0.1:$((P+1))/bkt/bi
 # The largest send buffer the serving side of a slowly read download had over two seconds.
 buffer_of() {
     local port=$1 url=$2 peak=0 n
-    curl -s --limit-rate 2M -m 10 -o /dev/null "$url" & CURL_PID=$!
+    # The FastCGI proxy answers its --domain alone, so a request to it names it.
+    local host=(); [ "$port" = $((P+2)) ] && host=(-H "Host: site")
+    curl -s --limit-rate 2M -m 10 -o /dev/null "${host[@]}" "$url" & CURL_PID=$!
     for _ in $(seq 1 20); do
         sleep 0.1
         n=$(ss -tmnH state established "( sport = :$port )" 2>/dev/null | grep -o 'tb[0-9]*' | tr -d tb | sort -n | tail -1)

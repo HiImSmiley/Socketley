@@ -482,6 +482,7 @@ bool storage_instance::setup(event_loop& loop)
                       "client CA could not be loaded");
             return false;
         }
+        tls->check_names(name_gate());
         // A browser that asks for HTTP/2 by ALPN is given it, unless SOCKETLEY_STORAGE_HTTP2=0.
         if (socketley::settings::flag("SOCKETLEY_STORAGE_HTTP2", true))
             tls->set_alpn({"h2"});

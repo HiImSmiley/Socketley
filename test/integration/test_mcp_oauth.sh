@@ -118,7 +118,9 @@ out=$("$BIN" create mcp bad -p $((PM + 10)) --anonymous --idp auth --domain mcp.
 ALICE=$("$BIN" idp-user auth add alice --password alicepassword1 --groups admins 2>&1)
 "$BIN" idp-user auth add bob --password bobpassword123 >/dev/null 2>&1
 for p in "$PI/jwks" "$PM/mcp"; do
-    for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1; done
+    for _ in $(seq 1 100); do
+        [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: mcp.test' "http://127.0.0.1:$p")" != 000 ] && break; sleep 0.1
+    done
 done
 
 flow() {
@@ -139,6 +141,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 op = urllib.request.build_opener(NoRedirect)
 def at(url, method="GET", form=None, headers=None, data=None):
     h = dict(headers or {})
+    # The mcp runtime answers its --domain alone, so a request to it names it.
+    if url.startswith(M):
+        h.setdefault("Host", "mcp.test")
     if form is not None:
         data = urllib.parse.urlencode(form).encode(); h["Content-Type"] = "application/x-www-form-urlencoded"
     try:

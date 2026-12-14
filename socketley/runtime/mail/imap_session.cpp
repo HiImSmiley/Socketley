@@ -521,7 +521,8 @@ bool imap_session::share_held()
 
 void imap_session::greet()
 {
-    untagged("OK [CAPABILITY " + capabilities(m_cfg) + "] " + m_cfg.hostname + " IMAP4rev1 socketley ready");
+    // The greeting's text is free (RFC 9051 7.1), so it does not name the host to whoever connects to the address.
+    untagged("OK [CAPABILITY " + capabilities(m_cfg) + "] IMAP4rev1 socketley ready");
 }
 
 void imap_session::tls_started()
@@ -1028,7 +1029,7 @@ void imap_session::command(std::string tag, std::vector<token> a)
     }
     if (cmd == "LOGOUT")
     {
-        untagged("BYE " + m_cfg.hostname + " logging out");
+        untagged("BYE logging out");
         finish(tag, "OK", "LOGOUT completed");
         m_state = state::logout;
         m_hooks.close();

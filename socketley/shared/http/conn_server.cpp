@@ -37,6 +37,13 @@ conn_server::conn_server(event_loop& loop, io_handler* owner, runtime_instance& 
 {
 }
 
+void conn_server::bound_requests(size_t unfinished_max)
+{
+    m_bounded = true;
+    m_unfinished_max = unfinished_max;
+    m_gate = m_rt.name_gate();
+}
+
 bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared, int& out,
                            std::string& why)
 {
@@ -333,6 +340,8 @@ std::shared_ptr<server_conn> conn_server::open_conn(int fd)
         m_loop.close_fd(fd);
         return nullptr;
     }
+    // A peer on a socket path is of this machine, which no stranger is.
+    c->gate = c->peer.ss_family == AF_UNIX ? nullptr : m_gate.get();
     if (counts)
     {
         ++m_per_address[address];
@@ -885,7 +894,10 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
     {
         const int r = tls_context::do_handshake(c->ssl);
         if (r < 0)
+        {
+            tls_context::send_refusal(c->ssl, c->fd);
             return false;
+        }
         if (r == 0)
         {
             // The handshake's own records go out while it waits for the client's next flight.
@@ -1061,6 +1073,15 @@ void conn_server::flush(const std::shared_ptr<server_conn>& c)
 {
     if (c->dead || c->wr_pending || c->cn_pending || c->pl_pending)
         return;
+    // A request turned away for its name: what was answered after the last whole send goes nowhere.
+    if (SOCKETLEY_UNLIKELY(c->turned_away))
+    {
+        c->out.clear();
+        c->out_more.clear();
+        c->out_more_bytes = 0;
+        close_conn(c);
+        return;
+    }
     c->take_queued();
     if (c->ssl)
     {

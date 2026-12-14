@@ -370,6 +370,7 @@ bool endpoint::open(uint16_t port, uint32_t shard, uint32_t shards, const std::s
         LOG_WARN((o.who + ": " + o.what + " not offered -- the certificate or key could not be loaded for QUIC").c_str());
         return false;
     }
+    tls->check_names(o.names);
     ctx = tls->native();
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);

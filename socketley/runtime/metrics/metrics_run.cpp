@@ -218,6 +218,7 @@ bool metrics_run::start(std::string& why)
         m_tls = std::make_unique<tls_context>();
         if (!m_tls->init_server(m_owner.get_cert_path(), m_owner.get_key_path(), m_owner.get_ca_path()))
             return why = "--tls: the certificate or key could not be loaded", false;
+        m_tls->check_names(m_owner.name_gate());
         // HTTPS on its port, the answers' records sealed by the kernel once one is large, as sql's and nfs' are.
         m_http.use_tls(m_tls.get());
         m_http.use_kernel_tls(64u << 10);

@@ -126,8 +126,11 @@ expect "a fastcgi backend without --root is refused" "$rc $(printf '%s' "$out" |
 "$BIN" remove site >/dev/null 2>&1
 "$BIN" create proxy site -p "$P" --domain site --backend "fastcgi://unix:$T/stub.sock" --root "$W" -s >/dev/null 2>&1 \
     || bad "a FastCGI proxy is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$P/" && break; sleep 0.1; done
-U="http://127.0.0.1:$P"
+# Each proxy answers its --domain alone, so every request names it.
+curl() { command curl --resolve "site:$P:127.0.0.1" --resolve "php:$((P+1)):127.0.0.1" \
+    --resolve "sitetls:$((P+2)):127.0.0.1" "$@"; }
+for _ in $(seq 1 50); do curl -s -o /dev/null "http://site:$P/" && break; sleep 0.1; done
+U="http://site:$P"
 last() { tail -1 "$T/stub.log" 2>/dev/null; }
 j() { python3 -c "import json,sys; d=json.loads(sys.argv[1]); print($2)" "$1" 2>/dev/null; }
 
@@ -351,7 +354,7 @@ if command -v openssl >/dev/null 2>&1; then
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=site -keyout "$T/s.key" -out "$T/s.pem" >/dev/null 2>&1
     "$BIN" create proxy sitetls -p $((P+2)) --domain sitetls --backend "fastcgi://unix:$T/stub.sock" --root "$W" \
         --tls --cert "$T/s.pem" --key "$T/s.key" -s >/dev/null 2>&1 || bad "a FastCGI proxy over TLS is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-    TU="https://127.0.0.1:$((P+2))"
+    TU="https://sitetls:$((P+2))"
     for _ in $(seq 1 50); do curl -sk -o /dev/null "$TU/style.css" && break; sleep 0.1; done
     curl -sk -o "$T/vt.out" -H 'Host: sitetls' "$TU/uploads/video.mp4"
     expect "a large file over TLS arrives whole" "$(sha256sum < "$T/vt.out" | cut -c1-16)" \
@@ -389,8 +392,8 @@ EOF
     "$FPM" -n -y "$T/fpm.conf" -p "$T" -d error_reporting=E_ALL > "$T/fpm.out" 2>&1 & FPM_PID=$!
     for _ in $(seq 1 50); do [ -S "$T/fpm.sock" ] && break; sleep 0.1; done
     "$BIN" create proxy php -p $((P+1)) --domain php --backend "fastcgi://unix:$T/fpm.sock" --root "$T/php" -s >/dev/null 2>&1
-    for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$((P+1))/" && break; sleep 0.1; done
-    V="http://127.0.0.1:$((P+1))"
+    for _ in $(seq 1 50); do curl -s -o /dev/null "http://php:$((P+1))/" && break; sleep 0.1; done
+    V="http://php:$((P+1))"
     r=$(curl -s -D "$T/ph" -X POST --data 'a=1&b=two' -H 'Cookie: c=3' -H 'Proxy: http://evil.test' "$V/page.php?q=x")
     expect "php runs a script: method, POST, GET, cookie, PHP_SELF" \
         "$(j "$r" 'd["method"]+" "+d["post"]["b"]+" "+d["get"]["q"]+" "+d["cookie"]["c"]+" "+d["self"]+" "+str(d["proxy"])')" \

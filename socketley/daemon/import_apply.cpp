@@ -77,6 +77,7 @@ bool import_apply(runtime_instance& rt, const runtime_config& cfg, std::string& 
     if (has("read_buffer"))       instance->set_read_buffer(cfg.read_buffer);
     if (has("drain"))             instance->set_drain(cfg.drain);
     if (has("lua_ffi"))           instance->set_lua_ffi(cfg.lua_ffi);
+    if (has("no_name_check"))     instance->set_name_check(!cfg.no_name_check);
     if (has("reconnect"))         instance->set_reconnect(cfg.reconnect);
     if (has("tls"))               instance->set_tls(cfg.tls);
     if (has("cert_path"))         instance->set_cert_path(cfg.cert_path);

@@ -111,6 +111,7 @@ class Stranger(imaplib.IMAP4):
         return socket.create_connection((self.host, self.port), timeout, source_address=("127.0.0.2", 0))
 M = Stranger("127.0.0.1", port)
 if step == "first":
+    say("the greeting names no host", b"example.test" not in M.welcome, M.welcome)
     say("LOGINDISABLED is said before STARTTLS", b"LOGINDISABLED" in M.capability()[1][0])
     try:
         M.login("alice", "alicepassword1")

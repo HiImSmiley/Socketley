@@ -103,8 +103,9 @@ expect "--domain with no value takes the runtime's name" "$rc" 0
 contains "and show says so" "$("$BIN" show stgvhx 2>&1)" '"domain": "stgvhx"'
 "$BIN" remove stgvhx >/dev/null 2>&1
 
+# --no-name-check: requests naming an address and an unknown host are part of what is checked, path-style both.
 "$BIN" create storage stgvh -p "$PORT" --dir "$DATA" --access-key "$AK" --secret-key "$SK" \
-    --domain "LocalHost,s3.vh.test." -s >/dev/null 2>&1
+    --domain "LocalHost,s3.vh.test." --no-name-check -s >/dev/null 2>&1
 expect "a runtime with two domains is made" "$?" 0
 wait_port "$PORT" && ok "and answers" || bad "stgvh" "no answer on $PORT"
 contains "show names the domains" "$("$BIN" show stgvh 2>&1)" '"domain": "LocalHost,s3.vh.test."'

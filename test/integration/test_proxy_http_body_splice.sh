@@ -56,11 +56,12 @@ head -c $((64 << 20)) /dev/urandom > "$T/www/huge.bin"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=files.example.com \
     -addext "subjectAltName=DNS:files.example.com" -keyout "$T/e.key" -out "$T/e.pem" >/dev/null 2>&1
 daemon_start "$BIN"
+# The server answers its --domain alone, and the proxy in front passes the client's Host on: every request names it.
 "$BIN" create server web -p "$S" --http "$T/www" --domain files.example.com -s >/dev/null 2>&1
 "$BIN" create proxy ph -p "$PH" --backend "127.0.0.1:$S" -s >/dev/null 2>&1
 "$BIN" create proxy ent -p "$PE" --tls --cert "$T/e.pem" --key "$T/e.key" -s >/dev/null 2>&1
 "$BIN" create proxy px -p "$PX" --backend "127.0.0.1:$PO" -s >/dev/null 2>&1
-for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PH/ph/small.bin")" = 200 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: files.example.com" "http://127.0.0.1:$PH/ph/small.bin")" = 200 ] && break; sleep 0.1; done
 
 out=$(timeout 120 python3 - "$PH" "$T/www" <<'PY'
 import socket, sys
@@ -81,13 +82,13 @@ def conn():
 # Kept alive: a long body, a short one after it, and a long one again.
 s, f = conn(); good = 0
 for name in ("big.bin", "small.bin", "big.bin", "small.bin"):
-    s.sendall(b"GET /ph/%s HTTP/1.1\r\nHost: x\r\n\r\n" % name.encode())
+    s.sendall(b"GET /ph/%s HTTP/1.1\r\nHost: files.example.com\r\n\r\n" % name.encode())
     st, body = read_answer(f); good += st == "200" and body == files[name]
 print("keepalive", good)
 s.close()
 # Pipelined: four requests sent at once, the answers read in order.
 s, f = conn()
-s.sendall(b"".join(b"GET /ph/%s HTTP/1.1\r\nHost: x\r\n\r\n" % n.encode() for n in ("big.bin", "small.bin", "big.bin", "small.bin")))
+s.sendall(b"".join(b"GET /ph/%s HTTP/1.1\r\nHost: files.example.com\r\n\r\n" % n.encode() for n in ("big.bin", "small.bin", "big.bin", "small.bin")))
 good = 0
 for name in ("big.bin", "small.bin", "big.bin", "small.bin"):
     st, body = read_answer(f); good += st == "200" and body == files[name]
@@ -95,13 +96,13 @@ print("pipelined", good)
 s.close()
 # A HEAD of the long one, whose length is no body, and a GET behind it on the same connection.
 s, f = conn()
-s.sendall(b"HEAD /ph/big.bin HTTP/1.1\r\nHost: x\r\n\r\nGET /ph/small.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+s.sendall(b"HEAD /ph/big.bin HTTP/1.1\r\nHost: files.example.com\r\n\r\nGET /ph/small.bin HTTP/1.1\r\nHost: files.example.com\r\n\r\n")
 st1, _ = read_answer(f, head_only=True); st2, body = read_answer(f)
 print("head", int(st1 == "200" and st2 == "200" and body == files["small.bin"]))
 s.close()
 # Connection: close, ended by the proxy's FIN once the body is out.
 s, f = conn()
-s.sendall(b"GET /ph/big.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+s.sendall(b"GET /ph/big.bin HTTP/1.1\r\nHost: files.example.com\r\nConnection: close\r\n\r\n")
 st, body = read_answer(f); rest = f.read()
 print("close", int(st == "200" and body == files["big.bin"] and rest == b""))
 PY
@@ -109,7 +110,7 @@ PY
 over=$(timeout 60 python3 - "$PX" <<'PY'
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1]))); s.settimeout(10); f = s.makefile("rb")
-s.sendall(b"GET /px/a HTTP/1.1\r\nHost: x\r\n\r\n")
+s.sendall(b"GET /px/a HTTP/1.1\r\nHost: files.example.com\r\n\r\n")
 f.readline(); n = 0
 while True:
     l = f.readline()
@@ -118,7 +119,7 @@ while True:
 body = f.read(n)
 # What comes after the body: the next answer's status line, or the end, and never the backend's extra bytes.
 try:
-    s.sendall(b"GET /px/a HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.sendall(b"GET /px/a HTTP/1.1\r\nHost: files.example.com\r\n\r\n")
     nxt = f.read(9)
 except OSError:
     nxt = b""
@@ -144,7 +145,7 @@ else
     cpu() { local t=0 p; for p in $(ss -ltnpH "sport = :$PH" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
         t=$((t + $(awk '{print $14+$15}' "/proc/$p/stat"))); done; echo "$t"; }
     c0=$(cpu)
-    for _ in 1 2 3 4 5 6 7 8; do curl -s -o /dev/null "http://127.0.0.1:$PH/ph/huge.bin"; done
+    for _ in 1 2 3 4 5 6 7 8; do curl -s -o /dev/null -H "Host: files.example.com" "http://127.0.0.1:$PH/ph/huge.bin"; done
     c1=$(cpu)
     per=$(awk -v a="$c0" -v b="$c1" -v hz="$(getconf CLK_TCK)" 'BEGIN{printf "%.0f", (b-a)*1000/hz*2}')
     echo "  the proxy's CPU per GiB of answer bodies: ${per} ms"

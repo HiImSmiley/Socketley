@@ -3,6 +3,7 @@
 #include "../../shared/loop/conn_alloc.h"
 #include "proxy_instance.h"
 #include "../../shared/net/tls_hello.h"
+#include "../../shared/net/name_gate.h"
 #include "../../shared/net/quic_relay.h"
 #include "../../shared/net/orderly_close.h"
 #include "../../shared/loop/blocking_write.h"
@@ -2060,6 +2061,18 @@ bool proxy_instance::setup(event_loop& loop)
     m_tls.reset();
     m_backend_tls.reset();
 
+    // An entrance answers the names of its table, which it is asked whenever a name is none of the gate's own.
+    m_gate = name_gate();
+    if (m_gate && m_entrance)
+    {
+        // A redirect to HTTPS without names of its own sends clients to another entrance, whose names its own table
+        // need not hold: it redirects any name and never an address, by host_turned_away's own rule.
+        if (m_https_redirect != 0 && !m_gate->checking())
+            m_gate.reset();
+        else
+            m_gate->also([this](std::string_view n) { return entrance_knows(n); });
+    }
+    m_host_gated = m_protocol == protocol_http && (m_gate != nullptr || m_https_redirect != 0);
     if (get_tls())
     {
         auto ctx = std::make_unique<tls_context>();
@@ -2074,6 +2087,7 @@ bool proxy_instance::setup(event_loop& loop)
                       "client CA could not be loaded");
             return false;
         }
+        ctx->check_names(m_gate);
         // h2 is offered only where this listener can serve it: an entrance in HTTP mode, whose streams are routed
         // by their own `:authority`.
         if (h2_offered())
@@ -4187,6 +4201,14 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
         // and is timed by --backend-timeout, not by this.
         conn->ex.awaiting_headers = false;
 
+        // Before anything is answered, a CA's challenge too: it asks by the name it validates.
+        if (SOCKETLEY_UNLIKELY(m_host_gated) && host_turned_away(conn))
+        {
+            socketley::net::name_gate::count_turned_away();
+            close_pair(fd, conn->ex.backend_fd);
+            return;
+        }
+
         // A 2xx to CONNECT has no body for the client (RFC 9110 9.3.6) and one for this proxy, so it is not passed on.
         if (SOCKETLEY_UNLIKELY(conn->ex.method.size() == 7 && conn->ex.method == "CONNECT"))
         {
@@ -5044,7 +5066,7 @@ http_request_parse proxy_instance::parse_http_request_line(proxy_client_connecti
     // An entrance routes by the name asked for, so it reads it here, with the
     // Via fields a request that came round again would carry; so do
     // --redirect-https and --auth idp:, which send the client to that name.
-    if (m_entrance || m_https_redirect || m_auth.idp())
+    if (m_entrance || m_https_redirect || m_auth.idp() || m_host_gated)
     {
         conn->ex.host.clear();
         conn->ex.host_fields = 0;
@@ -6461,6 +6483,41 @@ void proxy_instance::entrance_certify()
         LOG_INFO(("proxy " + std::string(get_name()) + ": a certificate is asked for " +
                   std::to_string(names.end() - first - std::count_if(first, names.end(), cert_keeper::reserved_name)) +
                   " names, " + *first + " first").c_str());
+}
+
+bool proxy_instance::host_turned_away(const proxy_client_connection* conn) const
+{
+    // Over TLS the server name was judged at the handshake, and a stream of HTTP/2 or /3 is on TLS.
+    if (conn->ssl != nullptr || conn->h2_parent != nullptr || conn->h3s != nullptr)
+        return false;
+    if (m_gate && m_gate->checking())
+        return conn->ex.host_fields != 1 || !m_gate->admits(conn->ex.host);
+    // A redirect to HTTPS without names of its own sends a name there and never an address.
+    return m_https_redirect != 0 && get_name_check() &&
+           (conn->ex.host_fields != 1 || conn->ex.host.empty() || conn->ex.host.front() == '[' ||
+            socketley::net::name_gate::is_address(conn->ex.host));
+}
+
+bool proxy_instance::entrance_knows(std::string_view name)
+{
+    const auto in = [&](const auto& exact, const auto& wild) {
+        if (exact.find(name) != exact.end())
+            return true;
+        for (const auto& [suffix, r] : wild)
+            if (name.size() > suffix.size() && name.ends_with(suffix))
+                return true;
+        return false;
+    };
+    const auto known = [&] {
+        return in(m_entrance_exact, m_entrance_wild) || in(m_entrance_pass, m_entrance_pass_wild) ||
+               in(m_entrance_pg, m_entrance_pg_wild) || m_entrance_doh.find(name) != m_entrance_doh.end() ||
+               m_entrance_smb.find(name) != m_entrance_smb.end();
+    };
+    if (known())
+        return true;
+    // Perhaps a runtime that is newer than the table read last.
+    entrance_load(std::chrono::milliseconds(100));
+    return known();
 }
 
 proxy_instance::entrance_route* proxy_instance::entrance_find(std::string_view host)

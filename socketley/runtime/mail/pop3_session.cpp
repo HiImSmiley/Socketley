@@ -37,7 +37,8 @@ void pop3_session::err(std::string_view text)
 
 void pop3_session::greet()
 {
-    ok(m_cfg.hostname + " POP3 ready");
+    // The greeting is free text (RFC 1939 4), so it does not name the host to whoever connects to the address.
+    ok("POP3 ready");
 }
 
 void pop3_session::tls_started()
@@ -244,7 +245,7 @@ void pop3_session::command(std::string_view line)
     {
         if (!m_transaction)
         {
-            ok(m_cfg.hostname + " closing");
+            ok("closing");
             m_closed = true;
             m_hooks.close();
             return;
@@ -259,7 +260,7 @@ void pop3_session::command(std::string_view line)
             if (!*alive)
                 return;
             if (good)
-                ok(m_cfg.hostname + " closing");
+                ok("closing");
             else
                 err("[SYS/TEMP] some deleted messages were not removed");
             if (m_closed)

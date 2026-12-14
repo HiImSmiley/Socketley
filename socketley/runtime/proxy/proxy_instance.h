@@ -975,6 +975,12 @@ private:
     void entrance_certify();
     // The route for a host name, exact before wildcard; nullptr for none.
     entrance_route* entrance_find(std::string_view host);
+    // Whether the table has a name in any of its lines (a route, a passthrough, Postgres, DoH, SMB): what the
+    // entrance's gate admits, the table read again first for one it does not have.
+    bool entrance_knows(std::string_view name);
+    // A request over cleartext whose Host names none of the proxy's names, or an address, counted and to be closed
+    // unanswered: its page, Location or Server field would tell a scanner who asked by address whose it is.
+    bool host_turned_away(const proxy_client_connection* conn) const;
     // A ClientHello for a name of the table's `passthrough` lines: the connection goes to that runtime's own TLS port
     // as it came, the hello first, and is relayed as bytes from there; `more` keeps the bytes for the next read, and
     // `not_ours` leaves them all in hello_buf for this side's own TLS.
@@ -1523,6 +1529,10 @@ private:
     std::string m_auth_spec;
     request_auth m_auth;
     uint16_t m_https_redirect{0};
+    // What a stranger must name to be answered, over TLS and HTTP/3 and in a cleartext request's Host; null without
+    // names. m_host_gated: a cleartext request's Host is read and judged (the gate, or --redirect-https's own rule).
+    std::shared_ptr<socketley::net::name_gate> m_gate;
+    bool m_host_gated{false};
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_exact;
     // The `doh` lines of the table, the connections to the mailboxes, and the requests waiting on one by their ticket.
     std::unordered_map<std::string, entrance_doh, string_hash, string_equal> m_entrance_doh;

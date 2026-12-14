@@ -879,6 +879,7 @@ bool dns_run::open_doq(std::string& why)
     o.what = "DNS over QUIC";
     o.max_uni_streams = 0;
     o.inbox_tag = "socketley-doq";
+    o.names = m_owner.name_gate();
     if (!m_doq->open(o, m_loop, why))
     {
         why = "--doq: " + (why.empty() ? std::string("UDP port ") + std::to_string(o.port) + " could not be opened" : why);
@@ -931,6 +932,7 @@ bool dns_run::open_dot(std::string& why)
         return false;
     }
     tls->set_alpn({"dot"});
+    tls->check_names(m_owner.name_gate());
     m_tls = std::move(tls);
     if (!open_port(m_owner.get_dot_port(), true, why))
         return why = "--dot: " + why, false;
@@ -1550,7 +1552,11 @@ bool dns_run::tls_in(const std::shared_ptr<tcp_conn>& c, std::string_view raw, s
         const int r = tls_context::do_handshake(c->ssl);
         if (r < 0)
         {
-            ++m_c.dot_handshake_failed;
+            // A hello turned away for its name is counted as that, and told so by its alert.
+            if (tls_context::turned_away(c->ssl))
+                tls_context::send_refusal(c->ssl, c->fd);
+            else
+                ++m_c.dot_handshake_failed;
             return false;
         }
         if (r == 0)

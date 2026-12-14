@@ -59,7 +59,9 @@ ip link set br0 up
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
-"$BIN" create proxy ent -p 443 --tls --cert "$T/ent.pem" --key "$T/ent.key" -s >/dev/null 2>&1
+# --no-name-check: a hello with no name, or one the entrance does not route, is answered with its own certificate,
+# which is how a hello that is not passed through shows here.
+"$BIN" create proxy ent -p 443 --tls --cert "$T/ent.pem" --key "$T/ent.key" --no-name-check -s >/dev/null 2>&1
 "$BIN" create server svc -p "$PS" --tls --cert "$T/svc.pem" --key "$T/svc.key" --domain svc.example -s >/dev/null 2>&1
 until_ok 50 'ss -ltn "sport = :443" | grep -q LISTEN && ss -ltn "sport = :$PS" | grep -q LISTEN'
 table() { find "$T" -name 'routes-ent' -exec cat {} + 2>/dev/null; }

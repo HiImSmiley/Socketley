@@ -143,15 +143,15 @@ expect "an upload slower than --backend-timeout is not cut off, the wait counted
 printf '# the tunnel\nsecret-token-one\n\nsecret-token-two\n' > "$T/tokens"
 "$BIN" create proxy tun -p "$TUN" --bind 127.0.0.1 --backend "127.0.0.1:$ECHO" --domain tun.example.com \
     --auth "bearer:$T/tokens" -s >/dev/null 2>&1
-tc() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" "http://127.0.0.1:$TUN/"; }
+tc() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" -H "Host: tun.example.com" "http://127.0.0.1:$TUN/"; }
 for _ in $(seq 1 40); do [ "$(tc)" = 401 ] && break; sleep 0.2; done
 expect "--auth bearer refuses a request without a token, saying how to answer" \
-    "$(curl -s -m 5 -D - -o /dev/null "http://127.0.0.1:$TUN/" | tr -d '\r' | grep -i '^www-authenticate' )" \
+    "$(curl -s -m 5 -D - -o /dev/null -H "Host: tun.example.com" "http://127.0.0.1:$TUN/" | tr -d '\r' | grep -i '^www-authenticate' )" \
     'WWW-Authenticate: Bearer realm="tun"'
 expect "a wrong token is refused" "$(tc -H 'Authorization: Bearer nope')" 401
 expect "either token of the file passes" "$(tc -H 'Authorization: Bearer secret-token-one')$(tc -H 'Authorization: Bearer secret-token-two')" 200200
 expect "and the backend does not see it" \
-    "$(curl -s -m 5 -H 'Authorization: Bearer secret-token-one' "http://127.0.0.1:$TUN/" | field auth)" ""
+    "$(curl -s -m 5 -H 'Authorization: Bearer secret-token-one' -H "Host: tun.example.com" "http://127.0.0.1:$TUN/" | field auth)" ""
 got=""
 for _ in $(seq 1 40); do got=$(hs tun.example.com / -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer secret-token-two')
                          [ "$got" = 200 ] && break; sleep 0.2; done
@@ -159,7 +159,7 @@ expect "through the entrance too" "$got" 200
 for _ in 1 2 3 4 5; do tc -H 'X-Forwarded-For: 10.0.0.1' -H 'Authorization: Bearer guess' >/dev/null; done
 expect "an address that keeps failing is refused even the right token" \
     "$(tc -H 'X-Forwarded-For: 10.0.0.1' -H 'Authorization: Bearer secret-token-one')" 429
-has_retry=$(curl -s -m 5 -D - -o /dev/null -H 'X-Forwarded-For: 10.0.0.1' "http://127.0.0.1:$TUN/" | tr -d '\r' |
+has_retry=$(curl -s -m 5 -D - -o /dev/null -H 'X-Forwarded-For: 10.0.0.1' -H "Host: tun.example.com" "http://127.0.0.1:$TUN/" | tr -d '\r' |
             awk -F': ' 'tolower($1)=="retry-after" { print ($2 > 0 && $2 <= 900) }')
 expect "and told for how long" "$has_retry" 1
 expect "another address is not" "$(tc -H 'X-Forwarded-For: 10.0.0.2' -H 'Authorization: Bearer secret-token-one')" 200
@@ -180,10 +180,10 @@ USER="AKIAGATEUSER00000000:gateusersecretgateusersecretgateuser00000"
 { echo "$ADMIN"; echo "[bob]"; echo "$USER"; } > "$T/creds"
 "$BIN" create proxy met -p "$MET" --bind 127.0.0.1 --backend "127.0.0.1:$ECHO" --domain met.example.com \
     --auth "basic:$T/creds" -s >/dev/null 2>&1
-mc() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" "http://127.0.0.1:$MET/"; }
+mc() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" -H "Host: met.example.com" "http://127.0.0.1:$MET/"; }
 for _ in $(seq 1 40); do [ "$(mc)" = 401 ] && break; sleep 0.2; done
 expect "--auth basic asks for the access key and secret" \
-    "$(curl -s -m 5 -D - -o /dev/null "http://127.0.0.1:$MET/" | tr -d '\r' | grep -i '^www-authenticate')" \
+    "$(curl -s -m 5 -D - -o /dev/null -H "Host: met.example.com" "http://127.0.0.1:$MET/" | tr -d '\r' | grep -i '^www-authenticate')" \
     'WWW-Authenticate: Basic realm="met", charset="UTF-8"'
 expect "an admin's key passes" "$(mc -u "$ADMIN")" 200
 expect "another user's is refused" "$(mc -u "$USER")" 401

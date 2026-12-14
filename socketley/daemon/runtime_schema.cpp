@@ -35,6 +35,8 @@ constexpr row rows[] = {
     {"--listen", "SPKTQ", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
     {"--shards", "SPKTDIBMEXWLNQ", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
     {"--domain", "SPKTIBEURXWLDHNQ", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
+    {"--no-name-check", "SPKTIBEURXWLDHNQ", "switch", "Any name", "Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner.", "Network"},
+    {"--name-check", "SPKTIBEURXWLDHNQ", "switch", "Its names only", "Answer only a client that names one of --domain's names; the default.", "Network", {}, {}, {}, true},
     {"--cpus", "SCPKTDIBMERXWLHNQ", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
@@ -467,6 +469,7 @@ constexpr state_key_row state_keys[] = {
     {"--listen", "listen"},
     {"--shards", "shards"},
     {"--domain", "domain"},
+    {"--no-name-check", "no_name_check"},
     {"--cpus", "cpus"},
     {"--tls", "tls"},
     {"--cert", "cert_path"},

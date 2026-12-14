@@ -7,6 +7,8 @@
 #include "../net/dns_cache_reads.h"
 #include "../net/endpoint.h"
 #include "../net/mesh_whois.h"
+#include "../net/name_gate.h"
+#include "runtime_names.h"
 #include "../ipc/worker_env.h"
 #include "../lua/lua_suspend.h"
 #include "../util/logging.h"
@@ -1693,12 +1695,51 @@ std::string runtime_instance::stats_ring() const
     // The process's lookups answered from daemon.resolver's shared cache, once there are any.
     if (const uint64_t n = socketley::g_resolver_cache_reads.load(std::memory_order_relaxed))
         out += "resolver_cache_reads:" + std::to_string(n) + "\n";
+    // The strangers it turned away for naming none of its names, once there are any.
+    if (const uint64_t n = socketley::net::name_gate::turned_away())
+        out += "unknown_name:" + std::to_string(n) + "\n";
     // What it refused under load, by reason, once it has refused anything.
     for (size_t r = 0; r < socketley::overload::reasons; ++r)
         if (const uint64_t n = m_overload.shed(static_cast<socketley::overload::reason>(r)))
             out += std::string("shed_") + socketley::overload::reason_name(static_cast<socketley::overload::reason>(r)) + ":"
                  + std::to_string(n) + "\n";
     return out;
+}
+
+void runtime_instance::set_name_check(bool on)
+{
+    m_name_check = on;
+    if (m_name_gate)
+        m_name_gate->set_checking(on);
+}
+
+std::shared_ptr<socketley::net::name_gate> runtime_instance::name_gate()
+{
+    // A runtime on a socket path is reached by no stranger, and one reached by its address has no name to ask for.
+    if (!get_listen_path().empty() || runtime_names::reached_by_address(*this))
+        return nullptr;
+    std::vector<std::string> names = runtime_names::of(*this, /*with_buckets=*/true);
+    for (const std::string& a : m_acme_domains)
+        names.push_back(runtime_names::normal(a));
+    // An entrance has no names of its own and answers those of its routes, which it tells the gate itself.
+    if (names.empty() && !runtime_names::is_entrance(*this))
+        return nullptr;
+    // An idp with names is reached at its issuer too, whose name is then one of them.
+    if (std::string host = runtime_names::issuer_host(*this); !host.empty())
+        names.push_back(std::move(host));
+    // A resolver's DoT and DoQ clients name their device in a label before its name, which is read off the hello.
+    if (get_type() == runtime_dns)
+        for (size_t i = 0, n = names.size(); i < n; ++i)
+            if (!names[i].starts_with("*."))
+                names.push_back("*." + names[i]);
+    std::sort(names.begin(), names.end());
+    if (!m_name_gate || names != m_name_gate_names)
+    {
+        m_name_gate = std::make_shared<socketley::net::name_gate>(names);
+        m_name_gate_names = std::move(names);
+    }
+    m_name_gate->set_checking(m_name_check);
+    return m_name_gate;
 }
 
 // ─── Interactive mode ───

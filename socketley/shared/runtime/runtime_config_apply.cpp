@@ -855,6 +855,7 @@ void apply_common_config(runtime_instance& rt, const runtime_config& cfg)
     if (cfg.read_buffer > 0)         rt.set_read_buffer(cfg.read_buffer);
     if (cfg.drain)                   rt.set_drain(true);
     if (cfg.lua_ffi)                 rt.set_lua_ffi(true);
+    if (cfg.no_name_check)           rt.set_name_check(false);
     if (cfg.tls)                     rt.set_tls(true);
     if (!cfg.cert_path.empty())      rt.set_cert_path(cfg.cert_path);
     if (!cfg.key_path.empty())       rt.set_key_path(cfg.key_path);
@@ -908,6 +909,9 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
     // that could be turned on and never off.  set_write_file() drops the old
     // descriptor when the path moves, so a live runtime follows the flag.
     rt.set_write_file(cfg.write_file);
+
+    // Read by the gate at each handshake and each request, so the next stranger meets the edit.
+    rt.set_name_check(!cfg.no_name_check);
 
     // A proxy's routing and mesh POLICY, which is every mesh field this worker
     // reads at the moment it uses it rather than at setup: a strategy is read

@@ -23,8 +23,8 @@
 #   the entrance a proxy without --backend routes each request by its Host to
 #                the runtime with that name, the path and the Host as they came:
 #                exact before wildcard, a group spread over and standing in for
-#                each other, 404 for a name no runtime has, 400 without a Host,
-#                508 for a request that came round again, new runtimes without
+#                each other, a name no runtime has or no Host closed with no
+#                answer, 508 for a request that came round again, new runtimes without
 #                a restart
 set -uo pipefail
 
@@ -195,9 +195,10 @@ case "$got" in one|two) ok "the entrance routes a name to its runtime, the path 
 seen=$(for _ in 1 2 3 4; do hc chat.example.com /who.txt; done | sort -u | tr '\n' ' ')
 expect "and spreads a group's name over its runtimes" "$seen" "one two "
 expect "a name in any case, with a trailing dot and a port" "$(hc CHAT.Example.com.:443 /who.txt | tr -d '\n' | sed 's/two/one/')" "one"
-expect "a name no runtime has is 404" "$(code nobody.example.com /who.txt)" 404
-expect "a name outside the zones is 404" "$(code chat.example.org /who.txt)" 404
-expect "a request without a Host is 400" "$(code '' /who.txt -H 'Host:')" 400
+# A stranger is told nothing of the names the entrance does have: the connection closes unanswered.
+expect "a name no runtime has is closed unanswered" "$(code nobody.example.com /who.txt)" 000
+expect "a name outside the zones is closed unanswered" "$(code chat.example.org /who.txt)" 000
+expect "a request without a Host is closed unanswered" "$(code '' /who.txt -H 'Host:')" 000
 expect "a request that came round again is 508" "$(code chat.example.com /who.txt -H "Via: 1.1 web.$(hostname)")" 508
 expect "and one that only passed another proxy is not" "$(code chat.example.com /who.txt -H "Via: 1.1 xweb.$(hostname), 1.1 other")" 200
 expect "the absolute form names the host itself" \

@@ -157,6 +157,8 @@ struct options
     // Another application the port speaks by its own ALPN, the connections that choose it its own (quic_mux.h):
     // storage's SMB. It outlives the endpoint.
     quic::app*  beside{nullptr};
+    // The names a client must ask for to be answered, null for any.
+    std::shared_ptr<const socketley::net::name_gate> names;
 };
 
 struct endpoint_free { void operator()(endpoint* e) const; };

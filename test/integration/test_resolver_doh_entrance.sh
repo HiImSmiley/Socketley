@@ -135,8 +135,9 @@ PY
 }
 
 # ── directly, over HTTP/1.1 ─────────────────────────────────────────────────
+# The resolver's own DoH port answers its --domain alone, as the entrance asks it.
 b64=$(query www.example.lab 1 "$T/q.bin")
-hdr=$(curl -s --max-time 10 --max-time 10 -D - -o "$T/a.bin" "http://127.0.0.1:$DOH/dns-query?dns=$b64")
+hdr=$(curl -s --max-time 10 --max-time 10 -D - -o "$T/a.bin" -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query?dns=$b64")
 has "GET ?dns= is answered 200" "$hdr" "HTTP/1.1 200"
 has "as application/dns-message" "$hdr" "Content-Type: application/dns-message"
 read -r rc addr _ <<<"$(answer "$T/a.bin")"
@@ -145,14 +146,14 @@ age=$(sed -n 's/^Cache-Control: max-age=\([0-9]*\).*/\1/p' <<<"$hdr" | tr -d '\r
 if [ -n "$age" ] && [ "$age" -gt 0 ] && [ "$age" -le 300 ]; then ok "and Cache-Control max-age within its TTL ($age)"; else
     bad "and Cache-Control max-age within its TTL" "'$age'"; fi
 code=$(curl -s --max-time 10 --max-time 10 -o "$T/a.bin" -w '%{http_code}' -H 'Content-Type: application/dns-message' --data-binary "@$T/q.bin" \
-    "http://127.0.0.1:$DOH/dns-query")
+    -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query")
 read -r rc addr _ <<<"$(answer "$T/a.bin")"
 expect "POST application/dns-message is answered" "$code $rc $addr" "200 0 198.18.0.1"
 expect "a POST of another type: 415" \
-    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: text/plain' --data-binary "@$T/q.bin" "http://127.0.0.1:$DOH/dns-query")" 415
-expect "a PUT: 405" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$T/q.bin" "http://127.0.0.1:$DOH/dns-query")" 405
-expect "a ?dns= that does not decode: 400" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DOH/dns-query?dns=%%%")" 400
-expect "another path: 404" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DOH/other")" 404
+    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Content-Type: text/plain' --data-binary "@$T/q.bin" -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query")" 415
+expect "a PUT: 405" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$T/q.bin" -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query")" 405
+expect "a ?dns= that does not decode: 400" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query?dns=%%%")" 400
+expect "another path: 404" "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/other")" 404
 
 # ── through the entrance ────────────────────────────────────────────────────
 route=""
@@ -320,15 +321,15 @@ expect "and every other with its own" "$fastok" 1
 # 127.0.0.2 is not this machine to --recursion local (a tunnel's visitors come from it), so it is refused; claiming
 # 127.0.0.1, which is admitted, would be answered if the field were believed from it.
 expect "a request from the rest of 127/8, as a tunnel's visitors come, is refused 403" \
-    "$(curl -s --max-time 10 --interface 127.0.0.2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
+    "$(curl -s --max-time 10 --interface 127.0.0.2 -o /dev/null -w '%{http_code}' -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
 expect "and its X-Forwarded-For naming 127.0.0.1 is not believed" \
-    "$(curl -s --max-time 10 --interface 127.0.0.2 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 127.0.0.1' "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
+    "$(curl -s --max-time 10 --interface 127.0.0.2 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 127.0.0.1' -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
 expect "a forwarded client --recursion does not name is refused 403" \
-    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.0.1' "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
+    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.0.1' -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query?dns=$b64")" 403
 
 # ── options, log and counts ─────────────────────────────────────────────────
 query www.example.lab 1 "$T/qp.bin" pad >/dev/null
-curl -s --max-time 10 -o "$T/a.bin" -H 'Content-Type: application/dns-message' --data-binary "@$T/qp.bin" "http://127.0.0.1:$DOH/dns-query"
+curl -s --max-time 10 -o "$T/a.bin" -H 'Content-Type: application/dns-message' --data-binary "@$T/qp.bin" -H "Host: doh.home.lab" "http://127.0.0.1:$DOH/dns-query"
 read -r rc addr len <<<"$(answer "$T/a.bin")"
 expect "a padded query over DoH is answered padded to 468 bytes" "$rc $((len % 468))" "0 0"
 sleep 1.5

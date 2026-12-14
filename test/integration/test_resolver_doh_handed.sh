@@ -163,7 +163,9 @@ h0=$(num home doh_handed); p0=$(num home-proxy doh_handed)
 echo | timeout 5 openssl s_client -connect "127.0.0.1:$GATE" -servername doh.home.lab -alpn acme-tls/1 >/dev/null 2>&1
 code=$(curl -s --max-time 10 --cacert "$T/ca.pem" --resolve "other.home.lab:$GATE:127.0.0.1" --http2 -o /dev/null \
     -w '%{http_code}' "https://other.home.lab:$GATE/dns-query?dns=$b64")
-expect "a hello for a name that is not the resolver's is answered by the entrance" "$([ "$code" != 000 ] && echo yes)" yes
+# A name the entrance does not route is turned away at its hello (unrecognized_name), which the counts below show
+# was not the resolver's doing.
+expect "a hello for a name that is not the resolver's is turned away by the entrance" "$code" 000
 sleep 1.5
 expect "neither handed over" "$(num home doh_handed) $(num home-proxy doh_handed)" "$h0 $p0"
 

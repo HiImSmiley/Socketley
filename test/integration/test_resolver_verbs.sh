@@ -230,7 +230,10 @@ import base64, struct, sys, urllib.request, urllib.error
 q = struct.pack("!HHHHHH", 0, 0x0100, 1, 0, 0, 0)
 q += b"".join(bytes([len(l)]) + l.encode() for l in sys.argv[2].split(".")) + b"\0" + struct.pack("!HH", 1, 1)
 u = "http://127.0.0.1:18053/dns-query" + sys.argv[1] + "?dns=" + base64.urlsafe_b64encode(q).decode().rstrip("=")
-r = urllib.request.Request(u, headers={"X-Forwarded-For": sys.argv[3]} if len(sys.argv) > 3 else {})
+# The resolver answers its --domain alone, as the entrance asks it.
+h = {"Host": "dns.lab"}
+if len(sys.argv) > 3: h["X-Forwarded-For"] = sys.argv[3]
+r = urllib.request.Request(u, headers=h)
 try: print(["NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED"][urllib.request.urlopen(r).read()[3] & 15])
 except urllib.error.HTTPError as e: print(e.code)' "$@"; }
 expect "a DoH client naming the id is the device's group" "$(doh "/$id" ads.example.lab)" NXDOMAIN

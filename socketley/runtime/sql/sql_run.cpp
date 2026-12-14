@@ -872,6 +872,7 @@ bool sql_run::start(std::string& why)
             why = "the certificate or key could not be loaded";
             return false;
         }
+        m_tls->check_names(m_owner.name_gate());
         // libpq 17 offers postgresql by ALPN and direct TLS requires it; an older client offers none and is let in.
         if (!m_tls->set_alpn({"postgresql"}))
         {

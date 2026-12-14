@@ -1888,6 +1888,8 @@ public:
 
 private:
     storage_instance& m_owner;
+    // What a stranger must name to be answered: over cleartext, a request's Host (TLS asks its server name).
+    std::shared_ptr<socketley::net::name_gate> m_gate;
     // Questions to other runtimes by name (the idp's people search for the share dialog), made on first use.
     std::unique_ptr<socketley::runtime_asker> m_asker;
     event_loop&       m_loop;

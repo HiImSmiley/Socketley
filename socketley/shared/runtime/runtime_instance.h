@@ -32,6 +32,7 @@
 #include "../persist/appending_file.h"
 
 namespace socketley { struct line_ends; }
+namespace socketley::net { class name_gate; }
 
 class event_loop;
 class lua_context;
@@ -360,6 +361,12 @@ public:
     // The names it is reached by, whichever flag keeps them (a storage's own --domain): what an idp may sign a host
     // certificate of it for (the daemon's runtime map).
     virtual std::string_view own_domains() const { return m_domains; }
+    // --no-name-check: a stranger who names none of the runtime's names (or names none, or its address) is answered.
+    void set_name_check(bool on);
+    bool get_name_check() const { return m_name_check; }
+    // What a stranger must name to be answered, made from the names above when first asked; null for a runtime with
+    // none, which answers whoever asks as before.
+    std::shared_ptr<socketley::net::name_gate> name_gate();
     std::string_view get_acme_email() const { return m_acme_email; }
 
     // get_stats() and get_connection_count() read this instance's live
@@ -1210,6 +1217,9 @@ private:
     std::vector<std::string> m_acme_domains;
     std::string m_acme_email;
     std::string m_domains;
+    bool m_name_check = true;
+    std::shared_ptr<socketley::net::name_gate> m_name_gate;
+    std::vector<std::string> m_name_gate_names;
 
     // Lua script path for hot-reload
     std::string m_lua_script_path;

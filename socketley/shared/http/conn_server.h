@@ -21,6 +21,7 @@
 #include "../loop/event_loop_definitions.h"
 #include "../loop/ring_read.h"
 #include "request_head.h"
+#include "../net/name_gate.h"
 
 class runtime_instance;
 class tls_context;
@@ -73,6 +74,10 @@ struct server_conn
     // What the ring is sending, swapped in from `out`, which nothing touches until it has gone: an append to the
     // buffer a send still reads could move it under the kernel.
     std::string sending;
+    // The names a cleartext request's Host must be one of (conn_server::bound_requests), null for any; and the request
+    // that named another, whose connection is closed with nothing of what was answered sent.
+    const socketley::net::name_gate* gate{nullptr};
+    bool turned_away{false};
     // A TLS connection's session, and the records `out` was encrypted into, which take its place in the swap.
     ssl_st* ssl{nullptr};
     bool handshaken{false};
@@ -207,7 +212,30 @@ template <class F, class A>
 int take_request(server_conn& c, size_t max_head, size_t max_body, request_view& out, int& status, F&& field, A&& admit,
                  std::string* dechunked = nullptr)
 {
-    const int r = take_request(c.in.view(), max_head, max_body, out, status, std::forward<F>(field), dechunked);
+    // Over cleartext a request names the runtime by its one Host field, or it is turned away (TLS asked at the handshake).
+    const socketley::net::name_gate* gate = c.ssl == nullptr && c.gate && c.gate->checking() ? c.gate : nullptr;
+    std::string_view host;
+    unsigned hosts = 0;
+    const int r = take_request(c.in.view(), max_head, max_body, out, status,
+                               [&](std::string_view line, std::string_view value) {
+                                   if (gate && header_name_equals(line, "host", 4))
+                                   {
+                                       host = value;
+                                       ++hosts;
+                                   }
+                                   field(line, value);
+                               }, dechunked);
+    if (SOCKETLEY_UNLIKELY(gate != nullptr) && (r > 0 || (r == 0 && out.head_len != 0 && !c.admitted)) &&
+        (hosts != 1 || !gate->admits_host(host)))
+    {
+        // Refused as any request is, and the refusal never sent: conn_server::flush closes the connection instead.
+        socketley::net::name_gate::count_turned_away();
+        c.turned_away = true;
+        c.keep_alive = false;
+        c.admitted = false;
+        status = 400;
+        return -1;
+    }
     if (r != 0)
     {
         c.admitted = false;
@@ -251,11 +279,9 @@ public:
     // most a sixteenth of the connections waiting to finish their first head (a connection that has, a client behind
     // a proxy or a NAT kept alive, counts for nothing), and past `unfinished_max` bytes of unanswered input the
     // slowest goes.
-    void bound_requests(size_t unfinished_max = unfinished_default)
-    {
-        m_bounded = true;
-        m_unfinished_max = unfinished_max;
-    }
+    // A cleartext request's Host is also held to the runtime's names (runtime_instance::name_gate), and one that names
+    // another, or the address, closes its connection with no answer.
+    void bound_requests(size_t unfinished_max = unfinished_default);
     // A TLS connection's send key handed to the kernel once it has `min` bytes to send at once, or its runtime asks:
     // off when SOCKETLEY_KERNEL_TLS is, or the build or the kernel has no TLS layer, said once.
     void use_kernel_tls(size_t min);
@@ -431,6 +457,7 @@ private:
     io_handler* m_owner;
     runtime_instance& m_rt;
     const tls_context* m_tls{nullptr};
+    std::shared_ptr<socketley::net::name_gate> m_gate;
     bool m_ktls{false};
     // Descriptors given away that the ring still held: let go of on a later turn.
     std::vector<int> m_given;

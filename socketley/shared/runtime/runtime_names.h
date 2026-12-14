@@ -28,6 +28,13 @@ std::string refusal(const runtime_instance& rt, const std::vector<const runtime_
 // the runtime that has it.
 bool is_entrance(const runtime_instance& rt);
 
+// The host an idp's issuer names, lower case and without its port or brackets; empty for any other runtime.
+std::string issuer_host(const runtime_instance& rt);
+
+// Whether `rt` is reached by its address whatever names it has: a storage without --domain, whose S3 API has no name
+// (--website-domain names its buckets' sites), or an idp whose issuer names an address.
+bool reached_by_address(const runtime_instance& rt);
+
 // Whether a request for `rt`'s names may be routed to it over HTTP: a server, a storage runtime, or a proxy that
 // speaks HTTP and is no entrance.
 bool speaks_http(const runtime_instance& rt);
