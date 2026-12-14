@@ -2468,8 +2468,9 @@ void disk_store::settle_reads()
 
 void disk_store::refused(const std::string& why)
 {
-    // Less room than a log segment: the disk is full, and what is on it is whole, so commits wait for room.
-    if (!m_wal.broken() && disk_room(m_opts.dir) < wal::segment_bytes)
+    // No room for a log segment, by statvfs or by the filesystem's own refusal (a quota, its inodes): the disk is full,
+    // and what is on it is whole, so commits wait for room; a quota's EDQUOT made the database "damaged" for good.
+    if (!m_wal.broken() && (disk_room(m_opts.dir) < wal::segment_bytes || disk_refuses(m_opts.dir, wal::segment_bytes)))
     {
         if (m_full.empty())
             m_full = why;
@@ -2758,7 +2759,8 @@ void disk_store::tick()
         m_wal.sync_soon();
     // Commits again once the disk has room for a segment and the checkpoint's pages, and nothing is in flight.
     if (!m_full.empty() && m_jobs.empty() && !m_ckpt_running && !m_wal.syncing() && !m_opts.replicated &&
-        disk_room(m_opts.dir) >= wal::segment_bytes + m_pool->dirty_count() * page_size)
+        disk_room(m_opts.dir) >= wal::segment_bytes + m_pool->dirty_count() * page_size &&
+        !disk_refuses(m_opts.dir, wal::segment_bytes + m_pool->dirty_count() * page_size))
     {
         std::string why;
         if (m_wal.is_open() || m_wal.open(m_opts.dir + "/wal", m_wal.end(), m_io, why))
