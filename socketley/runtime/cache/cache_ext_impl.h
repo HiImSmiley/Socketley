@@ -114,6 +114,10 @@ std::unique_ptr<ext_object> ext_load_prob(ext_kind k, std::string_view blob);
 std::unique_ptr<ext_object> ext_load_vset(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
 
+namespace socketley::json { class jnode; }
+// The document a JSON key holds, for C++ to read (FT.* ON JSON): null when `o` is no JSON value.
+const socketley::json::jnode* cache_json_document(const ext_object* o);
+
 // ─── small parsers ─────────────────────────────────────────────────────────
 
 inline bool ieq(std::string_view a, std::string_view lower)
