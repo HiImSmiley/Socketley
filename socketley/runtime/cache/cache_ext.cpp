@@ -142,10 +142,11 @@ const std::string* cache_store::string_peek(std::string_view key, bool& wrong)
 namespace
 {
 enum : uint8_t { dump_string = 0, dump_list = 1, dump_set = 2, dump_hash = 3, dump_zset = 4, dump_stream = 5,
-                 dump_ext = 6 };
+                 dump_ext = 6, dump_set_ex = 7, dump_hash_ex = 8 };
 constexpr uint16_t dump_version = 1;
 
 void put_u32(std::string& o, uint32_t v) { o.append(reinterpret_cast<const char*>(&v), 4); }
+void put_i64(std::string& o, int64_t v) { o.append(reinterpret_cast<const char*>(&v), 8); }
 void put_str(std::string& o, std::string_view s) { put_u32(o, static_cast<uint32_t>(s.size())); o.append(s); }
 
 void seal(std::string& out)
@@ -174,7 +175,24 @@ struct reader
         p += n;
         return true;
     }
+    bool i64(int64_t& v)
+    {
+        if (e - p < 8) return false;
+        std::memcpy(&v, p, 8);
+        p += 8;
+        return true;
+    }
 };
+
+// A hash's or set's member deadlines behind its members, as their count and (member, unix ms) pairs.
+void put_member_ttls(std::string& out, const member_deadlines& d)
+{
+    put_u32(out, static_cast<uint32_t>(d.size()));
+    d.each([&](std::string_view m, int64_t at) {
+        put_str(out, m);
+        put_i64(out, at);
+    });
+}
 }   // namespace
 
 void cache_store::dump_value(const ext_value& v, std::string& out)
@@ -202,15 +220,19 @@ bool cache_store::dump_key(std::string_view key, std::string& out)
     }
     else if (auto it = m_sets.find(key); it != m_sets.end())
     {
-        out.push_back(static_cast<char>(dump_set));
+        const member_deadlines* d = member_ttl_capable(key) ? member_ttls(key) : nullptr;
+        out.push_back(static_cast<char>(d ? dump_set_ex : dump_set));
         put_u32(out, static_cast<uint32_t>(it->second.size()));
         for (const auto& m : it->second) put_str(out, m);
+        if (d) put_member_ttls(out, *d);
     }
     else if (auto it = m_hashes.find(key); it != m_hashes.end())
     {
-        out.push_back(static_cast<char>(dump_hash));
+        const member_deadlines* d = member_ttl_capable(key) ? member_ttls(key) : nullptr;
+        out.push_back(static_cast<char>(d ? dump_hash_ex : dump_hash));
         put_u32(out, static_cast<uint32_t>(it->second.size()));
         for (const auto& [f, v] : it->second) { put_str(out, f); put_str(out, v); }
+        if (d) put_member_ttls(out, *d);
     }
     else if (auto it = m_zsets.find(key); it != m_zsets.end())
     {
@@ -259,6 +281,26 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
         if (ttl_ms > 0) set_expiry_ms(key, ttl_ms);
         return restore_result::ok;
     };
+    // The member deadlines behind a set's or hash's members, read before the key changes.
+    std::vector<std::pair<std::string, int64_t>> due;
+    const auto read_ttls = [&]() {
+        uint32_t n = 0;
+        if (!r.u32(n)) return false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            std::string m;
+            int64_t at = 0;
+            if (!r.str(m) || !r.i64(at)) return false;
+            due.emplace_back(std::move(m), at);
+        }
+        return true;
+    };
+    // Those deadlines given to the key restored, the members already past theirs left out.
+    const auto with_ttls = [&]() {
+        adopt_loaded_member_ttls(std::string(key), due, socketley::wall::now_ms());
+        if (!exists(key)) return restore_result::ok;
+        return done();
+    };
     if (!check_memory(new_key_cost(key.size()) + body.size(), key))
         return restore_result::denied;
     switch (static_cast<uint8_t>(payload[0]))
@@ -284,6 +326,7 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
             return done();
         }
         case dump_set:
+        case dump_set_ex:
         {
             uint32_t n = 0;
             if (!r.u32(n)) return restore_result::bad_payload;
@@ -295,11 +338,14 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
                 s.insert(std::move(v));
             }
             if (s.empty()) return restore_result::bad_payload;
+            const bool ex = static_cast<uint8_t>(payload[0]) == dump_set_ex;
+            if (ex && !read_ttls()) return restore_result::bad_payload;
             del(key);
             adopt_loaded_set(std::move(k), std::move(s));
-            return done();
+            return ex ? with_ttls() : done();
         }
         case dump_hash:
+        case dump_hash_ex:
         {
             uint32_t n = 0;
             if (!r.u32(n)) return restore_result::bad_payload;
@@ -311,9 +357,11 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
                 h.set(f, v);
             }
             if (h.size() == 0) return restore_result::bad_payload;
+            const bool ex = static_cast<uint8_t>(payload[0]) == dump_hash_ex;
+            if (ex && !read_ttls()) return restore_result::bad_payload;
             del(key);
             adopt_loaded_hash(std::move(k), std::move(h));
-            return done();
+            return ex ? with_ttls() : done();
         }
         case dump_zset:
         {
@@ -380,6 +428,14 @@ std::string_view cache_store::encoding(std::string_view key) const
         return it->second.size() <= 128 ? "listpack" : "quicklist";
     if (auto it = m_sets.find(key); it != m_sets.end())
     {
+        // A set that was given member deadlines is listpackex while small, never intset.
+        if (member_ttl_capable(key))
+        {
+            bool small = it->second.size() <= 128;
+            for (const auto& m : it->second)
+                if (m.size() > 64) { small = false; break; }
+            return small ? "listpackex" : "hashtable";
+        }
         bool ints = it->second.size() <= 512;
         for (const auto& m : it->second)
         {
@@ -393,9 +449,12 @@ std::string_view cache_store::encoding(std::string_view key) const
     }
     if (auto it = m_hashes.find(key); it != m_hashes.end())
     {
-        bool small = it->second.size() <= 128;
+        // Redis 8 keeps a hash a listpack up to 512 fields (hash-max-listpack-entries).
+        bool small = it->second.size() <= 512;
         for (const auto& [f, v] : it->second)
             if (f.size() > 64 || v.size() > 64) { small = false; break; }
+        if (is_template(key)) return small ? "template-listpack" : "template-array";
+        if (small && member_ttl_capable(key)) return "listpackex";
         return small ? "listpack" : "hashtable";
     }
     // A sorted set's two forms are Redis 8.12's two, and like them its packed form is left only for good.
@@ -1106,6 +1165,17 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
             emit_unrouted(conn, args[0], true, "names a key another shard owns, and this path cannot wait for it");
         });
         return true;
+    }
+    // HIMPORT SET names a fieldset this connection holds, so the owner is sent the fields with the values.
+    std::vector<std::string> spelled;
+    std::vector<std::string_view> spelled_v;
+    if (SOCKETLEY_UNLIKELY(argc >= 4 && fnv1a_lower(args[0]) == fnv1a("himport") &&
+                           fnv1a_lower(args[1]) == fnv1a("set")) &&
+        himport_spelled(conn, args, argc, spelled))
+    {
+        spelled_v.assign(spelled.begin(), spelled.end());
+        args = spelled_v.data();
+        argc = static_cast<int>(spelled_v.size());
     }
     // The sibling answers in the client's protocol when the verb carries the RESP3 mark.
     const uint32_t slot = slot_open(conn, true, cache_merge::single, 1);

@@ -301,6 +301,8 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvf(o, "instantaneous_input_kbps", x.in_kbps);
         kvf(o, "instantaneous_output_kbps", x.out_kbps);
         kv(o, "expired_keys", expired);
+        // This shard's own: the words the shards publish for INFO are all taken.
+        kv(o, "expired_subkeys", i.m_stat_expired_subkeys);
         kv(o, "evicted_keys", evicted);
         kv(o, "blessed_keys", i.m_store.blessed_keys().size());
         kv(o, "keyspace_hits", hits);
@@ -310,6 +312,34 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "total_error_replies", errors);
         kv(o, "slowlog_commands_count", x.slow_logged);
         kv(o, "slow_command_off_cpu_events", x.off_cpu_events);
+        // Redis keeps one template per distinct field set, held by template hashes and prepared fieldsets alike.
+        std::vector<std::string> shapes;
+        size_t template_keys = 0;
+        const auto shape_of = [&shapes](std::vector<std::string_view>& names)
+        {
+            std::sort(names.begin(), names.end());
+            std::string s;
+            for (const auto n : names) { s += std::to_string(n.size()); s += ':'; s.append(n.data(), n.size()); }
+            shapes.push_back(std::move(s));
+        };
+        std::vector<std::string_view> names;
+        i.m_store.each_template([&](const hash_inner& h)
+        {
+            ++template_keys;
+            names.clear();
+            for (const auto& [f, v] : h) names.push_back(f);
+            shape_of(names);
+        });
+        for (const auto& [fd, cc] : i.m_clients)
+            if (cc && cc->cl_meta)
+                for (const auto& fs : cc->cl_meta->fieldsets)
+                {
+                    names.assign(fs.fields.begin(), fs.fields.end());
+                    shape_of(names);
+                }
+        std::sort(shapes.begin(), shapes.end());
+        kv(o, "hash_templates", static_cast<size_t>(std::unique(shapes.begin(), shapes.end()) - shapes.begin()));
+        kv(o, "hash_template_keys", template_keys);
     }
     if (on("replication", false))
     {
@@ -420,7 +450,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             size_t seen = 0;
             const int64_t sum = i.m_store.ttl_sample_ms(64, seen);
             line += ",expires=" + std::to_string(expires) +
-                    ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=0";
+                    ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=" + std::to_string(i.m_store.member_ttl_keys());
             kv(o, "db0", line);
         }
     }
