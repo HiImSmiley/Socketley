@@ -305,6 +305,29 @@ saddex s EXAT 4000000000 members 1 g
 saddex s KEEPTTL members 1 d
 saddex s members 1 h
 sexpire s 0 members 1 c
+---
+pre flushall
+xadd s 1-1 a 1
+xadd s 2-1 b 2
+xadd s 3-1 c 3
+xgroup create s g 0
+xreadgroup group g c1 count 1 streams s >
+xreadgroup group g c1 streams s >
+xreadgroup group g c2 streams s >
+xreadgroup group g c1 streams s 0
+xadd s 4-1 d 4
+xreadgroup group g c3 noack streams s >
+xclaim s g c2 0 1-1
+xclaim s g c4 0 2-1 JUSTID
+xclaim s g c7 0 9-9
+xautoclaim s g c5 0 0-0 COUNT 10
+xdel s 3-1
+xautoclaim s g c6 0 0-0
+xack s g 1-1
+xgroup setid s g 0
+xgroup createconsumer s g c8
+xgroup delconsumer s g c8
+del s
 IN
 cat > "$WORK/gold" <<'GOLD'
 RDB checksum holds
@@ -452,6 +475,47 @@ saddex s PXAT <ms> members 2 e f
 saddex s PXAT 4000000000000 members 1 g
 saddex s members 1 h
 SREM s c
+---
+RDB checksum holds
+SELECT 0
+xadd s 1-1 a 1
+xadd s 2-1 b 2
+xadd s 3-1 c 3
+xgroup create s g 0
+MULTI
+XCLAIM s g c1 0 1-1 TIME <ms> RETRYCOUNT 1 FORCE JUSTID LASTID 0-0
+XGROUP SETID s g 1-1 ENTRIESREAD 1
+EXEC
+MULTI
+XCLAIM s g c1 0 2-1 TIME <ms> RETRYCOUNT 1 FORCE JUSTID LASTID 1-1
+XCLAIM s g c1 0 3-1 TIME <ms> RETRYCOUNT 1 FORCE JUSTID LASTID 1-1
+XGROUP SETID s g 3-1 ENTRIESREAD 3
+EXEC
+XGROUP CREATECONSUMER s g c2
+xadd s 4-1 d 4
+MULTI
+XGROUP SETID s g 4-1 ENTRIESREAD 4
+XGROUP CREATECONSUMER s g c3
+EXEC
+XCLAIM s g c2 0 1-1 TIME <ms> RETRYCOUNT 3 FORCE JUSTID LASTID 4-1
+XCLAIM s g c4 0 2-1 TIME <ms> RETRYCOUNT 2 FORCE JUSTID LASTID 4-1
+XGROUP CREATECONSUMER s g c7
+MULTI
+XCLAIM s g c5 0 1-1 TIME <ms> RETRYCOUNT 4 FORCE JUSTID LASTID 4-1
+XCLAIM s g c5 0 2-1 TIME <ms> RETRYCOUNT 3 FORCE JUSTID LASTID 4-1
+XCLAIM s g c5 0 3-1 TIME <ms> RETRYCOUNT 3 FORCE JUSTID LASTID 4-1
+EXEC
+xdel s 3-1
+MULTI
+XCLAIM s g c6 0 1-1 TIME <ms> RETRYCOUNT 5 FORCE JUSTID LASTID 4-1
+XCLAIM s g c6 0 2-1 TIME <ms> RETRYCOUNT 4 FORCE JUSTID LASTID 4-1
+XCLAIM s g c5 0 3-1 TIME <ms> RETRYCOUNT 3 FORCE JUSTID LASTID 4-1
+EXEC
+xack s g 1-1
+xgroup setid s g 0
+xgroup createconsumer s g c8
+xgroup delconsumer s g c8
+del s
 ---
 GOLD
 python3 "$WORK/replstream.py" "$P" < "$WORK/cases" > "$WORK/got" 2>&1

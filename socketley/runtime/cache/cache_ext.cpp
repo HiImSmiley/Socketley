@@ -1250,11 +1250,7 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         ++x.rrepl_depth;
         fed.assign(args, args + argc);
         if (argc > 1 && fnv1a_lower(args[0]) == fnv1a("increx")) ttl0 = m_store.expire_time(args[1], true);
-        if (argc > 4 && fnv1a_lower(args[0]) == fnv1a("hgetex"))
-        {
-            m_rrepl_pre.clear();
-            for (int i = 2; i < argc; ++i) m_rrepl_pre.push_back(m_store.member_ttl(args[1], args[i]));
-        }
+        rrepl_note(args, argc);
     }
     const int64_t cpu0 = x.timing || hot ? thread_cpu_ns() : 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1433,6 +1429,7 @@ bool cache_instance::wake_rerun(uint64_t seq, client_connection* c)
     const size_t mark = c->response_buf.size();
     const uint64_t writes0 = m_write_seq;
     m_ext_waking = true;
+    if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->rreplicas.empty())) rrepl_note(v.data(), static_cast<int>(v.size()));
     process_resp_command_local(c, v.data(), static_cast<int>(v.size()), fnv1a_lower(v[0]));
     m_ext_waking = false;
     // What it did goes to the SYNC replicas as the non-blocking command Redis propagates in its place.

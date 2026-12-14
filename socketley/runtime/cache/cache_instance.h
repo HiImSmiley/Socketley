@@ -1526,8 +1526,25 @@ public:
     // A LATENCY sample for `event` when it reached latency-monitor-threshold.
     void ext_latency_add(const std::string& event, int64_t ms);
 private:
-    // The deadlines HGETEX's fields had before it ran, which decide what its PERSIST propagates.
-    std::vector<int64_t> m_rrepl_pre;
+    // What a command's effects for the replicas need from before it ran: HGETEX's field deadlines, and for a stream
+    // read or claim the group's last id, whether the consumer was there and the pending entries it may take.
+    struct rrepl_before
+    {
+        struct pending
+        {
+            stream_id   id;
+            std::string owner;
+            bool        owned{false};
+            int64_t     at{0};
+            uint64_t    count{0};
+        };
+        std::vector<int64_t>     ttls;
+        std::vector<std::string> last;
+        std::vector<char>        had;
+        std::vector<pending>     pel;
+    };
+    rrepl_before m_rrepl_pre;
+    void rrepl_note(const std::string_view* args, int argc);
     // Whether the command whose effects are being told wrote anything, false for one propagated regardless.
     bool m_rrepl_wrote{true};
     bool ext_route(client_connection* conn, std::string_view* args, int argc);

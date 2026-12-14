@@ -1448,7 +1448,10 @@ struct stream_commands
         ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
             const bool moved = lastid > g->last;
             if (moved) g->last = lastid;
-            consumer* c = nullptr;
+            // The consumer is made and seen whether or not anything is claimed, as Redis makes it.
+            consumer* c = st.find_consumer(*g, cname);
+            if (!c) c = st.create_consumer(*g, cname, now);
+            c->seen_ms = now;
             for (const stream_id& id : ids)
             {
                 stream_log::nack* nk = st.find_nack(*g, id);
@@ -1465,12 +1468,6 @@ struct stream_commands
                 if (force && !nk) nk = &st.force_nack(*g, id, now);
                 if (!nk) continue;
                 if (nk->owner && minidle && now - nk->delivery_ms < minidle) continue;
-                if (!c)
-                {
-                    c = st.find_consumer(*g, cname);
-                    if (!c) c = st.create_consumer(*g, cname, now);
-                    c->seen_ms = now;
-                }
                 st.move_nack(id, *nk, *c);
                 st.set_delivery(*g, *nk, delivery);
                 if (retry >= 0) nk->count = static_cast<uint64_t>(retry);
@@ -1531,7 +1528,9 @@ struct stream_commands
         stream_id next;
         ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
             int64_t attempts = count * 10;
-            consumer* c = nullptr;
+            consumer* c = st.find_consumer(*g, cname);
+            if (!c) c = st.create_consumer(*g, cname, now);
+            c->seen_ms = now;
             auto it = g->pel.lower_bound(start);
             while (attempts-- > 0 && count > 0 && it != g->pel.end())
             {
@@ -1548,12 +1547,6 @@ struct stream_commands
                     continue;
                 }
                 if (nk.owner && minidle && now - nk.delivery_ms < minidle) continue;
-                if (!c)
-                {
-                    c = st.find_consumer(*g, cname);
-                    if (!c) c = st.create_consumer(*g, cname, now);
-                    c->seen_ms = now;
-                }
                 st.move_nack(id, nk, *c);
                 st.set_delivery(*g, nk, now);
                 if (!justid) bump(nk.count);

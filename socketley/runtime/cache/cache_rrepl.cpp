@@ -149,6 +149,31 @@ xtrim_at xtrim_args(const std::vector<std::string>& a, bool add)
     return p;
 }
 
+// A stream id as a command names one, "ms" or "ms-seq".
+bool id_of(std::string_view t, stream_id& id)
+{
+    const size_t d = t.find('-');
+    const std::string_view ms = t.substr(0, d);
+    id = {};
+    if (std::from_chars(ms.data(), ms.data() + ms.size(), id.ms).ec != std::errc() || ms.empty()) return false;
+    if (d == std::string_view::npos) return true;
+    const std::string_view sq = t.substr(d + 1);
+    return !sq.empty() && std::from_chars(sq.data(), sq.data() + sq.size(), id.seq).ec == std::errc();
+}
+
+// Where XREADGROUP's STREAMS begins, 0 when it has none, and whether it reads with NOACK.
+size_t streams_at(const std::vector<std::string>& a, bool& noack)
+{
+    noack = false;
+    for (size_t i = 4; i < a.size(); ++i)
+    {
+        if (ieq(a[i], "streams")) return i;
+        if (ieq(a[i], "noack")) noack = true;
+        else ++i;
+    }
+    return 0;
+}
+
 bool config_yes(const ext_state& x, const char* name)
 {
     const auto it = x.config.find(name);
@@ -156,6 +181,61 @@ bool config_yes(const ext_state& x, const char* name)
 }
 
 }   // namespace
+
+void cache_instance::rrepl_note(const std::string_view* a, int argc)
+{
+    rrepl_before& b = m_rrepl_pre;
+    b.ttls.clear();
+    b.last.clear();
+    b.had.clear();
+    b.pel.clear();
+    if (argc < 2) return;
+    const uint32_t h = fnv1a_lower(a[0]);
+    if (h == fnv1a("hgetex"))
+    {
+        for (int i = 2; i < argc; ++i) b.ttls.push_back(m_store.member_ttl(a[1], a[i]));
+        return;
+    }
+    if (h == fnv1a("xreadgroup") && argc >= 7)
+    {
+        std::vector<std::string> v(a, a + argc);
+        bool noack = false;
+        const size_t st = streams_at(v, noack);
+        if (!st) return;
+        for (size_t i = 0; i < (v.size() - st - 1) / 2; ++i)
+        {
+            const stream_log* s = m_store.stream_get(v[st + 1 + i]);
+            const stream_log::group* g = s ? s->find_group(a[2]) : nullptr;
+            b.last.push_back(g ? g->last.str() : std::string("0-0"));
+            b.had.push_back(g && g->consumers.find(a[3]) != g->consumers.end());
+        }
+        return;
+    }
+    if ((h != fnv1a("xclaim") && h != fnv1a("xautoclaim")) || argc < 6) return;
+    const stream_log* s = m_store.stream_get(a[1]);
+    const stream_log::group* g = s ? s->find_group(a[2]) : nullptr;
+    if (!g) return;
+    b.had.push_back(g->consumers.find(a[3]) != g->consumers.end());
+    const auto note = [&](const stream_log::nack& n) {
+        b.pel.push_back({n.id, n.owner ? std::string(n.owner->name) : std::string(), n.owner != nullptr, n.delivery_ms,
+                         n.count});
+    };
+    if (h == fnv1a("xclaim"))
+    {
+        stream_id id;
+        for (int i = 5; i < argc && id_of(a[i], id); ++i)
+            if (const auto it = g->pel.find(id); it != g->pel.end()) note(it->second);
+        return;
+    }
+    // XAUTOCLAIM looks at ten pending entries for each it may answer, from its start.
+    stream_id start;
+    if (!id_of(a[5], start)) return;
+    long long count = 100;
+    for (int i = 6; i + 1 < argc; ++i)
+        if (ieq(a[i], "count")) std::from_chars(a[i + 1].data(), a[i + 1].data() + a[i + 1].size(), count);
+    size_t attempts = static_cast<size_t>(std::clamp(count, 1LL, 1LL << 20)) * 10;
+    for (auto it = g->pel.lower_bound(start); it != g->pel.end() && attempts--; ++it) note(it->second);
+}
 
 void cache_instance::rrepl_effects(const std::vector<std::string>& a, std::string_view reply, int64_t ttl_before,
                                    std::vector<std::vector<std::string>>& out) const
@@ -335,7 +415,7 @@ void cache_instance::rrepl_effects(const std::vector<std::string>& a, std::strin
             const size_t was = c + 1 + i - 2;
             if (persist)
             {
-                if (was < m_rrepl_pre.size() && m_rrepl_pre[was] >= 0) names.push_back(f);
+                if (was < m_rrepl_pre.ttls.size() && m_rrepl_pre.ttls[was] >= 0) names.push_back(f);
             }
             else if (t)
             {
@@ -389,6 +469,122 @@ void cache_instance::rrepl_effects(const std::vector<std::string>& a, std::strin
         }
         if (add && p.id && (a[p.id] == "*" || a[p.id].ends_with("-*"))) v[p.id] = r.s;
         return out.push_back(std::move(v));
+    }
+    // A consumer group's deliveries go as Redis makes them repeatable: one XCLAIM ... FORCE JUSTID per entry handed
+    // out, XGROUP SETID after new entries, and XGROUP CREATECONSUMER for a consumer nothing else creates.
+    const rrepl_before& pre = m_rrepl_pre;
+    const auto xclaim = [&](const std::string& k, const std::string& g, std::string_view owner, stream_id id,
+                            int64_t at, uint64_t count, const std::string& last) {
+        out.push_back({"XCLAIM", k, g, std::string(owner), "0", id.str(), "TIME", std::to_string(at), "RETRYCOUNT",
+                       std::to_string(count), "FORCE", "JUSTID", "LASTID", last});
+    };
+    if (h == fnv1a("xreadgroup"))
+    {
+        bool noack = false;
+        const size_t st = a.size() >= 7 ? streams_at(a, noack) : 0;
+        if (!st) return;
+        const size_t n = (a.size() - st - 1) / 2;
+        // Each stream's entries in the reply: pairs in an array under RESP2, a map under RESP3.
+        std::vector<const rnode*> got(n, nullptr);
+        const auto put = [&](const rnode& k, const rnode& v) {
+            for (size_t i = 0; i < n; ++i)
+                if (a[st + 1 + i] == k.s) got[i] = &v;
+        };
+        if (parsed && r.t == '%')
+            for (size_t i = 0; i + 1 < r.k.size(); i += 2) put(r.k[i], r.k[i + 1]);
+        else if (parsed && r.t == '*')
+            for (const rnode& p : r.k)
+                if (p.k.size() == 2) put(p.k[0], p.k[1]);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const std::string& k = a[st + 1 + i];
+            const stream_log* s = m_store.stream_get(k);
+            const stream_log::group* g = s ? s->find_group(a[2]) : nullptr;
+            if (!g) continue;
+            const std::string last0 = i < pre.last.size() ? pre.last[i] : std::string("0-0");
+            stream_id before;
+            id_of(last0, before);
+            size_t told = 0;
+            bool fresh = false;
+            // Reads of a consumer's own pending entries change nothing a replica keeps.
+            if (got[i] && a[st + 1 + n + i] == ">")
+                for (const rnode& e : got[i]->k)
+                {
+                    stream_id id;
+                    if (e.k.empty() || !id_of(e.k[0].s, id)) continue;
+                    fresh |= id > before;
+                    if (noack) continue;
+                    const auto it = g->pel.find(id);
+                    if (it == g->pel.end() || !it->second.owner) continue;
+                    xclaim(k, a[2], it->second.owner->name, id, it->second.delivery_ms, it->second.count, last0);
+                    ++told;
+                }
+            if (fresh)
+            {
+                out.push_back({"XGROUP", "SETID", k, a[2], g->last.str(), "ENTRIESREAD", std::to_string(g->entries_read)});
+                ++told;
+            }
+            const bool had = i < pre.had.size() && pre.had[i];
+            if (!had && g->consumers.find(a[3]) != g->consumers.end() && (noack || told == 0))
+                out.push_back({"XGROUP", "CREATECONSUMER", k, a[2], a[3]});
+        }
+        return;
+    }
+    if (h == fnv1a("xclaim") || h == fnv1a("xautoclaim"))
+    {
+        const bool autoc = h == fnv1a("xautoclaim");
+        const stream_log* s = a.size() >= 6 ? m_store.stream_get(key) : nullptr;
+        const stream_log::group* g = s ? s->find_group(a[2]) : nullptr;
+        if (!g) return;
+        const std::string last = g->last.str();
+        // What it took: the reply's entries, or their ids under JUSTID.
+        std::vector<stream_id> took;
+        const rnode* list = !parsed ? nullptr : autoc ? (r.k.size() >= 2 ? &r.k[1] : nullptr) : &r;
+        if (list)
+            for (const rnode& e : list->k)
+            {
+                stream_id id;
+                if (id_of(e.k.empty() ? std::string_view(e.s) : std::string_view(e.k[0].s), id)) took.push_back(id);
+            }
+        const auto taken = [&](stream_id id) { return std::find(took.begin(), took.end(), id) != took.end(); };
+        const auto claimed = [&](stream_id id) {
+            const auto it = g->pel.find(id);
+            if (it != g->pel.end() && it->second.owner)
+                xclaim(key, a[2], it->second.owner->name, id, it->second.delivery_ms, it->second.count, last);
+        };
+        // A pending entry whose stream entry is gone left the group, told as its owner's claim or as an XACK.
+        const auto dropped = [&](const rrepl_before::pending& p) {
+            if (p.owned) xclaim(key, a[2], p.owner, p.id, p.at, p.count, last);
+            else out.push_back({"XACK", key, a[2], p.id.str()});
+        };
+        size_t told = 0;
+        if (autoc)
+            for (const rrepl_before::pending& p : pre.pel)
+            {
+                const size_t was = out.size();
+                if (taken(p.id)) claimed(p.id);
+                else if (g->pel.find(p.id) == g->pel.end()) dropped(p);
+                told += out.size() - was;
+            }
+        else
+        {
+            stream_id id;
+            for (size_t i = 5; i < a.size() && id_of(a[i], id); ++i)
+            {
+                const size_t was = out.size();
+                if (taken(id)) claimed(id);
+                else
+                    for (const rrepl_before::pending& p : pre.pel)
+                        if (p.id == id && g->pel.find(id) == g->pel.end()) dropped(p);
+                told += out.size() - was;
+            }
+            if (told == 0 && has_opt(a, 6, "lastid"))
+                out.push_back({"XGROUP", "SETID", key, a[2], last, "ENTRIESREAD", std::to_string(g->entries_read)});
+        }
+        const bool had = !pre.had.empty() && pre.had[0];
+        if (!had && took.empty() && g->consumers.find(a[3]) != g->consumers.end())
+            out.push_back({"XGROUP", "CREATECONSUMER", key, a[2], a[3]});
+        return;
     }
     if (h == fnv1a("spop"))
     {
