@@ -10,6 +10,8 @@
 #   * a node that reconnects without the bans made while it was away
 #   * a node's own address banned by a ban another node sent, which would cut the two apart
 #   * a ban sent back and forth between the nodes without end
+#   * a network's ban sent as what a narrower entry at its first address holds, a list's (so not at all) or a shorter
+#     ban's (so with that one's time)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -67,7 +69,7 @@ inb() { nsenter -t "$NSB" -n -- "$@"; }
 inc() { nsenter -t "$NSC" -n -- "$@"; }
 inb ip link set lo up; inb ip addr add "$B/16" dev snb1; inb ip link set snb1 up
 inc ip link set lo up
-for a in 10.81.0.3 10.81.0.4 10.81.0.5; do inc ip addr add "$a/16" dev snc1; done
+for a in 10.81.0.3 10.81.0.4 10.81.0.5 10.81.0.7 10.81.0.9; do inc ip addr add "$a/16" dev snc1; done
 inc ip link set snc1 up
 
 for n in a b; do
@@ -81,7 +83,8 @@ grep -q "daemon started" "$TMPB/daemon.log" || { echo "  FATAL: the second daemo
 bcli() { inb env HOME="$TMPB/home" SOCKETLEY_SOCKET="$TMPB/daemon.sock" "$BIN" "$@"; }
 
 mkdir -p "$T/site"; echo hello > "$T/site/index.html"
-out=$("$BIN" create shield sh -p "$P" --nodes "$T/nodes-a" -s 2>&1); check "shield a is made" "$out" ""
+echo 10.81.0.6 > "$T/drop-a.txt"
+out=$("$BIN" create shield sh -p "$P" --nodes "$T/nodes-a" --blocklist "$T/drop-a.txt" -s 2>&1); check "shield a is made" "$out" ""
 out=$(bcli create shield sh -p "$P" --nodes "$T/nodes-b" -s 2>&1); check "shield b is made" "$out" ""
 "$BIN" create web site -p "$SP" --bind "$A" --root "$T/site" --shield sh -s >/dev/null 2>&1
 bcli create web site -p "$SP" --bind "$B" --root "$T/site" --shield sh -s >/dev/null 2>&1
@@ -104,6 +107,15 @@ check "and the ban is not sent back and forth" "$("$BIN" stats sh 2>&1 | sed -n 
 
 "$BIN" sh unban 10.81.0.3 >/dev/null 2>&1
 check "an unban at a lifts it at b" "$(until_is hello 10.81.0.3 $B)" hello
+
+# A network banned by hand whose first address a's list names alone: b is told of the network.
+"$BIN" sh ban 10.81.0.6/31 1h >/dev/null 2>&1
+check "a network's ban reaches b past a list entry at its first address" "$(until_is closed 10.81.0.7 $B)" closed
+# A network banned by hand over a 10-minute ban of its first address: b holds the network's hour, not the 10 minutes.
+"$BIN" sh ban 10.81.0.8 10m >/dev/null 2>&1
+"$BIN" sh ban 10.81.0.8/31 1h >/dev/null 2>&1
+until_is closed 10.81.0.9 $B >/dev/null
+has "b holds the network's own time" "$(bcli sh why 10.81.0.9 2>&1)" "banned as 10.81.0.8/31, node from a[^,]*, (59m|1h)"
 
 has "b never bans a's address" "$(bcli sh ban $A 2>&1)" "never banned \(a node of --nodes\)"
 # b away, a bans; b back, and given what it missed.
