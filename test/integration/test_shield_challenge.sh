@@ -15,6 +15,8 @@
 #   * a crawler let through on its User-Agent alone, or a real one asked to run JavaScript it cannot
 #   * --challenge no-crawlers still letting crawlers through
 #   * the proxy not asking, or not passing what it lets through to its backend
+#   * the proxy closing the connection after its page or its pass, or keeping one a wrong answer came on; a HEAD
+#     answered with a body; pipelined navigations answered out of order or not at all
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -157,6 +159,137 @@ check "and passes curl to its backend" "$(get $PP /index.html) $(cat "$T/body")"
 S=$(solve $PP /gate/index.html)
 CK=$(printf '%s\n' "$S" | sed -n 's/^right:303://p')
 check "and a solved browser too" "$(get $PP /index.html -A "$MOZ" -H 'Sec-Fetch-Mode: navigate' -H "Cookie: $CK") $(cat "$T/body")" "200 hello"
+
+# One connection through it all: the page, its answer and then the content, with nothing closed on the way; a wrong
+# answer closes; HEAD is answered without a body; two pipelined navigations are answered both, in their order.
+KA=$(inb python3 -I - "$PP" "$MOZ" "$H" "$C" <<'PY'
+import hashlib, re, socket, sys, urllib.parse
+port, ua, host, me = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+class Conn:
+    def __init__(self):
+        self.s = socket.create_connection((host, port), timeout=5, source_address=(me, 0))
+        self.buf = b""
+    def fill(self):
+        d = self.s.recv(65536)
+        if not d:
+            raise EOFError
+        self.buf += d
+    def answer(self, head_only=False):
+        while b"\r\n\r\n" not in self.buf:
+            self.fill()
+        h, _, self.buf = self.buf.partition(b"\r\n\r\n")
+        lines = h.decode("latin-1").split("\r\n")
+        hdr = {k.strip().lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:])}
+        n = 0 if head_only else int(hdr.get("content-length", "0"))
+        while len(self.buf) < n:
+            self.fill()
+        body, self.buf = self.buf[:n], self.buf[n:]
+        return int(lines[0].split()[1]), hdr, body.decode("latin-1")
+    def ask(self, path, extra="", method="GET"):
+        self.s.sendall(("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nSec-Fetch-Mode: navigate\r\n%s\r\n"
+                        % (method, path, host, ua, extra)).encode())
+    def closed(self):
+        try:
+            self.s.settimeout(2)
+            return self.s.recv(1) == b""
+        except socket.timeout:
+            return False
+        except ConnectionError:
+            return True
+def solve(body):
+    t, b, r = (re.search(' data-%s="([^"]*)"' % k, body).group(1) for k in "tbr")
+    bits, n = int(b), 0
+    while int.from_bytes(hashlib.sha256(("%s:%d" % (t, n)).encode()).digest()[:4], "big") >> (32 - bits):
+        n += 1
+    return t, n, r
+def ok(t, n, bits):
+    return int.from_bytes(hashlib.sha256(("%s:%d" % (t, n)).encode()).digest()[:4], "big") >> (32 - bits) == 0
+out = []
+try:
+    c = Conn(); local = c.s.getsockname()
+    c.ask("/gate/index.html"); st, h, body = c.answer()
+    out.append("page:%d:%s" % (st, h.get("connection", "-")))
+    t, n, r = solve(body)
+    c.ask("/.socketley/challenge?" + urllib.parse.urlencode({"t": t, "n": str(n), "r": r}))
+    st, h, _ = c.answer(); ck = (h.get("set-cookie") or "").split(";")[0]
+    out.append("pass:%d:%s:%s" % (st, h.get("connection", "-"), "cookie" if ck else "none"))
+    c.ask("/gate/index.html", "Cookie: %s\r\n" % ck); st, h, body = c.answer()
+    out.append("content:%d:%s:%s" % (st, body.strip(), "same" if c.s.getsockname() == local else "other"))
+except EOFError:
+    out.append("closed after %d answers" % len(out))
+try:
+    c = Conn(); c.ask("/gate/index.html"); _, _, body = c.answer(); t, n, r = solve(body)
+    bits = int(re.search(' data-b="([0-9]*)"', body).group(1))
+    w = n + 1
+    while ok(t, w, bits):
+        w += 1
+    c.ask("/.socketley/challenge?" + urllib.parse.urlencode({"t": t, "n": str(w), "r": r}))
+    st, h, _ = c.answer()
+    out.append("wrong:%d:%s:%s" % (st, h.get("connection", "-"), "closed" if c.closed() else "open"))
+except EOFError:
+    out.append("wrong: closed before its answer")
+try:
+    c = Conn(); c.ask("/gate/index.html", method="HEAD"); st, h, body = c.answer(head_only=True)
+    c.s.settimeout(1)
+    try:
+        c.fill()
+    except socket.timeout:
+        pass
+    extra = len(c.buf)
+    c.s.settimeout(5)
+    c.ask("/gate/index.html"); st2, _, body2 = c.answer()
+    out.append("head:%d:%s:next %d %s" % (st, "nobody" if extra == 0 else "body %d" % extra, st2,
+                                          "page" if "data-t=" in body2 else "other"))
+except EOFError:
+    out.append("head: closed")
+try:
+    c = Conn()
+    c.s.sendall("".join("GET /gate/index.html?n=%d HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nSec-Fetch-Mode: navigate\r\n\r\n"
+                        % (i, host, ua) for i in (1, 2)).encode())
+    rs = [re.search(' data-r="([^"]*)"', c.answer()[2]).group(1) for _ in (1, 2)]
+    out.append("pipelined:" + ",".join(rs))
+except EOFError:
+    out.append("pipelined: closed")
+def count(c):
+    got = []
+    try:
+        while True:
+            st, h, body = c.answer()
+            got.append("%d%s" % (st, "c" if h.get("connection") == "close" else ""))
+    except (EOFError, socket.timeout, ConnectionError):
+        pass
+    return got
+def page_get(i):
+    return "GET /gate/index.html?n=%d HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nSec-Fetch-Mode: navigate\r\n\r\n" % (i, host, ua)
+c = Conn(); c.s.settimeout(3)
+c.s.sendall("".join(page_get(i) for i in range(9)).encode())
+out.append("deep:" + ",".join(count(c)))
+c = Conn(); c.ask("/gate/index.html"); _, _, body = c.answer(); t, n, r = solve(body)
+bits = int(re.search(' data-b="([0-9]*)"', body).group(1))
+w = n + 1
+while ok(t, w, bits):
+    w += 1
+wrong = "GET /.socketley/challenge?%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n\r\n" % (
+    urllib.parse.urlencode({"t": t, "n": str(w), "r": r}), host, ua)
+c.s.settimeout(3)
+c.s.sendall(("".join(page_get(i) for i in range(4)) + wrong + "".join(page_get(i) for i in range(4, 8))).encode())
+out.append("wrongmid:" + ",".join(count(c)))
+c = Conn(); c.ask("/gate/index.html"); st, _, body = c.answer()
+out.append("after:%d:%s" % (st, "page" if "data-t=" in body else "other"))
+print("\n".join(out))
+PY
+)
+has "the page keeps its connection open" "$KA" "^page:200:(-|keep-alive)$"
+has "so does the answer that gives the cookie" "$KA" "pass:303:(-|keep-alive):cookie"
+has "and the content comes on that same connection" "$KA" "content:200:hello:same"
+has "a wrong answer closes" "$KA" "wrong:303:close:closed"
+has "HEAD is answered without a body, and the connection goes on" "$KA" "head:200:nobody:next 200 page"
+has "two pipelined navigations are answered in their order" "$KA" "pipelined:/gate/index.html\?n=1,/gate/index.html\?n=2"
+# Answers given inside an answer go eight deep, and the ninth is answered with a close; a wrong answer among pipelined
+# pages closes after its own, and the worker serves the next connection (a freed connection touched would end it).
+has "nine pipelined navigations: all answered, the ninth with a close" "$KA" "deep:(200,){8}200c$"
+has "a wrong answer among pipelined pages: the four before it, then its own closing" "$KA" "wrongmid:200,200,200,200,303c$"
+has "and the worker serves the next connection" "$KA" "after:200:page"
 
 # Crawlers: a verified Googlebot goes through after its names are looked up; the others are asked.
 crawl() { local r; for _ in $(seq 1 30); do r=$(C=$2 get "$1" /index.html -A "$GBOT"); [ "$r" != 503 ] && break; sleep 0.2; done
