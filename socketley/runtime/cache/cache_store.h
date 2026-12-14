@@ -18,6 +18,7 @@
 #include "key_table.h"
 #include "zskiplist.h"
 #include "stream_log.h"
+#include "member_ttl.h"
 #include "cache_ext.h"
 #include "../../shared/util/heap_cost.h"
 
@@ -112,6 +113,7 @@ using stream_inner = stream_log;
 using stream_map = key_table<stream_inner>;
 using ext_map = key_table<ext_value>;
 using expiry_map = key_table<std::chrono::steady_clock::time_point>;
+using mttl_map = key_table<member_deadlines>;
 using channel_map = std::unordered_map<std::string, std::unordered_set<int>, string_hash, string_equal>;
 
 enum eviction_policy : uint8_t
@@ -238,6 +240,9 @@ public:
     // sreplace_refused, with dest untouched, when the result has no room.
     static constexpr size_t sreplace_refused = static_cast<size_t>(-1);
     size_t sreplace(std::string_view dest, std::vector<std::string>&& members);
+    // The same for a STORE of the set algebra over `keys`, its members given the deadlines merged_member_ttls() says.
+    size_t sreplace_from(char op, std::string_view dest, const std::string_view* keys, size_t n,
+                         std::vector<std::string>&& members);
 
     // 1 moved, 0 not a member, -1 type conflict.
     int smove(std::string_view src, std::string_view dst, std::string_view member);
@@ -272,9 +277,10 @@ public:
     void flush_all(bool sync = false);
 
     // --- Hashes ---
-    // `created` is told whether the field is new, which is what HSET counts.
+    // `created` is told whether the field is new, which is what HSET counts; an overwritten field loses its
+    // deadline unless `keep_ttl`, as HINCRBY keeps it.
     bool hset(std::string_view key, std::string_view field, std::string_view val,
-              bool* created = nullptr);
+              bool* created = nullptr, bool keep_ttl = false);
     std::optional<std::string_view> hget(std::string_view key, std::string_view field) const;
     bool hdel(std::string_view key, std::string_view field);
     int hlen(std::string_view key) const;
@@ -311,7 +317,73 @@ public:
         settle_tables_now();
     }
     void settle_tables_now();
-    bool has_expiry_keys() const { return !m_expiry.empty(); }
+    bool has_expiry_keys() const { return !m_expiry.empty() || m_mttl_live != 0; }
+
+    // --- The deadlines of hash fields and set members (member_ttl.h), in unix milliseconds ---
+    // Whether any member of any key has a deadline: one test on a path while none does.
+    bool has_member_ttls() const { return m_mttl_live != 0; }
+    // The deadline of `m` in `key`, -1 for none.
+    int64_t member_ttl(std::string_view key, std::string_view m) const
+    {
+        if (m_mttl.empty()) return member_deadlines::none;
+        auto it = m_mttl.find(key);
+        return it == m_mttl.end() ? member_deadlines::none : it->second.get(m);
+    }
+    // Every deadline `key` holds, null when it never held one.
+    const member_deadlines* member_ttls(std::string_view key) const
+    {
+        if (m_mttl.empty()) return nullptr;
+        auto it = m_mttl.find(key);
+        return it == m_mttl.end() ? nullptr : &it->second;
+    }
+    // Whether `key` was ever given a member deadline, which is what makes Redis name its encoding listpackex.
+    bool member_ttl_capable(std::string_view key) const
+    {
+        const member_deadlines* d = member_ttls(key);
+        return d && !d->is_template();
+    }
+    // `m` of `key` due at `at`, or without a deadline when `at` is negative; the key is marked as holding them.
+    void set_member_ttl(std::string_view key, std::string_view m, int64_t at) { put_member_ttl(key, m, at, true); }
+    // The mark alone, for a value restored with it and no deadline.
+    void mark_member_ttl_capable(std::string_view key) { put_member_ttl(key, {}, member_deadlines::none, true, true); }
+    // A hash HIMPORT SET made, named a template until one of its fields is given a deadline.
+    void mark_template(std::string_view key)
+    {
+        put_member_ttl(key, {}, member_deadlines::none, true, true);
+        if (auto it = m_mttl.find(key); it != m_mttl.end()) it->second.set_template(true);
+    }
+    bool is_template(std::string_view key) const
+    {
+        const member_deadlines* d = member_ttls(key);
+        return d && d->is_template();
+    }
+    // Every hash HIMPORT SET made that is still a template, for INFO's hash_templates and hash_template_keys.
+    template <typename F> void each_template(F&& f) const
+    {
+        for (const auto& [k, d] : m_mttl)
+            if (d.is_template())
+                if (const hash_inner* h = hash_ptr(k)) f(*h);
+    }
+    // A member's deadline gone with the member, one test while no key ever had one.
+    void forget_member_ttl(std::string_view key, std::string_view m)
+    {
+        if (__builtin_expect(!m_mttl.empty(), 0)) put_member_ttl(key, m, member_deadlines::none, false);
+    }
+    // The members of `key` whose deadline is before `now` taken out, the key with them once empty, and told to the
+    // observer; answers how many went.
+    size_t expire_members(std::string_view key, int64_t now, bool active);
+    // The active sweep: the keys whose earliest deadline passed, until `budget` members went; `more` says the rest.
+    size_t sweep_member_ttls(int64_t now, size_t budget, bool& more);
+    // Told of each key's members that expired, for the notifications, the followers and the journal.
+    using member_expiry_observer = void (*)(void* ctx, std::string_view key, bool hash,
+                                            const std::vector<std::string>& members, bool key_gone, bool active);
+    void on_member_expired(member_expiry_observer fn, void* ctx) { m_on_mexp = fn; m_on_mexp_ctx = ctx; }
+    // How many keys have a member with a deadline, INFO's subexpiry.
+    size_t member_ttl_keys() const { return m_mttl_live; }
+    // The deadlines a STORE of the set algebra gives `members`, op 'i' (the nearest of the sources'), 'u' (the
+    // farthest) or 'd' (the first set's), -1 for none; empty when no source has one.
+    std::vector<int64_t> merged_member_ttls(char op, const std::string_view* keys, size_t n,
+                                            const std::vector<std::string>& members) const;
 
     // --- Millisecond-precision TTL ---
     bool set_expiry_ms(std::string_view key, int64_t ms);
@@ -826,6 +898,8 @@ private:
     void adopt_loaded_zset(std::string&& key, zset_inner&& members);
     void adopt_loaded_stream(std::string&& key, stream_inner&& s);
     void adopt_loaded_ext(std::string&& key, ext_value&& v);
+    void adopt_loaded_member_ttls(const std::string& key, const std::vector<std::pair<std::string, int64_t>>& due,
+                                  int64_t now);
 
     // Populate the eviction order from data already resident, needed when a
     // limit is switched on after the fact.
@@ -1079,7 +1153,9 @@ private:
              + m_list_elems     * list_elem_overhead
              + m_set_elems      * set_elem_overhead
              + m_hash_fields    * hash_field_overhead
-             + m_zset_members   * zset_member_overhead;
+             + m_zset_members   * zset_member_overhead
+             + m_mttl.size()    * key_entry_overhead
+             + m_mttl_members   * member_deadlines::per_member;
     }
 
     // Inline memory tracking — called on every set/del, must be fast
@@ -1100,6 +1176,24 @@ private:
     stream_map m_streams;
     ext_map m_ext;
     expiry_map m_expiry;
+    // The hash fields' and set members' own deadlines, by key, and each key by its earliest for the active sweep (the
+    // views name the table's own entries, which never move); how many keys hold one, and how many deadlines in all.
+    mttl_map m_mttl;
+    std::set<std::pair<int64_t, std::string_view>> m_mttl_due;
+    size_t m_mttl_live{0};
+    size_t m_mttl_members{0};
+    member_expiry_observer m_on_mexp{nullptr};
+    void* m_on_mexp_ctx{nullptr};
+    void put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only = false);
+    // The key's deadlines gone with the key.
+    void drop_member_ttls(std::string_view key);
+    // The deadlines of `src` given to `dst` too (COPY) or instead (RENAME).
+    void carry_member_ttls(std::string_view src, std::string_view dst, bool keep);
+    size_t member_ttl_cost(std::string_view key) const;
+    // A small hash's fields kept in the order Redis's listpackex keeps them, `f`'s deadline gone from `was` to `at`.
+    void listpackex_place(hash_inner& h, const member_deadlines& d, std::string_view f, int64_t was, int64_t at);
+    // A template hash's fields in Redis's template order: shorter names first, then by their bytes.
+    static void template_order(hash_inner& h);
     // key_table_erasures when the tables were last settled; none yet, so the first command settles.
     uint64_t m_settled_at{~uint64_t{0}};
     // Where the sweep goes on, and the table layout it is a position in: a rebuild moves entries, and the sweep starts

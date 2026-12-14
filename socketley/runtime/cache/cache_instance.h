@@ -63,6 +63,15 @@ struct client_meta
 {
     std::string lib_name, lib_ver;
     std::string user{"default"};
+    // HIMPORT PREPARE's fieldsets (cache_core_ttl.cpp): each name, its fields in template order, and for each of them
+    // the place its value takes in HIMPORT SET.
+    struct fieldset
+    {
+        std::string name;
+        std::vector<std::string> fields;
+        std::vector<uint32_t> order;
+    };
+    std::vector<fieldset> fieldsets;
 };
 
 struct client_connection
@@ -1380,6 +1389,18 @@ private:
     friend struct ext_ctx;
     // CLIENT, ACL, AUTH, HELLO, FUNCTION, HOTKEYS (cache_core_c.cpp).
     friend struct core_c;
+    // Hash fields' and set members' deadlines, HRANDFIELD, HIMPORT, S*CARD (cache_core_ttl.cpp).
+    friend struct core_ttl;
+    // Members expired by their deadlines, and those of them the active sweep took (INFO's expired_subkeys).
+    uint64_t m_stat_expired_subkeys{0};
+    uint64_t m_stat_expired_subkeys_active{0};
+    // The member deadlines of the keys a command names that passed, taken before it runs.
+    void expire_named_members(const std::string_view* args, int argc);
+    // The store told where to report a member's expiry, once per run.
+    void attach_member_expiry();
+    // HIMPORT SET for a key another shard owns, its fieldset spelled out for the owner (cache_core_ttl.cpp).
+    static bool himport_spelled(client_connection* conn, const std::string_view* args, int argc,
+                                std::vector<std::string>& out);
 public:
     // A command of the ext table, answered by protocol into the connection's buffer.
     static bool ext_owns(uint32_t h);

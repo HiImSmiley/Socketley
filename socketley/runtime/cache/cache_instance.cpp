@@ -948,6 +948,7 @@ bool cache_instance::setup(event_loop& loop)
     // timestamps and forcing this false would leave restored TTL keys immortal
     // until an unrelated command flipped it back.
     m_has_ttl_keys = m_store.has_expiry_keys();
+    attach_member_expiry();
 
     // Connect to master if follower.
     //
@@ -1457,6 +1458,13 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
         bool more = false;
         const auto t0 = std::chrono::steady_clock::now();
         auto expired_keys = m_store.sweep_some_expired(more);
+        // Hash fields and set members past their own deadlines, ten thousand a tick at most.
+        if (SOCKETLEY_UNLIKELY(m_store.has_member_ttls()))
+        {
+            bool members_left = false;
+            m_store.sweep_member_ttls(socketley::wall::now_ms(), 10000, members_left);
+            more = more || members_left;
+        }
         m_store.settle_tables();
         if (SOCKETLEY_UNLIKELY(m_xs != nullptr))
             ext_latency_add("expire-cycle", std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -7736,7 +7744,8 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
                 rb.append("end\n", 4);
                 break;
             }
-            const size_t card = m_store.sreplace(ps[0], std::move(out));
+            const char op = (th == fnv1a("sinterstore")) ? 'i' : (th == fnv1a("sunionstore")) ? 'u' : 'd';
+            const size_t card = m_store.sreplace_from(op, ps[0], ps.data() + first, n, std::move(out));
             if (card == cache_store::sreplace_refused) { rb.append("error: out of memory\n", 21); break; }
             replicate_command(line);
             rb.append(std::to_string(card)); rb.push_back('\n');
@@ -11472,6 +11481,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // unnamed hash reads `unknown` and is served where it was asked -- right
     // for a command that does not exist and wrong for a real one.
     const uint32_t cmd_hash = mh;
+    // The members of the keys it names that passed their own deadlines go first, so no command sees one.
+    if (SOCKETLEY_UNLIKELY(m_store.has_member_ttls()))
+        expire_named_members(args, argc);
     // Keyspace notifications for what the core's commands did (cache_core_a.cpp); one flag test while they are off.
     ks_scope ks_watch(*this, conn, args, argc, cmd_hash);
 
@@ -12492,7 +12504,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 for (const auto& m : out) resp::encode_bulk_into(rb, m);
                 break;
             }
-            const size_t card = m_store.sreplace(args[1], std::move(out));
+            const char op = (cmd_hash == fnv1a("sinterstore")) ? 'i' : (cmd_hash == fnv1a("sunionstore")) ? 'u' : 'd';
+            const size_t card = m_store.sreplace_from(op, args[1], args + first, n, std::move(out));
             if (card == cache_store::sreplace_refused) { resp::encode_error_code_into(rb, oom_msg); break; }
             // Replicated as the command, not as the result: the follower holds
             // the same sets, so it computes the same answer -- and shipping the
@@ -13253,6 +13266,10 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("smismember"):
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
+            if (m_has_ttl_keys) m_store.check_expiry(args[1]);
+            // A key of another type is refused, asked only once the set lookup missed.
+            if (!m_store.set_ptr(args[1]) && m_store.holds_other_type(args[1], 't'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
             resp::encode_array_header_into(rb, argc - 2);
             for (int i = 2; i < argc; ++i)
                 resp::encode_integer_into(rb, m_store.sismember(args[1], args[i]) ? 1 : 0);
@@ -13264,7 +13281,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
-            resp::encode_integer_into(rb, m_store.hexists(args[1], args[2]) ? 1 : 0);
+            const bool has = m_store.hexists(args[1], args[2]);
+            // A key of another type is refused, asked only once the field missed.
+            if (!has && !m_store.hash_ptr(args[1]) && m_store.holds_other_type(args[1], 'h'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
+            resp::encode_integer_into(rb, has ? 1 : 0);
             break;
         }
         case fnv1a("hincrby"):
@@ -13301,10 +13322,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
+            // A key of another type is refused, asked only once the first field missed.
+            const auto first = m_store.hget(args[1], args[2]);
+            if (!first && !m_store.hash_ptr(args[1]) && m_store.holds_other_type(args[1], 'h'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
             resp::encode_array_header_into(rb, argc - 2);
             for (int i = 2; i < argc; ++i)
             {
-                const auto v = m_store.hget(args[1], args[i]);
+                const auto v = i == 2 ? first : m_store.hget(args[1], args[i]);
                 if (v) resp::encode_bulk_into(rb, *v);
                 else   resp::encode_null_into(rb);
             }
@@ -13316,6 +13341,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 2) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const hash_inner* h = m_store.hash_ptr(args[1]);
+            if (!h && m_store.holds_other_type(args[1], 'h'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
             const bool want_keys = (cmd_hash == fnv1a("hkeys"));
             resp::encode_array_header_into(rb, h ? static_cast<int>(h->size()) : 0);
             if (h) for (const auto& [f, v] : *h)
@@ -13327,6 +13354,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             const auto v = m_store.hget(args[1], args[2]);
+            if (!v && !m_store.hash_ptr(args[1]) && m_store.holds_other_type(args[1], 'h'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
             resp::encode_integer_into(rb, v ? static_cast<int64_t>(v->size()) : 0);
             break;
         }
@@ -13404,11 +13433,29 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             uint64_t cur = 0;
             if (!parse_int_sv(args[2], cur))
             { resp::encode_error_into(rb, "invalid cursor"); break; }
+            if (m_has_ttl_keys) m_store.check_expiry(args[1]);
+            // A key of another type is refused before the options are read, as Redis does.
+            if (m_store.holds_other_type(args[1], cmd_hash == fnv1a("hscan") ? 'h' : cmd_hash == fnv1a("sscan") ? 't' : 'z'))
+            { resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value"); break; }
             std::string_view pat = "*";   // absent MATCH is everything; see above
             size_t want = 10;                       // Redis's own default COUNT
             std::string_view vpat; bool has_v = false, count_given = false;
+            // HSCAN's NOVALUES answers the fields alone.
+            bool novalues = false;
             for (int i = 3; i < argc; i += 2)
             {
+                if (fnv1a_lower(args[i]) == fnv1a("novalues"))
+                {
+                    // Redis answers a missing key's empty page before it reads the options.
+                    if (cmd_hash != fnv1a("hscan") && m_store.exists(args[1]))
+                    {
+                        resp::encode_error_into(rb, "NOVALUES option can only be used in HSCAN");
+                        return;
+                    }
+                    novalues = true;
+                    --i;
+                    continue;
+                }
                 if (i + 1 >= argc) { resp::encode_error_into(rb, "syntax error"); return; }
                 const uint32_t o = fnv1a_lower(args[i]);
                 if (o == fnv1a("match")) pat = args[i + 1];
@@ -13427,7 +13474,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (has_v && cmd_hash != fnv1a("hscan"))
             { resp::encode_error_into(rb, "syntax error"); return; }
             if (has_v && !count_given) want = 1000;
-            if (m_has_ttl_keys) m_store.check_expiry(args[1]);
 
             // Two elements: the cursor to come back with, then the flat list.
             // A hash and a zset emit two entries per element, a set one -- so
@@ -13441,7 +13487,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 std::vector<std::pair<std::string_view, std::string_view>> got;
                 next = m_store.hscan(args[1], cur, pat, want, got, has_v ? &vpat : nullptr);
                 for (const auto& [f, v] : got)
-                { resp::encode_bulk_into(body, f); resp::encode_bulk_into(body, v); n += 2; }
+                {
+                    resp::encode_bulk_into(body, f);
+                    ++n;
+                    if (novalues) continue;
+                    resp::encode_bulk_into(body, v);
+                    ++n;
+                }
             }
             else if (cmd_hash == fnv1a("sscan"))
             {

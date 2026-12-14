@@ -700,6 +700,7 @@ bool cache_store::srem(std::string_view key, std::string_view member)
     it->second.shrink_if_sparse();
     --m_set_elems;
     reshape(shape, shape_cost(it->second));
+    forget_member_ttl(key, member);
 
     if (it->second.empty())
     {
@@ -707,6 +708,7 @@ bool cache_store::srem(std::string_view key, std::string_view member)
         m_sets.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
+        if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
     }
     return true;
 }
@@ -850,6 +852,23 @@ size_t cache_store::sreplace(std::string_view dest, std::vector<std::string>&& m
     return n;
 }
 
+size_t cache_store::sreplace_from(char op, std::string_view dest, const std::string_view* keys, size_t n,
+                                  std::vector<std::string>&& members)
+{
+    if (__builtin_expect(m_mttl_live == 0, 1))
+        return sreplace(dest, std::move(members));
+    // Read before the destination, which may be one of the sources, is replaced.
+    const std::vector<int64_t> at = merged_member_ttls(op, keys, n, members);
+    std::vector<std::string> named;
+    if (!at.empty()) named = members;
+    const size_t card = sreplace(dest, std::move(members));
+    if (card == sreplace_refused || card == 0)
+        return card;
+    for (size_t j = 0; j < at.size(); ++j)
+        if (at[j] >= 0) set_member_ttl(dest, named[j], at[j]);
+    return card;
+}
+
 int cache_store::smove(std::string_view src, std::string_view dst,
                        std::string_view member)
 {
@@ -861,8 +880,12 @@ int cache_store::smove(std::string_view src, std::string_view dst,
     // Taken from the source only once the destination has it, so a failure
     // between the two cannot lose the member.
     const pin_source keep(*this, src);
+    // The member moves with its deadline, and one without replaces the deadline the destination's had.
+    const int64_t at = member_ttl(src, member);
     if (sadd(dst, member) < 0) return 0;
     srem(src, member);
+    if (at >= 0) set_member_ttl(dst, member, at);
+    else forget_member_ttl(dst, member);
     return 1;
 }
 
@@ -907,8 +930,8 @@ size_t cache_store::value_cost(std::string_view key) const
     };
     if (auto it = m_data.find(key);   it != m_data.end())   return value(it, 0);
     if (auto it = m_lists.find(key);  it != m_lists.end())  return value(it, list_elem_overhead);
-    if (auto it = m_sets.find(key);   it != m_sets.end())   return value(it, set_elem_overhead);
-    if (auto it = m_hashes.find(key); it != m_hashes.end()) return value(it, hash_field_overhead);
+    if (auto it = m_sets.find(key);   it != m_sets.end())   return value(it, set_elem_overhead) + member_ttl_cost(key);
+    if (auto it = m_hashes.find(key); it != m_hashes.end()) return value(it, hash_field_overhead) + member_ttl_cost(key);
     if (auto it = m_zsets.find(key);  it != m_zsets.end())  return value(it, zset_member_overhead);
     if (auto it = m_streams.find(key); it != m_streams.end()) return value(it, 0);
     if (auto it = m_ext.find(key); it != m_ext.end()) return entry_cost(it->first, it->second) - stored_string(it->first);
@@ -958,6 +981,9 @@ int cache_store::rename_key(std::string_view src, std::string_view dst, bool nx)
      && !move_one(m_ext,     nullptr,        src, dst, false))
         return -2;
 
+    // Its members' deadlines go with it.
+    if (__builtin_expect(!m_mttl.empty(), 0))
+        carry_member_ttls(src, dst, false);
     // The deadline travels with the key, which is what Redis does: renaming is
     // not a way to make an expiring key permanent.
     if (deadline_ms >= 0)
@@ -1023,6 +1049,8 @@ int cache_store::copy_key(std::string_view src, std::string_view dst, bool repla
     // never goes away.
     if (auto e = m_expiry.find(src); e != m_expiry.end())
         m_expiry.insert_or_assign(std::string(dst), e->second);
+    if (__builtin_expect(!m_mttl.empty(), 0))
+        carry_member_ttls(src, dst, true);
     return 1;
 }
 
@@ -1095,7 +1123,7 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
 // ─── Hashes ───
 
 bool cache_store::hset(std::string_view key, std::string_view field, std::string_view val,
-                       bool* created)
+                       bool* created, bool keep_ttl)
 {
     if (created) *created = false;
     check_expiry(key);
@@ -1120,6 +1148,9 @@ bool cache_store::hset(std::string_view key, std::string_view field, std::string
             track_sub(stored_string(old.size()));
             it->second.set(field, val);
             track_add(stored_string(val.size()));
+            // A field written anew forgets its deadline, as HSET's does in Redis.
+            if (!keep_ttl)
+                forget_member_ttl(key, field);
         }
         else
         {
@@ -1132,6 +1163,9 @@ bool cache_store::hset(std::string_view key, std::string_view field, std::string
             ++m_hash_fields;
             if (created) *created = true;
             track_add(stored_string(field.size()) + stored_string(val.size()));
+            // A template hash keeps its fields in template order, as Redis switches it to the wider template.
+            if (__builtin_expect(!m_mttl.empty(), 0) && is_template(key))
+                template_order(it->second);
         }
         reshape(shape, shape_cost(it->second));
         touch_lru(key);
@@ -1180,6 +1214,7 @@ bool cache_store::hdel(std::string_view key, std::string_view field)
     it->second.shrink_if_sparse();
     --m_hash_fields;
     reshape(shape, shape_cost(it->second));
+    forget_member_ttl(key, field);
 
     if (it->second.empty())
     {
@@ -1187,6 +1222,7 @@ bool cache_store::hdel(std::string_view key, std::string_view field)
         m_hashes.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
+        if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
     }
     return true;
 }
@@ -1287,14 +1323,20 @@ void cache_store::check_expiry(std::string_view key)
 {
     // Fast early-out: most workloads have no TTLs at all
     if (__builtin_expect(m_expiry.empty(), 1))
+    {
+        if (__builtin_expect(m_mttl_live != 0, 0))
+            expire_members(key, socketley::wall::now_ms(), false);
         return;
+    }
 
     auto it = m_expiry.find(key);
-    if (__builtin_expect(it == m_expiry.end(), 1))
+    if (__builtin_expect(it == m_expiry.end() || std::chrono::steady_clock::now() < it->second, 1))
+    {
+        // A key that stays may still have members past their own deadlines.
+        if (__builtin_expect(m_mttl_live != 0, 0))
+            expire_members(key, socketley::wall::now_ms(), false);
         return;
-
-    if (__builtin_expect(std::chrono::steady_clock::now() < it->second, 1))
-        return;
+    }
 
     // Expired — remove from all containers
     m_expiry.erase(it);
@@ -1360,6 +1402,225 @@ std::vector<std::string> cache_store::sweep_some_expired(bool& more)
     for (const auto& key : expired)
         del(key);
     return expired;
+}
+
+// ─── The deadlines of hash fields and set members ───
+
+void cache_store::put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only)
+{
+    auto it = m_mttl.find(key);
+    if (it == m_mttl.end())
+    {
+        if (!mark || (at < 0 && !mark_only))
+            return;
+        it = m_mttl.try_emplace(key).first;
+        track_add(stored_string(key));
+    }
+    if (mark_only)
+        return;
+    member_deadlines& d = it->second;
+    // A deadline turns a template hash into an ordinary one, as Redis converts it.
+    if (at >= 0) d.set_template(false);
+    const int64_t before = d.next();
+    const size_t  n0     = d.size();
+    const int64_t was    = d.get(m);
+    if (!d.set(m, at))
+        return;
+    if (auto h = m_hashes.find(key); h != m_hashes.end() && h->second.packed())
+        listpackex_place(h->second, d, m, was, at);
+    if (d.size() > n0) { ++m_mttl_members; track_add(stored_string(m)); }
+    else if (d.size() < n0) { --m_mttl_members; track_sub(stored_string(m)); }
+    const int64_t after = d.next();
+    if (before != after)
+    {
+        const std::string_view k = it->first.view();
+        if (before != member_deadlines::never) m_mttl_due.erase({ before, k });
+        if (after != member_deadlines::never) m_mttl_due.emplace(after, k);
+    }
+    if (n0 == 0 && !d.empty()) ++m_mttl_live;
+    else if (n0 != 0 && d.empty()) --m_mttl_live;
+}
+
+// Redis keeps a small hash whose fields have deadlines as one list, the fields with a deadline first by their
+// deadlines and the others after them, and moves a field only when its new deadline breaks that order; the same order
+// is kept here, so HGETALL lists the fields as Redis does.
+void cache_store::listpackex_place(hash_inner& h, const member_deadlines& d, std::string_view f, int64_t was,
+                                   int64_t at)
+{
+    std::vector<std::pair<std::string, std::string>> order;
+    order.reserve(h.size());
+    size_t i = h.size();
+    for (const auto& [name, val] : h)
+    {
+        if (name == f) i = order.size();
+        order.emplace_back(name, val);
+    }
+    if (i == order.size())
+        return;
+    const auto ttl = [&](size_t j) { return d.get(order[j].first); };
+    const bool later = at < 0 || (was >= 0 && at > was);
+    bool inplace;
+    if (later)
+    {
+        const bool next = i + 1 < order.size();
+        const int64_t adj = next ? ttl(i + 1) : -1;
+        inplace = !next || adj < 0 || (at >= 0 && at <= adj);
+    }
+    else
+    {
+        const bool prev = i > 0;
+        const int64_t adj = prev ? ttl(i - 1) : -1;
+        inplace = !prev || (adj >= 0 && at >= adj);
+    }
+    if (inplace)
+        return;
+    auto moved = std::move(order[i]);
+    order.erase(order.begin() + static_cast<std::ptrdiff_t>(i));
+    size_t to = order.size();
+    if (at >= 0)
+        for (size_t j = 0; j < order.size(); ++j)
+        {
+            const int64_t t = ttl(j);
+            if (t < 0 || t >= at) { to = j; break; }
+        }
+    order.insert(order.begin() + static_cast<std::ptrdiff_t>(to), std::move(moved));
+    const size_t shape = shape_cost(h);
+    hash_inner fresh;
+    for (const auto& [name, val] : order) fresh.set(name, val);
+    h = std::move(fresh);
+    reshape(shape, shape_cost(h));
+}
+
+void cache_store::template_order(hash_inner& h)
+{
+    std::vector<std::pair<std::string, std::string>> order;
+    order.reserve(h.size());
+    for (const auto& [name, val] : h) order.emplace_back(name, val);
+    std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
+        if (x.first.size() != y.first.size()) return x.first.size() < y.first.size();
+        return x.first < y.first;
+    });
+    hash_inner fresh;
+    for (const auto& [name, val] : order) fresh.set(name, val);
+    h = std::move(fresh);
+}
+
+void cache_store::drop_member_ttls(std::string_view key)
+{
+    auto it = m_mttl.find(key);
+    if (it == m_mttl.end())
+        return;
+    const member_deadlines& d = it->second;
+    if (!d.empty())
+    {
+        m_mttl_due.erase({ d.next(), it->first.view() });
+        --m_mttl_live;
+        m_mttl_members -= d.size();
+        d.each([&](std::string_view m, int64_t) { track_sub(stored_string(m)); });
+    }
+    track_sub(stored_string(it->first.view()));
+    m_mttl.erase(it);
+}
+
+void cache_store::carry_member_ttls(std::string_view src, std::string_view dst, bool keep)
+{
+    auto it = m_mttl.find(src);
+    if (it == m_mttl.end())
+        return;
+    // Copied out first, since the insert below may rebuild the table the source sits in.
+    member_deadlines d = it->second;
+    if (!keep)
+        drop_member_ttls(src);
+    drop_member_ttls(dst);
+    mark_member_ttl_capable(dst);
+    d.each([&](std::string_view m, int64_t at) { put_member_ttl(dst, m, at, true); });
+    if (d.is_template()) mark_template(dst);
+}
+
+size_t cache_store::member_ttl_cost(std::string_view key) const
+{
+    const member_deadlines* d = member_ttls(key);
+    if (!d)
+        return 0;
+    size_t c = key_entry_overhead + stored_string(key) + d->size() * member_deadlines::per_member;
+    d->each([&](std::string_view m, int64_t) { c += stored_string(m); });
+    return c;
+}
+
+size_t cache_store::expire_members(std::string_view key, int64_t now, bool active)
+{
+    auto it = m_mttl.find(key);
+    if (it == m_mttl.end() || it->second.next() >= now)
+        return 0;
+    std::vector<std::string> gone;
+    it->second.each([&](std::string_view m, int64_t at) {
+        if (at < now) gone.emplace_back(m);
+    });
+    // Owned, because the view may name the entry the last member's removal erases.
+    const std::string k(key);
+    const bool hash = m_hashes.find(k) != m_hashes.end();
+    if (!hash && m_sets.find(k) == m_sets.end())
+    {
+        drop_member_ttls(k);
+        return 0;
+    }
+    for (const auto& m : gone)
+    {
+        if (hash) hdel(k, m);
+        else      srem(k, m);
+        // A deadline whose member was already gone goes too, so the sweep cannot meet it again.
+        forget_member_ttl(k, m);
+    }
+    const bool key_gone = hash ? m_hashes.find(k) == m_hashes.end() : m_sets.find(k) == m_sets.end();
+    if (m_on_mexp)
+        m_on_mexp(m_on_mexp_ctx, k, hash, gone, key_gone, active);
+    return gone.size();
+}
+
+size_t cache_store::sweep_member_ttls(int64_t now, size_t budget, bool& more)
+{
+    size_t done = 0;
+    more = false;
+    while (!m_mttl_due.empty() && m_mttl_due.begin()->first < now)
+    {
+        if (done >= budget)
+        {
+            more = true;
+            break;
+        }
+        done += expire_members(m_mttl_due.begin()->second, now, true);
+    }
+    return done;
+}
+
+std::vector<int64_t> cache_store::merged_member_ttls(char op, const std::string_view* keys, size_t n,
+                                                     const std::vector<std::string>& members) const
+{
+    std::vector<const member_deadlines*> src;
+    bool any = false;
+    for (size_t i = 0; i < n; ++i)
+    {
+        src.push_back(member_ttls(keys[i]));
+        any = any || (src.back() && !src.back()->empty() && (op != 'd' || i == 0));
+    }
+    std::vector<int64_t> out;
+    if (!any)
+        return out;
+    out.assign(members.size(), member_deadlines::none);
+    for (size_t j = 0; j < members.size(); ++j)
+    {
+        int64_t best = member_deadlines::none;
+        for (size_t i = 0; i < (op == 'd' ? 1 : n); ++i)
+        {
+            if (!src[i]) continue;
+            const int64_t at = src[i]->get(members[j]);
+            if (at < 0) continue;
+            // A source without a deadline is passed over: the member takes one of the deadlines the others give.
+            if (best < 0 || (op == 'u' ? at > best : at < best)) best = at;
+        }
+        out[j] = best;
+    }
+    return out;
 }
 
 bool cache_store::set_expiry_ms(std::string_view key, int64_t ms)
@@ -2289,6 +2550,7 @@ bool cache_store::spop(std::string_view key, std::string& out)
     it->second.shrink_if_sparse();
     --m_set_elems;
     reshape(shape, shape_cost(it->second));
+    forget_member_ttl(key, out);
 
     if (it->second.empty())
     {
@@ -2296,6 +2558,7 @@ bool cache_store::spop(std::string_view key, std::string& out)
         m_sets.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
+        if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
     }
     else
         touch_lru(key);
@@ -2445,7 +2708,7 @@ cache_store::incr_result cache_store::hincrby(std::string_view key, std::string_
     char buf[24];
     auto [end, ec2] = std::to_chars(buf, buf + sizeof(buf), val);
     (void)ec2;
-    if (hset(key, field, std::string_view(buf, static_cast<size_t>(end - buf))))
+    if (hset(key, field, std::string_view(buf, static_cast<size_t>(end - buf)), nullptr, true))
         return incr_result::ok;
     // hset() refuses for room or for a key of another kind, which the key itself tells apart.
     const std::string_view held = type(key);
@@ -2786,6 +3049,8 @@ void retire(T& v)
 // soon as any read path reached the key before the 500 ms sweep did.
 bool cache_store::drop_value(std::string_view key)
 {
+    if (__builtin_expect(!m_mttl.empty(), 0))
+        drop_member_ttls(key);
     // Use transparent find + erase-by-iterator to avoid allocating std::string(key)
     if (auto it = m_data.find(key); it != m_data.end())
     {
@@ -3091,6 +3356,25 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         emit();
     }
 
+    // Each hash field's and set member's deadline, as the HPEXPIREAT or SPEXPIREAT that gives it.
+    for (const auto& [k, d] : m_mttl)
+    {
+        const std::string_view key = k.view();
+        if (theirs(key) || d.empty())
+            continue;
+        const bool hash = m_hashes.find(key) != m_hashes.end();
+        d.each([&](std::string_view m, int64_t at) {
+            const std::string when = std::to_string(at);
+            const std::string_view a[] = { hash ? "HPEXPIREAT" : "SPEXPIREAT", key, when,
+                                           hash ? "FIELDS" : "MEMBERS", "1", m };
+            cmd.append("rapply ");
+            cmd.append(key);
+            cmd.push_back(' ');
+            stream_args_encode(cmd, a, 6);
+            emit();
+        });
+    }
+
     // ─── TTLs, in milliseconds ──────────────────────────────────────────────
     // pexpire rather than expire, because the cast truncated a key with 500 ms
     // left to `expire key 0`, which the `> 0` test then dropped and the key
@@ -3133,7 +3417,7 @@ static int64_t expiry_left_ms(uint8_t flag, int64_t v, int64_t wall_now_ms)
 // Append-only: an older build reads a dump it does not know the types in,
 // which is why a new one goes on the end and never in the middle.
 enum : uint8_t { TYPE_STRING = 0, TYPE_LIST = 1, TYPE_SET = 2, TYPE_HASH = 3,
-                 TYPE_ZSET = 4, TYPE_STREAM = 5, TYPE_EXT = 6, TYPE_BLESS = 7 };
+                 TYPE_ZSET = 4, TYPE_STREAM = 5, TYPE_EXT = 6, TYPE_BLESS = 7, TYPE_MTTL = 8 };
 
 void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
                               uint32_t shard_count)
@@ -3201,6 +3485,14 @@ void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
         }
     for (const auto& k : other.m_blessed)
         if (mine(k)) bless(k, true);
+    for (const auto& [k, d] : other.m_mttl)
+        if (mine(k))
+        {
+            const std::string_view key = k.view();
+            mark_member_ttl_capable(key);
+            d.each([&](std::string_view m, int64_t at) { set_member_ttl(key, m, at); });
+            if (d.is_template()) mark_template(key);
+        }
 }
 
 bool cache_store::save(std::string_view path, std::string_view prefix) const
@@ -3307,6 +3599,13 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
     }
     // A blessed key's mark follows every value, as its key alone.
     for (const auto& key : m_blessed) total_size += 1 + 4 + key.size();
+    // So do the members' deadlines, each key's as its count and (member, unix ms) pairs.
+    for (const auto& [key, d] : m_mttl)
+    {
+        if (d.is_template()) continue;
+        total_size += 1 + 4 + key.size() + 4;
+        d.each([&](std::string_view m, int64_t) { total_size += 4 + m.size() + 8; });
+    }
 
     // Phase 2: mmap temp file and serialize directly into mapped region
     //
@@ -3447,6 +3746,16 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
         emit_expiry(key);
     }
     for (const auto& key : m_blessed) emit_key(TYPE_BLESS, key);
+    for (const auto& [key, d] : m_mttl)
+    {
+        if (d.is_template()) continue;
+        emit_key(TYPE_MTTL, key);
+        emit_u32(static_cast<uint32_t>(d.size()));
+        d.each([&](std::string_view m, int64_t at) {
+            emit_string(m);
+            emit_i64(at);
+        });
+    }
 
     // A dump the disk could not take is no dump, and the one before it stays in place.
     const bool synced = msync(map, total_size, MS_SYNC) == 0;
@@ -3581,6 +3890,10 @@ void cache_store::flush_all(bool sync)
     m_hash_fields  = 0;
     m_zset_members = 0;
     m_expiry.clear();
+    m_mttl_due.clear();
+    m_mttl.clear();
+    m_mttl_live    = 0;
+    m_mttl_members = 0;
     m_current_memory = 0;
     m_lru.clear();
 }
@@ -3795,6 +4108,22 @@ bool cache_store::load_v2(const char* data, size_t size, uint32_t owner_index, u
             case TYPE_BLESS:
                 if (keep && this->type(key) != "none") bless(key, true);
                 break;
+            case TYPE_MTTL:
+            {
+                uint32_t count = 0;
+                if (!read_u32(count)) return false;
+                std::vector<std::pair<std::string, int64_t>> due;
+                for (uint32_t i = 0; i < count; i++)
+                {
+                    std::string member;
+                    int64_t at = 0;
+                    if (!read_string(member) || !read_i64(at)) return false;
+                    due.emplace_back(std::move(member), at);
+                }
+                if (keep)
+                    adopt_loaded_member_ttls(key, due, wall_now_ms);
+                break;
+            }
             default:
                 return false;
         }
@@ -3985,6 +4314,24 @@ bool cache_store::load_v2_stream(std::ifstream& file)
             case TYPE_BLESS:
                 if (this->type(key) != "none") bless(key, true);
                 break;
+            case TYPE_MTTL:
+            {
+                uint32_t count = 0;
+                file.read(reinterpret_cast<char*>(&count), sizeof(count));
+                if (!file) return false;
+                std::vector<std::pair<std::string, int64_t>> due;
+                for (uint32_t i = 0; i < count; i++)
+                {
+                    std::string member;
+                    int64_t at = 0;
+                    if (!read_string(member)) return false;
+                    file.read(reinterpret_cast<char*>(&at), sizeof(at));
+                    if (!file) return false;
+                    due.emplace_back(std::move(member), at);
+                }
+                adopt_loaded_member_ttls(key, due, wall_now_ms);
+                break;
+            }
             default:
                 return false;
         }
@@ -4099,6 +4446,27 @@ void cache_store::adopt_loaded_stream(std::string&& key, stream_inner&& s)
     auto it = m_streams.insert_or_assign(std::move(key), std::move(s)).first;
     track_add(entry_cost(it->first, it->second));
     touch_lru(it->first);
+}
+
+// A key's member deadlines as a dump holds them: the members already past theirs are not restored, the key with
+// them once none is left, as Redis's load skips them.
+void cache_store::adopt_loaded_member_ttls(const std::string& key,
+                                           const std::vector<std::pair<std::string, int64_t>>& due, int64_t now)
+{
+    const bool hash = m_hashes.find(key) != m_hashes.end();
+    if (!hash && m_sets.find(key) == m_sets.end())
+        return;
+    mark_member_ttl_capable(key);
+    for (const auto& [m, at] : due)
+    {
+        if (at < now)
+        {
+            if (hash) hdel(key, m);
+            else srem(key, m);
+        }
+        else if (hash ? hexists(key, m) : sismember(key, m))
+            set_member_ttl(key, m, at);
+    }
 }
 
 void cache_store::rebuild_lru()
@@ -4224,6 +4592,8 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         if (__builtin_expect(m_evict_log != nullptr, 0) && m_evict_log->size() < evict_log_max)
             m_evict_log->push_back(victim);
 
+        if (__builtin_expect(!m_mttl.empty(), 0))
+            drop_member_ttls(victim);
         // Delete from whichever container holds it
         if (auto it = m_data.find(victim); it != m_data.end())
         {
