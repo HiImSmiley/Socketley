@@ -5266,6 +5266,23 @@ project "fuzz_state_json"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the JSON type's document reader and writer, and its path language ───
+
+project "fuzz_json_path"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_json_path.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: import's merge of a document into a runtime, against one restored from its state ───
 
 project "fuzz_edit_merge"

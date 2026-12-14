@@ -3394,6 +3394,39 @@ def searchtokenizer_seeds():
     }
 
 
+# fuzz_json_path: byte 0 even, a document read with the precision its next bits name; odd, a path, a NUL and the
+# document it runs against.
+
+def jsonpath_seeds():
+    doc = (b'{"store":{"book":[{"t":"A","p":8.95,"tags":["x"]},{"t":"B","p":12.99,"isbn":"0-1"}],'
+           b'"bike":{"color":"red","p":19.95}},"n":10,"ok":true,"z":null,"e":[]}')
+    paths = {
+        "root": "$", "legacy_dot": ".store.bike.color", "legacy_bare": "store.book[0].t", "descent": "$..p",
+        "wild": "$.store.*", "slice": "$.store.book[-1:]", "step": "$.store.book[::2]", "union": "$['n','ok']",
+        "indexes": "$.store.book[0,1,-1].t", "filter": "$.store.book[?(@.p<10 && @.tags)].t",
+        "filter_bare": "$.store.book[?@.isbn]", "regex": '$..book[?(@.t =~ "^[AB]$")]',
+        "ops": "$..book[?(@.t in [\"A\"] || @.tags anyof [\"x\"] || @.t size 1 || @.e empty true)]",
+        "functions": "$.store.book[*].p.sum()", "length": "$.store.book.length()", "keys": "$.store~",
+        "arith": "$.n * 2 + $.store.bike.p / 4 - 1 % 3", "concat": '$.store.bike.color.concat("x", $.store.bike.color)',
+        "nested_filter": "$..[?(@.tags[?(@ == \"x\")])]", "error_filter": "$[?(@.a ==)]",
+        "error_bracket": "$.store[", "dot_bracket": "$.store.['bike']", "blanks": "$.store .bike [ 'p' ]",
+        "deep_parens": "(" * 40 + "$.n" + ")" * 40,
+    }
+    seeds = {"p_" + k: b"\x01" + v.encode() + b"\x00" + doc for k, v in paths.items()}
+    docs = {
+        "plain": doc, "numbers": b"[0,-0,1.5,1e300,-1e-300,18446744073709551615,-9223372036854775808,0.1,5e-324]",
+        "strings": b'["\\u00e9\\ud83d\\ude00","\\n\\t\\"\\\\","\\u0001"]', "deep": b"[" * 127 + b"]" * 127,
+        "too_deep": b"[" * 129 + b"]" * 129, "dupes": b'{"a":1,"a":2,"b":{"a":[]}}', "bad": b'{"a":1,}',
+        "wide": b"{" + b",".join(b'"k%d":%d' % (i, i) for i in range(40)) + b"}",
+    }
+    for k, v in docs.items():
+        seeds["d_" + k] = b"\x00" + v
+    seeds["d_fp32"] = bytes([3 << 1]) + b"[0.1,1.5,3,[2.5,1e10]]"
+    seeds["d_fp16_range"] = bytes([2 << 1]) + b"[1,70000]"
+    seeds["d_bf16"] = bytes([1 << 1]) + b'{"v":[0.1,0.2],"s":"x"}'
+    return seeds
+
+
 # fuzz_search_filter: a Meilisearch filter, parsed and evaluated against a small index.
 
 def searchfilter_seeds():
@@ -5353,7 +5386,8 @@ def main(argv):
                         ("searchtokenizer", searchtokenizer_seeds()),
                         ("searchfilter", searchfilter_seeds()),
                         ("searchquery", searchquery_seeds()),
-                        ("searchsegment", searchsegment_seeds())):
+                        ("searchsegment", searchsegment_seeds()),
+                        ("jsonpath", jsonpath_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))

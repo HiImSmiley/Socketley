@@ -15713,13 +15713,15 @@ void cache_instance::handoff_read(client_connection* conn, int fd, struct io_uri
     handoff_send_now(conn, fd);
 }
 
-// [u64 id][u8 resp_mode | resp_detected << 1][u8 hops][u64 rate-limit tokens][u32 n][n bytes read and not run].
+// [u64 id][u8 resp_mode | resp_detected << 1 | RESP3 << 2][u8 hops][u64 rate-limit tokens][u32 n][n bytes read and
+// not run].
 void cache_instance::handoff_send_now(client_connection* conn, int fd)
 {
     std::string payload;
     payload.reserve(26 + conn->partial.size());
     socketley::bytes::append64(payload, conn->ho_id);
-    payload.push_back(static_cast<char>((conn->resp_mode ? 1 : 0) | (conn->resp_detected ? 2 : 0)));
+    payload.push_back(static_cast<char>((conn->resp_mode ? 1 : 0) | (conn->resp_detected ? 2 : 0) |
+                                        (conn->resp_proto == 3 ? 4 : 0)));
     payload.push_back(static_cast<char>(conn->ho_hops));
     socketley::bytes::append64(payload, std::bit_cast<uint64_t>(conn->rl.tokens));
     socketley::bytes::append32(payload, static_cast<uint32_t>(conn->partial.size()));
@@ -15943,6 +15945,8 @@ bool cache_instance::adopt_handoff(uint32_t /*from*/, std::string_view payload, 
     ++m_stat_ho_in;
     conn->resp_mode     = (flags & 1) != 0;
     conn->resp_detected = (flags & 2) != 0;
+    // A HELLO 3 connection keeps speaking RESP3 where it lands.
+    conn->resp_proto    = (flags & 4) != 0 ? 3 : 2;
     if (conn->rl.limited())
         conn->rl.tokens = std::min(conn->rl.burst, std::bit_cast<double>(tokens));
     conn->ho_hops = static_cast<uint8_t>(std::min<int>(hops + 1, 30));
