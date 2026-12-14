@@ -3216,11 +3216,22 @@ void cache_instance::after_write(client_connection* conn, int fd)
 // pointer, which reports the same thing.
 static bool parse_double_sv(std::string_view sv, double& out)
 {
-    if (sv.empty() || sv.size() > 63)
+    if (sv.empty())
         return false;
-    char buf[64];
-    std::memcpy(buf, sv.data(), sv.size());
-    buf[sv.size()] = '\0';
+    char small[64];
+    // A score spelled longer, as DBL_MAX written out in full is, goes through the heap.
+    std::string big;
+    char* buf = small;
+    if (SOCKETLEY_UNLIKELY(sv.size() > 63))
+    {
+        big.assign(sv);
+        buf = big.data();
+    }
+    else
+    {
+        std::memcpy(buf, sv.data(), sv.size());
+        buf[sv.size()] = '\0';
+    }
     errno = 0;
     char* end = nullptr;
     const double v = std::strtod(buf, &end);
@@ -3966,6 +3977,15 @@ bool cache_instance::slot_render(const slot_tag& tag, const socketley::ipc::firs
         case cache_merge::run:
             // Its marks are the batch's, so batch_render puts it together.
             return false;
+
+        case cache_merge::names:
+        case cache_merge::names_count:
+        case cache_merge::pairs_sum:
+        {
+            std::vector<std::string_view> v;
+            for (const auto& p : parts) v.emplace_back(p);
+            return resp && core_b_merge(tag.merge, v.data(), v.size(), out);
+        }
 
         case cache_merge::key_list:
         {
@@ -9800,6 +9820,7 @@ bool cache_instance::resp_fast_ok(const client_connection* conn) const
 {
     return resp_fast_store_ok() && m_trackers.empty() && m_tr_pending.empty() && !m_tr_pending_all
         && conn->resp_proto != 3 && !conn->in_multi && !conn->blocked && !conn->closing && !conn->quit_after_flush
+        && (conn->sub_count | conn->ssub_count) == 0
         && !conn->mesh_plain && !conn->rl.limited() && !conn->cluster_port && conn->fd >= 0;
 }
 
@@ -10468,7 +10489,9 @@ bool cache_instance::process_resp(client_connection* conn)
             const size_t rb_before = conn->response_buf.size();
             // One shard over RESP2 with nobody tracking is what process_resp_command and its routing pass straight
             // through, so it is called past them; the routed path forwards these bytes as they came.
-            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks))
+            // A RESP2 subscriber goes the long way, where what it may still send is checked.
+            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks &&
+                                 (conn->sub_count | conn->ssub_count) == 0))
             {
                 m_rb_sent = false;
                 process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
@@ -10604,6 +10627,8 @@ static const resp3::shape* resp3_shape_of(uint32_t h, const std::string_view* ar
             return has("withscores") ? pairs.get() : nullptr;
         case fnv1a("zpopmin"): case fnv1a("zpopmax"):
             return argc >= 3 ? pairs.get() : popped.get();
+        case fnv1a("zrank"): case fnv1a("zrevrank"):
+            return argc == 4 ? popped.get() : nullptr;
         case fnv1a("xread"): case fnv1a("xreadgroup"):
             return keyed.get();
         case fnv1a("xinfo"):
@@ -10627,6 +10652,9 @@ void cache_instance::process_resp_command(client_connection* conn,
         ext_observe(conn, args, argc);
         return;
     }
+    if (SOCKETLEY_UNLIKELY((conn->sub_count | conn->ssub_count) != 0) && conn->resp_proto == 2 && argc > 0 &&
+        core_b_sub_refused(conn, args, argc))
+        return;
     if (SOCKETLEY_LIKELY((conn->resp_proto != 3 && m_trackers.empty()) || argc <= 0 || m_r3_active))
     {
         // Inside a RESP3 command's own run its caller counts the reply.
@@ -10729,6 +10757,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
                 return;
             }
         }
+        if (SOCKETLEY_UNLIKELY(core_b_route(conn, h, args, argc))) return;
         if (!ext_route(conn, args, argc))
             run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
         return;
@@ -12067,10 +12096,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 else if (o == fnv1a("incr")) zincr = true;
                 else break;
             }
-            if ((znx && zxx) || (zgt && zlt) || (znx && (zgt || zlt)))
-            { resp::encode_error_into(rb, "GT, LT, and/or NX options at the same time are not compatible"); return; }
+            // Redis's order: the pairs' count, then the options that exclude each other, then INCR's one pair.
+            if (argc < 4) { resp::encode_error_code_into(rb, "ERR wrong number of arguments for 'zadd' command"); return; }
             if (argc - zfirst < 2 || ((argc - zfirst) % 2) != 0)
-            { cache_arity_error(rb, args[0]); return; }
+            { resp::encode_error_into(rb, "syntax error"); return; }
+            if (znx && zxx)
+            { resp::encode_error_into(rb, "XX and NX options at the same time are not compatible"); return; }
+            if ((zgt && zlt) || (znx && (zgt || zlt)))
+            { resp::encode_error_into(rb, "GT, LT, and/or NX options at the same time are not compatible"); return; }
             if (zincr && argc - zfirst != 2)
             { resp::encode_error_into(rb, "INCR option supports a single increment-element pair"); return; }
             if (m_mode == cache_mode_readonly)
@@ -12166,6 +12199,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                     replicate_command(one);
                 }
             }
+            // Redis sizes the set by the pairs the command carries, so a long ZADD leaves it big even when they repeat.
+            if (SOCKETLEY_UNLIKELY(!zskiplist::packs_count(zscores.size())))
+                m_store.zset_widen(args[1]);
             resp::encode_integer_into(rb, zadded);
             break;
         }
@@ -12219,6 +12255,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zrevrank"):
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
+            // WITHSCORE (cache_core_b.cpp).
+            if (SOCKETLEY_UNLIKELY(argc > 3)) { core_b_zrank(conn, args, argc); break; }
             m_store.check_expiry(args[1]);
             size_t zr = 0;
             if (!m_store.zrank(args[1], args[2], zr, fnv1a_lower(args[0]) == fnv1a("zrevrank")))
@@ -12236,6 +12274,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("zrevrange"):
         {
             if (argc < 4) { cache_arity_error(rb, args[0]); return; }
+            // Every option past WITHSCORES is read by Redis's rules (cache_core_b.cpp).
+            if (SOCKETLEY_UNLIKELY(argc > 5 || (argc == 5 && fnv1a_lower(args[4]) != fnv1a("withscores"))))
+            { core_b_zrange(conn, args, argc); break; }
             // Every option parsed or refused, because the ones this read past
             // -- REV, BYSCORE, LIMIT -- came back as an ascending rank range
             // with no error, which is wrong data a client cannot tell apart.
@@ -12295,7 +12336,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("zincrby"):
         {
-            if (argc < 4) { cache_arity_error(rb, args[0]); return; }
+            if (argc != 4) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly)
             { resp::encode_error_into(rb, "readonly mode"); return; }
             double zd = 0.0;
@@ -12919,6 +12960,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             // Refused as the text protocol refuses it, so readonly means the same on both wires.
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
+            // A RESP3 subscriber publishing to itself hears its message after the reply, as from Redis.
+            if (SOCKETLEY_UNLIKELY(conn->sub_count != 0 && conn->resp_proto == 3 && !m_collect))
+            {
+                std::string mine;
+                resp::encode_integer_into(rb, publish(args[1], args[2], conn, &mine));
+                rb.append(mine);
+                break;
+            }
             int count = publish(args[1], args[2]);
             resp::encode_integer_into(rb, count);
             break;
@@ -13537,6 +13586,12 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                     replicate_command(cmd);
                 }
             }
+            // Nothing popped from a key of another type is that type's refusal, as Redis answers it.
+            if (zpopped == 0 && SOCKETLEY_UNLIKELY(!m_store.zset_ptr(args[1]) && m_store.exists(args[1])))
+            {
+                resp::encode_error_code_into(rb, "WRONGTYPE Operation against a key holding the wrong kind of value");
+                break;
+            }
             resp::encode_array_header_into(rb, static_cast<int>(zpopped * 2));
             rb.append(zbody);
             break;
@@ -13644,6 +13699,7 @@ void cache_instance::reset_connection_state(client_connection* conn)
     m_store.unsubscribe_all(conn->fd);
     m_store.punsubscribe_all(conn->fd);
     conn->sub_count    = 0;
+    conn->ssub_count   = 0;
     conn->in_multi     = false;
     conn->multi_broken = false;
     conn->multi_queue.clear();
@@ -13748,6 +13804,8 @@ void cache_instance::note_write_watched(uint32_t h, std::string_view* args, int 
     if (ext_owns(h))
     {
         if (!ext_writes(h)) return;
+        // The member moves name the keys they changed themselves, as Redis leaves a move that moved nothing unseen.
+        if (h == fnv1a("zmove") || h == fnv1a("bzmove") || h == fnv1a("zmovemember")) return;
         std::vector<std::string_view> keys;
         cache_spec_keys(args, argc, keys, false);
         for (const std::string_view k : keys)
@@ -14199,7 +14257,8 @@ void cache_instance::build_info_reply(std::string& out, bool whole) const
 
 // ─── Pub/Sub publish ───
 
-int cache_instance::publish(std::string_view channel, std::string_view message)
+int cache_instance::publish(std::string_view channel, std::string_view message, client_connection* self,
+                            std::string* mine)
 {
     const auto* subs = m_store.get_subscribers(channel);
     int count = 0;
@@ -14280,6 +14339,12 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
                 }
             }
 
+            if (SOCKETLEY_UNLIKELY(sub_conn == self))
+            {
+                mine->append(out);
+                count++;
+                continue;
+            }
             if (!seg)
             {
                 auto& place = pub_segment(f);
@@ -14362,6 +14427,12 @@ int cache_instance::publish(std::string_view channel, std::string_view message)
                         out.append(channel.data(), channel.size()); out.push_back(' ');
                         out.append(message.data(), message.size()); out.push_back('\n');
                     }
+                }
+                if (SOCKETLEY_UNLIKELY(pc == self))
+                {
+                    mine->append(out);
+                    count++;
+                    continue;
                 }
                 std::shared_ptr<const std::string>& seg = psegs[f];
                 uint32_t& off = poffs[f];
@@ -15462,7 +15533,8 @@ void cache_instance::try_handoff(client_connection* conn, int fd)
 {
     if (conn->ho_state != client_connection::handoff::none || !m_handoff_on)
         return;
-    if (conn->in_multi || conn->in_exec || !conn->watched.empty() || conn->sub_count != 0 || conn->blocked ||
+    if (conn->in_multi || conn->in_exec || !conn->watched.empty() || conn->sub_count != 0 || conn->ssub_count != 0 ||
+        conn->blocked ||
         conn->is_follower || conn->ssl != nullptr || conn->cluster_port || conn->unix_peer || conn->closing ||
         conn->cl_meta || conn->cl_flags != 0 ||
         conn->peer_gone || conn->quit_after_flush || conn->wr_shutdown || conn->ho_target >= m_shard_n ||

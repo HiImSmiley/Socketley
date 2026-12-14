@@ -398,13 +398,9 @@ std::string_view cache_store::encoding(std::string_view key) const
             if (f.size() > 64 || v.size() > 64) { small = false; break; }
         return small ? "listpack" : "hashtable";
     }
+    // A sorted set's two forms are Redis 8.12's two, and like them its packed form is left only for good.
     if (auto it = m_zsets.find(key); it != m_zsets.end())
-    {
-        bool small = it->second.size() <= 128;
-        for (const auto& [sc, m] : it->second.order)
-            if (m.size() > 64) { small = false; break; }
-        return small ? "listpack" : "skiplist";
-    }
+        return it->second.order.big() ? "btree" : "listpack";
     if (m_streams.find(key) != m_streams.end()) return "stream";
     if (auto it = m_ext.find(key); it != m_ext.end())
         return it->second.p && it->second.p->kind() == ext_kind::array ? "sliced-array" : "raw";

@@ -121,7 +121,10 @@ class Conn:
 def no_tree(r):
     """radix-tree-nodes counts Redis's tree, which the cache's blocks are not; a time in ms is a clock."""
     t, v = r
-    if t == '%': return ('%', [(k, ('<t>', '') if k == ('$', 'radix-tree-nodes') else no_tree(x)) for k, x in v])
+    # Fields XINFO gained after Redis 8.0 (idempotent producers, XNACK) are dropped on both sides for an older reference.
+    later = ('idmp-duration', 'idmp-maxsize', 'pids-tracked', 'iids-tracked', 'iids-added', 'iids-duplicates', 'nacked-count')
+    if t == '%': return ('%', [(k, ('<t>', '') if k == ('$', 'radix-tree-nodes') else no_tree(x)) for k, x in v
+                               if not (k[0] == '$' and k[1] in later)])
     if t in '*~>' and v is not None: return (t, [no_tree(e) for e in v])
     if t == ':' and len(v) >= 13: return (':', '<ms>')
     return r
