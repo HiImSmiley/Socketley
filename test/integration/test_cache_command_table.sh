@@ -57,6 +57,9 @@ import socket, sys
 port, names = int(sys.argv[1]), sys.argv[2].split()
 bad = []
 for n in names:
+    # A subcommand is listed as container|sub, which is no command of its own to send.
+    if "|" in n:
+        continue
     s = socket.create_connection(("127.0.0.1", port), timeout=2)
     s.sendall(b"*1\r\n$%d\r\n%s\r\n" % (len(n), n.encode()))
     try:

@@ -269,15 +269,15 @@ void cmd_command(ext_ctx& c)
             if (kind == 3 && !socketley::glob_match(lower(what), e.name)) continue;
             names.push_back(top ? display_name(e) : e.name);
         }
-        // Unfiltered, Redis also lists the subcommands a module registered, under their own names.
+        // Unfiltered, Redis also lists every subcommand, a module's under the name it registered.
         if (kind == 0)
             for (const auto& e : resp_command_table)
             {
                 const size_t bar = e.name.find('|');
                 if (bar == std::string_view::npos) continue;
                 const resp_command_info* box = cache_command_info(e.name.substr(0, bar));
-                if (!box || module_of(*box).empty()) continue;
-                if (const auto se = sub_entry(*box, e.name); !se.second.empty()) names.push_back(se.second);
+                const auto se = box ? sub_entry(*box, e.name) : std::pair<std::string_view, std::string_view>{};
+                names.push_back(se.second.empty() ? e.name : se.second);
             }
         c.out.arr(names.size());
         for (auto nm : names) c.out.bulk(nm);

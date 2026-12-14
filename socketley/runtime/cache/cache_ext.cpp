@@ -686,6 +686,9 @@ bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc
     if (!c) return false;
     // This cache's own forms of a Redis command, which Redis's count does not allow: DBSIZE TYPE <type>.
     if (c->name == "dbsize" && argc == 3 && fnv1a_lower(args[1]) == fnv1a("type")) return false;
+    // A part one shard sends its siblings carries a marker argument (\x01...) no client can have sent.
+    for (int i = 1; i < argc; ++i)
+        if (!args[i].empty() && args[i][0] == '\x01') return false;
     const auto fits = [&](const resp_command_info& x) { return x.arity >= 0 ? argc == x.arity : argc >= -x.arity; };
     if (!c->help3.empty() && argc >= 2)
     {
