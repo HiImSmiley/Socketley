@@ -3427,6 +3427,41 @@ def jsonpath_seeds():
     return seeds
 
 
+# fuzz_prob: byte 0 modulo 8 picks a Bloom or cuckoo SCANDUMP header, the serial form of a Bloom filter, a cuckoo
+# filter, a count-min sketch, a top-k or a t-digest, or a run of doubles a t-digest takes in.
+
+def prob_seeds():
+    import math
+    import struct
+    def bloom_layer_header(cap, ratio, items):
+        bpe = -(math.log(ratio) / 0.480453013918201)
+        bits = int(cap * bpe)
+        bits += (64 - bits % 64) % 64
+        return struct.pack("<QQQddIQB", bits // 8, bits, items, ratio, bpe, math.ceil(0.693147180559945 * bpe), cap, 0)
+    bf_one = struct.pack("<QIII", 1, 1, 5, 2) + bloom_layer_header(100, 0.005, 1)
+    bf_two = struct.pack("<QIII", 61, 2, 5, 1) + bloom_layer_header(50, 0.05, 50) + bloom_layer_header(50, 0.025, 11)
+    cf_one = struct.pack("<QQQQHHH", 1, 64, 0, 1, 2, 20, 1)
+    cf_two = struct.pack("<QQQQHHH", 9, 4, 2, 2, 2, 20, 2)
+    def bloom_form(cap, ratio):
+        bpe = -(math.log(ratio) / 0.480453013918201)
+        bits = int(cap * bpe)
+        bits += (64 - bits % 64) % 64
+        return (struct.pack("<QIII", 1, 5, 2, 1) + struct.pack("<QQQQddI", cap, 1, bits, bits // 8, ratio, bpe,
+                math.ceil(0.693147180559945 * bpe)) + bytes([0x11]) * (bits // 8))
+    cf_form = struct.pack("<QQQQHHH", 3, 4, 0, 1, 2, 20, 1) + bytes([7, 0, 9, 0, 0, 0, 4, 0])
+    cms_form = struct.pack("<QQBQ", 4, 2, 4, 6) + struct.pack("<8I", 1, 0, 5, 0, 0, 6, 0, 0)
+    tk = struct.pack("<IIIdQ", 3, 4, 2, 0.9, 12345) + b"".join(struct.pack("<II", i * 7, i) for i in range(8))
+    tk += struct.pack("<BIII", 2, 3, 77, 1) + b"a" + struct.pack("<BI", 0, 2)
+    td = struct.pack("<QQQQQddQ", 100, 2, 1, 3, 1, 1.0, 9.0, 1) + struct.pack("<dQdQdQ", 1.0, 1, 5.0, 2, 9.0, 1)
+    values = struct.pack("<8d", 1.5, -2.0, 3.25, 1e300, -1e-300, 7.0, 7.0, 0.0)
+    return {
+        "bf_header": b"\x00" + bf_one, "bf_header_layers": b"\x00" + bf_two, "bf_header_bad": b"\x00" + bf_one[:-3],
+        "cf_header": b"\x01" + cf_one, "cf_header_growth": b"\x01" + cf_two, "cf_header_bad": b"\x01" + cf_one[:20],
+        "bf_form": b"\x02" + bloom_form(20, 0.01), "cf_form": b"\x03" + cf_form, "cms_form": b"\x04" + cms_form,
+        "topk_form": b"\x05" + tk, "tdigest_form": b"\x06" + td, "tdigest_values": b"\x07\x05" + values,
+    }
+
+
 # fuzz_cache_rules: byte 0 modulo 4 picks ACL SETUSER rules (one per line), a library, a script, or a FUNCTION RESTORE
 # payload.
 
@@ -5448,6 +5483,7 @@ def main(argv):
                         ("searchquery", searchquery_seeds()),
                         ("searchsegment", searchsegment_seeds()),
                         ("jsonpath", jsonpath_seeds()),
+                        ("prob", prob_seeds()),
                         ("cacherules", cacherules_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count

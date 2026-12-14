@@ -530,6 +530,12 @@ void cmd_config(ext_ctx& c)
                 c.out.err("ERR CONFIG SET failed (possibly related to argument '" + std::string(c.a[i]) + "') - " +
                           std::string(why));
             };
+            // The bf-* and cf-* parameters are checked by their family, with its own messages.
+            if (std::string why, stored; cache_prob_config(name, v, why, stored))
+            {
+                if (!why.empty()) return fail(why);
+                continue;
+            }
             // The type each parameter has, read off its default: a yes/no, a number, or free text.
             const std::string& d = def->second;
             if ((d == "yes" || d == "no") && !ieq(v, "yes") && !ieq(v, "no"))
@@ -618,6 +624,8 @@ void cmd_config(ext_ctx& c)
                 x.timing = ieq(v, "yes");
                 c.ci.ext_hooks_update();
             }
+            else if (std::string why, stored; cache_prob_config(name, v, why, stored))
+                x.config[name] = stored;
             else
                 x.config[name] = v;
         }

@@ -116,6 +116,10 @@ std::unique_ptr<ext_object> ext_load_prob(ext_kind k, std::string_view blob);
 std::unique_ptr<ext_object> ext_load_vset(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
 
+// The probabilistic types' CONFIG parameters (bf-*, cf-*): false when `name` is none of them, else `why` the refusal
+// of `value`, empty when taken, and `stored` the text kept for it.
+bool cache_prob_config(std::string_view name, std::string_view value, std::string& why, std::string& stored);
+
 namespace socketley::json { class jnode; }
 // The document a JSON key holds, for C++ to read (FT.* ON JSON): null when `o` is no JSON value.
 const socketley::json::jnode* cache_json_document(const ext_object* o);
