@@ -127,6 +127,11 @@ bool ext_gather_ts(const std::string_view* parts, size_t n, std::string& out);
 // A CONFIG SET of a ts-* setting checked by its family: false with `why` when refused, `stored` the value CONFIG GET
 // gives back.
 bool ext_config_ts(std::string_view name, std::string_view v, std::string& why, std::string& stored);
+// The array type's CONFIG parameters (array-slice-size, array-sparse-kmax, array-sparse-kmin): false when `name` is
+// none of them, else `why` the refusal, each checked against the ones before it in the same CONFIG SET (after
+// cache_array_config_begin), or with `apply` taken by this runtime.
+void cache_array_config_begin(ext_state& x);
+bool cache_array_config(ext_state& x, std::string_view name, std::string_view value, std::string& why, bool apply);
 
 namespace socketley::json { class jnode; }
 // The document a JSON key holds, for C++ to read (FT.* ON JSON): null when `o` is no JSON value.

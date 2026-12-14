@@ -86,7 +86,7 @@ struct ext_state
     // before every command a script calls, `in_gate` while the gate itself runs one.
     std::shared_ptr<void> core_c;
     bool gate{false}, in_gate{false}, script_check{false};
-    std::shared_ptr<void> json_cfg, ts_cfg, bf_cfg, vset_cfg;
+    std::shared_ptr<void> json_cfg, ts_cfg, bf_cfg, vset_cfg, ar_cfg;
 };
 
 // The notification classes, one bit each, as Redis 8.12 numbers them.
