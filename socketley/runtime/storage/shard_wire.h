@@ -120,13 +120,15 @@ std::string encode_search(std::string_view body);
 bool        decode_search(std::string_view payload, std::string_view& body);
 
 std::string encode_hot_drop(std::string_view bucket, std::string_view key);
-std::string encode_locate(std::string_view bucket, std::string_view key);
-bool        decode_locate(std::string_view payload, std::string& bucket, std::string& key);
+// `holder` is the asking shard when it keeps the place it is told, which the owner then holds it for, else no_holder.
+inline constexpr uint32_t no_holder = UINT32_MAX;
+std::string encode_locate(std::string_view bucket, std::string_view key, uint32_t holder);
+bool        decode_locate(std::string_view payload, std::string& bucket, std::string& key, uint32_t& holder);
 // The answer: the segment file below the bucket's directory and the batch in it, or an empty path for a key whose
-// latest version is a file.
-std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen);
+// latest version is a file; `held` when the owner now holds the asker for the record named.
+std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen, bool held);
 bool        decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len,
-                           uint32_t& gen);
+                           uint32_t& gen, bool& held);
 bool        decode_hot_drop(std::string_view payload, std::string& bucket, std::string& key);
 std::string encode_hot_owner_started(uint32_t shard);
 bool        decode_hot_owner_started(std::string_view payload, uint32_t& shard);

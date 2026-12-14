@@ -886,10 +886,11 @@ public:
     virtual void move(uint32_t owner, std::string bucket, std::string from, std::string to, bool replace,
                       change_origin who, std::function<void(st)> cb) = 0;
     // Where the owner keeps the key's record (object_store::locate); a transport with no siblings knows of none.
-    virtual void locate(uint32_t, std::string, std::string,
-                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb)
+    // With `hold` the owner also holds this shard for the record it names, as `hold` would, and says so in `held`.
+    virtual void locate(uint32_t, std::string, std::string, bool,
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen, bool held)> cb)
     {
-        cb(st::no_such_key, {}, 0, 0, 0);
+        cb(st::no_such_key, {}, 0, 0, 0, false);
     }
 };
 
@@ -2002,8 +2003,9 @@ private:
     static constexpr uint64_t seg_file_ms = 10000;
     // Whether the owner of `id` holds this shard as a holder of the key, so a copy of it needs no new hold.
     bool held_foreign(const std::string& id);
+    // `held` when the owner's answer that named the place already holds this shard for it.
     void loc_put_foreign(std::string_view bucket, std::string_view key, uint64_t epoch, const object_meta& read,
-                         const std::shared_ptr<seg_file>& f, uint64_t pos, uint32_t len);
+                         const std::shared_ptr<seg_file>& f, uint64_t pos, uint32_t len, bool held);
     // Whether a read of another shard's key that began at `epoch` saw no drop of it or of its bucket since.
     bool loc_fresh(std::string_view bucket, std::string_view key, uint64_t epoch);
     // A bound on the descriptors this holds, as the server's and the FastCGI proxy's.

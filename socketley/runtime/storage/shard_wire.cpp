@@ -282,21 +282,22 @@ bool decode_hot_drop(std::string_view payload, std::string& bucket, std::string&
     return open_request(r, op::hot_drop) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap);
 }
 
-std::string encode_locate(std::string_view bucket, std::string_view key)
+std::string encode_locate(std::string_view bucket, std::string_view key, uint32_t holder)
 {
     bytes::writer w = begin(op::locate);
     w.bytes(bucket);
     w.bytes(key);
+    w.u32(holder);
     return w.take();
 }
 
-bool decode_locate(std::string_view payload, std::string& bucket, std::string& key)
+bool decode_locate(std::string_view payload, std::string& bucket, std::string& key, uint32_t& holder)
 {
     bytes::reader r(payload);
-    return open_request(r, op::locate) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap);
+    return open_request(r, op::locate) && r.bytes(bucket, name_cap) && r.bytes(key, name_cap) && r.u32(holder);
 }
 
-std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen)
+std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t len, uint32_t gen, bool held)
 {
     bytes::writer w;
     w.u8(static_cast<uint8_t>(s));
@@ -304,15 +305,20 @@ std::string encode_located(st s, std::string_view path, uint64_t pos, uint32_t l
     w.u64(pos);
     w.u32(len);
     w.u32(gen);
+    w.u8(held ? 1 : 0);
     return w.take();
 }
 
-bool decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len, uint32_t& gen)
+bool decode_located(std::string_view reply, st& s, std::string& path, uint64_t& pos, uint32_t& len, uint32_t& gen,
+                    bool& held)
 {
     bytes::reader r(reply);
-    return status_byte(r, s) && r.bytes(path, name_cap) && r.u64(pos) && r.u32(len) && r.u32(gen) &&
-           // The path names a file below the bucket's seg/, which nothing in it may climb out of.
-           (path.empty() || (path.starts_with("seg/") && path.find("..") == std::string::npos));
+    uint8_t h = 0;
+    if (!(status_byte(r, s) && r.bytes(path, name_cap) && r.u64(pos) && r.u32(len) && r.u32(gen) && r.u8(h) && h <= 1))
+        return false;
+    held = h != 0;
+    // The path names a file below the bucket's seg/, which nothing in it may climb out of.
+    return path.empty() || (path.starts_with("seg/") && path.find("..") == std::string::npos);
 }
 
 std::string encode_hot_owner_started(uint32_t shard)

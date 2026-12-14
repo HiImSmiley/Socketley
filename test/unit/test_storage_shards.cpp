@@ -894,7 +894,7 @@ struct test_access<object_store>
             REQUIRE(s.hot_find(bucket, key, hit));
             read = hit.meta;
         }
-        s.loc_put_foreign(bucket, key, s.hot_epoch(), *read, f, 0, 1);
+        s.loc_put_foreign(bucket, key, s.hot_epoch(), *read, f, 0, 1, false);
     }
     static size_t places(const object_store& s) { return s.m_foreign_at.size(); }
     // Every place kept looks read through a file opened too long ago to read through again.
@@ -1127,6 +1127,75 @@ TEST_CASE("a sibling's place of a record that aged or read wrong is found again 
     CHECK(test_access<object_store>::places(*c.m[a]->store) == 0);
     REQUIRE(c.get(a, "bkt", key, body) == st::ok);
     CHECK(body == pattern(3000, 2));
+}
+
+TEST_CASE("a sibling's first read of a record is held by the owner's answer that names its place, with no hold of its own")
+{
+    tmpdir d;
+    cluster c(d.path, 4);
+    REQUIRE(c.make_bucket(0, "bkt") == st::ok);
+    const std::string key = "k";
+    const uint32_t owner = object_owner("bkt", key, 4), a = (owner + 1) % 4, b = (owner + 2) % 4;
+    REQUIRE(c.put(owner, "bkt", key, pattern(3000, 1), false, {}, true).status == st::ok);
+    c.settle();
+    const uint64_t asked = c.m[a]->node->counters().hot_holds_out;
+    const uint64_t served = c.m[owner]->node->counters().hot_holds_in;
+
+    // The read asks where the record lies and is held in the same answer: its place and its copy are kept unasked.
+    std::string body;
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 1));
+    c.settle();
+    CHECK(test_access<object_store>::places(*c.m[a]->store) == 1);
+    CHECK(c.m[owner]->node->holders("bkt", key) == (uint64_t{1} << a));
+    CHECK(c.m[owner]->node->counters().hot_holds_in == served + 1);
+    REQUIRE(c.warm(a, "bkt", key));
+    CHECK(c.m[a]->node->counters().hot_holds_out == asked);
+
+    // The change after it still reaches the place and the copy.
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 2), false, {}, true).status == st::ok);
+    CHECK(drops_sent(c) == 1);
+    CHECK_FALSE(c.held(a, "bkt", key));
+    CHECK(test_access<object_store>::places(*c.m[a]->store) == 0);
+    REQUIRE(c.get(a, "bkt", key, body) == st::ok);
+    CHECK(body == pattern(3000, 2));
+    CHECK(c.m[a]->node->counters().hot_holds_out == asked);
+
+    // A read that keeps nothing is not held, so the change after it tells nobody.
+    REQUIRE(c.put(b, "bkt", key, pattern(3000, 3), false, {}, true).status == st::ok);
+    CHECK(drops_sent(c) == 2);
+    bool fired = false;
+    c.m[b]->store->open_object("bkt", key, 0, [&](open_result o)
+    {
+        CHECK(o.status == st::ok);
+        if (o.fd >= 0)
+            ::close(o.fd);
+        fired = true;
+    }, false);
+    REQUIRE(c.until([&] { return fired; }));
+    c.settle();
+    CHECK(test_access<object_store>::places(*c.m[b]->store) == 0);
+    CHECK(c.m[owner]->node->holders("bkt", key) == 0);
+
+    // The wire carries the asker and the answer's hold, and refuses a hold byte that is neither.
+    std::string bk, k;
+    uint32_t holder = 0;
+    REQUIRE(wire::decode_locate(wire::encode_locate("bkt", "x", 3), bk, k, holder));
+    CHECK((bk == "bkt" && k == "x" && holder == 3));
+    REQUIRE(wire::decode_locate(wire::encode_locate("bkt", "x", wire::no_holder), bk, k, holder));
+    CHECK(holder == wire::no_holder);
+    st s{};
+    std::string path;
+    uint64_t pos = 0;
+    uint32_t len = 0, gen = 0;
+    bool held = false;
+    std::string ans = wire::encode_located(st::ok, "seg/1", 7, 9, 2, true);
+    REQUIRE(wire::decode_located(ans, s, path, pos, len, gen, held));
+    CHECK((s == st::ok && path == "seg/1" && pos == 7 && len == 9 && gen == 2 && held));
+    ans.back() = 2;
+    CHECK_FALSE(wire::decode_located(ans, s, path, pos, len, gen, held));
+    CHECK_FALSE(wire::decode_located(wire::encode_located(st::ok, "seg/1", 7, 9, 2, false).substr(0, ans.size() - 1),
+                                     s, path, pos, len, gen, held));
 }
 
 static void drop_on_its_way(uint64_t seg_max, size_t size, bool record)

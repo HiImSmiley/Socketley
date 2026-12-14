@@ -118,11 +118,12 @@ void shard_node::change_header(uint32_t owner, std::string bucket, std::string k
     });
 }
 
-void shard_node::locate(uint32_t owner, std::string bucket, std::string key,
-                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen)> cb)
+void shard_node::locate(uint32_t owner, std::string bucket, std::string key, bool hold,
+                        std::function<void(st, std::string path, uint64_t pos, uint32_t len, uint32_t gen, bool held)> cb)
 {
     auto alive = m_alive;
-    m_transport.call_patiently(owner, wire::encode_locate(bucket, key), [this, alive, cb](bool ok, std::string_view reply)
+    m_transport.call_patiently(owner, wire::encode_locate(bucket, key, hold ? m_store.shard() : wire::no_holder),
+        [this, alive, cb](bool ok, std::string_view reply)
     {
         if (!*alive)
             return;
@@ -130,13 +131,14 @@ void shard_node::locate(uint32_t owner, std::string bucket, std::string key,
         std::string path;
         uint64_t pos = 0;
         uint32_t len = 0, gen = 0;
-        if (!ok || !wire::decode_located(reply, s, path, pos, len, gen))
+        bool held = false;
+        if (!ok || !wire::decode_located(reply, s, path, pos, len, gen, held))
         {
             ++m_c.peer_failures;
-            cb(st::io_error, {}, 0, 0, 0);
+            cb(st::io_error, {}, 0, 0, 0, false);
             return;
         }
-        cb(s, std::move(path), pos, len, gen);
+        cb(s, std::move(path), pos, len, gen, held);
     });
 }
 
@@ -1417,14 +1419,24 @@ void shard_node::serve(std::string_view payload, std::function<void(bool, std::s
         case wire::op::locate:
         {
             std::string bucket, key;
-            if (!wire::decode_locate(payload, bucket, key))
+            uint32_t holder = wire::no_holder;
+            if (!wire::decode_locate(payload, bucket, key, holder) ||
+                (holder != wire::no_holder && (holder >= m_store.shards() || holder == m_store.shard())))
             {
                 reply(false, {});
                 return;
             }
-            m_store.locate(bucket, key, [reply](st s, std::string path, uint64_t pos, uint32_t len, uint32_t gen)
+            m_store.locate(bucket, key, [&](st s, std::string path, uint64_t pos, uint32_t len, uint32_t gen)
             {
-                reply(true, wire::encode_located(s, path, pos, len, gen));
+                // The record named is the version indexed now, so the asker that keeps its place is held for it as a
+                // hold would be, and needs no hold of its own.
+                const bool held = holder != wire::no_holder && s == st::ok && !path.empty();
+                if (held)
+                {
+                    ++m_c.hot_holds_in;
+                    hold_key(bucket, key, holder < 64 ? uint64_t{1} << holder : ~uint64_t{0});
+                }
+                reply(true, wire::encode_located(s, path, pos, len, gen, held));
             });
             return;
         }

@@ -320,7 +320,7 @@ bool object_store::held_foreign(const std::string& id)
 
 void object_store::loc_put_foreign(std::string_view bucket_name, std::string_view key, uint64_t epoch,
                                    const object_meta& read, const std::shared_ptr<seg_file>& f, uint64_t pos,
-                                   uint32_t len)
+                                   uint32_t len, bool held)
 {
     if (epoch == unkept_epoch || !loc_fresh(bucket_name, key, epoch))
         return;
@@ -332,7 +332,7 @@ void object_store::loc_put_foreign(std::string_view bucket_name, std::string_vie
     };
     // Kept as a hot copy is: the owner says the version read is current, and drops this shard when the key changes.
     const std::string& id = hot_id(bucket_name, key);
-    if (!m_peers || held_foreign(id))
+    if (held || !m_peers || held_foreign(id))
     {
         put(bucket_name, key);
         return;

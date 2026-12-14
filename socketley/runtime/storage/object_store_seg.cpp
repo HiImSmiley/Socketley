@@ -919,9 +919,10 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
     }
     auto alive = m_alive;
     const uint32_t owner = owner_of(bucket_name, key);
-    m_peers->locate(owner, bucket_name, key,
+    // A read that keeps the place it is told has its owner hold it in the same answer, so it asks no hold after.
+    m_peers->locate(owner, bucket_name, key, epoch != unkept_epoch,
         [this, alive, bucket_name, key, prefetch, tries, epoch, cb](st s, std::string path, uint64_t pos, uint32_t len,
-                                                                      uint32_t gen) mutable
+                                                                      uint32_t gen, bool held) mutable
         {
             if (!*alive)
                 return;
@@ -941,11 +942,11 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
             }
             // A read that finds no record of the key there lets the file go and asks again; one that finds it keeps
             // the place.
-            const auto go = [this, alive, bucket_name, key, prefetch, tries, epoch, pos, len](
+            const auto go = [this, alive, bucket_name, key, prefetch, tries, epoch, pos, len, held](
                                 std::shared_ptr<seg_file> f, std::function<void(open_result)> then)
             {
                 read_seg_file(f, key, pos, len, prefetch,
-                    [this, alive, bucket_name, key, prefetch, tries, epoch, f, pos, len, then = std::move(then)](
+                    [this, alive, bucket_name, key, prefetch, tries, epoch, f, pos, len, held, then = std::move(then)](
                         bool ok, open_result o) mutable
                     {
                         if (!*alive)
@@ -953,7 +954,7 @@ void object_store::open_foreign_seg(std::string bucket_name, std::string key, si
                         if (ok)
                         {
                             if (o.status == st::ok)
-                                loc_put_foreign(bucket_name, key, epoch, o.meta, f, pos, len);
+                                loc_put_foreign(bucket_name, key, epoch, o.meta, f, pos, len, held);
                             then(std::move(o));
                             return;
                         }
