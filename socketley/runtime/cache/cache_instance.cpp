@@ -13674,6 +13674,9 @@ void cache_instance::script_command(client_connection* conn, std::span<std::stri
     else if (SOCKETLEY_UNLIKELY(m_xs && m_xs->script_check) &&
              core_c_script_refuses(*this, conn, args.data(), static_cast<int>(args.size()), conn->response_buf))
         ;
+    // MONITOR and INFO commandstats see a script's calls too, as Redis shows them.
+    else if (SOCKETLEY_UNLIKELY(m_ext_hooks))
+        ext_run_observed(conn, args.data(), static_cast<int>(args.size()), true);
     else
         process_resp_command_local(conn, args.data(), static_cast<int>(args.size()));
     reply.swap(conn->response_buf);

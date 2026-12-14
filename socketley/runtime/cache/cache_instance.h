@@ -57,6 +57,7 @@ void core_c_hot_keys(const std::string_view* args, int argc, std::vector<std::st
 void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64_t net_bytes, uint64_t us);
 bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc);
 void core_c_paused_due(cache_instance& ci, uint64_t seq);
+void core_c_requirepass(cache_instance& ci, std::string_view pass);
 
 // A connection's library name and version (CLIENT SETINFO) and its ACL user, absent while none was given.
 struct client_meta

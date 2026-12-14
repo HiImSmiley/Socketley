@@ -948,7 +948,12 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     const bool fits = info && (info->arity >= 0 ? argc == info->arity : argc >= -info->arity);
     // The line MONITOR shows, taken before the command runs because it may consume its arguments' buffer.
     std::string line;
-    if (!x.monitors.empty() && !admin && known && fits && conn->fd >= 0)
+#ifndef SOCKETLEY_NO_LUA
+    const bool from_script = m_script_depth > 0;
+#else
+    const bool from_script = false;
+#endif
+    if (!x.monitors.empty() && !admin && known && fits && (conn->fd >= 0 || from_script))
     {
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
@@ -956,7 +961,8 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         std::snprintf(ts, sizeof ts, "+%lld.%06lld [0 ", static_cast<long long>(us / 1000000),
                       static_cast<long long>(us % 1000000));
         line = ts;
-        line += cache_peer_addr(conn->fd, false);
+        // A script's calls show as Redis shows them, under the name "lua" instead of a peer.
+        line += from_script ? std::string("lua") : cache_peer_addr(conn->fd, false);
         line.push_back(']');
         // AUTH hides all it was given, HELLO the user and password after its AUTH.
         const bool auth = fnv1a_lower(args[0]) == fnv1a("auth");
@@ -979,8 +985,9 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         line.append("\r\n");
     }
     // The slow log's copy of the arguments, taken for the same reason, and only when the log could take it.
-    const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec") || fnv1a_lower(args[0]) == fnv1a("slowlog");
-    const bool may_log = x.timing && x.slower_than_us >= 0 && x.slow_max > 0 && !skip_slow && known && fits;
+    const bool skip_slow = fnv1a_lower(args[0]) == fnv1a("exec");
+    const bool may_log =
+        x.timing && x.slower_than_us >= 0 && x.slow_max > 0 && !skip_slow && known && fits && !from_script;
     std::vector<std::string> shown;
     if (may_log)
     {
@@ -998,6 +1005,16 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
             shown.push_back(std::move(a));
         }
     }
+    // Fed before the command runs, so a script's calls follow the EVAL that made them, as in Redis.
+    if (!line.empty())
+        for (int fd : x.monitors)
+        {
+            if (fd < 0 || fd >= MAX_FDS || !m_conn_idx[fd] || fd == conn->fd) continue;
+            client_connection* m = m_conn_idx[fd];
+            if (m->closing) continue;
+            m->write_queue.push_coalesced(line, 16384);
+            if (!m->write_pending && !flush_write_queue(m)) m->closing = true;
+        }
     const bool was = m_in_hook;
     m_in_hook = true;
     const size_t at = conn->response_buf.size();
@@ -1018,15 +1035,6 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     if (hot && x.hot_on)
         core_c_hot(*this, hot_keys, hot_in + (conn->response_buf.size() > at ? conn->response_buf.size() - at : 0),
                    static_cast<uint64_t>(cpu_ns / 1000));
-    if (!line.empty())
-        for (int fd : x.monitors)
-        {
-            if (fd < 0 || fd >= MAX_FDS || !m_conn_idx[fd] || fd == conn->fd) continue;
-            client_connection* m = m_conn_idx[fd];
-            if (m->closing) continue;
-            m->write_queue.push_coalesced(line, 16384);
-            if (!m->write_pending && !flush_write_queue(m)) m->closing = true;
-        }
     if (!x.timing || !known) return;
     auto& st = x.cmd_stats[name];
     // A wrong count is refused before it runs in Redis, so it is a rejected call and not a call.

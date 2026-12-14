@@ -618,6 +618,12 @@ void cmd_config(ext_ctx& c)
                 x.timing = ieq(v, "yes");
                 c.ci.ext_hooks_update();
             }
+            else if (name == "requirepass")
+            {
+                // The default user's password, as Redis keeps requirepass: the one it takes, or none at all.
+                x.config[name] = v;
+                core_c_requirepass(c.ci, v);
+            }
             else
                 x.config[name] = v;
         }
@@ -949,19 +955,56 @@ void cmd_memory(ext_ctx& c)
     }
     if (ieq(sub, "stats"))
     {
-        const int64_t used = static_cast<int64_t>(c.st.get_memory_used());
+        auto& x = c.xs();
+        const uint64_t used = c.st.get_memory_used();
+        if (used > x.mem_peak)
+        {
+            x.mem_peak = used;
+            x.mem_peak_s = c.now_ms() / 1000;
+        }
+        const uint64_t rss = cache_rss_bytes();
         const int64_t keys = c.st.size();
-        c.out.map(10);
-        c.out.bulk("peak.allocated"); c.out.integer(used);
-        c.out.bulk("total.allocated"); c.out.integer(used);
-        c.out.bulk("startup.allocated"); c.out.integer(0);
-        c.out.bulk("replication.backlog"); c.out.integer(0);
-        c.out.bulk("clients.normal"); c.out.integer(0);
-        c.out.bulk("aof.buffer"); c.out.integer(0);
-        c.out.bulk("keys.count"); c.out.integer(keys);
-        c.out.bulk("keys.bytes-per-key"); c.out.integer(keys ? used / keys : 0);
-        c.out.bulk("dataset.bytes"); c.out.integer(used);
-        c.out.bulk("dataset.percentage"); c.out.dbl(100.0);
+        const int64_t expires = static_cast<int64_t>(c.st.expires_count());
+        const double u = used ? static_cast<double>(used) : 1.0;
+        const auto num = [&](const char* k, int64_t v) { c.out.bulk(k); c.out.integer(v); };
+        const auto real = [&](const char* k, double v) { c.out.bulk(k); c.out.dbl(v); };
+        // Redis's fields in Redis's order, the allocator's as libc can give them: all it holds is what is in use.
+        c.out.map(keys ? 35 : 34);
+        num("peak.allocated", static_cast<int64_t>(x.mem_peak));
+        num("total.allocated", static_cast<int64_t>(used));
+        for (const char* k : {"startup.allocated", "replication.backlog", "replica.fullsync.buffer", "clients.slaves",
+                              "clients.normal", "clients.normal.shared", "clients.normal.unshared", "cluster.links",
+                              "aof.buffer", "lua.caches", "functions.caches", "script.VMs", "hash.templates"})
+            num(k, 0);
+        if (keys)
+        {
+            c.out.bulk("db.0");
+            c.out.map(5);
+            num("overhead.hashtable.main", keys * 16);
+            num("overhead.hashtable.expires", expires * 16);
+            num("overhead.hashtable.blessed", 0);
+            num("overhead.db.hashtable.lut", 0);
+            num("overhead.db.hashtable.rehashing", 0);
+        }
+        num("overhead.total", (keys + expires) * 16);
+        num("db.dict.rehashing.count", 0);
+        num("keys.count", keys);
+        num("keys.bytes-per-key", keys ? static_cast<int64_t>(used) / keys : 0);
+        num("dataset.bytes", static_cast<int64_t>(used));
+        real("dataset.percentage", 100.0);
+        real("peak.percentage", x.mem_peak ? 100.0 * static_cast<double>(used) / static_cast<double>(x.mem_peak) : 100.0);
+        num("allocator.allocated", static_cast<int64_t>(used));
+        num("allocator.active", static_cast<int64_t>(used));
+        num("allocator.resident", static_cast<int64_t>(rss));
+        num("allocator.muzzy", 0);
+        real("allocator-fragmentation.ratio", 1.0);
+        num("allocator-fragmentation.bytes", 0);
+        real("allocator-rss.ratio", static_cast<double>(rss) / u);
+        num("allocator-rss.bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
+        real("rss-overhead.ratio", 1.0);
+        num("rss-overhead.bytes", 0);
+        real("fragmentation", static_cast<double>(rss) / u);
+        num("fragmentation.bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
         return;
     }
     if (ieq(sub, "doctor"))

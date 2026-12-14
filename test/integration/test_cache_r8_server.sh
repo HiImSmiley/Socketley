@@ -191,6 +191,35 @@ eq "shards: status" "$(RS backup status | cut -d'|' -f1-2)" "state|sealed"
 eq "shards: cleanup" "$(RS backup cleanup)" "OK"
 eq "shards: cleanup emptied it" "$(ls -A "$WORK/four/backupdir" | wc -l)" "0"
 
+# ─── what clients read the dialect from: version, SLOWLOG, MONITOR, MEMORY STATS ─
+R() { J redis-cli -p "$P" "$@"; }
+eq "INFO answers as 8.12.2" "$(redis-cli -p "$P" info server | tr -d '\r' | grep '^redis_version:')" "redis_version:8.12.2"
+eq "a script reads 8.12.2" "$(R eval 'return {redis.REDIS_VERSION, redis.REDIS_VERSION_NUM}' 0)" "8.12.2|527362"
+R config set slowlog-log-slower-than 0 >/dev/null
+R slowlog reset >/dev/null
+R get slowkey >/dev/null
+eq "SLOWLOG RESET is logged after it ran" "$(redis-cli -p "$P" slowlog get | grep -E '^(get|slowlog)$' | paste -sd' ')" "get slowlog"
+R config set slowlog-log-slower-than 10000 >/dev/null
+timeout 3 redis-cli -p "$P" monitor > "$WORK/mon.txt" 2>&1 &
+mon=$!
+sleep 0.5
+R eval 'return redis.call("GET", "monkey")' 0 >/dev/null
+sleep 0.5
+kill "$mon" 2>/dev/null; wait "$mon" 2>/dev/null
+eq "MONITOR shows a script's call under lua" "$(grep -c '\[0 lua\] "GET" "monkey"' "$WORK/mon.txt")" "1"
+ms=$(redis-cli -3 -p "$P" memory stats | grep -cE '^(peak\.percentage|fragmentation\.bytes|allocator\.resident|clients\.normal) ')
+eq "MEMORY STATS has Redis's fields" "$ms" "4"
+
+# ─── CONFIG SET requirepass is the default user's password ──────────────────
+eq "requirepass set" "$(R config set requirepass sesame)" "OK"
+eq "a new connection must give it" "$(J redis-cli -p "$P" get x)" "NOAUTH Authentication required."
+eq "the password is taken" "$(printf 'AUTH sesame\r\nPING\r\n' | redis-cli -p "$P" | paste -sd'|')" "OK|PONG"
+eq "a wrong one is not" "$(printf 'AUTH nope\r\n' | redis-cli -p "$P" | grep -v '^$')" \
+   "WRONGPASS invalid username-password pair or user is disabled."
+eq "ACL shows it" "$(printf 'AUTH sesame\r\nACL LIST\r\n' | redis-cli -p "$P" | tail -1 | cut -d' ' -f1-3)" "user default on"
+eq "requirepass cleared" "$(printf 'AUTH sesame\r\nCONFIG SET requirepass \"\"\r\n' | redis-cli -p "$P" | tail -1)" "OK"
+eq "and nobody is asked again" "$(R ping)" "PONG"
+
 echo ""
 echo "  $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -850,6 +850,15 @@ struct core_c
 
     static int64_t wall_ms() { return socketley::wall::now_ms(); }
 
+    // CONFIG SET requirepass: the default user keeps only this password, or takes any once it is empty.
+    static void requirepass(cache_instance& ci, std::string_view pass)
+    {
+        acl_user& d = cs(ci).users.at("default");
+        set_user(d, "resetpass");
+        set_user(d, pass.empty() ? std::string("nopass") : ">" + std::string(pass));
+        regate(ci);
+    }
+
     // Whether the gate runs before every command, and the hooks with it.
     static void regate(cache_instance& ci)
     {
@@ -3275,6 +3284,8 @@ bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::
 }
 
 void core_c_paused_due(cache_instance& ci, uint64_t seq) { core_c::paused_due(ci, seq); }
+
+void core_c_requirepass(cache_instance& ci, std::string_view pass) { core_c::requirepass(ci, pass); }
 
 // ─── what fuzz_cache_rules reaches ─────────────────────────────────────────
 

@@ -367,6 +367,14 @@ eq "INCREX" "$(RS increx '{t}n' byfloat 1.5)" "1.5|1.5"
 eq "MSETEX" "$(RS msetex 2 '{t}m1' a '{t}m2' b nx)|$(RS mget '{t}m1' '{t}m2')" "1|a|b"
 eq "SET over a list on a shard" "$(RS rpush '{t}o' x >/dev/null; RS set '{t}o' v)|$(RS type '{t}o')" "OK|string"
 
+# ─── BITRANGEINTARRAY's LIMIT, a byte page and an empty one ─────────────────
+printf '\xff\x81\x00\x00\x00\x00\x00\xff\xff\x40' | redis-cli -p "$P" -x set bra >/dev/null
+eq "BITRANGEINTARRAY LIMIT 9" "$(R bitrangeintarray bra 0 -1 limit 9)" "0|1|2|3|4|5|6|7|8|15"
+eq "BITRANGEINTARRAY BIT LIMIT 9" "$(R bitrangeintarray bra 0 -1 bit limit 9)" "0|1|2|3|4|5|6|7|8"
+eq "BITRANGEINTARRAY LIMIT 0 is an empty page" "$(R bitrangeintarray bra 0 -1 limit 0)" ""
+eq "BITRANGEINTARRAY LIMIT -1" "$(R bitrangeintarray bra 0 -1 limit -1)" "ERR LIMIT can't be negative"
+eq "the cache is still there" "$(R ping)" "PONG"
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

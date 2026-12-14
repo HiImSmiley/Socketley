@@ -214,13 +214,15 @@ int cache_command_arity(uint32_t h);
 // the count is allowed or the table does not know it.
 bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc);
 // Redis's reply to a command given the wrong number of arguments, naming it in lower case.
+// The resident set of this process in bytes, as /proc says.
+uint64_t cache_rss_bytes();
 void cache_arity_error(std::string& rb, std::string_view name);
 struct resp_key_spec;
 // The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
                      std::vector<const resp_key_spec*>* specs = nullptr);
 // The Redis version this cache answers as, in HELLO and INFO.
-inline constexpr std::string_view cache_dialect_version = "8.0.0";
+inline constexpr std::string_view cache_dialect_version = "8.12.2";
 // The modules Redis 8 ships, which this cache answers for itself: their names and versions, as MODULE LIST and INFO
 // give them.
 inline const std::vector<std::pair<std::string_view, int64_t>>& cache_module_list()

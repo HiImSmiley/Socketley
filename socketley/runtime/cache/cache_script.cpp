@@ -547,8 +547,8 @@ void cache_script_engine::ensure_state()
     redis["LOG_DEBUG"] = 0; redis["LOG_VERBOSE"] = 1;
     redis["LOG_NOTICE"] = 2; redis["LOG_WARNING"] = 3;
     // The version the cache answers INFO with, as the load's API gives it too.
-    redis["REDIS_VERSION"] = "8.0.0";
-    redis["REDIS_VERSION_NUM"] = 0x080000;
+    redis["REDIS_VERSION"] = "8.12.2";
+    redis["REDIS_VERSION_NUM"] = 0x080c02;
     lua["redis"]  = redis;
     lua["server"] = redis;      // Redis 7's second name for the same table
     // LuaJIT's own bit library, which Redis's Lua carries as `bit`.
@@ -930,9 +930,9 @@ void cache_script_engine::ensure_functions()
         lua_pushinteger(L, v);
         lua_setfield(L, -2, n);
     }
-    lua_pushliteral(L, "8.0.0");
+    lua_pushliteral(L, "8.12.2");
     lua_setfield(L, -2, "REDIS_VERSION");
-    lua_pushinteger(L, 0x080000);
+    lua_pushinteger(L, 0x080c02);
     lua_setfield(L, -2, "REDIS_VERSION_NUM");
     const int backing = lua_gettop(L);
     lua_newtable(L);                                    // the load's redis, a proxy

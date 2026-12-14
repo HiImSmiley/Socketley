@@ -324,7 +324,8 @@ void cmd_bitrangeintarray(ext_ctx& c)
         else if (ieq(c.a[i], "zeros")) zeros = true;
         else if (ieq(c.a[i], "limit") && i + 1 < c.n)
         {
-            if (!pi64(c.a[++i], limit) || limit < 0) return c.out.not_int();
+            if (!pi64(c.a[++i], limit)) return c.out.not_int();
+            if (limit < 0) return c.out.err("ERR LIMIT can't be negative");
         }
         else return c.out.syntax();
     }
@@ -346,7 +347,7 @@ void cmd_bitrangeintarray(ext_ctx& c)
                 if (limit >= 0 && static_cast<int64_t>(found.size()) >= limit)
                 {
                     // In bytes the page ends where a byte does, so the next one starts at a byte.
-                    if (bit || (p >> 3) != (found.back() >> 3)) break;
+                    if (bit || found.empty() || (p >> 3) != (found.back() >> 3)) break;
                 }
                 found.push_back(p);
                 first = p + 1;

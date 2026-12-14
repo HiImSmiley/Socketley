@@ -473,3 +473,5 @@ void cache_instance::publish_info_words()
         if (auto* w = tbl.common_word(info_word(m_shard_i, k)))
             w->store(now[k], std::memory_order_relaxed);
 }
+
+uint64_t cache_rss_bytes() { return rss_bytes(); }
