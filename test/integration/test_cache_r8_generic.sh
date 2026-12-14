@@ -339,6 +339,11 @@ R config set lazyfree-lazy-user-del no >/dev/null; bighash lz2; b=$(lazyfreed); 
 eq "and without it none" "$(( $(lazyfreed) - b ))" "0"
 bighash lz3; b=$(lazyfreed); R unlink lz3 >/dev/null; R sadd lzs 1 >/dev/null; R unlink lzs >/dev/null
 eq "UNLINK counts the big hash and not the small set" "$(( $(lazyfreed) - b ))" "1"
+R debug set-active-expire 0 >/dev/null
+b=$(R dbsize); R psetex lazy1 300 a >/dev/null; R psetex lazy2 300 a >/dev/null; R psetex lazy3 300 a >/dev/null
+sleep 1.2
+eq "DEBUG SET-ACTIVE-EXPIRE 0 leaves expired keys to their lookups" "$(( $(R dbsize) - b ))|$(R mget lazy1 lazy2 lazy3)|$(( $(R dbsize) - b ))" "3||0"
+R debug set-active-expire 1 >/dev/null
 eq "CONFIG RESETSTAT zeroes it" "$(R config resetstat >/dev/null; lazyfreed)" "0"
 
 echo ""

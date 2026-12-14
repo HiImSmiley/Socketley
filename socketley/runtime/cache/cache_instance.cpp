@@ -1457,6 +1457,13 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
         m_ttl_timer_armed = false;
         if (!m_has_ttl_keys)
             return;    // nothing to expire: stay off until mark_ttl_keys()
+        // DEBUG SET-ACTIVE-EXPIRE 0 leaves expiry to lookups; the timer keeps turning so a 1 takes up at once.
+        if (SOCKETLEY_UNLIKELY(!m_active_expire))
+        {
+            m_ttl_timer->ts = { m_ttl_sweep_ms / 1000, (m_ttl_sweep_ms % 1000) * 1'000'000 };
+            arm_ttl_timer();
+            return;
+        }
         bool more = false;
         const auto t0 = std::chrono::steady_clock::now();
         auto expired_keys = m_store.sweep_some_expired(more);
@@ -10789,9 +10796,9 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         if (core_c_route(*this, conn, h, args, argc))
             return;
         // The runtime's settings are every shard's: a CONFIG SET reaches them all and is OK when all took it.
-        // DEBUG RELOAD too, since every shard holds keys to reload.
+        // DEBUG RELOAD and SET-ACTIVE-EXPIRE too, since every shard holds keys to reload and expire.
         if (((h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat"))) ||
-             (h == fnv1a("debug") && argc >= 2 && fnv1a_lower(args[1]) == fnv1a("reload"))) &&
+             (h == fnv1a("debug") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("reload") || fnv1a_lower(args[1]) == fnv1a("set-active-expire")))) &&
             can_cross(conn) && !conn->cluster_port)
         {
             std::string raw;

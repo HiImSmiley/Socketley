@@ -754,6 +754,7 @@ public:
     // Values Redis would have handed to its lazyfree thread; this cache frees them at once and counts them alike.
     uint64_t m_stat_lazyfreed{0};
     bool m_lazy_user_del{false};
+    bool m_active_expire{true};
     // Error replies, all of them and by their first word, as INFO's total_error_replies and errorstats count them.
     uint64_t m_stat_error_replies{0};
     std::map<std::string, uint64_t, std::less<>> m_error_codes;

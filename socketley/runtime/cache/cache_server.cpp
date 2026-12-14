@@ -1057,7 +1057,12 @@ void cmd_debug(ext_ctx& c)
         }
         return c.out.verbatim(t);
     }
-    if (ieq(sub, "set-active-expire") || ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
+    if (ieq(sub, "set-active-expire") && c.n == 3)
+    {
+        c.ci.m_active_expire = c.a[2] != "0";
+        return c.out.ok();
+    }
+    if (ieq(sub, "jmap") || ieq(sub, "quicklist-packed-threshold") ||
         ieq(sub, "listpack") || ieq(sub, "quicklist") || ieq(sub, "change-repl-id") || ieq(sub, "stringmatch-len") ||
         ieq(sub, "set-skip-checksum-validation") || ieq(sub, "replybuffer") || ieq(sub, "dict-resizing") ||
         ieq(sub, "pause-cron") || ieq(sub, "log") || ieq(sub, "script") || ieq(sub, "mark-internal-client") ||
