@@ -709,28 +709,40 @@ attempt_limits::entry& attempt_limits::fresh(const std::string& key, int64_t now
     return e;
 }
 
+int64_t attempt_limits::others(const std::string& key) const
+{
+    return m_shared ? shard_tally::others(*m_shared, m_shard, m_shards, shard_tally::slot_of(key)) : 0;
+}
+
+void attempt_limits::share(shard_tally::region* r, uint32_t shard, uint32_t shards)
+{
+    m_shared = r;
+    m_shard = shard;
+    m_shards = shards;
+}
+
 bool attempt_limits::barred(const std::string& key, int64_t now, int limit)
 {
+    const int64_t elsewhere = others(key);
     if (!m_keys.contains(key))
-        return false;
+        return elsewhere >= limit;
     const entry& e = fresh(key, now);
-    return static_cast<int64_t>(e.at.size() + e.elsewhere.size()) + e.in_flight >= limit;
+    return static_cast<int64_t>(e.at.size() + e.elsewhere.size()) + e.in_flight + elsewhere >= limit;
 }
 
 int64_t attempt_limits::wait(const std::string& key, int64_t now, int free)
 {
-    if (!m_keys.contains(key))
-        return 0;
-    const entry& e = fresh(key, now);
-    const int64_t n = static_cast<int64_t>(e.at.size() + e.elsewhere.size()) + e.in_flight;
+    const int64_t elsewhere = others(key);
+    const entry* e = m_keys.contains(key) ? &fresh(key, now) : nullptr;
+    const int64_t n = (e ? static_cast<int64_t>(e->at.size() + e->elsewhere.size()) + e->in_flight : 0) + elsewhere;
     if (n < free)
         return 0;
     const int64_t delay = std::min<int64_t>(300, int64_t{30} << std::min<int64_t>(n - free, 4));
     // One still being checked, here or at another shard, is waited for as a failure would be, so a burst sent together
     // gets one try.
-    if (e.in_flight > 0 || !e.elsewhere.empty() || e.at.empty())
+    if (!e || e->in_flight > 0 || !e->elsewhere.empty() || elsewhere > 0 || e->at.empty())
         return delay;
-    const int64_t last = *std::max_element(e.at.begin(), e.at.end());
+    const int64_t last = *std::max_element(e->at.begin(), e->at.end());
     return std::max<int64_t>(0, last + delay - now);
 }
 
@@ -739,14 +751,24 @@ bool attempt_limits::held_here(const std::string& key, int64_t now, int free)
     if (!m_keys.contains(key))
         return false;
     const entry& e = fresh(key, now);
-    return e.in_flight > 0 && static_cast<int64_t>(e.at.size() + e.elsewhere.size()) < free;
+    return e.in_flight > 0 && static_cast<int64_t>(e.at.size() + e.elsewhere.size()) + others(key) < free;
+}
+
+void attempt_limits::begin(const std::string& key)
+{
+    ++m_keys[key].in_flight;
+    if (m_shared)
+        shard_tally::add(*m_shared, m_shard, shard_tally::slot_of(key));
 }
 
 void attempt_limits::end(const std::string& key)
 {
     const auto it = m_keys.find(key);
-    if (it != m_keys.end() && it->second.in_flight > 0)
-        --it->second.in_flight;
+    if (it == m_keys.end() || it->second.in_flight == 0)
+        return;
+    --it->second.in_flight;
+    if (m_shared)
+        shard_tally::sub(*m_shared, m_shard, shard_tally::slot_of(key));
 }
 
 void attempt_limits::ended_elsewhere(const std::string& key)

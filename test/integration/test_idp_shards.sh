@@ -294,11 +294,12 @@ case "$out" in *"name: N1099"*) ok ;; *) bad "shard 0 keeps the last change" "$o
 tally < <(run replay)
 
 tally < <(run barred)
-# A refused sign-in tells each other shard its hold, its let-go and its miss in one call each, whatever its keys.
+# A refused sign-in tells each other shard only its miss, in one call each, whatever its keys: what it holds while the
+# check runs is counted in the region the shards share (shard_tally.h).
 c0=$(stats_of auth | sum_of crossed)
 code=$(curl -s -o /dev/null -w "%{http_code}" -H "X-Forwarded-For: 198.51.100.230" --data "rd=/&username=bob&password=wrongpassword" "http://127.0.0.1:$PI/login")
 c1=$(stats_of auth | sum_of crossed)
-expect "a refused sign-in at four shards crosses three times to each other shard" "$code $((c1 - c0))" "401 9"
+expect "a refused sign-in at four shards crosses once to each other shard" "$code $((c1 - c0))" "401 3"
 # A second step naming a sign-in its shard no longer keeps, or never kept, is told to sign in again: the shard it
 # reached asks the keeper once, not again and again for ever, which held the connection and spun both shards.
 c0=$(stats_of auth | sum_of crossed)

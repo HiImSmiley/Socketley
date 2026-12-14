@@ -75,7 +75,10 @@ bool idp_instance::adopt_shared_region(void* base, size_t len)
     // What this shard held when its last process died is given back before it hashes again.
     shard_slots::reclaim(*r, get_shard_index());
     if (len >= sizeof(hash_region))
+    {
         shard_batch::reclaim(static_cast<hash_region*>(base)->checks, get_shard_index());
+        shard_tally::reclaim(static_cast<hash_region*>(base)->attempts, get_shard_index());
+    }
     m_hash_region = memfd_region::mapping(base, len);
     return true;
 }

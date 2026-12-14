@@ -1020,6 +1020,47 @@ TEST_CASE("attempts in flight count against the bar, and an account waits longer
     CHECK_FALSE(l.empty());
 }
 
+TEST_CASE("attempts in flight at the other shards are read in the region the shards share, no word sent")
+{
+    auto r = std::make_unique<shard_tally::region>();
+    attempt_limits a, b, c;
+    a.share(r.get(), 0, 3);
+    b.share(r.get(), 1, 3);
+    c.share(r.get(), 2, 3);
+    const int64_t t = 1'000'000;
+    for (int i = 0; i < 3; ++i)
+        a.begin("acct");
+    c.begin("acct");
+    // Four checked at two other shards: one more anywhere reaches five.
+    CHECK_FALSE(b.barred("acct", t, 5));
+    CHECK(b.barred("acct", t, 4));
+    b.begin("acct");
+    CHECK(b.barred("acct", t, 5));
+    CHECK(a.barred("acct", t, 5));
+    // Waited for as failures are; held up by this shard's own only while the others' alone stay below the free ones.
+    CHECK(b.wait("acct", t, 5) == 30);
+    CHECK(b.held_here("acct", t, 5));
+    CHECK_FALSE(b.held_here("acct", t, 4));
+    b.end("acct");
+    CHECK(b.wait("acct", t, 5) == 0);
+    // Ended ones count no more, and ending more than began takes nothing from another key or shard.
+    for (int i = 0; i < 5; ++i)
+        a.end("acct");
+    CHECK(b.barred("acct", t, 1));
+    CHECK_FALSE(b.barred("acct", t, 2));
+    CHECK(a.barred("acct", t, 1));
+    CHECK_FALSE(a.barred("other", t, 1));
+    // A shard whose process died counts nothing once it starts again, and its old end takes nothing then.
+    shard_tally::reclaim(*r, 2);
+    CHECK_FALSE(a.barred("acct", t, 1));
+    CHECK_FALSE(b.barred("acct", t, 1));
+    c.end("acct");
+    b.begin("acct");
+    CHECK(a.barred("acct", t, 1));
+    b.end("acct");
+    CHECK_FALSE(a.barred("acct", t, 1));
+}
+
 TEST_CASE("an idp's SSH certificates are read back as written, and a line that is none refuses the whole file")
 {
     using socketley::idp::issued_cert;

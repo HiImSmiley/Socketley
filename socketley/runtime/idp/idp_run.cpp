@@ -348,6 +348,7 @@ bool idp_run::start(std::string& why)
     m_shards = std::max<uint32_t>(1, m_owner.get_shards());
     m_shard = m_owner.get_shard_index();
     m_reader = m_shards > 1 && m_shard > 0;
+    m_limits.share(m_owner.attempts_in_flight(), m_shard, m_shards);
     m_issuer = m_owner.issuer();
     m_issuer_json = socketley::json::quote(m_issuer);
     m_cookie_domain = std::string(m_owner.get_cookie_domain());
@@ -1348,14 +1349,19 @@ void idp_run::hold_keys(const std::vector<std::string>& keys)
 {
     for (const auto& k : keys)
         m_limits.begin(k);
-    tell_shards(shard_call::hold, keys);
+    // The other shards read the count in the region they share, else each is told.
+    if (m_limits.shared())
+        arm_tick();
+    else
+        tell_shards(shard_call::hold, keys);
 }
 
 void idp_run::release(const std::vector<std::string>& keys)
 {
     for (const auto& k : keys)
         m_limits.end(k);
-    tell_shards(shard_call::let_go, keys);
+    if (!m_limits.shared())
+        tell_shards(shard_call::let_go, keys);
 }
 
 void idp_run::tell_shards(shard_call::op_t op, const std::vector<std::string>& keys)

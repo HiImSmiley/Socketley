@@ -12,6 +12,7 @@
 
 #include "../../shared/crypto/jwt_verify.h"
 #include "../../shared/http/session_verifier.h"
+#include "../../shared/ipc/shard_tally.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -149,8 +150,12 @@ public:
     int64_t wait(const std::string& key, int64_t now, int free);
     // Whether what holds `key` up is only this shard's own attempts still being checked, so the next can wait for one.
     bool held_here(const std::string& key, int64_t now, int free);
-    void begin(const std::string& key) { ++m_keys[key].in_flight; }
+    void begin(const std::string& key);
     void end(const std::string& key);
+    // The attempts in flight of the other shards read in `r`, where this shard counts its own as `shard` of `shards`,
+    // instead of their word of each (begun_elsewhere); null counts alone.
+    void share(shard_tally::region* r, uint32_t shard, uint32_t shards);
+    bool shared() const { return m_shared != nullptr; }
     // An attempt at `key` another shard began at `at` and is checking, and its end, counted beside this shard's own.
     void begun_elsewhere(const std::string& key, int64_t at) { m_keys[key].elsewhere.push_back(at); }
     void ended_elsewhere(const std::string& key);
@@ -170,7 +175,11 @@ private:
     };
     // The failures of `key` still in the window, its entry made when it has none.
     entry& fresh(const std::string& key, int64_t now);
+    // The attempts at `key` the other shards count in the shared region now.
+    int64_t others(const std::string& key) const;
     std::unordered_map<std::string, entry, string_hash, string_equal> m_keys;
+    shard_tally::region* m_shared{nullptr};
+    uint32_t m_shard{0}, m_shards{1};
 };
 
 
