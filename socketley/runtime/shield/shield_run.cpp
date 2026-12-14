@@ -401,9 +401,9 @@ void shield_run::apply(const std::vector<ban_table::change>& changes, bool tell,
         // A ban of this shield's own goes to the nodes; one a node sent, and a list's, does not.
         if (tell && c.present && c.why != reason::list && c.why != reason::node && m_links)
         {
-            ban_table::verdict v = m_table.why(p);
-            if (v.k == ban_table::verdict::kind::banned)
-                tell_nodes('B', ban_line(p, v.e, now));
+            // The prefix's own entry: why() would answer with a list or a narrower ban at its first address.
+            if (const ban_table::entry* e = m_table.exact(c.key); e && e->b.why != reason::none)
+                tell_nodes('B', ban_line(p, *e, now));
         }
     }
     mark_dirty();

@@ -95,6 +95,8 @@ public:
         entry e{};
     };
     verdict why(const ip_block& addr) const;
+    // What exactly `k` holds, nullptr for nothing: a network's own ban, not one a narrower or wider prefix has.
+    const entry* exact(const prefix_key& k) const;
 
     // The ranges the ban file holds: every ban and list entry, without what is never banned.
     void ranges(std::vector<range4>& v4, std::vector<range6>& v6) const;

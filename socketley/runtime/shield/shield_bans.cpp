@@ -363,6 +363,7 @@ ban_table::verdict ban_table::why(const ip_block& addr) const
         v.prefix = a;
         return v;
     }
+    // A ban says more than a list does, so a list entry is the answer only where no ban covers the address.
     const int top = a.family == AF_INET ? 32 : 64;
     for (int bits = top; bits >= 0; --bits)
     {
@@ -372,12 +373,27 @@ ban_table::verdict ban_table::why(const ip_block& addr) const
         const auto it = m_entries.find(prefix_key::of(p));
         if (it == m_entries.end())
             continue;
-        v.prefix = p;
-        v.e = it->second;
-        v.k = it->second.b.why != reason::none ? verdict::kind::banned : verdict::kind::listed;
-        return v;
+        if (it->second.b.why != reason::none)
+        {
+            v.prefix = p;
+            v.e = it->second;
+            v.k = verdict::kind::banned;
+            return v;
+        }
+        if (v.k == verdict::kind::free)
+        {
+            v.prefix = p;
+            v.e = it->second;
+            v.k = verdict::kind::listed;
+        }
     }
     return v;
+}
+
+const ban_table::entry* ban_table::exact(const prefix_key& k) const
+{
+    const auto it = m_entries.find(k);
+    return it == m_entries.end() ? nullptr : &it->second;
 }
 
 void ban_table::ranges(std::vector<range4>& v4, std::vector<range6>& v6) const
