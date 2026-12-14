@@ -13,6 +13,9 @@
 #   * a folder read through a reference a reload freed: shard 0 dies and is started again, its deliveries deferred
 #   * a delivery that found its folder gone and so never reached the index
 #   * a run that never folded on another shard, which would test nothing
+#   * a journal written once a delivery, where the deliveries of a turn share one lock, stat and write
+#   * shard 0 reading alice's whole index again after each fold of another shard, where it can go on from the new
+#     journal: the fold copies the lines that came while it ran, so the reread came on every fold under load
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -45,7 +48,7 @@ for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$IM") 2>/dev/null && brea
 for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$P") 2>/dev/null && break; sleep 0.1; done
 
 tally < <(python3 - "$P" "$IM" "$BIN" <<'PY'
-import re, smtplib, socket, subprocess, sys, threading, time, traceback
+import asyncio, re, smtplib, socket, subprocess, sys, threading, time, traceback
 def crashed(kind, value, tb):
     print("bad the client ran to its end: " + repr(value) + " at " + "|".join(traceback.format_tb(tb)[-2:]).replace("\n", " "))
 sys.excepthook = crashed
@@ -97,14 +100,15 @@ def keep():
         time.sleep(0.05)
 threading.Thread(target=keep, daemon=True).start()
 
-# Eight seconds of deliveries, so the folds other shards make at their ticks come while they go on rather than after.
+# Eight seconds of deliveries, so the folds other shards make at their ticks come while they go on rather than after;
+# again, up to three times, while shard 0's tick came first to every fold, as it reads its own lines at once.
 CONNS, SECS = 8, 8.0
 refused = []
 sent = [0] * CONNS
-until = time.time() + SECS
+until = 0
 def send(k):
     c = smtplib.SMTP("127.0.0.1", smtp_port, timeout=120)
-    i = k
+    i = k + CONNS * sent[k]
     while time.time() < until:
         i += CONNS
         sent[k] += 1
@@ -117,21 +121,68 @@ def send(k):
             except OSError: pass
     try: c.quit()
     except Exception: pass
-ts = [threading.Thread(target=send, args=(k,)) for k in range(CONNS)]
-for t in ts: t.start()
-for t in ts: t.join()
-say("every message is taken", not refused, (len(refused), refused[:3]))
-N = sum(sent)
-got = -1
-for _ in range(300):
-    got = count(sessions[0])
-    if got >= N: break
-    time.sleep(0.2)
+for _ in range(3):
+    until = time.time() + SECS
+    ts = [threading.Thread(target=send, args=(k,)) for k in range(CONNS)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    N = sum(sent)
+    got = -1
+    for _ in range(300):
+        got = count(sessions[0])
+        if got >= N: break
+        time.sleep(0.2)
+    per = shard_stats()
+    others = sum(v.get("imap_folds", 0) for k, v in per.items() if k != 0)
+    if others or got != N: break
 stop.set()
+say("every message is taken", not refused, (len(refused), refused[:3]))
 say("every message is in the index", got == N, (got, N))
-per = shard_stats()
-others = sum(v.get("imap_folds", 0) for k, v in per.items() if k != 0)
 say("another shard than shard 0 folded alice's journal meanwhile", others >= 1, {k: v.get("imap_folds") for k, v in per.items()})
+# A fold names the journal it replaced and where, and shard 0, which has read that far, goes on from the new one.
+say("shard 0 follows the other shards' folds rather than reading alice's index again",
+    per.get(0, {}).get("imap_rereads", 1 << 30) <= 1, (per.get(0, {}).get("imap_rereads"), others))
+
+# Deliveries from many connections at once: those of a loop turn go to alice's journal in one write, where each took
+# a lock, a stat and a write of its own.
+before = per.get(0, {})
+BURST, EACH = 48, 40
+burst_refused = []
+async def burst_one(k):
+    # Raw SMTP on an event loop rather than smtplib on threads, so the 48 connections send at once and not in turn.
+    r, w = await asyncio.open_connection("127.0.0.1", smtp_port)
+    async def reply():
+        while True:
+            l = await r.readline()
+            if not l or l[3:4] != b"-":
+                return l
+    await reply()
+    w.write(b"EHLO burst.test\r\n"); await w.drain(); await reply()
+    for i in range(EACH):
+        j = 1000000 + k * EACH + i
+        w.write(b"MAIL FROM:<x@sender.test>\r\n"); await w.drain()
+        if not (await reply()).startswith(b"250"): burst_refused.append("MAIL"); break
+        w.write(b"RCPT TO:<alice@example.test>\r\n"); await w.drain()
+        if not (await reply()).startswith(b"250"): burst_refused.append("RCPT"); break
+        w.write(b"DATA\r\n"); await w.drain()
+        if not (await reply()).startswith(b"354"): burst_refused.append("DATA"); break
+        w.write(b"From: x@sender.test\r\nTo: alice@example.test\r\nSubject: b%d\r\n" % j +
+                b"Message-ID: <b%d@sender.test>\r\n\r\nbody\r\n.\r\n" % j)
+        await w.drain()
+        if not (l := await reply()).startswith(b"250"): burst_refused.append(l[:80]); break
+    w.write(b"QUIT\r\n"); await w.drain(); w.close()
+async def burst_all():
+    await asyncio.gather(*(burst_one(k) for k in range(BURST)))
+asyncio.run(burst_all())
+say("every message of the burst is taken", not burst_refused, burst_refused[:3])
+for _ in range(300):
+    if count(sessions[0]) >= N + BURST * EACH: break
+    time.sleep(0.2)
+after = shard_stats().get(0, {})
+stored = after.get("mail_stored", 0) - before.get("mail_stored", 0)
+writes = after.get("imap_journal_writes", 0) - before.get("imap_journal_writes", 0)
+say("shard 0 writes alice's journal fewer times than it takes her mail",
+    stored == BURST * EACH and writes < stored * 0.8, (writes, stored))
 PY
 )
 

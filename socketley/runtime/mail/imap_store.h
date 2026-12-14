@@ -9,6 +9,7 @@
 // gives them, and each shard reads only the lines it has not, one stat a command when there are none.  Each change
 // of a message has the folder's next mod-sequence (RFC 7162).  The journal is folded into the snapshot once it
 // outgrows it.
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -262,10 +263,12 @@ public:
     void copy(const std::string& user, std::shared_ptr<imap_folder> from, const std::vector<uint32_t>& uids,
               const std::string& to, bool counts,
               std::function<void(bool, uint32_t uidvalidity, std::vector<uint32_t>)> done);
-    // A message a delivery put into the bucket, given its UID now, so IDLE and every shard know of it at once and
-    // its bytes count against the quota; the folder is made where a filter named one not there.
+    // A message a delivery put into the bucket, given its UID by flush_deliveries at the end of this turn, before the
+    // delivery's answer leaves; the folder is made where a filter named one not there.
     void delivered(const std::string& user, const std::string& folder, const std::string& key, uint64_t size,
                    int64_t date_ms, uint64_t thread = 0);
+    // The turn's deliveries logged, each user's under one lock, one read of what other shards wrote and one write.
+    void flush_deliveries();
     // The conversation of a message whose header is `header`, never 0: its root's, or its own where it names none.
     static uint64_t thread_of(std::string_view header, std::string_view key);
     // Every message of a user given its conversation, those not yet known read for it, before `done`.
@@ -297,6 +300,8 @@ public:
     uint64_t folds_lost() const { return m_folds_lost; }
     // The appends this shard made to users' journals, one per change however many lines it holds.
     uint64_t journal_writes() const { return m_journal_writes; }
+    // The times this shard read a user's index whole, where it could not follow what was written to it.
+    uint64_t rereads() const { return m_rereads; }
     // The folder listings in the bucket this shard made.
     uint64_t listings() const { return m_listings; }
     // The users whose index this shard holds.
@@ -390,11 +395,26 @@ private:
     static seen_marks marks_of(const std::map<std::string, std::shared_ptr<imap_folder>>& folders);
     // Those of each user this shard let go, so what came meanwhile is \Recent once it is back.
     std::unordered_map<std::string, seen_marks, string_hash, string_equal> m_let_go;
+    struct pending_delivery
+    {
+        std::string folder, key;
+        uint64_t size;
+        int64_t date_ms;
+        uint64_t thread;
+    };
+    struct pending_deliveries
+    {
+        std::vector<pending_delivery> list;
+        uint64_t bytes{0};
+    };
+    // The deliveries of this turn by user, which flush_deliveries logs together; usage counts them already.
+    std::unordered_map<std::string, pending_deliveries, string_hash, string_equal> m_delivering;
     uint64_t m_folds{0};
     uint64_t m_renames_moved{0};
     uint64_t m_renames_copied{0};
     uint64_t m_folds_lost{0};
     uint64_t m_journal_writes{0};
+    uint64_t m_rereads{0};
     uint64_t m_listings{0};
     user_state& user(const std::string& name);
     // The user read and kept from being let go until the last copy of what this returns is gone, for what answers it
@@ -438,6 +458,8 @@ private:
     // Messages put into `f` together, their UIDs in order under one lock and one write; empty where the folder went.
     std::vector<uint32_t> add_messages(const std::string& name, std::shared_ptr<imap_folder> f,
                                        const std::vector<imap_message>& ms);
+    // One message given its UID in `f` and its lines, inside mutate; the UID it had where a listing took it up first.
+    uint32_t append_message(user_state& u, imap_folder& f, const imap_message& in, std::string& lines);
     void sync(const std::string& user, std::shared_ptr<imap_folder> f, std::string after,
               std::vector<std::pair<std::string, std::pair<uint64_t, int64_t>>> seen);
     void put_object(std::string key, std::string data, std::function<void(bool)> done);
@@ -454,6 +476,9 @@ private:
                    const std::string& to, int passes, std::function<void(bool)> done);
     std::string path_of(const std::string& user) const;
     void catch_up(user_state& u);
+    // A journal another fold moved in, taken over from where this shard had read the one it replaced; false where that
+    // is not the journal it held, and the user is read again.
+    bool follow_fold(user_state& u, const struct stat& st);
     std::shared_ptr<imap_folder> make_folder(user_state& u, const std::string& name);
 
     mail_run& m_run;

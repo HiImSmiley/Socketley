@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <set>
@@ -1162,6 +1163,7 @@ imap_store::seen_marks imap_store::marks_of(const std::map<std::string, std::sha
 
 void imap_store::reload(user_state& u, const seen_marks* seen)
 {
+    ++m_rereads;
     // Read under the user's lock, shared, so a compaction is not caught between its snapshot and its journal, and
     // parsed after it is let go, so no shard's writer waits on the parse.
     const std::string& base = u.base;
@@ -1340,7 +1342,8 @@ void imap_store::catch_up(user_state& u)
             reload(u);
         return;
     }
-    if (st.st_ino != u.log_ino || static_cast<uint64_t>(st.st_size) < u.log_off)
+    const bool moved = static_cast<uint64_t>(st.st_ino) != u.log_ino;
+    if (moved ? !follow_fold(u, st) : static_cast<uint64_t>(st.st_size) < u.log_off)
     {
         reload(u);
         return;
@@ -1371,6 +1374,47 @@ void imap_store::catch_up(user_state& u)
         return;
     apply(u, std::string_view(more).substr(0, whole + 1), true);
     u.log_off += whole + 1;
+}
+
+bool imap_store::follow_fold(user_state& u, const struct stat& st)
+{
+    if (!u.log_ino)
+        return false;
+    const int fd = ::open((u.base + ".log").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    char buf[128];
+    struct stat now{};
+    const ssize_t n = ::fstat(fd, &now) == 0 && now.st_ino == st.st_ino ? ::pread(fd, buf, sizeof buf, 0) : -1;
+    ::close(fd);
+    if (n <= 0)
+        return false;
+    // SKLIMAPLOG <gen> <journal before> <where it was folded> <snapshot bytes>: a journal written by a fold.
+    std::string_view head(buf, static_cast<size_t>(n));
+    const size_t end = head.find('\n');
+    if (end == std::string_view::npos || !head.starts_with("SKLIMAPLOG "))
+        return false;
+    head = head.substr(11, end - 11);
+    uint64_t v[4]{};
+    for (uint64_t& x : v)
+    {
+        const auto [p, ec] = std::from_chars(head.data(), head.data() + head.size(), x);
+        if (ec != std::errc{})
+            return false;
+        head.remove_prefix(static_cast<size_t>(p - head.data()));
+        if (!head.empty() && head[0] == ' ')
+            head.remove_prefix(1);
+    }
+    // Only the fold of the very journal and snapshot this shard holds, from a point it had read past.
+    if (!head.empty() || v[0] != u.snapshot_gen + 1 || v[1] != u.log_ino || u.log_off < v[2])
+        return false;
+    u.snapshot_gen = v[0];
+    u.snapshot_bytes = v[3];
+    u.log_ino = static_cast<uint64_t>(st.st_ino);
+    u.log_off = end + 1 + (u.log_off - v[2]);
+    u.compact_after = 0;
+    u.compact_quiet = UINT64_MAX;
+    return true;
 }
 
 bool imap_store::mutate(const std::string& name, const std::function<void(user_state&, std::string& lines)>& change)
@@ -1498,58 +1542,87 @@ void imap_store::compact(const std::string& name, user_state& u)
     for (const auto& [fname, entries] : u.meta)
         for (const auto& [entry, value] : entries)
             text += "T " + socketley::base64::encode(value) + " " + fname + "\t" + entry + "\n";
-    // 0 where the files could not be written, 1 where they moved in, 2 where a line came since the snapshot was built.
+    // 0 where the files could not be written, 1 where they moved in, 2 where the journal ends in a part of a line.
     auto done = std::make_shared<int>(0);
     m_run.pool().submit(
         0,
         [base = u.base, text = std::move(text), gen, expect = u.log_off, ino = u.log_ino, done] {
-            // The files are written and synced first, the lock held only to see nothing came and move them in, so a
-            // shard waiting on it waits for two renames rather than for the disk.
+            // The files are written and synced first, the lock held only to copy the lines that came since and move
+            // them in, so a shard waiting on it waits for a copy in memory and two renames rather than for the disk.
             // Named by the process, as two shards may fold the journal at once and the loser's files must not be the
             // winner's.
             const std::string pid = std::to_string(::getpid());
             const std::string snap_tmp = base + ".new." + pid, log_tmp = base + ".log.new." + pid;
-            const std::string empty = "SKLIMAPLOG " + std::to_string(gen) + "\n";
-            const auto write_synced = [](const std::string& path, const std::string& bytes) {
-                const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                const bool ok = fd >= 0 && socketley::write_all(fd, bytes.data(), bytes.size()) && ::fdatasync(fd) == 0;
-                if (fd >= 0)
-                    ::close(fd);
-                return ok;
-            };
-            if (!write_synced(snap_tmp, text) || !write_synced(log_tmp, empty))
-            {
+            // The new journal names the one it follows and where: a shard that read that one goes on, not reads again.
+            const std::string head = "SKLIMAPLOG " + std::to_string(gen) + " " + std::to_string(ino) + " " +
+                                     std::to_string(expect) + " " + std::to_string(text.size()) + "\n";
+            const auto gone = [&] {
                 ::unlink(snap_tmp.c_str());
                 ::unlink(log_tmp.c_str());
-                return;
-            }
+            };
+            const int snap_fd = ::open(snap_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            const bool snap_ok = snap_fd >= 0 && socketley::write_all(snap_fd, text.data(), text.size()) &&
+                                 ::fdatasync(snap_fd) == 0;
+            if (snap_fd >= 0)
+                ::close(snap_fd);
+            kept_fd out;
+            out.reset(::open(log_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
+            if (!snap_ok || out.fd < 0 || !socketley::write_all(out.fd, head.data(), head.size()))
+                return gone();
+            // The old journal's bytes past the fold copied as they are, under the lock, where a writer that failed has
+            // taken back what it wrote.
+            kept_fd old;
+            old.reset(::open((base + ".log").c_str(), O_RDONLY | O_CLOEXEC));
+            struct stat os{};
+            const bool same = old.fd >= 0 && ::fstat(old.fd, &os) == 0 && static_cast<uint64_t>(os.st_ino) == ino;
+            uint64_t copied = expect;
+            std::string chunk;
+            const auto copy_to = [&](uint64_t end) {
+                while (copied < end)
+                {
+                    chunk.resize(static_cast<size_t>(std::min<uint64_t>(end - copied, 1u << 20)));
+                    const ssize_t n = ::pread(old.fd, chunk.data(), chunk.size(), static_cast<off_t>(copied));
+                    if (n <= 0 || !socketley::write_all(out.fd, chunk.data(), static_cast<size_t>(n)))
+                        return false;
+                    copied += static_cast<uint64_t>(n);
+                }
+                return true;
+            };
             const int lock = ::open((base + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (lock < 0 || ::flock(lock, LOCK_EX) != 0)
             {
                 if (lock >= 0)
                     ::close(lock);
-                ::unlink(snap_tmp.c_str());
-                ::unlink(log_tmp.c_str());
-                return;
+                return gone();
             }
             struct stat st{};
-            // The snapshot moves in first, the old one kept until the journal follows, and put back if it cannot.
-            const std::string prev = base + ".prev." + pid;
-            ::unlink(prev.c_str());
-            const bool had = ::link(base.c_str(), prev.c_str()) == 0;
-            // 2 where a line came since, 3 where another shard's fold moved in first.
-            if (::stat((base + ".log").c_str(), &st) == 0 && (st.st_ino != ino || static_cast<uint64_t>(st.st_size) != expect))
-                *done = st.st_ino != ino ? 3 : 2;
-            else if (::rename(snap_tmp.c_str(), base.c_str()) == 0)
+            char last = '\n';
+            // 3 where another shard's fold moved in first, 2 where a line is not whole -- a writer that died in it.
+            if (::stat((base + ".log").c_str(), &st) != 0 || !same || st.st_ino != os.st_ino)
+                *done = 3;
+            else if (static_cast<uint64_t>(st.st_size) < copied || !copy_to(static_cast<uint64_t>(st.st_size)) ||
+                     (copied > expect && ::pread(old.fd, &last, 1, static_cast<off_t>(copied - 1)) != 1))
+                *done = 0;
+            else if (last != '\n')
+                *done = 2;
+            else
             {
-                if (::rename(log_tmp.c_str(), (base + ".log").c_str()) == 0)
-                    *done = 1;
-                else if (had && ::rename(prev.c_str(), base.c_str()) != 0) {}
+                // The snapshot moves in first, the old one kept until the journal follows, and put back if it cannot.
+                const std::string prev = base + ".prev." + pid;
+                ::unlink(prev.c_str());
+                const bool had = ::link(base.c_str(), prev.c_str()) == 0;
+                if (::rename(snap_tmp.c_str(), base.c_str()) == 0)
+                {
+                    if (::rename(log_tmp.c_str(), (base + ".log").c_str()) == 0)
+                        *done = 1;
+                    else if (had && ::rename(prev.c_str(), base.c_str()) != 0) {}
+                }
+                ::unlink(prev.c_str());
             }
             ::close(lock);
-            ::unlink(snap_tmp.c_str());
-            ::unlink(log_tmp.c_str());
-            ::unlink(prev.c_str());
+            gone();
+            // The lines copied are synced as the writers' own are, after the lock, with the directory that names them.
+            if (*done == 1 && ::fdatasync(out.fd) != 0) {}
             const std::string dir = std::filesystem::path(base).parent_path().string();
             if (const int d = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); d >= 0)
             {
@@ -1565,12 +1638,12 @@ void imap_store::compact(const std::string& name, user_state& u)
             if (it == m_users.end())
                 return;
             user_state& us = it->second;
-            us.compacting = false;
-            // The new journal is another file, which the next refresh reads from its start; a fold that lost to new
-            // lines is tried again once they stop or the journal grew by a quarter, one that failed only on the latter.
+            // The new journal is followed from where this shard had read the old one, while it still counts as one of
+            // several writers; a fold that failed is tried again once the journal grew by a quarter, or stopped.
             if (*done == 1)
-                reload(us);
-            else
+                catch_up(us);
+            us.compacting = false;
+            if (*done != 1)
             {
                 catch_up(us);
                 us.compact_after = us.log_off + us.log_off / 4;
@@ -1791,7 +1864,10 @@ void imap_store::tick(int64_t)
         // the users it holds.
         // A journal grown past its snapshot and a quarter of a mebibyte is folded into a new one.
         const auto fold_due = [&] { return u.log_off > (256u << 10) && u.log_off > u.snapshot_bytes; };
-        if (!u.loaded || (now - u.used_ms > quiet_ms && !u.unsynced && !u.compacting && !fold_due()))
+        // One no session here holds goes quiet after two seconds, so a shard that only counted a mailbox does not read
+        // every line another shard writes to it for a minute.
+        const int64_t quiet = u.loaded && now - u.used_ms > 2000 && unused(u) ? 0 : quiet_ms;
+        if (!u.loaded || (now - u.used_ms > quiet && !u.unsynced && !u.compacting && !fold_due()))
         {
             // A user not in use keeps no descriptor.
             u.lock_fd.reset();
@@ -2169,7 +2245,8 @@ uint64_t imap_store::usage(const std::string& name)
 {
     user_state& u = user(name);
     catch_up(u);
-    return u.used + u.reserved;
+    const auto it = m_delivering.empty() ? m_delivering.end() : m_delivering.find(name);
+    return u.used + u.reserved + (it == m_delivering.end() ? 0 : it->second.bytes);
 }
 
 bool imap_store::reserve(const std::string& name, uint64_t bytes)
@@ -2809,45 +2886,51 @@ std::vector<uint32_t> imap_store::add_messages(const std::string& name, std::sha
             return;
         for (const auto& in : ms)
         {
-            // A listing that took the object up first, its writer slower than a minute, gave it a UID among the last.
-            uint32_t uid = 0;
-            size_t looked = 0;
-            for (auto it = f->msgs.rbegin(); it != f->msgs.rend() && looked++ < 256; ++it)
-                if (it->key == in.key)
-                {
-                    uid = it->uid;
-                    break;
-                }
-            if (uid == 0)
-            {
-                imap_message m{f->uidnext++, in.key,    in.size,    in.date_ms, in.flags,
-                               true,         ++f->highestmodseq, in.keywords, in.thread};
-                std::erase_if(m.keywords, [](const std::string& w) { return !keyword_ok(w); });
-                uid = m.uid;
-                m.saved_ms = wall::now_ms();
-                lines += "A " + std::to_string(m.uid) + " " + std::to_string(m.flags) + " " + std::to_string(m.size) +
-                         " " + std::to_string(m.date_ms) + " " + std::to_string(m.modseq) + " " + f->name + "\t" +
-                         m.key + "\n";
-                // V <uid> <saved> <folder>: when it was put there, beside the line that put it.
-                lines += "V " + std::to_string(m.uid) + " " + std::to_string(m.saved_ms) + " " + f->name + "\n";
-                if (!m.keywords.empty())
-                {
-                    lines += "K " + std::to_string(m.uid) + " " + std::to_string(m.modseq) + " " + f->name + "\t";
-                    for (size_t i = 0; i < m.keywords.size(); ++i)
-                        lines += (i ? " " : "") + m.keywords[i];
-                    lines += "\n";
-                }
-                if (m.thread)
-                    lines += thread_line(m.uid, m.thread, f->name);
-                u.used += m.size;
-                f->msgs.push_back(std::move(m));
-            }
+            const uint32_t uid = append_message(u, *f, in, lines);
             uids.push_back(uid);
         }
         ++f->version;
     }))
         return {};
     return uids;
+}
+
+uint32_t imap_store::append_message(user_state& u, imap_folder& f, const imap_message& in, std::string& lines)
+{
+    // A listing that took the object up first, its writer slower than a minute, gave it a UID among the last.
+    uint32_t uid = 0;
+    size_t looked = 0;
+    for (auto it = f.msgs.rbegin(); it != f.msgs.rend() && looked++ < 256; ++it)
+        if (it->key == in.key)
+        {
+            uid = it->uid;
+            break;
+        }
+    if (uid == 0)
+    {
+        imap_message m{f.uidnext++, in.key,    in.size,    in.date_ms, in.flags,
+                       true,         ++f.highestmodseq, in.keywords, in.thread};
+        std::erase_if(m.keywords, [](const std::string& w) { return !keyword_ok(w); });
+        uid = m.uid;
+        m.saved_ms = wall::now_ms();
+        lines += "A " + std::to_string(m.uid) + " " + std::to_string(m.flags) + " " + std::to_string(m.size) +
+                 " " + std::to_string(m.date_ms) + " " + std::to_string(m.modseq) + " " + f.name + "\t" +
+                 m.key + "\n";
+        // V <uid> <saved> <folder>: when it was put there, beside the line that put it.
+        lines += "V " + std::to_string(m.uid) + " " + std::to_string(m.saved_ms) + " " + f.name + "\n";
+        if (!m.keywords.empty())
+        {
+            lines += "K " + std::to_string(m.uid) + " " + std::to_string(m.modseq) + " " + f.name + "\t";
+            for (size_t i = 0; i < m.keywords.size(); ++i)
+                lines += (i ? " " : "") + m.keywords[i];
+            lines += "\n";
+        }
+        if (m.thread)
+            lines += thread_line(m.uid, m.thread, f.name);
+        u.used += m.size;
+        f.msgs.push_back(std::move(m));
+    }
+    return uid;
 }
 
 void imap_store::expunge(const std::string& name, std::shared_ptr<imap_folder> f,
@@ -3063,13 +3146,41 @@ void imap_store::copy(const std::string& name, std::shared_ptr<imap_folder> from
 void imap_store::delivered(const std::string& name, const std::string& folder, const std::string& key, uint64_t size,
                            int64_t date_ms, uint64_t thread)
 {
-    user_state& u = user(name);
-    const std::string fname = canonical(folder);
-    if (!u.folders.count(fname) && !create(name, fname))
+    pending_deliveries& p = m_delivering[name];
+    p.list.push_back({canonical(folder), key, size, date_ms, thread});
+    p.bytes += size;
+}
+
+void imap_store::flush_deliveries()
+{
+    if (m_delivering.empty())
         return;
-    const auto it = u.folders.find(fname);
-    if (it != u.folders.end())
-        add_message(name, it->second, key, size, date_ms, flags_of_key(key), {}, thread);
+    auto turn = std::move(m_delivering);
+    m_delivering.clear();
+    for (const auto& [name, pending] : turn)
+    {
+        const std::vector<pending_delivery>& ds = pending.list;
+        user_state& u = user(name);
+        // A folder that cannot be made takes none of its deliveries, as when each was logged alone.
+        for (const pending_delivery& d : ds)
+            if (!u.folders.count(d.folder) && !create(name, d.folder)) {}
+        // Looked up again under the lock, as catch_up may have read the folders afresh.
+        mutate(name, [&](user_state& us, std::string& lines) {
+            imap_folder* last = nullptr;
+            for (const pending_delivery& d : ds)
+            {
+                const auto it = us.folders.find(d.folder);
+                if (it == us.folders.end())
+                    continue;
+                imap_folder& f = *it->second;
+                append_message(us, f, imap_message{0, d.key, d.size, d.date_ms, flags_of_key(d.key), true, 0, {},
+                                                   d.thread}, lines);
+                if (&f != last)
+                    ++f.version;
+                last = &f;
+            }
+        });
+    }
 }
 
 void imap_store::append(const std::string& name, const std::string& folder, std::string message, uint8_t flags,

@@ -23155,6 +23155,9 @@ for each shard, the users whose index it holds
 .RB ( imap_users_held ),
 its appends to the users' journals
 .RB ( imap_journal_writes ),
+the times it read a user's index whole again, where it could not go on from
+what another shard or a fold had written
+.RB ( imap_rereads ),
 its listings of a folder in the bucket
 .RB ( imap_listings ),
 the folds of a journal into its snapshot it began and those that another

@@ -1116,6 +1116,8 @@ void mail_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    if (m_imap)
+        m_imap->flush_deliveries();
     for (listener* l : listeners())
         if (l->fd >= 0)
         {
@@ -3072,6 +3074,9 @@ void mail_run::on_loop_turn()
 {
     if (m_stopped)
         return;
+    // The turn's deliveries indexed before the ring sends their answers.
+    if (m_imap)
+        m_imap->flush_deliveries();
     if (wall::now_ms_coarse() >= m_accept_paused_until_ms)
         for (listener* l : listeners())
             if (l->fd >= 0 && !l->pending)
@@ -4646,6 +4651,7 @@ std::string mail_run::stats() const
         put(out, "imap_folds", m_imap->folds());
         put(out, "imap_folds_lost", m_imap->folds_lost());
         put(out, "imap_journal_writes", m_imap->journal_writes());
+        put(out, "imap_rereads", m_imap->rereads());
         put(out, "imap_listings", m_imap->listings());
         put(out, "imap_renames_moved", m_imap->renames_moved());
         put(out, "imap_renames_copied", m_imap->renames_copied());
