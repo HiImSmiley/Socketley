@@ -702,6 +702,21 @@ void cmd_config(ext_ctx& c)
                 x.off_cpu = ieq(v, "yes");
             else if (name == "hz" && pi64(v, n))
                 c.ci.set_ttl_sweep_hz(n);
+            else if ((name == "list-max-listpack-size" || name == "hash-max-listpack-entries" ||
+                      name == "set-max-intset-entries" || name == "set-max-listpack-entries")
+                         ? pi64(v, n)
+                         : (name == "hash-max-listpack-value" || name == "set-max-listpack-value") && parse_memory(v, n))
+            {
+                // What OBJECT ENCODING reads a key's form against.
+                x.config[name] = v;
+                auto& l = c.st.encoding_limits();
+                (name == "list-max-listpack-size"      ? l.list_size
+                 : name == "hash-max-listpack-entries" ? l.hash_entries
+                 : name == "hash-max-listpack-value"   ? l.hash_value
+                 : name == "set-max-intset-entries"    ? l.set_intset
+                 : name == "set-max-listpack-entries"  ? l.set_entries
+                                                       : l.set_value) = n;
+            }
             else if ((name == "zset-max-listpack-entries" || name == "zset-max-listpack-value") && pi64(v, n))
             {
                 x.config[name] = v;
@@ -788,6 +803,7 @@ void cmd_object(ext_ctx& c)
             return c.out.arity("object|" + lower(sub));
         return unknown_sub(c, "object");
     }
+    if (ieq(sub, "encoding")) c.ci.encoding_track_all();
     c.st.check_expiry(c.a[2]);
     if (!c.st.exists(c.a[2])) return c.out.null();
     if (ieq(sub, "encoding")) return c.out.bulk(c.st.encoding(c.a[2]));
@@ -1012,6 +1028,8 @@ void cmd_debug(ext_ctx& c)
         const std::string path = "/tmp/socketley-cache-reload-" + std::to_string(::getpid()) + ".dump";
         if (!c.st.save(path)) return c.out.err("ERR Error trying to save the DB");
         const bool ok = c.st.load(path);
+        // A reloaded key takes the form its contents call for, as Redis's loader picks it.
+        c.st.encoding_forget_all();
         ::unlink(path.c_str());
         if (!ok) return c.out.err("ERR Error trying to load the RDB dump");
         return c.out.ok();

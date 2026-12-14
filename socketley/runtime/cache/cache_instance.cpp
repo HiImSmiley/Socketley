@@ -9749,6 +9749,34 @@ void cache_instance::fan_publish_siblings(std::string_view channel,
     }
 }
 
+// Told on a script's PUBLISH road with the reply dropped: an OBJECT ENCODING of no key starts a sibling's tracking.
+void cache_instance::encoding_track_all()
+{
+    if (m_store.encoding_tracked())
+        return;
+    m_store.encoding_limits();
+    if (m_shard_n <= 1)
+        return;
+    std::string_view args[3] = {"object", "encoding", ""};
+    std::string cmd;
+    rebuild_resp(cmd, args, 3);
+    if (m_lua_pub.size() != m_shard_n)
+    {
+        m_lua_pub.assign(m_shard_n, {});
+        m_lua_pub_count.assign(m_shard_n, 0);
+    }
+    for (uint32_t sh = 0; sh < m_shard_n; ++sh)
+    {
+        if (sh == m_shard_i)
+            continue;
+        std::string& batch = m_lua_pub[sh];
+        if (batch.empty())
+            batch.assign(shard_batch_resp);
+        shard_frame_append(batch, cmd);
+        ++m_lua_pub_count[sh];
+    }
+}
+
 void cache_instance::flush_lua_publishes()
 {
     bool kept = false;
@@ -10759,12 +10787,14 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         if (core_c_route(*this, conn, h, args, argc))
             return;
         // The runtime's settings are every shard's: a CONFIG SET reaches them all and is OK when all took it.
-        if (h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat")) &&
+        // DEBUG RELOAD too, since every shard holds keys to reload.
+        if (((h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat"))) ||
+             (h == fnv1a("debug") && argc >= 2 && fnv1a_lower(args[1]) == fnv1a("reload"))) &&
             can_cross(conn) && !conn->cluster_port)
         {
             std::string raw;
             rebuild_resp(raw, args, argc);
-            fan_all_shards(conn, h, raw, true);
+            fan_all_shards(conn, fnv1a("config"), raw, true);
             return;
         }
         // A backup is every shard's: each pins its own files, LIST gathers them, and the rest is OK when all took it.
@@ -13883,8 +13913,22 @@ void cache_instance::ft_note_write(uint32_t h, std::string_view* args, int argc)
         m_ft->touched(k);
 }
 
+// The previous command's keys are settled before this one runs, and this one's are queued if it may write.
+void cache_instance::encoding_note_write(uint32_t h, std::string_view* args, int argc)
+{
+    m_store.encoding_settle();
+    if (cache_is_read_only(h))
+        return;
+    std::vector<std::string_view> keys;
+    command_keys(h, args, argc, keys);
+    for (const std::string_view k : keys)
+        m_store.encoding_note(k);
+}
+
 void cache_instance::note_write_watched(uint32_t h, std::string_view* args, int argc)
 {
+    if (SOCKETLEY_UNLIKELY(m_store.encoding_tracked()))
+        encoding_note_write(h, args, argc);
     // The FT.* indexes note the keys a write may change, to take them up before they answer next.
     if (SOCKETLEY_UNLIKELY(m_ft != nullptr) && m_ft->any())
         ft_note_write(h, args, argc);

@@ -1493,6 +1493,8 @@ public:
     void ext_hooks_update();
     // CONFIG hz: how often a second the TTL sweep runs while keys carry an expiry, as Redis's active expiry does.
     long ttl_sweep_hz() const { return m_ttl_sweep_ms > 0 ? 1000 / m_ttl_sweep_ms : 0; }
+    // The first encoding asked of this shard starts every shard remembering the forms its keys outgrow.
+    void encoding_track_all();
     void set_ttl_sweep_hz(int64_t hz) { m_ttl_sweep_ms = hz <= 0 ? 1000 : hz >= 1000 ? 1 : static_cast<long>(1000 / hz); }
 private:
     void ext_observe(client_connection* conn, std::string_view* args, int argc);
@@ -1574,10 +1576,11 @@ private:
     // Inline for the usual state, no index and nobody watching, since every command passes here.
     void note_write_for_watch(uint32_t h, std::string_view* args, int argc)
     {
-        if (SOCKETLEY_UNLIKELY(m_ft != nullptr || !m_watching.empty()))
+        if (SOCKETLEY_UNLIKELY(m_ft != nullptr || !m_watching.empty() || m_store.encoding_tracked()))
             note_write_watched(h, args, argc);
     }
     void note_write_watched(uint32_t h, std::string_view* args, int argc);
+    void encoding_note_write(uint32_t h, std::string_view* args, int argc);
     // The same for a line of the text protocol, and for one key a runtime's own script wrote.
     void note_text_write(uint32_t h, std::string_view args);
     void note_key_written(std::string_view key);

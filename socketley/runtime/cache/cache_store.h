@@ -726,6 +726,7 @@ public:
         f(it->second);
         track_add(stored_string(it->second));
         touch_lru(key);
+        encoding_raw(key);
         return edit_result::ok;
     }
     // A string's bytes, null when missing; `wrong` when another type is there.
@@ -738,6 +739,34 @@ public:
     static void dump_value(const ext_value& v, std::string& out);
     // The type name, encoding and element count OBJECT and MEMORY read.
     std::string_view encoding(std::string_view key) const;
+    // OBJECT ENCODING's limits as CONFIG SET names them, Redis 8.12's defaults until it does.
+    struct enc_limits
+    {
+        int64_t list_size{-2};
+        int64_t hash_entries{512}, hash_value{64};
+        int64_t set_intset{512}, set_entries{128}, set_value{64};
+    };
+    enc_limits& encoding_limits() { m_enc_track = true; return m_enc_lim; }
+    // Once an encoding was asked for, each write's keys are looked at before the next command, so a form Redis leaves
+    // only upwards is kept even when nobody looked between the growing and the shrinking.
+    bool encoding_tracked() const { return m_enc_track; }
+    void encoding_note(std::string_view key) { m_enc_pending.emplace_back(key); }
+    void encoding_settle() const
+    {
+        if (m_enc_pending.empty()) return;
+        std::vector<std::string> keys;
+        keys.swap(m_enc_pending);
+        for (const std::string& k : keys) encoding(k);
+    }
+    // A key whose encoding is past what its contents alone say (a string APPEND made raw, a list still a quicklist
+    // while it shrinks, a set or hash that once outgrew its packed form) holds it until the key goes.
+    void encoding_forget(std::string_view key)
+    {
+        if (__builtin_expect(!m_enc_held.empty(), 0)) m_enc_held.erase(std::string(key));
+    }
+    void encoding_forget_all() { m_enc_held.clear(); }
+    static constexpr uint8_t enc_raw = 8, enc_quick = 1, enc_set_listpack = 1, enc_table = 2;
+    void encoding_raw(std::string_view key) { m_enc_held[std::string(key)] = enc_raw; }
 
     // `f` run on the stream at `key` with whatever its heap moved by charged,
     // the one way a stream changes so the books cannot miss a change.
@@ -1241,6 +1270,11 @@ private:
     size_t m_mttl_members{0};
     member_expiry_observer m_on_mexp{nullptr};
     void* m_on_mexp_ctx{nullptr};
+    enc_limits m_enc_lim;
+    // What encoding() learned and keeps: per key the lowest form it may still report (see encoding_forget).
+    mutable std::unordered_map<std::string, uint8_t> m_enc_held;
+    mutable std::vector<std::string> m_enc_pending;
+    mutable bool m_enc_track{false};
     key_expiry_observer m_on_kexp{nullptr};
     void* m_on_kexp_ctx{nullptr};
     void put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only = false);

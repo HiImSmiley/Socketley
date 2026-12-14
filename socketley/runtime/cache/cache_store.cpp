@@ -395,6 +395,7 @@ void cache_store::drop_expiry(std::string_view key)
 
 bool cache_store::set(std::string_view key, std::string_view value)
 {
+    encoding_forget(key);
     // Fast path for a key that already exists as a string, which avoids the
     // type-conflict cross-map lookups.
     auto it = m_data.find(key);
@@ -517,6 +518,7 @@ const std::string* cache_store::get_ptr_hashed(std::string_view key, uint64_t h)
 
 bool cache_store::set_hashed(std::string_view key, uint64_t h, std::string_view value)
 {
+    encoding_forget(key);
     // Only an existing string that does not grow under a memory limit; anything else is set()'s.
     std::string* v = m_data.find_value(key, h);
     if (__builtin_expect(v == nullptr || (m_max_memory != 0 && value.size() > v->size()), 0))
@@ -615,7 +617,7 @@ void cache_store::after_pop(list_map::iterator it, std::string_view key, size_t 
     if (it->second.empty())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_lists.erase(it);
+        encoding_forget(it->first); m_lists.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
     }
@@ -717,7 +719,7 @@ bool cache_store::srem(std::string_view key, std::string_view member)
     if (it->second.empty())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_sets.erase(it);
+        encoding_forget(it->first); m_sets.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
         if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
@@ -1247,7 +1249,7 @@ bool cache_store::hdel(std::string_view key, std::string_view field)
     if (it->second.empty())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_hashes.erase(it);
+        encoding_forget(it->first); m_hashes.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
         if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
@@ -1857,6 +1859,7 @@ int64_t cache_store::expire_then_pttl(std::string_view key)
 
 bool cache_store::setnx(std::string_view key, std::string_view value)
 {
+    encoding_forget(key);
     check_expiry(key);
     if (exists(key))
         return false;
@@ -2172,6 +2175,7 @@ uint64_t cache_store::scan(uint64_t cursor, std::string_view pattern,
 
 cache_store::incr_result cache_store::incr(std::string_view key, int64_t delta, int64_t& result)
 {
+    encoding_forget(key);
     check_expiry(key);
 
     // A key found here is a string, so the four cross-map probes are owed only
@@ -2259,6 +2263,7 @@ size_t cache_store::append(std::string_view key, std::string_view suffix)
             it->second.append(suffix.data(), suffix.size());
             track_add(stored_string(it->second));
             touch_lru(key);
+            encoding_raw(key);
             return it->second.size();
         }
         // Unreachable while check_memory() honours the key it is named, which
@@ -2289,6 +2294,7 @@ size_t cache_store::strlen_key(std::string_view key) const
 
 bool cache_store::getset(std::string_view key, std::string_view newval, std::string& oldval)
 {
+    encoding_forget(key);
     check_expiry(key);
 
     // Same shortcut, and set() below finds the key a second time rather than
@@ -2368,6 +2374,7 @@ size_t cache_store::setrange(std::string_view key, size_t offset, std::string_vi
         nit->second.replace(offset, value.size(), value);
         track_add(entry_cost(nit->first, nit->second));
         touch_lru(key);
+        encoding_raw(key);
         return nit->second.size();
     }
 
@@ -2391,11 +2398,13 @@ size_t cache_store::setrange(std::string_view key, size_t offset, std::string_vi
     it->second.replace(offset, value.size(), value);
     track_add(stored_string(it->second));
     touch_lru(key);
+    encoding_raw(key);
     return it->second.size();
 }
 
 bool cache_store::incrbyfloat(std::string_view key, double delta, double& result)
 {
+    encoding_forget(key);
     check_expiry(key);
 
     // The same shortcut incr() takes, and for the same reason.
@@ -2443,7 +2452,7 @@ bool cache_store::getdel(std::string_view key, std::string& out)
         return false;
     out = it->second;
     track_sub(entry_cost(it->first, it->second));
-    m_data.erase(it);
+    encoding_forget(it->first); m_data.erase(it);
     m_expiry.erase(std::string(key));
     drop_lru(key);
     return true;
@@ -2507,7 +2516,7 @@ int cache_store::lrem(std::string_view key, int64_t count, std::string_view val)
     if (dq.empty())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_lists.erase(it);
+        encoding_forget(it->first); m_lists.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
     }
@@ -2531,7 +2540,7 @@ bool cache_store::ltrim(std::string_view key, int64_t start, int64_t stop)
         // entry_cost() is the elements too, which were once taken off here first.
         m_list_elems -= dq.size();
         track_sub(entry_cost(it->first, it->second));
-        m_lists.erase(it);
+        encoding_forget(it->first); m_lists.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
         return true;
@@ -2629,7 +2638,7 @@ bool cache_store::lmove(std::string_view src, std::string_view dst,
     if (sit->second.empty())
     {
         track_sub(entry_cost(sit->first, sit->second));
-        m_lists.erase(sit);
+        encoding_forget(sit->first); m_lists.erase(sit);
         m_expiry.erase(std::string(src));
         drop_lru(src);
     }
@@ -2682,7 +2691,7 @@ bool cache_store::spop(std::string_view key, std::string& out)
     if (it->second.empty())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_sets.erase(it);
+        encoding_forget(it->first); m_sets.erase(it);
         m_expiry.erase(std::string(key));
         drop_lru(key);
         if (__builtin_expect(!m_mttl.empty(), 0)) drop_member_ttls(key);
@@ -3182,7 +3191,7 @@ bool cache_store::drop_value(std::string_view key)
     if (auto it = m_data.find(key); it != m_data.end())
     {
         track_sub(entry_cost(it->first, it->second));
-        m_data.erase(it);
+        encoding_forget(it->first); m_data.erase(it);
         return true;
     }
     if (auto it = m_lists.find(key); it != m_lists.end())
@@ -3190,7 +3199,7 @@ bool cache_store::drop_value(std::string_view key)
         track_sub(entry_cost(it->first, it->second));
         m_list_elems -= it->second.size();
         retire(it->second);
-        m_lists.erase(it);
+        encoding_forget(it->first); m_lists.erase(it);
         return true;
     }
     if (auto it = m_sets.find(key); it != m_sets.end())
@@ -3198,7 +3207,7 @@ bool cache_store::drop_value(std::string_view key)
         track_sub(entry_cost(it->first, it->second));
         m_set_elems -= it->second.size();
         retire(it->second);
-        m_sets.erase(it);
+        encoding_forget(it->first); m_sets.erase(it);
         return true;
     }
     if (auto it = m_hashes.find(key); it != m_hashes.end())
@@ -3206,7 +3215,7 @@ bool cache_store::drop_value(std::string_view key)
         track_sub(entry_cost(it->first, it->second));
         m_hash_fields -= it->second.size();
         retire(it->second);
-        m_hashes.erase(it);
+        encoding_forget(it->first); m_hashes.erase(it);
         return true;
     }
     if (auto it = m_zsets.find(key); it != m_zsets.end())
@@ -4055,6 +4064,7 @@ bool cache_store::load(std::string_view path, size_t offset)
 // figure would then never come back to zero.
 void cache_store::flush_all(bool sync)
 {
+    m_enc_held.clear();
     m_blessed.clear();
     const size_t held = m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size() +
                         m_streams.size() + m_ext.size() + m_list_elems + m_set_elems + m_hash_fields + m_zset_members;
@@ -4800,25 +4810,25 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         if (auto it = m_data.find(victim); it != m_data.end())
         {
             track_sub(entry_cost(it->first, it->second));
-            m_data.erase(it);
+            encoding_forget(it->first); m_data.erase(it);
         }
         else if (auto it = m_lists.find(victim); it != m_lists.end())
         {
             track_sub(entry_cost(it->first, it->second));
             m_list_elems -= it->second.size();
-            m_lists.erase(it);
+            encoding_forget(it->first); m_lists.erase(it);
         }
         else if (auto it = m_sets.find(victim); it != m_sets.end())
         {
             track_sub(entry_cost(it->first, it->second));
             m_set_elems -= it->second.size();
-            m_sets.erase(it);
+            encoding_forget(it->first); m_sets.erase(it);
         }
         else if (auto it = m_hashes.find(victim); it != m_hashes.end())
         {
             track_sub(entry_cost(it->first, it->second));
             m_hash_fields -= it->second.size();
-            m_hashes.erase(it);
+            encoding_forget(it->first); m_hashes.erase(it);
         }
         else if (auto it = m_zsets.find(victim); it != m_zsets.end())
         {

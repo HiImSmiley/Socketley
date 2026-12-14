@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <climits>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -413,56 +414,139 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
     }
 }
 
+namespace
+{
+// A string Redis would hold as an integer: digits only, no leading zero or '+', and within int64.
+bool int_like(std::string_view v, int64_t& n)
+{
+    if (v.empty() || v.size() > 20) return false;
+    const size_t i = v[0] == '-' ? 1 : 0;
+    if (i == v.size() || (v[i] == '0' && v.size() > i + 1) || (i == 1 && v[i] == '0')) return false;
+    for (size_t k = i; k < v.size(); ++k)
+        if (v[k] < '0' || v[k] > '9') return false;
+    return std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{};
+}
+
+// The bytes one element takes in a listpack, its header and back-length included, as the format documents them.
+size_t listpack_entry(std::string_view v)
+{
+    int64_t n = 0;
+    size_t e = 0;
+    if (int_like(v, n))
+        e = n >= 0 && n <= 127 ? 1 : n >= -4096 && n <= 4095 ? 2 : n >= INT16_MIN && n <= INT16_MAX ? 3
+            : n >= -8388608 && n <= 8388607 ? 4 : n >= INT32_MIN && n <= INT32_MAX ? 5 : 9;
+    else
+        e = v.size() + (v.size() <= 63 ? 1 : v.size() <= 4095 ? 2 : 5);
+    return e + (e <= 127 ? 1 : e < 16383 ? 2 : e < 2097151 ? 3 : e < 268435455 ? 4 : 5);
+}
+}   // namespace
+
 std::string_view cache_store::encoding(std::string_view key) const
 {
+    m_enc_track = true;
+    encoding_settle();
+    const auto held_it = m_enc_held.empty() ? m_enc_held.end() : m_enc_held.find(std::string(key));
+    const uint8_t held = held_it == m_enc_held.end() ? 0 : held_it->second;
+    const auto hold = [&](uint8_t level) {
+        if (level > held) m_enc_held[std::string(key)] = level;
+    };
+    const enc_limits& lim = m_enc_lim;
     if (auto it = m_data.find(key); it != m_data.end())
     {
         const std::string& v = it->second;
+        // APPEND, SETRANGE and the bit commands leave a string raw whatever it reads as.
+        if (held == enc_raw) return "raw";
         int64_t n = 0;
-        if (!v.empty() && v.size() <= 20)
-        {
-            bool ok = true, neg = v[0] == '-';
-            size_t i = neg ? 1 : 0;
-            if (i == v.size() || (v[i] == '0' && v.size() > i + 1)) ok = false;
-            for (; ok && i < v.size(); ++i) ok = v[i] >= '0' && v[i] <= '9';
-            if (ok && std::from_chars(v.data(), v.data() + v.size(), n).ec == std::errc{}) return "int";
-        }
+        if (int_like(v, n)) return "int";
         // A HyperLogLog is made raw by PFADD whatever its size.
         if (v.size() >= 16 && v.compare(0, 4, "HYLL") == 0) return "raw";
         return v.size() <= 44 ? "embstr" : "raw";
     }
     if (auto it = m_lists.find(key); it != m_lists.end())
-        return it->second.size() <= 128 ? "listpack" : "quicklist";
+    {
+        // A list is a listpack until it outgrows list-max-listpack-size (entries when positive, bytes when negative),
+        // and a quicklist goes back only once one packed node holds it at half that.
+        static constexpr size_t levels[] = {4096, 8192, 16384, 32768, 65536};
+        const int64_t fill = lim.list_size;
+        const size_t size_limit = fill < 0 ? levels[std::min<int64_t>(-fill, 5) - 1] : 8192;
+        const size_t count_limit = fill < 0 ? SIZE_MAX : static_cast<size_t>(std::max<int64_t>(fill, 1));
+        const size_t count = it->second.size();
+        size_t bytes = 7;
+        bool large = false;
+        if (count <= count_limit && count * 2 + 7 <= size_limit)
+        {
+            for (std::string_view e : it->second)
+            {
+                bytes += listpack_entry(e);
+                large = large || e.size() > size_limit;
+                if (bytes > size_limit) break;
+            }
+        }
+        else
+            bytes = SIZE_MAX;
+        if (bytes > size_limit || count > count_limit)
+        {
+            hold(enc_quick);
+            return "quicklist";
+        }
+        const bool half = fill < 0 ? bytes <= size_limit / 2 : count <= count_limit / 2;
+        if (held == enc_quick && (large || !half)) return "quicklist";
+        if (held_it != m_enc_held.end()) m_enc_held.erase(held_it);
+        return "listpack";
+    }
     if (auto it = m_sets.find(key); it != m_sets.end())
     {
+        const size_t count = it->second.size();
+        bool ints = true;
+        size_t longest = 0;
+        for (const auto& m : it->second)
+        {
+            int64_t n = 0;
+            ints = ints && int_like(m, n);
+            longest = std::max(longest, m.size());
+        }
+        const bool packs = count <= static_cast<size_t>(std::max<int64_t>(lim.set_entries, 0)) &&
+                           longest <= static_cast<size_t>(std::max<int64_t>(lim.set_value, 0));
         // A set that was given member deadlines is listpackex while small, never intset.
         if (member_ttl_capable(key))
         {
-            bool small = it->second.size() <= 128;
-            for (const auto& m : it->second)
-                if (m.size() > 64) { small = false; break; }
-            return small ? "listpackex" : "hashtable";
+            if (held == enc_table || !packs)
+            {
+                hold(enc_table);
+                return "hashtable";
+            }
+            return "listpackex";
         }
-        bool ints = it->second.size() <= 512;
-        for (const auto& m : it->second)
+        // Intset, listpack and hashtable are left only upwards: a set that once held a string stays a listpack.
+        if (held == enc_table) return "hashtable";
+        if (ints && held == 0 && count <= static_cast<size_t>(std::max<int64_t>(lim.set_intset, 0))) return "intset";
+        if (packs && !(ints && held == 0))
         {
-            if (!ints) break;
-            int64_t n = 0;
-            ints = !m.empty() && m.size() <= 20 && std::from_chars(m.data(), m.data() + m.size(), n).ec == std::errc{} &&
-                   std::to_string(n) == m;
+            hold(enc_set_listpack);
+            return "listpack";
         }
-        if (ints) return "intset";
-        return it->second.size() <= 128 ? "listpack" : "hashtable";
+        hold(enc_table);
+        return "hashtable";
     }
     if (auto it = m_hashes.find(key); it != m_hashes.end())
     {
-        // Redis 8 keeps a hash a listpack up to 512 fields (hash-max-listpack-entries).
-        bool small = it->second.size() <= 512;
+        bool small = it->second.size() <= static_cast<size_t>(std::max<int64_t>(lim.hash_entries, 0));
+        const size_t cap = static_cast<size_t>(std::max<int64_t>(lim.hash_value, 0));
         for (const auto& [f, v] : it->second)
-            if (f.size() > 64 || v.size() > 64) { small = false; break; }
+            if (f.size() > cap || v.size() > cap)
+            {
+                small = false;
+                break;
+            }
         if (is_template(key)) return small ? "template-listpack" : "template-array";
-        if (small && member_ttl_capable(key)) return "listpackex";
-        return small ? "listpack" : "hashtable";
+        // A hash that outgrew its listpack stays a hashtable.
+        if (held == enc_table || !small)
+        {
+            hold(enc_table);
+            return "hashtable";
+        }
+        if (member_ttl_capable(key)) return "listpackex";
+        return "listpack";
     }
     // A sorted set's two forms are Redis 8.12's two, and like them its packed form is left only for good.
     if (auto it = m_zsets.find(key); it != m_zsets.end())
