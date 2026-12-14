@@ -328,6 +328,18 @@ xgroup setid s g 0
 xgroup createconsumer s g c8
 xgroup delconsumer s g c8
 del s
+---
+pre flushall
+pre set b x
+bitfield b set u8 0 255 get u8 0
+bitfield b overflow fail incrby u8 0 10 incrby u4 8 1
+bitfield b overflow sat incrby u8 0 10
+bitfield b get u8 0
+bitfield b overflow fail incrby u8 0 300
+bitfield_ro b get u8 0
+setbit b 100 1
+setrange b 2 zz
+append b q
 IN
 cat > "$WORK/gold" <<'GOLD'
 RDB checksum holds
@@ -516,6 +528,14 @@ xgroup setid s g 0
 xgroup createconsumer s g c8
 xgroup delconsumer s g c8
 del s
+---
+RDB checksum holds
+SELECT 0
+bitfield b set u8 0 255 get u8 0
+bitfield b overflow fail incrby u8 0 10 incrby u4 8 1
+setbit b 100 1
+setrange b 2 zz
+append b q
 ---
 GOLD
 python3 "$WORK/replstream.py" "$P" < "$WORK/cases" > "$WORK/got" 2>&1
