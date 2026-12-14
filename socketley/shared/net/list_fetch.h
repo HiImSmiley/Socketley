@@ -30,6 +30,7 @@ bool fetch(const std::string& url, const std::string& copy, const std::string& c
 // The addresses and networks of a list, whatever form it has: one a line, with # and ; starting a comment
 // (Spamhaus DROP as text, the Tor bulk exit list, ipdeny's country zones, a file of one's own), or Spamhaus' JSON lines
 // ({"cidr":"192.0.2.0/24",...}). A line that names none is counted in `skipped` and passed over.
+// Each comes out as shield::normal_prefix(b, false) makes it, so "10.0.0.4/8" is 10.0.0.0/8.
 void parse_prefixes(std::string_view text, std::vector<ip_block>& out, size_t& skipped);
 
 }   // namespace socketley::net::lists

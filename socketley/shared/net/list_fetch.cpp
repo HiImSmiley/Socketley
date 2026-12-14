@@ -11,6 +11,7 @@
 #include "../persist/read_file.h"
 #include "../persist/replaced_file.h"
 #include "../util/hex.h"
+#include "shield_link.h"
 
 namespace socketley::net::lists
 {
@@ -137,7 +138,7 @@ void parse_prefixes(std::string_view text, std::vector<ip_block>& out, size_t& s
             const size_t close = open == std::string_view::npos ? open : line.find('"', open + 1);
             ip_block b;
             if (close != std::string_view::npos && ip_block::parse(line.substr(open + 1, close - open - 1), b))
-                out.push_back(b);
+                out.push_back(shield::normal_prefix(b, false));
             else
                 ++skipped;
             continue;
@@ -146,7 +147,7 @@ void parse_prefixes(std::string_view text, std::vector<ip_block>& out, size_t& s
         const size_t end = line.find_first_of(" \t;#");
         ip_block b;
         if (ip_block::parse(line.substr(0, end), b))
-            out.push_back(b);
+            out.push_back(shield::normal_prefix(b, false));
         else
             ++skipped;
     }
