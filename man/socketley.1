@@ -7250,7 +7250,8 @@ loads nothing else, and says in a
 .B <noscript>
 that it needs JavaScript.
 The work is 12 leading zero bits at rest, about 4,000 hashes, a fifth of a
-second on a phone; it grows while more than half the tasks go unsolved, and by
+second on a phone; it grows by up to 4 bits while more than half the tasks go
+unsolved, so nobody can make it cost every visitor more than a second, and by
 up to 8 bits more for one network that leaves 20 unsolved in ten seconds, which
 is reported to its
 .B \-\-shield
@@ -24500,7 +24501,8 @@ loads nothing else, and says in a
 .B <noscript>
 that it needs JavaScript.
 The work is 12 leading zero bits at rest, about 4,000 hashes, a fifth of a
-second on a phone; it grows while more than half the tasks go unsolved, and by
+second on a phone; it grows by up to 4 bits while more than half the tasks go
+unsolved, so nobody can make it cost every visitor more than a second, and by
 up to 8 bits more for one network that leaves 20 unsolved in ten seconds, which
 is reported to its
 .B \-\-shield
@@ -29609,11 +29611,16 @@ of the
 hosts.
 .B why
 names the rule.
+A runtime behind a hop on this machine (the entrance, a proxy) reports the last
+address the hop names in X\-Forwarded\-For; a load balancer on another machine
+is a client like any other, and its addresses belong in
+.BR \-\-allowlist ,
+or the failed sign\-ins it passes on ban it.
 .PP
 What is banned for: a runtime's failed sign\-ins
 .RB ( auth ),
 three TLS handshakes in ten minutes that name no name the runtime has
-.RB ( tls\-name ),
+.RB ( tls_name ),
 a completed handshake to a trap port
 .RB ( trap ),
 a network that leaves challenges unsolved
@@ -29639,11 +29646,13 @@ names other ports.
 The XDP program is socketley's own, built when the shield starts and loaded
 without clang or libbpf; it is held by the shield's worker through a bpf_link,
 so a shield that stops or dies takes it off the interface, and nothing is
-pinned. Each packet's source is looked up in the never\-banned networks (passed)
+pinned. A shield that stops also removes its ban file, so its runtimes accept
+everyone again until it starts; its bans wait in its state. Each packet's source is looked up in the never\-banned networks (passed)
 and the bans (dropped, counted by the ban's reason); then its packets in a
 second are counted against 50,000 a second for one source on one CPU, and
 dropped past that, never banned, since a source address can be forged. VLAN
-tags are read, IPv6 extension headers are not. It goes into the driver where the
+tags are read; IPv6 extension headers and IPv4 header options are not, so a
+datagram behind either is not seen as one to a trap port. It goes into the driver where the
 driver takes it (native), else into the kernel's generic hook;
 .B stats
 says which. An interface that holds another program keeps it: the shield names

@@ -32,7 +32,7 @@ struct name_row
     const char* name;
 };
 constexpr name_row names[] = {
-    {reason::none, "none"},         {reason::auth, "auth"},       {reason::tls_name, "tls-name"},
+    {reason::none, "none"},         {reason::auth, "auth"},       {reason::tls_name, "tls_name"},
     {reason::trap, "trap"},         {reason::challenge, "challenge"}, {reason::scan, "scan"},
     {reason::manual, "manual"},     {reason::list, "list"},       {reason::node, "node"},
     {reason::rate, "rate"},         {reason::evicted, "evicted"}, {reason::udp_trap, "udp_trap"},

@@ -36,6 +36,9 @@ constexpr int64_t week_s = 7 * 86400;
 constexpr int64_t window_ms = 10000;
 // Unsolved tasks from one network in ten seconds past which its tasks grow harder and the shield hears of it.
 constexpr uint32_t net_unsolved = 20;
+// The rise every visitor pays, to 16 bits (about a second of a phone's JavaScript), so whoever leaves tasks unsolved
+// cannot make the site unusable to everyone; the networks that leave them pay up to 8 bits more of their own.
+constexpr uint32_t most_level = 4;
 // Lookups of crawlers begun for one network in a minute.
 constexpr uint32_t looks_per_minute = 4;
 constexpr size_t most_nets = 65536, most_looks = 65536, most_taken = 1u << 20;
@@ -482,7 +485,7 @@ void challenge::judge_window(int64_t now_ms)
         return;
     // Harder while more than half the tasks of the last ten seconds went unsolved, easier again once they are solved.
     if (m_given >= 50 && m_solved * 2 < m_given)
-        m_level = std::min<uint32_t>(m_level + 2, most_bits - base_bits);
+        m_level = std::min<uint32_t>(m_level + 2, most_level);
     else if (m_level > 0)
         --m_level;
     m_given = m_solved = 0;

@@ -11,7 +11,7 @@
 // from a secret kept in the state directory; this week's and last week's keys are taken.
 //
 // The difficulty is 12 bits at rest, about 4,000 hashes, a fifth of a second on a phone's JavaScript; it rises while
-// tasks go unsolved, everywhere or from one network, and falls again; a network that leaves many unsolved is told to
+// tasks go unsolved, by up to 4 bits everywhere and 8 more for one network, and falls again; a network that leaves many unsolved is told to
 // the runtime's shield.  A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot goes through
 // when its address's reverse name is one of its search engine's and that name's addresses hold it (the check each of
 // them documents), unless --challenge no-crawlers.

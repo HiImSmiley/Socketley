@@ -954,7 +954,7 @@ constexpr field sql_fields[] = {
 };
 
 constexpr family shield_banned_by{"socketley_shield_banned_total", kind::counter,
-                                  "Bans a shield made, by reason: auth, tls-name, trap, challenge, scan, manual."};
+                                  "Bans a shield made, by reason: auth, tls_name, trap, challenge, scan, manual."};
 constexpr family shield_dropped_by{"socketley_shield_dropped_total", kind::counter,
                                    "Packets a shield's XDP program dropped, by reason: a ban's, rate or udp_trap."};
 
