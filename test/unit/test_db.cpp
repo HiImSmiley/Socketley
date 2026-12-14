@@ -141,6 +141,46 @@ std::string ids_of(const std::string& found)
     return out;
 }
 
+// A write as a reading shard sends it: shaped there, then written by shard 0's store; a refusal at the shaping is
+// negative, so a test sees which side refused.
+int put_shaped(store& st, const principal& who, const char* coll, const char* id, const std::string& body,
+               bool insert = false, std::string* out = nullptr)
+{
+    jvalue b = parse(body);
+    std::string json, owner;
+    bool owner_set = false;
+    error err;
+    if (!store::shape(who, b, insert ? "" : id, json, owner_set, owner, err))
+        return -err.status;
+    std::vector<write_op> ops(1);
+    ops[0].kind = insert ? write_op::insert : write_op::put;
+    ops[0].coll = coll;
+    ops[0].id = insert ? "" : id;
+    ops[0].shaped = true;
+    ops[0].shaped_json = json;
+    ops[0].owner_set = owner_set;
+    ops[0].owner = owner;
+    std::string mine;
+    return st.write(who, ops, out ? *out : mine, err) ? 0 : err.status;
+}
+
+int patch_shaped(store& st, const principal& who, const char* coll, const char* id, const std::string& json,
+                 uint64_t base_v, uint64_t base_seq, const std::string& raw)
+{
+    std::vector<write_op> ops(1);
+    ops[0].kind = write_op::patch;
+    ops[0].coll = coll;
+    ops[0].id = id;
+    ops[0].shaped = true;
+    ops[0].shaped_json = json;
+    ops[0].base_v = base_v;
+    ops[0].base_seq = base_seq;
+    ops[0].raw = raw;
+    std::string out;
+    error err;
+    return st.write(who, ops, out, err) ? 0 : err.status;
+}
+
 }   // namespace
 
 TEST_CASE("a collection's map finds, keeps and lets go of what a map would, and a node keeps its place")
@@ -946,6 +986,104 @@ TEST_CASE("a write sent to shard 0 reads back as it was sent, and nothing else p
     CHECK(version == 4);
     CHECK(body == R"({"_id":"x"})");
     CHECK_FALSE(decode_crossing_reply(reply.substr(1), status, version, body));
+}
+
+TEST_CASE("a write a reading shard shaped is kept as the same write sent whole, and a patch of a copy since replaced "
+          "is made again")
+{
+    // The shaped part reads back, and one out of its range passes for nothing.
+    const crossing plain{key, "PUT", "/c/items/a", "", "", "*"};
+    crossing c = plain;
+    c.shaped = true;
+    c.shape = shaped_write{write_op::put, 3, 17, true, "acct-2", R"({"n":1})"};
+    const std::string wire = encode_crossing(c);
+    crossing back;
+    REQUIRE(decode_crossing(wire, back));
+    CHECK(back.shaped);
+    CHECK(back.shape.kind == write_op::put);
+    CHECK(back.shape.base_v == 3);
+    CHECK(back.shape.base_seq == 17);
+    CHECK(back.shape.owner_set);
+    CHECK(back.shape.owner == "acct-2");
+    CHECK(back.shape.json == R"({"n":1})");
+    REQUIRE(decode_crossing(encode_crossing(plain), back));
+    CHECK_FALSE(back.shaped);
+    CHECK_FALSE(decode_crossing(wire + "x", back));
+    CHECK_FALSE(decode_crossing(wire.substr(0, wire.size() - 1), back));
+    const size_t at = encode_crossing(plain).size();
+    std::string bad = wire;
+    bad[at] = static_cast<char>(write_op::del);
+    CHECK_FALSE(decode_crossing(bad, back));
+    bad = wire;
+    bad[at + 17] = 2;
+    CHECK_FALSE(decode_crossing(bad, back));
+    crossing unowned = c;
+    unowned.shape.owner_set = false;
+    CHECK_FALSE(decode_crossing(encode_crossing(unowned), back));
+
+    // A shaped put and insert keep what the same write sent whole keeps, its index entries and owner among it.
+    tmpdir t1, t2;
+    store whole, shaped;
+    std::string why;
+    REQUIRE(whole.open(t1.path, schema{}, why));
+    REQUIRE(shaped.open(t2.path, schema{}, why));
+    const schema s = make_schema("items private level\nchars owner\n");
+    REQUIRE(whole.set_schema(s, why));
+    REQUIRE(shaped.set_schema(s, why));
+    // `@` stands for the document's own id.
+    const char* bodies[] = {R"({"level":3,"name":"x"})", R"({"level":3,"_owner":"acct-2","_v":9,"_id":"@"})",
+                            R"({"name":"no level"})", R"({"level":{"deep":[1,2]},"z":null})"};
+    int n = 0;
+    for (const char* b : bodies)
+    {
+        const std::string id = "d" + std::to_string(n++);
+        std::string body = b;
+        if (const size_t at_id = body.find('@'); at_id != std::string::npos)
+            body.replace(at_id, 1, id);
+        CHECK(put(whole, key, "items", id.c_str(), body) == 0);
+        CHECK(put_shaped(shaped, key, "items", id.c_str(), body) == 0);
+        CHECK(get(whole, key, "items", id.c_str()) == get(shaped, key, "items", id.c_str()));
+    }
+    CHECK(find(whole, key, "items", R"({"where":{"level":3}})") == find(shaped, key, "items", R"({"where":{"level":3}})"));
+    CHECK(ids_of(find(shaped, key, "items", R"({"where":{"level":3}})")) == "d0 d1 ");
+    CHECK(put(whole, user("u1"), "chars", "c1", R"({"_owner":"u2","x":1})") == 0);
+    CHECK(put_shaped(shaped, user("u1"), "chars", "c1", R"({"_owner":"u2","x":1})") == 0);
+    CHECK(get(whole, key, "chars", "c1") == get(shaped, key, "chars", "c1"));
+    std::string made;
+    CHECK(put_shaped(shaped, key, "items", "", R"({"level":4})", true, &made) == 0);
+    CHECK(made.find("\"level\":4") != std::string::npos);
+    CHECK(ids_of(find(shaped, key, "items", R"({"where":{"level":4}})")).size() > 2);
+    // What the shaping refuses is what the whole write refuses.
+    for (const char* b : {R"({"_x":1})", R"({"a.b":1})", R"({"_id":"other"})", R"({"_owner":5})", R"({"__":1})"})
+        CHECK(-put_shaped(shaped, key, "items", "r", b) == put(whole, key, "items", "r", b));
+    CHECK(-put_shaped(shaped, key, "items", "", R"({"_id":""})", true) == 400);
+
+    // A shaped patch is taken as it was made while its document is still the record it was made of.
+    REQUIRE(put(shaped, key, "items", "p", R"({"n":1})") == 0);
+    uint64_t v = 0, seq = 0;
+    std::string json;
+    REQUIRE(shaped.patched("items", "p", parse(R"({"inc":{"n":1}})"), json, v, seq));
+    CHECK(json == R"({"n":2})");
+    CHECK(v == 1);
+    // A text no patch makes shows which of the two was written.
+    CHECK(patch_shaped(shaped, key, "items", "p", R"({"n":99})", v, seq, R"({"inc":{"n":1}})") == 0);
+    CHECK(get(shaped, key, "items", "p") == R"({"_id":"p","_v":2,"n":99})");
+    CHECK(shaped.patches_made_again() == 0);
+    // Deleted and made again up to the same version, it is another record: the patch is made of what is there now.
+    REQUIRE(shaped.patched("items", "p", parse(R"({"inc":{"n":1}})"), json, v, seq));
+    REQUIRE(del(shaped, key, "items", "p") == 0);
+    REQUIRE(put(shaped, key, "items", "p", R"({"n":5})") == 0);
+    REQUIRE(put(shaped, key, "items", "p", R"({"n":5})") == 0);
+    CHECK(v == 2);
+    CHECK(patch_shaped(shaped, key, "items", "p", R"({"n":99})", v, seq, R"({"inc":{"n":1}})") == 0);
+    CHECK(get(shaped, key, "items", "p") == R"({"_id":"p","_v":3,"n":6})");
+    CHECK(shaped.patches_made_again() == 1);
+    // A version moved on is made again too, and what the patch cannot make of it refused as a whole patch is.
+    CHECK(patch_shaped(shaped, key, "items", "p", R"({"n":99})", 2, seq, R"({"inc":{"n":1}})") == 0);
+    CHECK(get(shaped, key, "items", "p") == R"({"_id":"p","_v":4,"n":7})");
+    CHECK(patch_shaped(shaped, key, "items", "p", R"({"n":99})", 2, seq, R"({"push":{"n":1}})") == 400);
+    CHECK(patch_shaped(shaped, key, "items", "gone", R"({"n":99})", 2, seq, R"({"inc":{"n":1}})") == 404);
+    CHECK(shaped.patches_made_again() == 3);
 }
 
 TEST_CASE("a shard reading another's log sees what is on the disk, across rolls and merges, and nothing before")

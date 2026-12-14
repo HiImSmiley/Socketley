@@ -161,6 +161,47 @@ if phase == "main":
     st, d = db(pd, "POST", "/c/items", {"n": 9})
     check("an insert draws its id at shard 0", (st, db(pd, "GET", "/c/items/" + d.get("_id", "-"))[1].get("n")), (201, 9))
 
+    # A write a reading shard shaped is answered as a database of one shard answers it, and so is each refusal, in the
+    # order the one shard refuses; six rounds, so most of each round's writes reach a reading shard.
+    steps = [("PUT", "/a", {"level": 1, "_owner": "acct-2", "_v": 9, "_id": "a"}, {}),
+             ("PUT", "/a", {"level": 2, "tags": ["x", {"y": None}]}, {"If-Match": '"1"'}),
+             ("PUT", "/a", {"level": 3}, {"If-Match": '"1"'}),
+             ("PUT", "/a", {"level": 3}, {"If-None-Match": "*"}),
+             ("PUT", "/b", {"_x": 1}, {}),
+             ("PUT", "/b", {"a.b": 1}, {}),
+             ("PUT", "/b", [1], {}),
+             ("PUT", "/b", {"_id": "other"}, {}),
+             ("PATCH", "/a", {"inc": {"level": 5}, "set": {"o.p": True}}, {}),
+             ("PATCH", "/a", {"push": {"level": 1}}, {}),
+             ("PATCH", "/none", {"set": {"a": 1}}, {}),
+             ("PATCH", "/a", {"unset": ["tags"]}, {"If-Match": '"3"'}),
+             ("PATCH", "/a", {"unset": ["o"]}, {"If-Match": '"3"'}),
+             ("DELETE", "/a", None, {}),
+             ("PATCH", "/a", {"set": {"a": 1}}, {}),
+             ("PUT", "/a", {"again": 1}, {"If-None-Match": "*"})]
+    differ = []
+    for r in range(6):
+        for i, (m, path, body, h) in enumerate(steps):
+            got = [raw(p, m, "/c/sh%d%s" % (r, path), body, h)[:2] for p in (pd, pr)]
+            if got[0] != got[1]:
+                differ.append((r, i, got))
+    check("a write a reading shard shaped is answered as by one shard", differ[:2], [])
+
+    # A document many connections patch at once: each patch made of the version it reaches, none lost.
+    import threading
+    db(pd, "PUT", "/c/sh/hot", {"n": 0})
+    errs = []
+    def incs():
+        for _ in range(40):
+            st, _ = db(pd, "PATCH", "/c/sh/hot", {"inc": {"n": 1}})
+            if st != 200:
+                errs.append(st)
+    ts = [threading.Thread(target=incs) for _ in range(8)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    d = db(pd, "GET", "/c/sh/hot")[1]
+    check("patches of one document from every shard at once each count once", (errs[:3], d.get("n"), d.get("_v")), ([], 320, 321))
+
     # Streams opened on every shard each hear every change, in order, once.
     streams = [stream(pd, "/c/items/_feed") for _ in range(12)]
     for s in streams:
@@ -216,6 +257,11 @@ tally < <(run main)
 s=$(stats_of data)
 w=$(echo "$s" | awk -F: '/^taken_from_readers:/ { n += $2 } END { print n + 0 }')
 [ "$w" -gt 0 ] && ok || bad "the reading shards send their writes to shard 0" "taken_from_readers $w"
+sent=$(echo "$s" | awk -F: '/^shaped_sent:/ { n += $2 } END { print n + 0 }')
+taken=$(echo "$s" | awk -F: '/^shaped_taken:/ { n += $2 } END { print n + 0 }')
+[ "$sent" -gt 0 ] && [ "$sent" = "$taken" ] && ok || bad "the reading shards shape their writes, and shard 0 takes each shaped" "sent $sent, taken $taken"
+patches=$(echo "$s" | awk -F: '/^shaped_patches:/ { n += $2 } END { print n + 0 }')
+[ "$patches" -gt 0 ] && ok || bad "a reading shard shapes a patch of a document it followed being written" "shaped_patches $patches"
 docs=$(echo "$s" | awk -F: '/^documents:/ { print $2 }' | sort -u | wc -l)
 expect "every shard holds every document" "$docs" 1
 # With no stream open on a reading shard, shard 0 tells none of its writes; the reads catch up as they come.

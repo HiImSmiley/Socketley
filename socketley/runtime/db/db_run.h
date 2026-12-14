@@ -83,9 +83,10 @@ public:
     };
     // An answer whose body grows in the buffer the last one left, so a body is not built in a new one each time.
     answer spare_answer();
-    // `sibling` when another shard sent it, which is never sent on.
+    // `sibling` when another shard sent it, which is never sent on; `shaped` when that shard shaped its document.
     answer execute(const principal& who, std::string_view method, std::string_view path, std::string_view body,
-                   std::string_view if_match, std::string_view if_none_match, bool sibling = false);
+                   std::string_view if_match, std::string_view if_none_match, bool sibling = false,
+                   const shaped_write* shaped = nullptr);
 
 private:
     // What a sign-in rests on, for a stream that lasts past its request to be asked about again: the provider's
@@ -230,6 +231,9 @@ private:
         std::string allow;
     };
     bool cross(uint32_t shard, const crossing& what, crossed then);
+    // A single document's write shaped here for shard 0 into the crossing; one this shard cannot shape, or that shard
+    // 0 refuses, goes as it came, so shard 0 refuses it in its own order.
+    void shape_write(crossing& what);
     void deliver(const crossed& to, int status, std::string_view body, uint64_t version);
     // Shard 0's log on the disk up to its latest change: said to the shards that read it, which take it in before
     // they answer, so a read sees every write answered before it began.
@@ -285,6 +289,8 @@ private:
     std::vector<std::string> m_targets;
     // The buffer the last answer's body was built in, kept for the next.
     std::string m_spare;
+    // The text and the _owner a write was shaped to, until its crossing is encoded.
+    std::string m_shaped_json, m_shaped_owner;
 
     io_request m_tick_req{};
     __kernel_timespec m_tick_ts{};
@@ -351,7 +357,8 @@ private:
     {
         uint64_t reads{0}, writes{0}, queries{0}, syncs{0}, refused{0}, conflicts{0}, calls{0}, expired{0}, events{0},
             backups{0}, backup_failures{0}, replicated{0}, resets{0}, crossed{0}, crossings_served{0},
-            caught_up{0}, reopened{0}, fetched{0}, nudges{0}, cdc_calls{0}, cdc_scanned{0};
+            caught_up{0}, reopened{0}, fetched{0}, nudges{0}, cdc_calls{0}, cdc_scanned{0}, shaped_sent{0},
+            shaped_patches{0}, shaped_taken{0};
     } m_c;
     // A request taken to its answer put out, a wait for the disk or for shard 0 included, in loop turns.
     socketley::latency_histogram m_lat;

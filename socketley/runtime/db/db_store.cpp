@@ -59,6 +59,19 @@ bool system_field(std::string_view f)
     return f == "_id" || f == "_v" || f == "_owner";
 }
 
+// A document's body within the depth a read takes, written as the text the store keeps.
+bool fits(const jvalue& body, std::string& json, error& err)
+{
+    if (socketley::json::nesting_depth(body, db_document_depth) > db_document_depth)
+    {
+        err = fail(400, "too_deep", "a document nests at most " + std::to_string(db_document_depth) + " deep");
+        return false;
+    }
+    json.clear();
+    json::write_into(json, body);
+    return true;
+}
+
 std::string staged_key(std::string_view coll, std::string_view id)
 {
     std::string k(coll);
@@ -822,7 +835,7 @@ void store::live_add(const doc& d, int64_t sign)
     l = sign > 0 ? l + n : (l > n ? l - n : 0);
 }
 
-void store::set_doc(coll_state& c, const std::string& coll, const std::string& id, doc* d, doc* prev)
+doc* store::set_doc(coll_state& c, const std::string& coll, const std::string& id, doc* d, doc* prev)
 {
     const auto it = c.docs.find(id);
     doc* now = nullptr;
@@ -868,11 +881,12 @@ void store::set_doc(coll_state& c, const std::string& coll, const std::string& i
         reindex(c, id, nullptr, now, now);
     }
     if (!now)
-        return;
+        return nullptr;
     if (now->expires && now->expires != expired_before)
         m_expiry.emplace(now->expires, coll, id);
     m_bytes += now->at.len + id.size() + now->owner.size() + doc_overhead;
     live_add(*now, +1);
+    return now;
 }
 
 bool store::rebuild(coll_state& c, const std::string& name, const collection_def* def, std::string& why)
@@ -971,7 +985,7 @@ bool store::set_schema(const schema& s, std::string& why)
 
 // ─── Opening ────────────────────────────────────────────────────────────────
 
-bool store::scan(uint32_t seg, uint64_t payload_off, std::string_view payload, std::vector<event>* events)
+bool store::scan(uint32_t seg, uint64_t payload_off, std::string_view payload, std::vector<event>* events, bool keep)
 {
     std::vector<event> evs;
     std::vector<uint64_t> offs;
@@ -1029,7 +1043,10 @@ bool store::scan(uint32_t seg, uint64_t payload_off, std::string_view payload, s
                 return false;
             derive(*c, body, d);
         }
-        set_doc(*c, e.coll, e.id, &d);
+        doc* now = set_doc(*c, e.coll, e.id, &d);
+        // A shard following the log keeps what it follows as the writer keeps what it writes.
+        if (keep)
+            cache_put(*now, json);
     }
     return true;
 }
@@ -1127,7 +1144,7 @@ bool store::follow(uint64_t until, std::vector<event>* events)
         m_follow_off = m_log.read_records(m_follow_seg, m_follow_off, [&](uint64_t off, std::string_view p) {
             if (record_seq(p) > until)
                 return false;
-            if (!scan(m_follow_seg, off, p, events))
+            if (!scan(m_follow_seg, off, p, events, true))
             {
                 bad = true;
                 return false;
@@ -1971,6 +1988,69 @@ bool store::unique_ok(const coll_state& c, const std::string& id, const doc& d, 
     return true;
 }
 
+bool store::shape(const principal& who, jvalue& body, std::string_view id, std::string& json, bool& owner_set,
+                  std::string& owner, error& err)
+{
+    if (body.k != jvalue::kind::object)
+    {
+        err = fail(400, "bad_document", "a document is a JSON object");
+        return false;
+    }
+    owner_set = false;
+    // What a document read back carries is taken off, and _owner set by a key alone; an insert's id is not yet drawn.
+    for (auto m = body.members.begin(); m != body.members.end();)
+    {
+        if (!m->first.starts_with('_'))
+        {
+            ++m;
+            continue;
+        }
+        if (m->first == "_id" && (m->second.k != jvalue::kind::string || id.empty() || m->second.s != id))
+        {
+            err = fail(400, "bad_document", "_id says another id than the one written");
+            return false;
+        }
+        if (m->first == "_owner" && who.kind == principal::key)
+        {
+            if (m->second.k != jvalue::kind::string || m->second.s.size() > 256)
+            {
+                err = fail(400, "bad_document", "_owner is an account's id");
+                return false;
+            }
+            owner_set = true;
+            owner = m->second.s;
+        }
+        else if (!system_field(m->first))
+        {
+            err = fail(400, "bad_document", "a field's name starting with _ is the database's: " + m->first);
+            return false;
+        }
+        m = body.members.erase(m);
+    }
+    for (const auto& [k, v] : body.members)
+        if (!valid_path(k) || k.find('.') != std::string::npos)
+        {
+            err = fail(400, "bad_document", "a field's name is 1 to 64 of A-Z a-z 0-9 _ -: " + k);
+            return false;
+        }
+    return fits(body, json, err);
+}
+
+bool store::patched(std::string_view coll, std::string_view id, const jvalue& changes, std::string& json, uint64_t& v,
+                    uint64_t& seq)
+{
+    const doc* d = get(coll, id);
+    std::string_view text;
+    jvalue body;
+    error err;
+    if (!d || !cached(*d, text) || !json_reader(text).document(body) || !apply_patch(body, changes, err) ||
+        !fits(body, json, err))
+        return false;
+    v = d->v;
+    seq = d->seq;
+    return true;
+}
+
 bool store::write(const principal& who, std::vector<write_op>& ops, std::string& out, error& err,
                   std::vector<event>* events, first_change* first)
 {
@@ -2099,63 +2179,74 @@ bool store::write(const principal& who, std::vector<write_op>& ops, std::string&
         if (op.kind == write_op::patch)
         {
             nd = *old;
-            jvalue body;
             const undo& u = undos[ui];
-            if (u.staged ? !json_reader(u.json).document(body) : !body_of(*old, body))
-                return refuse(fail(503, "unreadable", "the document could not be read from the disk"));
-            if (!apply_patch(body, op.body, err))
+            // A patch shaped of the record this document still is needs nothing made again.
+            if (op.shaped && !u.staged && old->v == op.base_v && old->seq == op.base_seq)
+                m_json.assign(op.shaped_json);
+            else
             {
-                error e = std::move(err);
-                return refuse(std::move(e));
+                if (op.shaped && !json_reader(op.raw).document(op.body))
+                    return refuse(fail(400, "bad_patch", "a patch is a JSON object of set, unset, inc, push and pull"));
+                m_made_again += op.shaped;
+                jvalue body;
+                if (u.staged ? !json_reader(u.json).document(body) : !body_of(*old, body))
+                    return refuse(fail(503, "unreadable", "the document could not be read from the disk"));
+                if (!apply_patch(body, op.body, err))
+                {
+                    error e = std::move(err);
+                    return refuse(std::move(e));
+                }
+                op.body = std::move(body);
+                op.shaped = false;
+                if (!fits(op.body, m_json, err))
+                {
+                    error e = std::move(err);
+                    return refuse(std::move(e));
+                }
             }
-            op.body = std::move(body);
         }
         else
         {
-            if (op.body.k != jvalue::kind::object)
-                return refuse(fail(400, "bad_document", "a document is a JSON object"));
             nd.owner = old ? old->owner : std::string();
-            // What a document read back carries is taken off, and _owner set by a key alone.
-            for (auto m = op.body.members.begin(); m != op.body.members.end();)
+            if (op.shaped)
             {
-                if (!m->first.starts_with('_'))
-                {
-                    ++m;
-                    continue;
-                }
-                if (m->first == "_id" && (m->second.k != jvalue::kind::string || m->second.s != op.id))
-                    return refuse(fail(400, "bad_document", "_id says another id than the one written"));
-                if (m->first == "_owner" && who.kind == principal::key)
-                {
-                    if (m->second.k != jvalue::kind::string || m->second.s.size() > 256)
-                        return refuse(fail(400, "bad_document", "_owner is an account's id"));
-                    nd.owner = m->second.s;
-                }
-                else if (!system_field(m->first))
-                    return refuse(fail(400, "bad_document", "a field's name starting with _ is the database's: " +
-                                                                m->first));
-                m = op.body.members.erase(m);
+                m_json.assign(op.shaped_json);
+                if (op.owner_set && who.kind == principal::key)
+                    nd.owner = op.owner;
             }
-            for (const auto& [k, v] : op.body.members)
-                if (!valid_path(k) || k.find('.') != std::string::npos)
-                    return refuse(fail(400, "bad_document", "a field's name is 1 to 64 of A-Z a-z 0-9 _ -: " + k));
+            else
+            {
+                bool owner_set = false;
+                std::string owner;
+                if (!shape(who, op.body, op.id, m_json, owner_set, owner, err))
+                {
+                    error e = std::move(err);
+                    return refuse(std::move(e));
+                }
+                if (owner_set)
+                    nd.owner = std::move(owner);
+            }
         }
         if (who.kind == principal::user)
             nd.owner = who.sub;
         nd.v = old ? old->v + 1 : 1;
         nd.seq = seq;
-        if (socketley::json::nesting_depth(op.body, db_document_depth) > db_document_depth)
-            return refuse(fail(400, "too_deep", "a document nests at most " + std::to_string(db_document_depth) + " deep"));
-        // Written once into a buffer kept for it and copied out at its size, rather than grown from nothing.
-        m_json.clear();
-        json::write_into(m_json, op.body);
         if (m_json.size() > max_doc)
             return refuse(fail(413, "too_large", "a document is at most 1 MiB; keep large things in a storage and "
                                                  "their address here"));
         total += m_json.size();
         if (total > max_write)
             return refuse(fail(413, "too_large", "a write is at most 32 MiB"));
-        derive(*c, op.body, nd);
+        // A shaped document's keys are read from its text, as a reading shard reads them from the log.
+        if (!op.shaped)
+            derive(*c, op.body, nd);
+        else if (!derive_text(*c, m_json, nd))
+        {
+            jvalue whole;
+            if (!json_reader(m_json).document(whole))
+                return refuse(fail(400, "bad_document", "a document is a JSON object"));
+            derive(*c, whole, nd);
+        }
         // No place on the disk yet: the length counts for the bounds, the place comes with the record.
         nd.at = location{0, 0, static_cast<uint32_t>(m_json.size())};
         if (!unique_ok(*c, op.id, nd, err))
@@ -2332,8 +2423,7 @@ bool store::apply(const std::vector<event>& evs, std::string& why)
                 return false;
             }
             derive(*c, body, d);
-            set_doc(*c, e.coll, e.id, &d);
-            cache_put(c->docs.find(e.id)->second, e.json);
+            cache_put(*set_doc(*c, e.coll, e.id, &d), e.json);
         }
         m_seq = seq;
         std::string ignored;

@@ -1001,7 +1001,11 @@ std::string db_run::stats() const
                                                "\nreopened:" + std::to_string(m_c.reopened)
                                          : std::string("\nrole:writer\nnudges:") + std::to_string(m_c.nudges)) +
                                "\nsent_to_writer:" + std::to_string(m_c.crossed) +
-                               "\ntaken_from_readers:" + std::to_string(m_c.crossings_served)
+                               "\ntaken_from_readers:" + std::to_string(m_c.crossings_served) +
+                               "\nshaped_sent:" + std::to_string(m_c.shaped_sent) +
+                               "\nshaped_patches:" + std::to_string(m_c.shaped_patches) +
+                               "\nshaped_taken:" + std::to_string(m_c.shaped_taken) +
+                               "\nshaped_made_again:" + std::to_string(m_store.patches_made_again())
                          : std::string()) +
            replica + (m_broken ? "\nbroken:the journal could not be synced; restart" : "") +
            (m_schema_error.empty() ? std::string() : "\nschema_error:" + m_schema_error) +
@@ -1649,8 +1653,9 @@ void db_run::handle(const std::shared_ptr<conn>& c, request& rq)
     {
         // Answered when shard 0 has, and nothing behind it on this connection meanwhile.
         c->waiting = true;
-        if (!cross(a.forward - 1, crossing{who, rq.method, path, rq.body, rq.if_match, rq.if_none_match},
-                   crossed{c, 0, rq.method == "HEAD", allow}))
+        crossing what{who, rq.method, path, rq.body, rq.if_match, rq.if_none_match};
+        shape_write(what);
+        if (!cross(a.forward - 1, what, crossed{c, 0, rq.method == "HEAD", allow}))
         {
             c->waiting = false;
             respond(c, 503, error_body("shard_unreachable", "shard 0, which writes, could not be asked"), allow);
@@ -1751,7 +1756,7 @@ db_run::answer db_run::spare_answer()
 
 db_run::answer db_run::execute(const principal& who, std::string_view method, std::string_view path,
                                std::string_view body, std::string_view if_match, std::string_view if_none_match,
-                               bool sibling)
+                               bool sibling, const shaped_write* shaped)
 {
     if (m_broken)
         return refused(503, "not_durable", "the journal could not be written to the disk; restart the database");
@@ -1769,6 +1774,20 @@ db_run::answer db_run::execute(const principal& who, std::string_view method, st
     }
     const auto parse_body = [&](jvalue& out) {
         return json_reader(body).document(out);
+    };
+    // A document a reading shard shaped as this kind of change is taken as its text.
+    const auto take_shaped = [&](write_op& op) {
+        if (!shaped || shaped->kind != op.kind)
+            return false;
+        op.shaped = true;
+        op.shaped_json = shaped->json;
+        op.base_v = shaped->base_v;
+        op.base_seq = shaped->base_seq;
+        op.owner_set = shaped->owner_set;
+        op.owner = shaped->owner;
+        op.raw = body;
+        ++m_c.shaped_taken;
+        return true;
     };
     std::vector<write_op> ops;
     error err;
@@ -1862,7 +1881,7 @@ db_run::answer db_run::execute(const principal& who, std::string_view method, st
             write_op op;
             op.kind = write_op::insert;
             op.coll = coll;
-            if (!parse_body(op.body))
+            if (!take_shaped(op) && !parse_body(op.body))
                 return refused(400, "bad_document", "a document is a JSON object");
             ops.push_back(std::move(op));
         }
@@ -1891,13 +1910,13 @@ db_run::answer db_run::execute(const principal& who, std::string_view method, st
             {
                 op.kind = write_op::put;
                 op.if_absent = if_none_match == "*";
-                if (!parse_body(op.body))
+                if (!take_shaped(op) && !parse_body(op.body))
                     return refused(400, "bad_document", "a document is a JSON object");
             }
             else if (method == "PATCH")
             {
                 op.kind = write_op::patch;
-                if (!parse_body(op.body))
+                if (!take_shaped(op) && !parse_body(op.body))
                     return refused(400, "bad_patch", "a patch is a JSON object of set, unset, inc, push and pull");
             }
             else if (method == "DELETE")
@@ -2312,6 +2331,49 @@ bool db_run::cross(uint32_t shard, const crossing& what, crossed then)
     return true;
 }
 
+void db_run::shape_write(crossing& what)
+{
+    const bool insert = what.method == "POST", put = what.method == "PUT", patch = what.method == "PATCH";
+    if (!(insert || put || patch) || what.who.kind == principal::anyone || !what.path.starts_with("/c/"))
+        return;
+    const std::string_view rest = what.path.substr(3);
+    const size_t slash = rest.find('/');
+    const std::string_view coll = rest.substr(0, slash);
+    const std::string_view id = slash == std::string_view::npos ? std::string_view() : rest.substr(slash + 1);
+    if (!valid_collection(coll) || (insert ? slash != std::string_view::npos : !valid_id(id)))
+        return;
+    jvalue body;
+    if (!json_reader(what.body).document(body))
+        return;
+    shaped_write s;
+    if (patch)
+    {
+        // Of this shard's copy as it is in memory; shard 0 makes it again when the document has moved on since.
+        if (!m_ready || !m_store.patched(coll, id, body, m_shaped_json, s.base_v, s.base_seq))
+            return;
+        s.kind = write_op::patch;
+    }
+    else
+    {
+        error err;
+        if (!store::shape(what.who, body, id, m_shaped_json, s.owner_set, m_shaped_owner, err))
+            return;
+        s.kind = insert ? write_op::insert : write_op::put;
+        if (s.owner_set)
+            s.owner = m_shaped_owner;
+    }
+    if (m_shaped_json.size() > store::max_doc)
+        return;
+    s.json = m_shaped_json;
+    what.shape = s;
+    what.shaped = true;
+    // A put's or an insert's document goes as its text alone.
+    if (!patch)
+        what.body = {};
+    ++m_c.shaped_sent;
+    m_c.shaped_patches += patch;
+}
+
 std::string_view db_run::request_from() const
 {
     return m_owner.get_name();
@@ -2384,7 +2446,8 @@ void db_run::cross_call(uint64_t ticket, std::string_view payload)
         return;
     }
     ++m_c.crossings_served;
-    answer a = execute(what.who, what.method, what.path, what.body, what.if_match, what.if_none_match, true);
+    answer a = execute(what.who, what.method, what.path, what.body, what.if_match, what.if_none_match, true,
+                       what.shaped ? &what.shape : nullptr);
     std::string reply = encode_crossing_reply(a.status, a.version, a.body);
     // The answer's buffer serves the next one, as serve() keeps it.
     m_spare.swap(a.body);

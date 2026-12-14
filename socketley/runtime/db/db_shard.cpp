@@ -8,8 +8,8 @@ namespace socketley::db
 std::string encode_crossing(const crossing& c)
 {
     socketley::bytes::writer w(cross_marker);
-    w.reserve(cross_marker.size() + 32 + c.who.sub.size() + c.method.size() + c.path.size() + c.body.size() +
-              c.if_match.size() + c.if_none_match.size());
+    w.reserve(cross_marker.size() + 64 + c.who.sub.size() + c.method.size() + c.path.size() + c.body.size() +
+              c.if_match.size() + c.if_none_match.size() + c.shape.owner.size() + c.shape.json.size());
     w.u8(static_cast<uint8_t>(c.who.kind));
     w.bytes(c.who.sub);
     w.bytes(c.method);
@@ -17,6 +17,15 @@ std::string encode_crossing(const crossing& c)
     w.bytes(c.body);
     w.bytes(c.if_match);
     w.bytes(c.if_none_match);
+    if (c.shaped)
+    {
+        w.u8(static_cast<uint8_t>(c.shape.kind));
+        w.u64(c.shape.base_v);
+        w.u64(c.shape.base_seq);
+        w.u8(c.shape.owner_set ? 1 : 0);
+        w.bytes(c.shape.owner);
+        w.bytes(c.shape.json);
+    }
     return w.take();
 }
 
@@ -27,9 +36,20 @@ bool decode_crossing(std::string_view in, crossing& out)
     std::string_view sub;
     if (!r.marker(cross_marker) || !r.u8(kind) || kind > principal::key || !r.view(sub, 4096) || !r.view(out.method, 16) ||
         !r.view(out.path, 4096) || !r.view(out.body, 64u << 20) || !r.view(out.if_match, 256) ||
-        !r.view(out.if_none_match, 256) || r.left() != 0)
+        !r.view(out.if_none_match, 256))
         return false;
     out.who = principal{static_cast<principal::kind_t>(kind), std::string(sub)};
+    out.shaped = r.left() != 0;
+    out.shape = {};
+    if (!out.shaped)
+        return true;
+    uint8_t op = 0, owner_set = 0;
+    if (!r.u8(op) || op > write_op::patch || !r.u64(out.shape.base_v) || !r.u64(out.shape.base_seq) ||
+        !r.u8(owner_set) || owner_set > 1 || !r.view(out.shape.owner, 256) || !r.view(out.shape.json, store::max_doc) ||
+        r.left() != 0 || (!owner_set && !out.shape.owner.empty()))
+        return false;
+    out.shape.kind = static_cast<write_op::kind_t>(op);
+    out.shape.owner_set = owner_set != 0;
     return true;
 }
 

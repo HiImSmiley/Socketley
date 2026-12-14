@@ -67,6 +67,17 @@ struct write_op
     uint64_t if_v{0};
     // A put that must make the document rather than replace one.
     bool if_absent{false};
+    // A document a reading shard shaped (store::shape, store::patched) and sent as text, read only during write(): a
+    // put's or an insert's kept as it is, a patch's when the document is still the one it was made of, record `base_seq`
+    // at version `base_v`, and otherwise its changes in `raw` made again here.
+    bool shaped{false};
+    std::string_view shaped_json;
+    uint64_t base_v{0};
+    uint64_t base_seq{0};
+    std::string_view raw;
+    // The owner a key's document named in _owner, which the shaping took off it.
+    bool owner_set{false};
+    std::string_view owner;
 };
 
 // A document as it became, or its deletion, as a feed and a replica are told.
@@ -208,6 +219,16 @@ public:
     };
     bool write(const principal& who, std::vector<write_op>& ops, std::string& out, error& err,
                std::vector<event>* events = nullptr, first_change* first = nullptr);
+    // A put's or an insert's document as write() keeps it, written into `json`: the fields the database writes taken
+    // off, a key's _owner into `owner`, every name checked and the depth bounded; false with write()'s refusal.
+    static bool shape(const principal& who, jvalue& body, std::string_view id, std::string& json, bool& owner_set,
+                      std::string& owner, error& err);
+    // What a patch makes of this store's copy of a document, written into `json` with the version and the record it
+    // was made of; false where the copy is not in memory, or the patch cannot be made of it.
+    bool patched(std::string_view coll, std::string_view id, const jvalue& changes, std::string& json, uint64_t& v,
+                 uint64_t& seq);
+    // Shaped patches made again here, their document having moved on since the copy they were made of.
+    uint64_t patches_made_again() const { return m_made_again; }
     // The documents of a collection a query picks, as {"docs":[...]} and "next" when there are more.
     bool find(const principal& who, std::string_view coll, const query& q, std::string& out, error& err,
               uint64_t& depends);
@@ -305,7 +326,7 @@ private:
     void reindex(coll_state& c, const std::string& id, const doc* before, const doc* after, const doc* node);
     // The document `id` replaced by `d`, or removed when `d` is null, with its indexes, expiry, bytes and cache.
     // `id` made `*d`, which is moved from, or removed when `d` is null; `prev`, when given, takes what it was.
-    void set_doc(coll_state& c, const std::string& coll, const std::string& id, doc* d, doc* prev = nullptr);
+    doc* set_doc(coll_state& c, const std::string& coll, const std::string& id, doc* d, doc* prev = nullptr);
     // The keys and expiry a body gives a document of `c`.
     void derive(const coll_state& c, const jvalue& body, doc& d) const;
     // derive() from a document's text the writer read whole before, reading only the fields it names; false where
@@ -314,7 +335,8 @@ private:
     bool rebuild(coll_state& c, const std::string& name, const collection_def* def, std::string& why);
     void drop_doomed();
     // One record read into the documents, its changes told to `events` when it is given.
-    bool scan(uint32_t seg, uint64_t payload_off, std::string_view payload, std::vector<event>* events = nullptr);
+    bool scan(uint32_t seg, uint64_t payload_off, std::string_view payload, std::vector<event>* events = nullptr,
+              bool keep = false);
     // A document a merge wrote again, taken at its new place when it is still the version there.
     void relocate(const event& e, uint32_t seg, uint64_t off, uint32_t len);
     bool may_read(const principal& who, access a, const doc& d) const;
@@ -367,6 +389,7 @@ private:
     uint64_t m_follow_off{0};
     std::set<uint32_t> m_seen_segs;
     uint64_t m_merges{0};
+    uint64_t m_made_again{0};
 };
 
 // The JSON a document is answered as: its fields with _id, _v and _owner first.
