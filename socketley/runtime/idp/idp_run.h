@@ -2,6 +2,8 @@
 // The identity provider's running half: its listener, its connections and the HTTP it speaks on them, the accounts
 // it keeps, the keys it signs with, and the commands `socketley idp-user` sends it.
 #include <optional>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <deque>
@@ -608,6 +610,24 @@ private:
         std::deque<check> waiting;
     };
     std::shared_ptr<password_checks> m_checks{std::make_shared<password_checks>()};
+    // A check posted to the region the shards share whose answer the loop waits for on its cell's bell, by cell; one
+    // waiting a second is handed to a hashing thread, which may answer it itself (shard_batch::await).
+    struct bell_wait
+    {
+        uint32_t gen{0};
+        bool real{false};
+        bool waiting{false};
+        std::chrono::steady_clock::time_point posted_at{};
+        std::function<void(bool)> then;
+    };
+    std::array<bell_wait, 64> m_bells{};
+    uint32_t m_bells_waiting{0};
+    // The kernel waits on a word for the ring (6.7), so no thread of this shard sits between the hasher and the loop.
+    bool m_loop_bells{false};
+    uint64_t m_checks_on_loop{0};
+    uint64_t m_checks_handed{0};
+    void bell_step(uint32_t i);
+    void bell_hand_over(uint32_t i);
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::string m_issuer;
     std::string m_issuer_json;

@@ -1,6 +1,7 @@
 #pragma once
 // Disk operations on a runtime's own ring, each with a completion callback, so
 // a runtime that serves files never blocks its loop on the disk.
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <string>
@@ -89,6 +90,11 @@ public:
     // `cb` once `wait` has passed, with 0.
     bool after(std::chrono::nanoseconds wait, done cb);
 
+    // `cb` with 0 once a futex wake reaches `word` (any process's, the word in memory they share) or it no longer
+    // holds `seen`; only where can_wait_word() says the kernel has the op.
+    bool wait_word(std::atomic<uint32_t>& word, uint32_t seen, done cb);
+    static bool can_wait_word() { return event_loop::supports_futex_wait(); }
+
     // Whether a completion of this kind is one of this object's.
     static bool owns_type(uint8_t type)
     {
@@ -96,7 +102,7 @@ public:
                type == op_rename || type == op_unlink || type == op_openat ||
                type == op_mkdir || type == op_link || type == op_connect || type == op_io_splice ||
                type == op_file_timer || type == op_file_poll || type == op_file_fallocate ||
-               type == op_file_sync_range;
+               type == op_file_sync_range || type == op_file_futex;
     }
 
     // Runs the callback of the operation `cqe` completes.

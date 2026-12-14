@@ -271,10 +271,12 @@ enum op_type : uint8_t
     // Space given to a file, or a range made a hole or zeros, a file_io started (fallocate(2) on the ring).
     op_file_fallocate        = 34,
     // Writeback of a file's range begun, a file_io started (sync_file_range(2) on the ring).
-    op_file_sync_range       = 35
+    op_file_sync_range       = 35,
+    // A wait for a word in memory to change from the value it was asked with, a file_io started (FUTEX_WAIT).
+    op_file_futex            = 36
 };
 
-inline constexpr uint8_t op_type_count = 36;
+inline constexpr uint8_t op_type_count = 37;
 
 // For diagnostics only, because a count says an owner cannot be released yet
 // and the kind says where to look.
@@ -316,6 +318,7 @@ inline const char* io_op_name(uint8_t t)
         case op_file_poll:               return "file-poll";
         case op_file_fallocate:          return "file-fallocate";
         case op_file_sync_range:         return "file-sync-range";
+        case op_file_futex:              return "file-futex";
         default:                         return "unknown";
     }
 }

@@ -349,6 +349,7 @@ bool idp_run::start(std::string& why)
     m_shard = m_owner.get_shard_index();
     m_reader = m_shards > 1 && m_shard > 0;
     m_limits.share(m_owner.attempts_in_flight(), m_shard, m_shards);
+    m_loop_bells = m_owner.hash_checks() && file_io::can_wait_word();
     m_issuer = m_owner.issuer();
     m_issuer_json = socketley::json::quote(m_issuer);
     m_cookie_domain = std::string(m_owner.get_cookie_domain());
@@ -521,6 +522,22 @@ void idp_run::stop()
     m_http.stop();
     if (m_kdc)
         m_kdc->stop();
+    // The checks the loop waits for given up, and every wait on a bell woken, so the loop owes this shard nothing.
+    if (shard_batch::region* shared = m_owner.hash_checks(); shared && m_loop_bells)
+    {
+        for (uint32_t i = 0; i < m_bells.size(); ++i)
+            if (m_bells[i].waiting)
+            {
+                shard_batch::withdraw(*shared, {i, m_bells[i].gen});
+                m_bells[i] = {};
+            }
+        m_bells_waiting = 0;
+        for (shard_batch::cell& c : shared->cells)
+        {
+            c.bell.fetch_add(1, std::memory_order_seq_cst);
+            shard_slots::futex_wake(c.bell, INT_MAX);
+        }
+    }
     // The hashing thread ends before the descriptor it wakes the loop through is closed.
     m_hash.retire(m_loop);
     m_standing_pool.retire(m_loop);
@@ -638,7 +655,9 @@ std::string idp_run::stats() const
            (m_shards > 1 ? "\nshard:" + std::to_string(m_shard) + "/" + std::to_string(m_shards) +
                                "\nrole:" + (m_reader ? "reader" : "writer") + "\ncrossed:" + std::to_string(m_c.crossed) +
                                "\ncrossings_served:" + std::to_string(m_c.crossings_served) +
-                               "\nreopened:" + std::to_string(m_c.reopened)
+                               "\nreopened:" + std::to_string(m_c.reopened) +
+                               "\nchecks_on_loop:" + std::to_string(m_checks_on_loop) +
+                               "\nchecks_handed:" + std::to_string(m_checks_handed)
                          : std::string()) +
            (m_feed ? "\nfeed_calls:" + std::to_string(m_feed->calls()) + "\nfeed_seq:" + std::to_string(m_feed->seq())
                    : std::string()) +
@@ -752,8 +771,15 @@ void idp_run::tick()
     m_limits.age(now);
     expire_ceremonies(now);
     expire_flows(now);
+    if (m_bells_waiting)
+    {
+        const auto at = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < m_bells.size(); ++i)
+            if (m_bells[i].waiting && at - m_bells[i].posted_at > std::chrono::seconds(1))
+                bell_hand_over(i);
+    }
     if (!m_http.empty() || !m_codes.empty() || !m_limits.empty() || !m_devices.empty() || !m_ceremonies.empty() ||
-        !m_flows.empty())
+        !m_flows.empty() || m_bells_waiting)
         arm_tick();
 }
 
@@ -2033,15 +2059,29 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
         return;
     }
     ++m_hashing;
+    // With shards, the check waits in the region they share, answered in a batch by a hasher of any shard.
+    const uint32_t shard = m_owner.get_shard_index();
+    shard_batch::region* shared = m_owner.hash_checks();
+    const shard_batch::ref own = shared ? shard_batch::post(*shared, shard, hash, password) : shard_batch::ref{};
+    if (own && m_loop_bells)
+    {
+        bell_wait& b = m_bells[own.i];
+        b.gen = own.gen;
+        b.real = real;
+        b.waiting = true;
+        b.posted_at = std::chrono::steady_clock::now();
+        b.then = std::move(then);
+        ++m_bells_waiting;
+        arm_tick();
+        bell_step(own.i);
+        return;
+    }
     auto counted = [this, then = std::move(then)](bool ok)
     {
         --m_hashing;
         then(ok);
     };
-    // With shards, the check waits in the region they share, answered in a batch by a hasher of any shard.
-    const uint32_t shard = m_owner.get_shard_index();
-    shard_batch::region* shared = m_owner.hash_checks();
-    if (const shard_batch::ref own = shared ? shard_batch::post(*shared, shard, hash, password) : shard_batch::ref{})
+    if (own)
     {
         auto yes = std::make_shared<bool>(false);
         m_hash.submit(m_hash.next_lane(), [shared, slots = m_owner.hash_slots(), own, pool = &m_hash, shard, yes] {
@@ -2082,6 +2122,68 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
                     then(ok);
             });
     }, [] {});
+}
+
+static_assert(shard_batch::cell_count == 64, "m_bells holds the wait of each cell");
+
+// The answer to the check posted in cell `i` taken once it has come, else the loop's wait on the cell's bell armed.
+void idp_run::bell_step(uint32_t i)
+{
+    shard_batch::region& r = *m_owner.hash_checks();
+    shard_batch::cell& c = r.cells[i];
+    bell_wait& b = m_bells[i];
+    const shard_batch::ref own{i, b.gen};
+    for (;;)
+    {
+        // Read before the state, so a ring after it fails the wait at once.
+        const uint32_t rung = c.bell.load(std::memory_order_acquire);
+        const uint32_t st = shard_batch::state(r, own);
+        if (st == shard_batch::st_yes || st == shard_batch::st_no || st == shard_batch::st_free)
+        {
+            c.asleep.store(0, std::memory_order_relaxed);
+            if (st != shard_batch::st_free)
+                shard_batch::give_back(r, own);
+            ++m_checks_on_loop;
+            auto then = std::move(b.then);
+            const bool ok = b.real && st == shard_batch::st_yes;
+            b = {};
+            --m_bells_waiting;
+            --m_hashing;
+            then(ok);
+            return;
+        }
+        c.asleep.store(1, std::memory_order_seq_cst);
+        if (c.bell.load(std::memory_order_seq_cst) != rung)
+            continue;
+        // A wait outliving its check (handed over meanwhile, the cell posted again) finds another generation there.
+        if (!m_io.wait_word(c.bell, rung, [this, i, gen = b.gen](int64_t) {
+                if (m_bells[i].waiting && m_bells[i].gen == gen)
+                    bell_step(i);
+            }))
+            bell_hand_over(i);
+        return;
+    }
+}
+
+// A check the loop waited a second for, or could not wait for, handed to a hashing thread as one without the ring.
+void idp_run::bell_hand_over(uint32_t i)
+{
+    bell_wait& b = m_bells[i];
+    const shard_batch::ref own{i, b.gen};
+    auto yes = std::make_shared<bool>(false);
+    ++m_checks_handed;
+    m_hash.submit(m_hash.next_lane(), [shared = m_owner.hash_checks(), slots = m_owner.hash_slots(), own, pool = &m_hash,
+                                        shard = m_shard, yes, at = b.posted_at] {
+        *yes = shard_batch::await(*shared, *slots, own, pool->threads(), shard, socketley::crypto::scrypt::max_batch,
+                                  judge_checks, at);
+    }, [this, alive = m_alive, yes, real = b.real, then = std::move(b.then)] {
+        if (!*alive)
+            return;
+        --m_hashing;
+        then(real && *yes);
+    });
+    b = {};
+    --m_bells_waiting;
 }
 
 void idp_run::hash_password(std::string_view password, std::function<void(std::string)> then)

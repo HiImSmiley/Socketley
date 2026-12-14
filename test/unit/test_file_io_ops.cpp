@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -21,6 +22,10 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
@@ -528,4 +533,46 @@ TEST_CASE("a request on a kept connection the host closes unread is sent again o
     CHECK(o.peer->connects() == 2);
     CHECK(o.peer->reuses() == 0);
     CHECK(h.accepted == 2);
+}
+
+TEST_CASE("a wait on a word in memory another process shares ends at that process's wake, and at once where it moved")
+{
+    if (!socketley::file_io::can_wait_word())
+    {
+        MESSAGE("the kernel has no FUTEX_WAIT on the ring (6.7)");
+        return;
+    }
+    ring r;
+    void* m = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(m != MAP_FAILED);
+    auto* word = new (m) std::atomic<uint32_t>(7);
+
+    // A word that holds another value than the one asked ends the wait at once, as a wake.
+    int64_t got = -1;
+    bool done = false;
+    REQUIRE(r.io->wait_word(*word, 6, [&](int64_t res) { got = res; done = true; }));
+    REQUIRE(r.turn_until([&] { return done; }));
+    CHECK(got == 0);
+
+    // The wait holds until the other process moves the word and wakes it: idp's hasher in another shard.
+    done = false;
+    got = -1;
+    const uint64_t allocs = g_allocs.load();
+    REQUIRE(r.io->wait_word(*word, 7, [&](int64_t res) { got = res; done = true; }));
+    CHECK(g_allocs.load() == allocs);
+    CHECK_FALSE(r.turn_until([&] { return done; }, 100));
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0)
+    {
+        word->store(8, std::memory_order_seq_cst);
+        ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+        ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    REQUIRE(r.turn_until([&] { return done; }));
+    CHECK(got == 0);
+    CHECK(word->load() == 8);
+    ::munmap(m, 4096);
 }

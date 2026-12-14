@@ -502,9 +502,11 @@ TEST_CASE("the ring probes are asked once, and a process handed the answers asks
         REQUIRE(loop.init());
     }
     const std::string asked = event_loop::kernel_facts();
-    REQUIRE(asked.size() == 6);
-    for (size_t i = 0; i < 5; ++i)
-        CHECK((asked[i] == '0' || asked[i] == '1'));
+    REQUIRE(asked.size() == 7);
+    // All but the bundle receive's, which is asked at the first receive that would use it.
+    for (size_t i = 0; i < asked.size(); ++i)
+        if (i != 5)
+            CHECK((asked[i] == '0' || asked[i] == '1'));
 
     // An answer the kernel would not give is what is used, which only an answer that was never probed can be.
     std::string flipped = asked;

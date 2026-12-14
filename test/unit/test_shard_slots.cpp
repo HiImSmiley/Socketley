@@ -311,6 +311,36 @@ TEST_CASE("a shard that died with questions out gets its cells back, and what it
     ::munmap(b, sizeof(*b));
 }
 
+TEST_CASE("a question its asker gives up is given back unless a hasher holds it, which still answers it alone")
+{
+    both* b = shared_both();
+    const shard_batch::ref posted = shard_batch::post(b->checks, 2, "gone", "enog");
+    const shard_batch::ref held = shard_batch::post(b->checks, 2, "held", "dleh");
+    const shard_batch::ref answered = shard_batch::post(b->checks, 2, "done", "enod");
+    REQUIRE((posted && held && answered));
+    shard_batch::ref took[2];
+    REQUIRE(shard_batch::take(b->checks, 0, held, took, 1) == 1);
+    REQUIRE(shard_batch::take(b->checks, 0, answered, took + 1, 1) == 1);
+    REQUIRE(shard_batch::answer(b->checks, took[1], true));
+    const uint32_t rung = b->checks.cells[held.i].bell.load();
+    shard_batch::withdraw(b->checks, posted);
+    shard_batch::withdraw(b->checks, held);
+    shard_batch::withdraw(b->checks, answered);
+    CHECK(shard_batch::state(b->checks, posted) == shard_batch::st_free);      // no hasher takes it
+    CHECK(shard_batch::value_of(b->checks, posted).find('e') == std::string_view::npos);
+    CHECK(shard_batch::state(b->checks, answered) == shard_batch::st_free);    // its cell free again
+    CHECK(shard_batch::state(b->checks, held) == shard_batch::st_taken);       // the hasher still answers into it
+    CHECK(b->checks.cells[held.i].bell.load() != rung);                        // and a wait on its bell ends
+    shard_batch::ref none[1];
+    CHECK(shard_batch::take(b->checks, 1, {}, none, 1) == 0);
+    CHECK(shard_batch::answer(b->checks, took[0], false));
+    // The cells given back are posted to again, the held one reclaimed when its asker starts again.
+    CHECK(shard_batch::post(b->checks, 1, "a", "a").i == posted.i);
+    shard_batch::reclaim(b->checks, 2);
+    CHECK(shard_batch::state(b->checks, held) == shard_batch::st_free);
+    ::munmap(b, sizeof(*b));
+}
+
 TEST_CASE("an asker sleeps until its own question is answered, not at every batch")
 {
     both* b = shared_both();

@@ -52,6 +52,8 @@ struct file_io::op
     socklen_t   addr_len{0};
 
     struct __kernel_timespec ts{};
+    // A futex wait's word, its value the one in `len`.
+    uint32_t*   word{nullptr};
 
     // The pool's links: the next free op while this one is free, and whether a completion may still name it.
     op*         next_free{nullptr};
@@ -263,6 +265,9 @@ bool file_io::submit(op* o)
             break;
         case op_file_sync_range:
             queued = m_loop->submit_sync_file_range(o->fd, o->off, o->len, static_cast<unsigned>(o->flags), &o->req);
+            break;
+        case op_file_futex:
+            queued = m_loop->submit_futex_wait(o->word, o->len, &o->req);
             break;
         default:
             break;
@@ -506,6 +511,22 @@ bool file_io::after(std::chrono::nanoseconds wait, done cb)
     return true;
 }
 
+bool file_io::wait_word(std::atomic<uint32_t>& word, uint32_t seen, done cb)
+{
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && std::atomic<uint32_t>::is_always_lock_free);
+    op* o = acquire();
+    o->kind = op_file_futex;
+    o->word = reinterpret_cast<uint32_t*>(&word);
+    o->len  = seen;
+    o->cb   = std::move(cb);
+    if (!submit(o))
+    {
+        release(o);
+        return false;
+    }
+    return true;
+}
+
 bool file_io::poll(int fd, unsigned mask, done cb)
 {
     op* o = acquire();
@@ -605,8 +626,8 @@ void file_io::on_cqe(struct io_uring_cqe* cqe)
         finish(o, static_cast<int64_t>(o->len));
         return;
     }
-    // A timeout that ran its course says -ETIME, which is this op's success.
-    finish(o, o->kind == op_file_timer && res == -ETIME ? 0 : res);
+    // A timeout that ran its course says -ETIME, and a word changed before the wait began -EAGAIN: each op's success.
+    finish(o, (o->kind == op_file_timer && res == -ETIME) || (o->kind == op_file_futex && res == -EAGAIN) ? 0 : res);
 }
 
 }   // namespace socketley

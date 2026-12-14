@@ -391,6 +391,9 @@ public:
     // EINPROGRESS is finished, since a second connect only ever answers
     // EISCONN.
     bool submit_poll_add(int fd, unsigned mask, io_request* req);
+    // Completes once a wake reaches the 32-bit `word` (shared, so another process's FUTEX_WAKE counts), or at once
+    // with -EAGAIN where it no longer holds `seen`; supports_futex_wait() says whether the kernel has it (6.7).
+    bool submit_futex_wait(uint32_t* word, uint32_t seen, io_request* req);
 
     // Withdraw a poll by the request that submitted it, needed because a poll
     // holds its own reference to the file and closing the descriptor does not
@@ -411,6 +414,7 @@ public:
 
     // Check if multishot accept is supported
     static bool supports_multishot_accept();
+    static bool supports_futex_wait();
 
     // What this process's ring probes found, one character each ('1', '0', '?' for not asked), and the same handed
     // in by a process that already asked them, which a worker is so that it builds no throwaway rings.

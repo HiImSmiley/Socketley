@@ -5,7 +5,8 @@
 // holds as many as it has slots, however many shards ask; askers that hashed themselves left one in every process.
 //
 // A cell's word holds its generation above its state, so an answer for a cell given back and taken again is refused.
-// Its asker sleeps on the cell's own bell, rung when its question is answered and by nothing else.
+// Its asker sleeps on the cell's own bell, rung when its question is answered and by nothing else: a shard's loop
+// waits on it through the ring where the kernel has FUTEX_WAIT there, a thread of the shard's otherwise (await()).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -150,13 +151,13 @@ inline std::string_view value_of(const region& r, ref q)
     return {c.value, std::min<size_t>(c.value_len, value_bytes)};
 }
 
-// The asker of cell `i` woken where it sleeps.
+// The asker of cell `i` woken where it sleeps: its loop's wait on the ring and a thread it handed the wait to alike.
 inline void ring(region& r, uint32_t i)
 {
     cell& c = r.cells[i];
     c.bell.fetch_add(1, std::memory_order_seq_cst);
     if (c.asleep.load(std::memory_order_seq_cst))
-        shard_slots::futex_wake(c.bell, 1);
+        shard_slots::futex_wake(c.bell, INT_MAX);
 }
 
 // The answer to a question taken, refused where its cell was given back meanwhile.
@@ -176,6 +177,23 @@ inline void give_back(region& r, ref q)
     cell& c = r.cells[q.i];
     std::memset(c.value, 0, value_bytes);
     c.word.store(word_of(q.gen + 1, st_free), std::memory_order_release);
+}
+
+// A question its asker stopped waiting for: given back unless a hasher holds it, which then answers into a cell the
+// asker's next start reclaims; any wait still on the bell woken.
+inline void withdraw(region& r, ref q)
+{
+    cell& c = r.cells[q.i];
+    uint32_t w = word_of(q.gen, st_posted);
+    if (c.word.compare_exchange_strong(w, word_of(q.gen, st_filling), std::memory_order_acquire))
+    {
+        std::memset(c.value, 0, value_bytes);
+        c.word.store(word_of(q.gen + 1, st_free), std::memory_order_release);
+    }
+    else if (gen_of(w) == q.gen && (state_of(w) == st_yes || state_of(w) == st_no))
+        give_back(r, q);
+    c.bell.fetch_add(1, std::memory_order_seq_cst);
+    shard_slots::futex_wake(c.bell, INT_MAX);
 }
 
 // For a shard that starts again after its process died: its questions given back, those it had taken posted again.
@@ -244,10 +262,10 @@ inline void wake_hashers(region& r)
 // asked again, and a question no hasher took for a second, as none runs, is answered here with one of the first `n`
 // slots (shard_slots.h), in a batch with whatever else waits.
 template <class Judge>
-bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shard, size_t most, Judge&& judge)
+bool await(region& r, shard_slots::region& s, ref own, uint32_t n, uint32_t shard, size_t most, Judge&& judge,
+           std::chrono::steady_clock::time_point posted_at = std::chrono::steady_clock::now())
 {
     cell& mine = r.cells[own.i];
-    const auto posted_at = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point taken_at{};
     for (;;)
     {

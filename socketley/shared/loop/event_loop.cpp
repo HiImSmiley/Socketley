@@ -10,6 +10,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <linux/futex.h>
+#ifndef FUTEX2_SIZE_U32
+#define FUTEX2_SIZE_U32 0x02   // linux/futex.h before 6.7 lacks it, and the probe refuses those kernels anyway
+#endif
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -314,8 +318,8 @@ static bool probe_fixed_file_release()
 namespace
 {
 enum ring_fact : size_t { fact_multishot_accept, fact_accept_poll_first, fact_recv_poll_first, fact_recv_multishot,
-                          fact_fixed_file_release, fact_recv_bundle, fact_count };
-std::atomic<int8_t> g_ring_facts[fact_count] = {-1, -1, -1, -1, -1, -1};
+                          fact_fixed_file_release, fact_recv_bundle, fact_futex_wait, fact_count };
+std::atomic<int8_t> g_ring_facts[fact_count] = {-1, -1, -1, -1, -1, -1, -1};
 
 bool ring_fact_or_probe(ring_fact f, bool (*probe)())
 {
@@ -351,6 +355,21 @@ void event_loop::assume_kernel_facts(std::string_view facts)
 bool event_loop::supports_multishot_accept()
 {
     return ring_fact_or_probe(fact_multishot_accept, [] { return probe_accept_variant(true, false); });
+}
+
+bool event_loop::supports_futex_wait()
+{
+    return ring_fact_or_probe(fact_futex_wait, [] {
+        struct io_uring ring;
+        if (io_uring_queue_init(2, &ring, 0) != 0)
+            return false;
+        struct io_uring_probe* p = io_uring_get_probe_ring(&ring);
+        const bool ok = p && io_uring_opcode_supported(p, IORING_OP_FUTEX_WAIT);
+        if (p)
+            io_uring_free_probe(p);
+        io_uring_queue_exit(&ring);
+        return ok;
+    });
 }
 
 void event_loop::setup_eventfd()
@@ -1238,6 +1257,15 @@ bool event_loop::init()
 
     // IORING_OP_RECV exists from 5.6 and its multishot flag only from 6.0, so the opcode table cannot answer this.
     m_recv_multishot_supported = ring_fact_or_probe(fact_recv_multishot, probe_recv_multishot);
+
+    // FUTEX_WAIT on the ring (6.7) is in the opcode table, which this ring answers without a throwaway one.
+    if (g_ring_facts[fact_futex_wait].load(std::memory_order_relaxed) < 0)
+        if (struct io_uring_probe* p = io_uring_get_probe_ring(&m_ring))
+        {
+            g_ring_facts[fact_futex_wait].store(io_uring_opcode_supported(p, IORING_OP_FUTEX_WAIT) ? 1 : 0,
+                                                std::memory_order_relaxed);
+            io_uring_free_probe(p);
+        }
 
     // Pre-register a sparse fixed file table with every slot empty,
     // heap-allocated to avoid a 32 KB stack frame, and only on a kernel that
@@ -2688,6 +2716,17 @@ bool event_loop::submit_poll_add(int fd, unsigned mask, io_request* req)
     io_uring_sqe_set_data(sqe, req);
     arm(req, raw_target(fd));
     req->poll_out_wait = (mask & (POLLOUT | POLLIN)) == POLLOUT;
+    return true;
+}
+
+bool event_loop::submit_futex_wait(uint32_t* word, uint32_t seen, io_request* req)
+{
+    struct io_uring_sqe* sqe = get_sqe();
+    if (!sqe) return false;
+
+    io_uring_prep_futex_wait(sqe, word, seen, FUTEX_BITSET_MATCH_ANY, FUTEX2_SIZE_U32, 0);
+    io_uring_sqe_set_data(sqe, req);
+    arm(req, IO_TARGET_NONE);
     return true;
 }
 
