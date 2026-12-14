@@ -6,7 +6,6 @@
 #include <glob.h>
 #include <grp.h>
 #include <pwd.h>
-#include <arpa/inet.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -52,9 +51,8 @@ constexpr uint32_t fingerprint_bytes = 256;
 constexpr size_t max_tailed = 1024;
 // How often the files are looked at though inotify said nothing.
 constexpr int64_t look_ms = 1000;
-// A syslog datagram's largest, and a TCP frame's.
+// A syslog datagram's largest.
 constexpr size_t syslog_datagram = 65536;
-constexpr size_t syslog_frame = log_max_text + 1024;
 // The senders whose rates are kept, and their connections.
 constexpr size_t syslog_senders = 4096;
 constexpr size_t syslog_conns = 256;
@@ -99,38 +97,6 @@ std::vector<uint64_t> numbers(std::string_view s)
     return out;
 }
 
-// The address `host` names for a datagram socket, any of both families when it is empty.
-bool udp_address(const std::string& host, uint16_t port, sockaddr_storage& out, socklen_t& len)
-{
-    out = {};
-    if (host.empty() || host == "::")
-    {
-        auto& a = reinterpret_cast<sockaddr_in6&>(out);
-        a.sin6_family = AF_INET6;
-        a.sin6_port = htons(port);
-        a.sin6_addr = in6addr_any;
-        len = sizeof a;
-        return true;
-    }
-    auto& a4 = reinterpret_cast<sockaddr_in&>(out);
-    if (::inet_pton(AF_INET, host.c_str(), &a4.sin_addr) == 1)
-    {
-        a4.sin_family = AF_INET;
-        a4.sin_port = htons(port);
-        len = sizeof a4;
-        return true;
-    }
-    auto& a6 = reinterpret_cast<sockaddr_in6&>(out);
-    if (::inet_pton(AF_INET6, host.c_str(), &a6.sin6_addr) == 1)
-    {
-        a6.sin6_family = AF_INET6;
-        a6.sin6_port = htons(port);
-        len = sizeof a6;
-        return true;
-    }
-    return false;
-}
-
 }   // namespace
 
 // ─── The lines of a --scrape file ───────────────────────────────────────────
@@ -138,7 +104,7 @@ bool udp_address(const std::string& host, uint16_t port, sockaddr_storage& out, 
 bool is_log_url(std::string_view url)
 {
     return url.starts_with("journal:") || url.starts_with("file:") || url.starts_with("syslog://") ||
-           url.starts_with("syslog+udp://") || url.starts_with("syslog+tcp://");
+           url.starts_with("syslog+udp://") || url.starts_with("syslog+tcp://") || url.starts_with("syslog+tls://");
 }
 
 bool parse_log_source(std::string_view name, std::string_view url, const std::vector<std::string_view>& options,
@@ -174,7 +140,8 @@ bool parse_log_source(std::string_view name, std::string_view url, const std::ve
         out.k = log_source_config::kind::syslog;
         const size_t s = url.find("://");
         const std::string_view scheme = url.substr(0, s);
-        out.udp = scheme != "syslog+tcp";
+        out.tls = scheme == "syslog+tls";
+        out.udp = scheme == "syslog" || scheme == "syslog+udp";
         out.tcp = scheme != "syslog+udp";
         std::string_view hp = url.substr(s + 3);
         std::string_view host;
@@ -198,12 +165,8 @@ bool parse_log_source(std::string_view name, std::string_view url, const std::ve
         if (!parse_u32(hp.substr(colon + 1), port) || port == 0 || port > 65535)
             return why = std::string(url) + ": a syslog address is syslog://[addr]:port", false;
         out.where.assign(host);
-        if (sockaddr_storage a; !host.empty())
-        {
-            socklen_t len = 0;
-            if (!udp_address(out.where, 1, a, len))
-                return why = std::string(url) + ": " + std::string(host) + " is no IP address", false;
-        }
+        if (net::bind_plan plan; !net::plan_bind(out.where, 1, false, nullptr, plan))
+            return why = std::string(url) + ": " + std::string(host) + " is no IP address", false;
         out.port = static_cast<uint16_t>(port);
         out.rate_limit = 1000;
         own = {"hostname", "syslog_identifier", "priority", "facility", "level"};
@@ -1188,20 +1151,41 @@ struct syslog_source final : log_collector::source, http::conn_hooks
     {
         if (cfg.udp)
         {
-            sockaddr_storage a{};
-            socklen_t len = 0;
-            udp_address(cfg.where, cfg.port, a, len);
+            // The sockets its TCP port takes (listen_dual): every address of both families, or the one written.
+            const std::string what = "syslog on udp port " + std::to_string(cfg.port) + ": ";
+            net::bind_plan plan;
+            net::planned_udp got;
             std::string bad;
-            auto p = net::open_udp(a, len, false, syslog_datagram, bad);
-            // A machine without IPv6 takes datagrams of IPv4 alone.
-            if (!p && cfg.where.empty() && udp_address("0.0.0.0", cfg.port, a, len))
-                p = net::open_udp(a, len, false, syslog_datagram, bad);
-            if (!p)
-                return why = "syslog on udp port " + std::to_string(cfg.port) + ": " + bad + hint(bad), false;
-            p->got = [this](net::udp_port& port, std::string_view d) { take(port.from, d); };
-            if (!udp.arm(*p))
-                return why = "syslog on udp port " + std::to_string(cfg.port) + ": the ring took no receive", false;
-            ports.push_back(p.release());
+            if (!net::plan_bind(cfg.where, cfg.port, false, nullptr, plan))
+                return why = what + cfg.where + " is no IP address", false;
+            if (!net::open_udp_plan(plan, syslog_datagram, [this](int fd) { c.m_rt.prepare_bind(fd); }, got, bad))
+                return why = what + bad + hint(bad), false;
+            if (plan.v6 && !got.v6)
+                LOG_WARN(("metrics " + std::string(c.m_rt.get_name()) + ": " + what + "IPv6: " + got.v6_why +
+                          "; syslog over IPv4 alone")
+                             .c_str());
+            for (auto* p : {&got.v4, &got.v6})
+            {
+                if (!*p)
+                    continue;
+                (*p)->got = [this](net::udp_port& port, std::string_view d) { take(port.from, d); };
+                if (!udp.arm(**p))
+                {
+                    for (auto* q : {&got.v4, &got.v6})
+                        if (*q)
+                            ::close((*q)->fd);
+                    return why = what + "the ring took no receive", false;
+                }
+                ports.push_back(p->release());
+            }
+        }
+        if (cfg.tls)
+        {
+            // RFC 5425's TLS presents the certificate the runtime's port does, and with --ca asks the sender for one.
+            if (!c.m_tls)
+                return why = "syslog+tls:// presents the runtime's certificate: give it --tls --cert <file> --key <file>",
+                       false;
+            tcp.use_tls(c.m_tls);
         }
         if (cfg.tcp && !tcp.listen_tcp(cfg.where, cfg.port, false, false, why))
         {
@@ -1268,7 +1252,7 @@ struct syslog_source final : log_collector::source, http::conn_hooks
         batch_done();
     }
 
-    // conn_hooks: the frames a connection brought, octet-counted (RFC 6587's `LEN SP MSG`) or one a line.
+    // conn_hooks: the frames a connection brought, as syslog_frames splits them.
     std::shared_ptr<http::server_conn> make_conn() override { return std::make_shared<http::server_conn>(); }
     bool keeps_open(const http::server_conn&) const override { return true; }
     bool closes_idle(const http::server_conn&) const override { return true; }
@@ -1276,40 +1260,10 @@ struct syslog_source final : log_collector::source, http::conn_hooks
     void serve(const std::shared_ptr<http::server_conn>& conn) override
     {
         http::server_conn& k = *conn;
-        for (;;)
-        {
-            const std::string_view in = k.in.view();
-            if (in.empty())
-                return;
-            if (in[0] >= '1' && in[0] <= '9')
-            {
-                size_t i = 0;
-                uint64_t n = 0;
-                while (i < in.size() && i < 8 && in[i] >= '0' && in[i] <= '9')
-                    n = n * 10 + static_cast<uint64_t>(in[i++] - '0');
-                if (i < in.size() && in[i] == ' ')
-                {
-                    if (n > syslog_frame)
-                        return refuse(conn);
-                    if (in.size() < i + 1 + n)
-                        return;
-                    take(k.peer, in.substr(i + 1, n));
-                    k.in.consume(i + 1 + n);
-                    continue;
-                }
-                if (i == in.size() && i < 8)
-                    return;
-            }
-            const size_t nl = in.find_first_of(std::string_view("\n\0", 2));
-            if (nl == std::string_view::npos)
-            {
-                if (in.size() > syslog_frame)
-                    refuse(conn);
-                return;
-            }
-            take(k.peer, in.substr(0, nl));
-            k.in.consume(nl + 1);
-        }
+        bool cut = false;
+        k.in.consume(syslog_frames(k.in.view(), cut, [&](std::string_view frame) { take(k.peer, frame); }));
+        if (cut)
+            refuse(conn);
     }
 
     void refuse(const std::shared_ptr<http::server_conn>& conn)
@@ -1338,8 +1292,8 @@ struct syslog_source final : log_collector::source, http::conn_hooks
 // ─── The collector ──────────────────────────────────────────────────────────
 
 log_collector::log_collector(event_loop& loop, file_io& io, io_handler& owner, runtime_instance& rt, log_store& logs,
-                             net::udp_ports& udp)
-    : m_loop(loop), m_io(io), m_owner(owner), m_rt(rt), m_logs(logs), m_udp(udp)
+                             net::udp_ports& udp, const tls_context* tls)
+    : m_loop(loop), m_io(io), m_owner(owner), m_rt(rt), m_logs(logs), m_udp(udp), m_tls(tls)
 {
 }
 

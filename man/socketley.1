@@ -4684,6 +4684,16 @@ requires both
 (its PEM private key), because a listener needs something to terminate TLS
 with.
 .PP
+On a
+.BR metrics
+runtime, its API port speaks HTTPS, and the
+.B syslog+tls://
+lines of its
+.B \-\-scrape
+file present the same certificate;
+.BI \-\-ca " file"
+asks every client of both for a certificate that CA signed.
+.PP
 A
 .B cache
 terminates TLS exactly as a server does, and everything above the record layer
@@ -23346,6 +23356,7 @@ nginx  journal: unit=nginx,php-fpm
 host   journal:/var/log/journal
 web    file:/var/log/nginx/*.log site=home
 lan    syslog://0.0.0.0:1514 rate-limit=500
+dmz    syslog+tls://[::]:6514
 .fi
 .IP
 .B journal:
@@ -23400,13 +23411,30 @@ add it to, and a source that may read none of its files refuses to start.
 .IP
 .B syslog://
 takes RFC 5424 and RFC 3164 messages, from a router, a NAS or rsyslog, over UDP
-and TCP on that port, the address before it the one bound (none: every one);
+and TCP on that port, the address before it the one bound; none,
+.B 0.0.0.0
+or
+.B ::
+binds every address of both families, an IPv4 and an IPv6 socket, as the API's
+port and
+.B \-\-statsd
+bind them.
 .B syslog+udp://
 or
 .B syslog+tcp://
-takes one of the two.
-A TCP stream is framed by a length before each message (RFC 6587) or by line
-ends.
+takes one of the two, and
+.B syslog+tls://
+takes TCP in TLS (RFC 5425, port 6514 by custom) under the runtime's
+.BR \-\-tls ,
+.B \-\-cert
+and
+.BR \-\-key ;
+with
+.B \-\-ca
+a sender must present a certificate that CA signed (rsyslog's
+.BR StreamDriverAuthMode="x509/certvalid" ).
+A TCP or TLS stream is framed by a length before each message (RFC 6587 and
+RFC 5425) or by line ends, as rsyslog sends by default.
 Each line is labelled
 .BR hostname ,
 .BR syslog_identifier ,
@@ -23591,6 +23619,46 @@ counted as refused; and so is a line older than
 .B \-\-logs\-keep
 or more than ten minutes ahead.
 It needs a key or an admin's token as remote_write does.
+.IP
+With
+.B \-\-logs
+too, a systemd journal is taken at
+.BR "POST /upload" ,
+as
+.B systemd\-journal\-remote
+takes it:
+.B systemd\-journal\-upload \-\-url=http://host:port
+on another machine sends its journal there, and
+.B "journalctl \-o export | curl \-\-data\-binary @\- \-H 'Content\-Type: application/vnd.fdo.journal'"
+does as well.
+The body is read as it comes, so a backlog of any size is taken.
+Each entry is labelled
+.BR job=journal\-upload ,
+and as a
+.B journal:
+source labels its entries
+.RB ( unit ", " priority ", " level ", " hostname ", " comm ", " syslog_identifier
+and
+.BR container_name );
+its time is the entry's own, and an entry older than
+.B \-\-logs\-keep
+or more than ten minutes ahead is counted as refused.
+With
+.B \-\-keys
+a key goes in the URL, its name and secret,
+.BR https://name:secret@host:port ,
+which the uploader sends as Basic authorization; with
+.BR \-\-tls " and " \-\-ca ,
+the uploader's
+.B \-\-key
+and
+.B \-\-cert
+are what the handshake asks for.
+.B stats
+counts
+.B log_uploaded
+and
+.BR log_upload_refused .
 .TP
 .BI \-\-statsd " port"
 Takes StatsD and DogStatsD lines on this UDP port where the API listens:

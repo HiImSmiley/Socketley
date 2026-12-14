@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 
 #include "../loop/event_loop.h"
+#include "bind_address.h"
 
 namespace socketley::net
 {
@@ -37,6 +38,18 @@ struct udp_port
 // A UDP socket bound to `on`, or connected to it, taking datagrams of up to `buf` bytes; null with `why`.
 std::unique_ptr<udp_port> open_udp(const sockaddr_storage& on, socklen_t len, bool connect_to, size_t buf,
                                    std::string& why);
+
+// The sockets of a port as plan_bind decided them, IPv4 and IPv6 apart (an IPv6 one takes IPv6 alone), each given to
+// `prepare` before its bind and taking datagrams of up to `buf` bytes. An IPv6 socket the plan holds optional that does
+// not bind leaves `v6` null with `v6_why`; any other failure is false with `why`, nothing left open.
+struct planned_udp
+{
+    std::unique_ptr<udp_port> v4;
+    std::unique_ptr<udp_port> v6;
+    std::string v6_why;
+};
+bool open_udp_plan(const bind_plan& plan, size_t buf, const std::function<void(int)>& prepare, planned_udp& out,
+                   std::string& why);
 
 class udp_ports
 {

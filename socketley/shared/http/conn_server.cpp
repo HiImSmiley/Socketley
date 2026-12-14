@@ -900,6 +900,12 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
     for (;;)
     {
         const int r = tls_context::ssl_read(c->ssl, buf, sizeof buf);
+        // The peer's close_notify ends its side as a FIN would, its last records still served.
+        if (r < 0 && tls_context::peer_closed(c->ssl))
+        {
+            c->eof_seen = true;
+            break;
+        }
         if (r < 0)
             return false;
         if (r == 0)

@@ -1,6 +1,7 @@
 #include "metrics_run.h"
 #include "metrics_otlp.h"
 #include "metrics_push.h"
+#include "metrics_syslog.h"
 #include "../../shared/net/bind_address.h"
 #include "../../shared/persist/paths.h"
 #include "../../shared/persist/private_dir.h"
@@ -15,6 +16,7 @@
 #include "metrics_remote.h"
 #include "metrics_text.h"
 #include "../../shared/crypto/mac.h"
+#include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/http_framing.h"
 #include "../../shared/http/request_head.h"
 #include "../../shared/http/status.h"
@@ -211,6 +213,15 @@ bool metrics_run::start(std::string& why)
             return false;
         m_local.keep_logs(&m_logs);
     }
+    if (m_owner.get_tls())
+    {
+        m_tls = std::make_unique<tls_context>();
+        if (!m_tls->init_server(m_owner.get_cert_path(), m_owner.get_key_path(), m_owner.get_ca_path()))
+            return why = "--tls: the certificate or key could not be loaded", false;
+        // HTTPS on its port, the answers' records sealed by the kernel once one is large, as sql's and nfs' are.
+        m_http.use_tls(m_tls.get());
+        m_http.use_kernel_tls(64u << 10);
+    }
     if (!collect(why))
         return false;
     m_rules->persist_at(dir + "/alerts", wall::now_ms_coarse());
@@ -261,46 +272,32 @@ bool metrics_run::start_statsd(std::string& why)
                                    m_owner.bind_mesh_v6(mesh) ? &mesh : nullptr, plan))
         return why = "--bind " + std::string(m_owner.get_bind_address()) + " is no IP address", false;
     const std::string what = "--statsd " + std::to_string(port) + ": ";
+    socketley::net::planned_udp got;
     std::string err;
-    if (plan.v4 && !(m_statsd_port = statsd_socket(reinterpret_cast<const sockaddr*>(&plan.a4), sizeof plan.a4, err)))
+    if (!socketley::net::open_udp_plan(plan, statsd_buf, [this](int fd) { m_owner.prepare_bind(fd); }, got, err))
         return why = what + err, false;
-    if (plan.v6 && !(m_statsd_port6 = statsd_socket(reinterpret_cast<const sockaddr*>(&plan.a6), sizeof plan.a6, err)))
-    {
-        if (!plan.v6_optional)
-            return why = what + err, false;
-        LOG_WARN(("metrics " + std::string(m_owner.get_name()) + ": " + what + "IPv6: " + err + "; StatsD over IPv4 alone")
+    if (plan.v6 && !got.v6)
+        LOG_WARN(("metrics " + std::string(m_owner.get_name()) + ": " + what + "IPv6: " + got.v6_why +
+                  "; StatsD over IPv4 alone")
                      .c_str());
-    }
+    m_statsd_port = std::move(got.v4);
+    m_statsd_port6 = std::move(got.v6);
+    for (auto* p : {m_statsd_port.get(), m_statsd_port6.get()})
+        if (p)
+            statsd_ready(*p);
     m_statsd = std::make_unique<statsd_agg>(m_statsd_store);
     m_statsd_rx = std::make_unique<statsd_batch>();
     return true;
 }
 
-std::unique_ptr<socketley::net::udp_port> metrics_run::statsd_socket(const sockaddr* a, socklen_t len, std::string& why)
+void metrics_run::statsd_ready(socketley::net::udp_port& p)
 {
-    const int fd = ::socket(a->sa_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return why = std::strerror(errno), nullptr;
-    // IPv6 alone on an IPv6 socket, so an IPv4 sender is never a mapped address and the two families bind apart.
-    const int one = 1;
-    if (a->sa_family == AF_INET6 && ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) {}
-    m_owner.prepare_bind(fd);
-    if (::bind(fd, a, len) < 0)
-    {
-        why = std::strerror(errno);
-        ::close(fd);
-        return nullptr;
-    }
-    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &statsd_rcvbuf, sizeof statsd_rcvbuf) != 0) {}
+    if (::setsockopt(p.fd, SOL_SOCKET, SO_RCVBUF, &statsd_rcvbuf, sizeof statsd_rcvbuf) != 0) {}
     // Datagrams of one size from one sender come joined where the card can, and are cut apart again here.
-    socketley::net::udp_gso::enable_gro(fd);
-    auto p = std::make_unique<socketley::net::udp_port>();
-    p->fd = fd;
-    p->buf.resize(statsd_buf);
-    p->ctrl.resize(socketley::net::udp_gso::segment_space);
-    p->poll_first = true;
-    p->got = [this](socketley::net::udp_port& q, std::string_view d) { statsd_got(q, d); };
-    return p;
+    socketley::net::udp_gso::enable_gro(p.fd);
+    p.ctrl.resize(socketley::net::udp_gso::segment_space);
+    p.poll_first = true;
+    p.got = [this](socketley::net::udp_port& q, std::string_view d) { statsd_got(q, d); };
 }
 
 void metrics_run::statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n)
@@ -361,7 +358,7 @@ bool metrics_run::collect(std::string& why)
                      sources.front().name + " is a log source, which needs --logs",
                false;
     if (!m_collect)
-        m_collect = std::make_unique<log_collector>(m_loop, m_io, *this, m_owner, m_logs, m_udp);
+        m_collect = std::make_unique<log_collector>(m_loop, m_io, *this, m_owner, m_logs, m_udp, m_tls.get());
     return m_collect->configure(sources, why);
 }
 
@@ -790,9 +787,28 @@ void metrics_run::on_runtime_map(std::string_view payload)
 
 // ─── Connections ────────────────────────────────────────────────────────────
 
+namespace
+{
+
+// A journal upload under way on a connection: its body's framing and the reader its bytes go through.
+struct journal_upload
+{
+    bool chunked{false};
+    uint64_t left{0};
+    http_chunked_decoder dec;
+    journal_export_reader reader;
+};
+
+struct api_conn final : socketley::http::server_conn
+{
+    std::unique_ptr<journal_upload> upload;
+};
+
+}   // namespace
+
 std::shared_ptr<socketley::http::server_conn> metrics_run::make_conn()
 {
-    return std::make_shared_for_overwrite<socketley::http::server_conn>();
+    return std::make_shared_for_overwrite<api_conn>();
 }
 
 void metrics_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
@@ -804,8 +820,21 @@ void metrics_run::accepted(const std::shared_ptr<socketley::http::server_conn>&)
 
 void metrics_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
 {
+    auto& a = static_cast<api_conn&>(*c);
     while (socketley::http::conn_server::takes_more(*c))
     {
+        if (a.upload)
+        {
+            if (!upload_more(c))
+                break;
+            continue;
+        }
+        if (const int u = start_upload(c); u >= 0)
+        {
+            if (u == 0)
+                break;
+            continue;
+        }
         request rq;
         int refusal = 400;
         int r = take_request(c, rq, refusal);
@@ -830,6 +859,166 @@ void metrics_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
     }
 }
 
+int metrics_run::start_upload(const std::shared_ptr<socketley::http::server_conn>& c)
+{
+    const std::string_view in = c->in.view();
+    constexpr std::string_view line = "POST /upload";
+    if (in.size() <= line.size())
+        return line.starts_with(in) ? 0 : -1;
+    if (!in.starts_with(line) || (in[line.size()] != ' ' && in[line.size()] != '?'))
+        return -1;
+    const size_t end = in.find("\r\n\r\n");
+    // A head past its bound is take_request's to refuse.
+    if (end == std::string_view::npos)
+        return in.size() > max_head ? -1 : 0;
+    request rq;
+    socketley::http::request_view v;
+    int status = 400;
+    std::string chunked_unused;
+    const int r = socketley::http::take_request(
+        in.substr(0, end + 4), max_head, SIZE_MAX, v, status,
+        [&rq](std::string_view f, std::string_view value) { take_field(rq, f, value); }, &chunked_unused);
+    ++m_c.requests;
+    // Whatever of the body follows a refusal is never read as a request.
+    c->keep_alive = false;
+    if (r < 0)
+    {
+        respond(*c, status, "text/plain; charset=utf-8", "the request could not be read\n");
+        return 1;
+    }
+    c->in.consume(end + 4);
+    if (!m_owner.admit_request(c->peer))
+    {
+        respond(*c, 429, "text/plain; charset=utf-8", "rate limited\n");
+        return 1;
+    }
+    bool admin = false;
+    if (!let_in(c, rq, admin))
+        return 1;
+    if (!m_owner.get_receive() || !m_logs.is_open())
+    {
+        respond(*c, 404, "text/plain; charset=utf-8", "a journal's upload is taken with --receive and --logs\n");
+        return 1;
+    }
+    // As Loki's push: a sender this runtime trusts with what every query of the log reads.
+    if (m_owner.guarded() && (!admin || rq.authorization.empty()))
+    {
+        ++m_c.unauthorized;
+        respond(*c, 403, "text/plain; charset=utf-8",
+                "an upload is taken with a key of --keys (https://<name>:<secret>@host) or the token of an admin of --idp\n");
+        return 1;
+    }
+    if (!rq.content_type.starts_with("application/vnd.fdo.journal"))
+    {
+        ++m_c.refused;
+        respond(*c, 415, "text/plain; charset=utf-8", "an upload is application/vnd.fdo.journal, the journal's export format\n");
+        return 1;
+    }
+    c->keep_alive = !v.close;
+    auto u = std::make_unique<journal_upload>();
+    u->chunked = r == 0 && v.chunked;
+    u->left = r == 0 && !v.chunked ? v.body_len : 0;
+    static_cast<api_conn&>(*c).upload = std::move(u);
+    if (rq.expect_continue)
+        c->out += "HTTP/1.1 100 Continue\r\n\r\n";
+    // A body of no bytes is answered now, as no more will come to read it by.
+    if (r == 1 || (!v.chunked && v.body_len == 0))
+        upload_more(c);
+    return 1;
+}
+
+bool metrics_run::upload_more(const std::shared_ptr<socketley::http::server_conn>& c)
+{
+    auto& a = static_cast<api_conn&>(*c);
+    journal_upload& u = *a.upload;
+    std::string_view in = c->in.view();
+    const size_t had = in.size();
+    const auto got = [this](const journal::entry& e) { upload_entry(e); };
+    bool done = false, ok = true;
+    if (u.chunked)
+        for (;;)
+        {
+            std::string_view piece;
+            const chunk_step k = http_chunked_next(u.dec, in, piece);
+            if (k == chunk_step::payload)
+            {
+                if (!(ok = u.reader.feed(piece, got)))
+                    break;
+                continue;
+            }
+            if (k == chunk_step::bad)
+            {
+                ok = false;
+                u.reader.why = "the body's chunks do not read";
+            }
+            done = k == chunk_step::done;
+            break;
+        }
+    else
+    {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(u.left, in.size()));
+        ok = u.reader.feed(in.substr(0, n), got);
+        in.remove_prefix(n);
+        u.left -= n;
+        done = u.left == 0;
+    }
+    c->in.consume(had - in.size());
+    if (ok && done)
+        ok = u.reader.finish(got);
+    if (m_logs.flush_due() || (ok && done))
+        m_logs.flush();
+    if (ok && !done)
+        return false;
+    if (!ok)
+    {
+        // The entries before the bytes that did not read are kept; the sender sends again from its saved cursor.
+        ++m_c.refused;
+        c->keep_alive = false;
+        respond(*c, 400, "text/plain; charset=utf-8", u.reader.why + "\n");
+    }
+    else
+        respond(*c, 202, "text/plain; charset=utf-8", "OK.\n");
+    a.upload.reset();
+    return ok;
+}
+
+void metrics_run::upload_entry(const journal::entry& e)
+{
+    using namespace journal;
+    int prio = 6;
+    if (const auto p = e.f[f_priority].text; p.size() == 1 && p[0] >= '0' && p[0] <= '7')
+        prio = p[0] - '0';
+    // A line from a clock far ahead, or older than the log keeps, as a push's.
+    const int64_t now = wall::now_ms_coarse();
+    const int64_t t = e.realtime ? static_cast<int64_t>(e.realtime / 1000) : now;
+    if (t < now - m_logs.keep_ms() || t > now + 600'000)
+    {
+        ++m_c.upload_refused;
+        return;
+    }
+    std::string blob = log_stream_labels({{"job", "journal-upload"},
+                                          {"unit", e.f[f_unit].text},
+                                          {"priority", severity_name(prio)},
+                                          {"level", log_level_name(severity_level(prio))},
+                                          {"hostname", e.f[f_hostname].text},
+                                          {"comm", e.f[f_comm].text},
+                                          {"syslog_identifier", e.f[f_identifier].text},
+                                          {"container_name", e.f[f_container].text}});
+    if (m_upload_epoch != m_logs.stream_epoch() || m_upload_streams.size() > 4096)
+    {
+        m_upload_streams.clear();
+        m_upload_epoch = m_logs.stream_epoch();
+    }
+    auto it = m_upload_streams.find(blob);
+    if (it == m_upload_streams.end())
+    {
+        const uint32_t id = m_logs.stream(blob);
+        it = m_upload_streams.emplace(std::move(blob), id).first;
+    }
+    m_logs.append_line(t, it->second, severity_level(prio), e.f[f_message].text);
+    ++m_c.uploaded;
+}
+
 int metrics_run::take_request(const std::shared_ptr<socketley::http::server_conn>& sc, request& rq, int& refusal)
 {
     socketley::http::server_conn& c = *sc;
@@ -841,18 +1030,7 @@ int metrics_run::take_request(const std::shared_ptr<socketley::http::server_conn
     };
     const int r = socketley::http::take_request(c, max_head, m_owner.get_receive() ? max_write : max_body, v, refusal,
                                                 [&rq](std::string_view f, std::string_view value) {
-        if (header_name_equals(f, "authorization", 13))
-            rq.authorization.assign(value);
-        else if (header_name_equals(f, "cookie", 6))
-        {
-            if (!rq.cookie.empty())
-                rq.cookie += "; ";
-            rq.cookie.append(value);
-        }
-        else if (header_name_equals(f, "content-type", 12))
-            rq.content_type.assign(value);
-        else if (header_name_equals(f, "x-forwarded-for", 15))
-            rq.forwarded_for.assign(value);
+        take_field(rq, f, value);
     }, admit);
     if (r <= 0)
         return r;
@@ -863,6 +1041,24 @@ int metrics_run::take_request(const std::shared_ptr<socketley::http::server_conn
     c.in.consume(v.head_len + v.body_len);
     c.keep_alive = !v.close;
     return 1;
+}
+
+void metrics_run::take_field(request& rq, std::string_view f, std::string_view value)
+{
+    if (header_name_equals(f, "authorization", 13))
+        rq.authorization.assign(value);
+    else if (header_name_equals(f, "cookie", 6))
+    {
+        if (!rq.cookie.empty())
+            rq.cookie += "; ";
+        rq.cookie.append(value);
+    }
+    else if (header_name_equals(f, "content-type", 12))
+        rq.content_type.assign(value);
+    else if (header_name_equals(f, "x-forwarded-for", 15))
+        rq.forwarded_for.assign(value);
+    else if (header_name_equals(f, "expect", 6))
+        rq.expect_continue = http_token_equals(value, "100-continue", 12);
 }
 
 void metrics_run::respond(socketley::http::server_conn& c, int status, std::string_view type, std::string_view body,
@@ -1135,6 +1331,7 @@ std::string metrics_run::stats() const
            "\narchived_bytes:" + std::to_string(m_archive.figures().bytes) +
            "\narchive_failures:" + std::to_string(m_archive.figures().failures) +
            "\nlog_pushed:" + std::to_string(m_c.pushed) + "\nlog_push_refused:" + std::to_string(m_c.push_refused) +
+           "\nlog_uploaded:" + std::to_string(m_c.uploaded) + "\nlog_upload_refused:" + std::to_string(m_c.upload_refused) +
            collected + "\n" + statsd_stats();
 }
 

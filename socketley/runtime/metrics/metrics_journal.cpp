@@ -46,18 +46,6 @@ uint32_t u32(const char* p)
     return v;
 }
 
-struct prefix
-{
-    std::string_view name;
-    field f;
-};
-// The fields kept, by the name each payload begins with.
-constexpr prefix prefixes[] = {
-    {"MESSAGE=", f_message},   {"PRIORITY=", f_priority},           {"_SYSTEMD_UNIT=", f_unit},
-    {"_HOSTNAME=", f_hostname}, {"_COMM=", f_comm},                  {"SYSLOG_IDENTIFIER=", f_identifier},
-    {"CONTAINER_NAME=", f_container},
-};
-
 // The field `p` begins with, and its name's length with the '='.
 field classify(std::string_view p, size_t& name_len)
 {
@@ -76,10 +64,10 @@ field classify(std::string_view p, size_t& name_len)
     default:
         return f_other;
     }
-    for (const auto& x : prefixes)
-        if (p.starts_with(x.name))
+    for (const auto& x : kept_fields)
+        if (p.size() > x.name.size() && p[x.name.size()] == '=' && p.starts_with(x.name))
         {
-            name_len = x.name.size();
+            name_len = x.name.size() + 1;
             return x.f;
         }
     return f_other;

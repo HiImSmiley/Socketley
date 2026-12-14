@@ -1,6 +1,7 @@
 #include "metrics_push.h"
 
 #include <charconv>
+#include <cstring>
 #include <vector>
 
 #include "metrics_logs.h"
@@ -294,6 +295,166 @@ bool decode_loki_push(std::string_view body, bool json, push_counts& n, std::str
     }
     n = counted;
     return hand_on();
+}
+
+// ─── The Journal Export Format ──────────────────────────────────────────────
+
+bool journal_export_reader::fail(const char* what)
+{
+    m_step = step::bad;
+    why = what;
+    return false;
+}
+
+void journal_export_reader::begin_value()
+{
+    m_into = nullptr;
+    m_cap = 0;
+    m_cut = false;
+    if (m_name == "__REALTIME_TIMESTAMP")
+    {
+        m_into = &m_time;
+        m_cap = 20;
+    }
+    else
+        for (const auto& k : journal::kept_fields)
+            if (m_name == k.name)
+            {
+                m_into = &m_val[k.f];
+                m_cap = k.f == journal::f_message ? log_max_text : max_label;
+                break;
+            }
+    // A field given twice in an entry is kept as last given, as the journal shows one.
+    if (m_into)
+        m_into->clear();
+    m_fields = true;
+}
+
+void journal_export_reader::keep(std::string_view bytes)
+{
+    if (!m_into)
+        return;
+    const size_t room = m_cap - std::min(m_cap, m_into->size());
+    if (bytes.size() > room && !m_cut)
+    {
+        m_cut = true;
+        ++cut;
+    }
+    m_into->append(bytes.substr(0, room));
+}
+
+void journal_export_reader::end_entry(const each_entry& got)
+{
+    if (m_fields)
+    {
+        journal::entry e;
+        uint64_t t = 0;
+        if (std::from_chars(m_time.data(), m_time.data() + m_time.size(), t).ec == std::errc())
+            e.realtime = t;
+        for (size_t i = 0; i < journal::f_count; ++i)
+            e.f[i].text = m_val[i];
+        ++entries;
+        got(e);
+    }
+    for (auto& v : m_val)
+        v.clear();
+    m_time.clear();
+    m_fields = false;
+}
+
+bool journal_export_reader::feed(std::string_view in, const each_entry& got)
+{
+    size_t i = 0;
+    while (i < in.size())
+    {
+        switch (m_step)
+        {
+        case step::bad:
+            return false;
+        case step::name:
+        {
+            const char c = in[i++];
+            if (c == '\n')
+            {
+                // An empty line ends the entry; a name and a line end begin a binary value.
+                if (m_name.empty())
+                {
+                    end_entry(got);
+                    break;
+                }
+                begin_value();
+                m_step = step::size;
+                m_size_have = 0;
+                break;
+            }
+            if (c == '=')
+            {
+                if (m_name.empty())
+                    return fail("a field without a name");
+                begin_value();
+                m_step = step::text;
+                break;
+            }
+            // Field names as systemd takes them: capitals, digits and underscores, not opening with a digit.
+            const bool ok = (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9' && !m_name.empty());
+            if (!ok || m_name.size() >= max_name)
+                return fail("not the journal's export format: a field name is capitals, digits and _, at most 64");
+            m_name += c;
+            break;
+        }
+        case step::text:
+        {
+            const void* nl = std::memchr(in.data() + i, '\n', in.size() - i);
+            const size_t end = nl ? static_cast<size_t>(static_cast<const char*>(nl) - in.data()) : in.size();
+            keep(in.substr(i, end - i));
+            i = end;
+            if (nl)
+            {
+                ++i;
+                m_name.clear();
+                m_step = step::name;
+            }
+            break;
+        }
+        case step::size:
+            m_size[m_size_have++] = static_cast<uint8_t>(in[i++]);
+            if (m_size_have == 8)
+            {
+                m_left = 0;
+                for (int b = 7; b >= 0; --b)
+                    m_left = (m_left << 8) | m_size[b];
+                m_step = m_left ? step::binary : step::binary_end;
+            }
+            break;
+        case step::binary:
+        {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(m_left, in.size() - i));
+            keep(in.substr(i, n));
+            i += n;
+            m_left -= n;
+            if (m_left == 0)
+                m_step = step::binary_end;
+            break;
+        }
+        case step::binary_end:
+            if (in[i++] != '\n')
+                return fail("not the journal's export format: a binary value not followed by a line end");
+            m_name.clear();
+            m_step = step::name;
+            break;
+        }
+    }
+    return m_step != step::bad;
+}
+
+bool journal_export_reader::finish(const each_entry& got)
+{
+    if (m_step == step::bad)
+        return false;
+    if (m_step != step::name || !m_name.empty())
+        return fail("the body ended inside a field");
+    end_entry(got);
+    return true;
 }
 
 }   // namespace socketley::metrics

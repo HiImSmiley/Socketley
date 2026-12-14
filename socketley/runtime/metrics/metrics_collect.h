@@ -6,7 +6,8 @@
 //
 //   name journal:[/dir] [unit=a.service,b.service] [priority=warning] [label=value ...]
 //   name file:/var/log/nginx/*.log [label=value ...]
-//   name syslog://[addr]:port [rate-limit=n] [label=value ...]     (syslog+udp:// or syslog+tcp:// for one of them)
+//   name syslog://[addr]:port [rate-limit=n] [label=value ...]     (syslog+udp:// or syslog+tcp:// for one of them,
+//                                                                    syslog+tls:// for RFC 5425 under --tls)
 //
 // A journal file's entries and a log file's bytes are read as far as the store holds their lines, and that position
 // is saved with them (log_store::set_position), so a restart neither loses a line nor collects one twice.
@@ -22,6 +23,7 @@
 #include "../../shared/loop/event_loop_definitions.h"
 
 class runtime_instance;
+class tls_context;
 
 namespace socketley
 {
@@ -47,7 +49,8 @@ struct log_source_config
     // journal: a directory of journal files, empty for this machine's; file: the glob; syslog: the address bound.
     std::string where;
     uint16_t port{0};
-    bool udp{false}, tcp{false};
+    // syslog: over UDP, TCP, or TCP in TLS (RFC 5425) with the runtime's --tls certificate.
+    bool udp{false}, tcp{false}, tls{false};
     // journal: the units taken (none: every one), and the least urgent priority taken.
     std::vector<std::string> units;
     int max_priority{7};
@@ -83,9 +86,10 @@ struct collect_figures
 class log_collector
 {
 public:
-    // `udp` is the owner's one set of datagram ports, which claims every receive of `owner`.
+    // `udp` is the owner's one set of datagram ports, which claims every receive of `owner`; `tls` the runtime's
+    // certificate (--tls), none without it.
     log_collector(event_loop& loop, file_io& io, io_handler& owner, runtime_instance& rt, log_store& logs,
-                  net::udp_ports& udp);
+                  net::udp_ports& udp, const tls_context* tls);
     ~log_collector();
     log_collector(const log_collector&) = delete;
     log_collector& operator=(const log_collector&) = delete;
@@ -117,6 +121,7 @@ public:
     runtime_instance& m_rt;
     log_store& m_logs;
     net::udp_ports& m_udp;
+    const tls_context* m_tls;
     std::vector<std::unique_ptr<source>> m_sources;
     // Sources replaced or gone, kept until the ring owes them nothing.
     std::vector<std::unique_ptr<source>> m_retired;

@@ -52,6 +52,17 @@ enum field : uint8_t
     f_count
 };
 
+// The fields kept, by name: the journal's files and the export format a journal is uploaded in name them alike.
+struct kept_field
+{
+    std::string_view name;
+    field f;
+};
+inline constexpr kept_field kept_fields[] = {
+    {"MESSAGE", f_message},   {"PRIORITY", f_priority}, {"_SYSTEMD_UNIT", f_unit},         {"_HOSTNAME", f_hostname},
+    {"_COMM", f_comm},        {"SYSLOG_IDENTIFIER", f_identifier}, {"CONTAINER_NAME", f_container},
+};
+
 // A field's value as an entry gave it, and the data object it lies in, which is the same for every entry with that
 // value: a stream is known by its objects' offsets without comparing a byte of them.
 struct value

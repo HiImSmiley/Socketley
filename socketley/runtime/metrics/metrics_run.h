@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,6 +19,7 @@
 
 #include "metrics_archive.h"
 #include "metrics_collect.h"
+#include "metrics_journal.h"
 #include "metrics_local.h"
 #include "metrics_query.h"
 #include "metrics_remote.h"
@@ -100,10 +102,20 @@ private:
         std::string cookie;
         std::string content_type;
         std::string forwarded_for;
+        // Expect: 100-continue, which libcurl sends before a body of a length it does not know.
+        bool expect_continue{false};
     };
+    // A field of a request's head the API answers by, kept in `rq`.
+    static void take_field(request& rq, std::string_view f, std::string_view value);
 
     std::shared_ptr<socketley::http::server_conn> make_conn() override;
     void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    // systemd-journal-upload's POST /upload, its body read as it comes: -1 when the request at the front of the
+    // connection is another, 0 when its head is not whole yet, 1 when it was taken up or refused.
+    int start_upload(const std::shared_ptr<socketley::http::server_conn>& c);
+    // The upload's next bytes read; true once it is answered and the connection may go on to its next request.
+    bool upload_more(const std::shared_ptr<socketley::http::server_conn>& c);
+    void upload_entry(const journal::entry& e);
     void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
 
     int take_request(const std::shared_ptr<socketley::http::server_conn>& c, request& rq, int& refusal);
@@ -122,7 +134,8 @@ private:
     void pull_local(int64_t stamp, bool extra, int64_t now);
     // StatsD's port (--statsd), its datagrams taken many at a time, and what they add up to written at each flush.
     bool start_statsd(std::string& why);
-    std::unique_ptr<socketley::net::udp_port> statsd_socket(const sockaddr* a, socklen_t len, std::string& why);
+    // A StatsD socket open_udp_plan bound made ready: its receive buffer, GRO and the hook its datagrams go to.
+    void statsd_ready(socketley::net::udp_port& p);
     void statsd_got(socketley::net::udp_port& p, std::string_view first);
     void statsd_take(const sockaddr_storage& from, msghdr& m, uint8_t* data, size_t n);
     // The built-in rules and --rules read again when the file changed; false with `why` when they do not read.
@@ -177,6 +190,9 @@ private:
     metrics_instance& m_owner;
     event_loop& m_loop;
     file_io m_io;
+    // The certificate its port and its syslog+tls:// ports present (--tls --cert --key, with --ca the senders'), before
+    // the servers that hold it.
+    std::unique_ptr<tls_context> m_tls;
     socketley::http::conn_server m_http;
     // The thread a target's host is resolved on, started by its first name.
     hash_pool m_resolver{1};
@@ -244,8 +260,11 @@ private:
     struct counters
     {
         uint64_t requests{0}, queries{0}, refused{0}, unauthorized{0}, ticks{0}, received{0}, received_refused{0};
-        uint64_t pushed{0}, push_refused{0};
+        uint64_t pushed{0}, push_refused{0}, uploaded{0}, upload_refused{0};
     } m_c;
+    // The streams of uploaded entries by their labels, as long as the store's stream ids hold.
+    std::unordered_map<std::string, uint32_t> m_upload_streams;
+    uint64_t m_upload_epoch{UINT64_MAX};
 };
 
 }   // namespace socketley::metrics

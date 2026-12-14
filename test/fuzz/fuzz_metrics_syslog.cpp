@@ -1,16 +1,21 @@
-// Fuzz target: what the metrics runtime takes from anyone who reaches its ports: a syslog message
-// (socketley/runtime/metrics/metrics_syslog) and a Loki push body (metrics_push).
+// Fuzz target: what the metrics runtime takes from anyone who reaches its ports: a syslog message and a TCP or TLS
+// stream of them (socketley/runtime/metrics/metrics_syslog), a Loki push body and a journal's upload in the export
+// format (metrics_push).
 //
 // The first byte chooses: 0 the rest is a syslog message as a datagram or a TCP frame brings it, 1 the rest is a JSON
 // push body, 2 the rest is a PushRequest's protobuf, compressed here so the decoder reaches the fields, 3 the rest is a
-// body as sent, a Snappy block that may not open.
+// body as sent, a Snappy block that may not open, 4 the rest is a syslog connection's stream, 5 the rest is an upload's
+// body in the journal's export format; the byte's high bits split the stream or the body into pieces.
 //
 // Properties checked, beyond "did it crash":
 //   * every field the parser names is a view inside the message, a label bounded and printable;
 //   * the structured data a line keeps is whole elements of the message's, never an IANA meta element;
 //   * a pushed line's labels are as the store keeps them: names valid, sorted, none twice, within the push's bounds;
-//   * the lines handed on are the lines counted, and a refused body hands on nothing.
+//   * the lines handed on are the lines counted, and a refused body hands on nothing;
+//   * a stream's frames, and an upload's entries, are the same however its bytes come split, each frame within the
+//     bound and a part of the stream, each kept value within what a line or a label holds.
 #include "fuzz_common.h"
+#include "runtime/metrics/metrics_logs.h"
 #include "runtime/metrics/metrics_push.h"
 #include "runtime/metrics/metrics_syslog.h"
 #include "shared/util/snappy.h"
@@ -18,6 +23,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace m = socketley::metrics;
 
@@ -131,6 +137,95 @@ void push(std::string_view body, bool json)
     FUZZ_CHECK(n.streams_refused <= n.streams, "more streams refused than read");
 }
 
+// Piece lengths from `seed`, 1 to 64 bytes, so a stream is fed as a connection's reads would bring it.
+size_t piece_len(uint32_t& seed)
+{
+    seed = seed * 1103515245u + 12345u;
+    return 1 + (seed >> 16) % 64;
+}
+
+void frames(std::string_view in, uint8_t split)
+{
+    std::vector<std::string_view> whole;
+    bool cut_whole = false;
+    const size_t used = m::syslog_frames(in, cut_whole, [&](std::string_view f) {
+        FUZZ_CHECK(inside(f, in), "a frame outside the stream");
+        FUZZ_CHECK(f.size() <= m::syslog_max_frame, "a frame past the bound");
+        whole.push_back(f);
+    });
+    FUZZ_CHECK(used <= in.size(), "more taken than the stream holds");
+
+    // The same bytes as reads bring them: what is not taken waits for the next.
+    std::vector<std::string> pieces;
+    std::string buf;
+    bool cut = false;
+    uint32_t seed = split;
+    for (size_t at = 0; at < in.size() && !cut;)
+    {
+        const size_t n = std::min(piece_len(seed), in.size() - at);
+        buf.append(in.substr(at, n));
+        at += n;
+        const size_t took = m::syslog_frames(buf, cut, [&](std::string_view f) { pieces.emplace_back(f); });
+        buf.erase(0, took);
+    }
+    FUZZ_CHECK(cut == cut_whole, "a stream cut or not by how its bytes came");
+    FUZZ_CHECK(pieces.size() == whole.size(), "a stream's frames depend on how its bytes came");
+    for (size_t i = 0; i < whole.size() && i < pieces.size(); ++i)
+        FUZZ_CHECK(pieces[i] == whole[i], "a frame differs by how its stream's bytes came");
+}
+
+struct seen_entry
+{
+    uint64_t realtime;
+    std::string f[socketley::metrics::journal::f_count];
+};
+
+bool upload(std::string_view body, uint32_t seed, std::vector<seen_entry>& out, uint64_t& cut)
+{
+    namespace j = socketley::metrics::journal;
+    m::journal_export_reader r;
+    const auto got = [&](const j::entry& e) {
+        seen_entry s{e.realtime, {}};
+        for (size_t i = 0; i < j::f_count; ++i)
+        {
+            const size_t most = i == j::f_message ? m::log_max_text : m::journal_export_reader::max_label;
+            FUZZ_CHECK(e.f[i].text.size() <= most, "a value past what is kept of it");
+            s.f[i].assign(e.f[i].text);
+        }
+        out.push_back(std::move(s));
+    };
+    bool ok = true;
+    for (size_t at = 0; at < body.size() && ok;)
+    {
+        const size_t n = seed ? std::min(piece_len(seed), body.size() - at) : body.size();
+        ok = r.feed(body.substr(at, n), got);
+        at += n;
+    }
+    if (ok)
+        ok = r.finish(got);
+    FUZZ_CHECK(ok || !r.why.empty(), "a refused upload without a reason");
+    FUZZ_CHECK(r.entries == out.size(), "the entries handed on are not the entries counted");
+    cut = r.cut;
+    return ok;
+}
+
+void uploads(std::string_view body, uint8_t split)
+{
+    std::vector<seen_entry> whole, pieces;
+    uint64_t cut_whole = 0, cut_pieces = 0;
+    const bool ok = upload(body, 0, whole, cut_whole);
+    const bool ok_pieces = upload(body, split | 1u, pieces, cut_pieces);
+    FUZZ_CHECK(ok == ok_pieces, "an upload read or refused by how its body came");
+    FUZZ_CHECK(cut_whole == cut_pieces, "values cut by how the body came");
+    FUZZ_CHECK(whole.size() == pieces.size(), "an upload's entries depend on how its body came");
+    for (size_t i = 0; i < whole.size() && i < pieces.size(); ++i)
+    {
+        FUZZ_CHECK(whole[i].realtime == pieces[i].realtime, "an entry's time depends on how the body came");
+        for (size_t k = 0; k < socketley::metrics::journal::f_count; ++k)
+            FUZZ_CHECK(whole[i].f[k] == pieces[i].f[k], "an entry's field depends on how the body came");
+    }
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -139,6 +234,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (size == 0)
         return 0;
     const std::string_view in(reinterpret_cast<const char*>(data) + 1, size - 1);
+    if ((data[0] & 7) == 4)
+    {
+        frames(in, data[0]);
+        return 0;
+    }
+    if ((data[0] & 7) == 5)
+    {
+        uploads(in, data[0]);
+        return 0;
+    }
     switch (data[0] & 3)
     {
     case 0:

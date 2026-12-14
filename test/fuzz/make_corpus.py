@@ -5171,6 +5171,20 @@ def metrics_syslog_seeds():
         "push_proto_comma": b"\x02" + pushreq(b'{app="api",}', b"trailing comma"),
         "push_proto_escape": b"\x02" + pushreq(b'{msg="a \\"q\\" b\\n"}', b"escaped"),
         "push_raw_snappy": b"\x03" + b"\x0b\x28" + b'{"x":"y"}\x00\x00',
+        # 4: a TCP or TLS stream, its bytes split by the high bits.
+        "tcp_octet": b"\x04" + b"".join(b"%d %s" % (len(m), m) for m in (
+            b"<13>1 2026-12-13T22:10:47Z lima app - - - one", b"<14>Dec 13 22:10:47 host app[1]: two")),
+        "tcp_lines": b"\x44" + b"<13>1 - h a - - - first\n<14>second\x00third line\n",
+        "tcp_count_cut": b"\x84" + b"12 <13>1 - - x99999999 too long a count",
+        "tcp_digits_line": b"\xc4" + b"12345678\n1234567 \n5 short",
+        # 5: an upload's body in the journal's export format.
+        "upload_text": b"\x05" + b"__CURSOR=s=1;i=2\n__REALTIME_TIMESTAMP=1700000000000000\n_HOSTNAME=lima\n"
+                       b"PRIORITY=3\nSYSLOG_IDENTIFIER=app\n_SYSTEMD_UNIT=app.service\nMESSAGE=hello\n\n"
+                       b"__REALTIME_TIMESTAMP=1700000000000001\nMESSAGE=second\n\n",
+        "upload_binary": b"\x25" + b"MESSAGE\n" + struct.pack("<Q", 11) + b"two\nlines!!\n_COMM=cat\n\n",
+        "upload_no_end": b"\x45" + b"MESSAGE=no empty line after it\nCONTAINER_NAME=web",
+        "upload_bad_name": b"\x65" + b"message=a lower name\n\n",
+        "upload_short_binary": b"\x85" + b"MESSAGE\n" + struct.pack("<Q", 100) + b"short",
     }
 
 

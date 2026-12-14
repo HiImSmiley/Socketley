@@ -2209,6 +2209,16 @@ bool tls_context::close_notify_queued(SSL* ssl)
 #endif
 }
 
+bool tls_context::peer_closed(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    return ssl && (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+#else
+    (void)ssl;
+    return false;
+#endif
+}
+
 void tls_context::withhold_close_notify(SSL* ssl)
 {
 #if SOCKETLEY_HAS_TLS

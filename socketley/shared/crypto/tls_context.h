@@ -61,7 +61,7 @@ inline bool tls_role_has_handshake(runtime_type type)
     return type == runtime_server || type == runtime_proxy ||
            type == runtime_client || type == runtime_cache ||
            type == runtime_storage || type == runtime_mqtt || type == runtime_mail || type == runtime_stream ||
-           type == runtime_dns || type == runtime_mesh || type == runtime_sql;
+           type == runtime_dns || type == runtime_mesh || type == runtime_sql || type == runtime_metrics;
 }
 
 // TLS context wrapper for server/client runtimes
@@ -155,6 +155,8 @@ public:
     static void withhold_close_notify(SSL* ssl);
     // Whether close_notify() queued this side's alert, sent by now or not.
     static bool close_notify_queued(SSL* ssl);
+    // Whether the peer's close_notify was read, which ends its side in order behind the records before it.
+    static bool peer_closed(SSL* ssl);
 
     // ─── Kernel TLS, on a socket a runtime lends ────────────────────────────
     // start_kernel_tls changes a TLS 1.3 connection's send key and OpenSSL hands the new one to the kernel, which

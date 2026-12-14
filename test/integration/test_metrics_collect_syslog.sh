@@ -10,6 +10,9 @@
 #   * a sender's own clock-quality element written into every line
 #   * a flood from one address taken whole, and a frame of megabytes held in memory
 #   * --statsd's datagrams and syslog's taken by the wrong port set, or a port left open so the runtime never stops
+#     or a source taken off the scrape file keeps its port
+#   * a port without an address bound otherwise than plan_bind decides (one dual-stack socket rather than an IPv4 and
+#     an IPv6 one apart), or --statsd's sockets moved off where the API listens
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -29,11 +32,13 @@ command -v python3 >/dev/null 2>&1 || { echo "  SKIP: python3 is required"; exit
 daemon_isolate metricssyslog
 T=$SOCKETLEY_TMPD
 P=$((SL_PORT_BASE + 1260)); SP=$((SL_PORT_BASE + 1261)); UP=$((SL_PORT_BASE + 1262)); DP=$((SL_PORT_BASE + 1263))
+XP=$((SL_PORT_BASE + 1264))
 unset SOCKETLEY_CONFIG
 trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
-printf 'lan syslog://127.0.0.1:%s room=rack\nflood syslog+udp://127.0.0.1:%s rate-limit=50\n' "$SP" "$UP" > "$T/scrape"
+printf 'lan syslog://127.0.0.1:%s room=rack\nflood syslog+udp://127.0.0.1:%s rate-limit=50\ndual syslog+udp://:%s\n' \
+    "$SP" "$UP" "$XP" > "$T/scrape"
 "$BIN" create metrics m -p "$P" --every 1s --logs --statsd "$DP" --scrape "$T/scrape" -s >/dev/null 2>&1 && ok ||
     bad "the runtime with syslog sources is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 50); do ss -ltnH "sport = :$SP" 2>/dev/null | grep -q . && break; sleep 0.1; done
@@ -69,6 +74,17 @@ got '{job="lan", syslog_identifier="udp3164", priority="err", level="error"}' | 
 got '{job="lan", hostname="box", syslog_identifier="pyapp"}' | grep -c 'lf \|framed' | grep -qx 3 && ok ||
     bad "a sender's hostname is a label" "$(got '{hostname="box"}')"
 grep -q 'timeQuality' "$T/lan" && bad "logger's timeQuality element is left out of the line" "$(grep timeQuality "$T/lan" | head -1)" || ok
+
+# No address is every address of both families, bound apart as the API's port and --statsd bind theirs: an IPv4
+# socket and an IPv6-only one ([::] in ss; a dual-stack socket shows as *).
+socks=$(ss -lunH "sport = :$XP" 2>/dev/null | awk '{print $4}' | sort | tr '\n' ' ')
+[ "$socks" = "0.0.0.0:$XP [::]:$XP " ] && ok || bad "syslog:// without an address binds 0.0.0.0 and [::] apart" "'$socks'"
+socks=$(ss -lunH "sport = :$DP" 2>/dev/null | awk '{print $4}' | sort | tr '\n' ' ')
+[ "$socks" = "127.0.0.1:$DP [::1]:$DP " ] && ok || bad "--statsd binds where the API listens, loopback of both families" "'$socks'"
+logger --server 127.0.0.1 --port "$XP" --udp -t four "dual over ipv4"
+logger --server ::1 --port "$XP" --udp -t six "dual over ipv6"
+for _ in $(seq 1 30); do [ "$(got '{job="dual"}' | wc -l)" -ge 2 ] && break; sleep 0.1; done
+[ "$(got '{job="dual"}' | grep -c 'dual over ipv[46]$')" = 2 ] && ok || bad "both families' datagrams are taken" "$(got '{job="dual"}')"
 
 # A sender far over its rate: most of its datagrams are refused and counted.
 python3 - "$UP" <<'PY'
@@ -114,6 +130,12 @@ for _ in $(seq 1 30); do got '{job="lan"}' | grep -q 'beside statsd' && break; s
 got '{job="lan"}' | grep -q 'beside statsd' && ok || bad "syslog over UDP goes on beside --statsd" ""
 d=$("$BIN" stats m 2>/dev/null | sed -n 's/^statsd_lines:\([0-9]*\)$/\1/p')
 [ "${d:-0}" -ge 1 ] && ok || bad "--statsd takes its datagram beside syslog" "statsd_lines '$d'"
+# A source taken off the scrape file closes its port while the runtime and --statsd run on: its receive's end is
+# claimed by the one port set, which closes what it retired.
+grep -v '^dual ' "$T/scrape" > "$T/scrape.new" && mv "$T/scrape.new" "$T/scrape"
+for _ in $(seq 1 100); do [ -z "$(ss -lunH "sport = :$XP" 2>/dev/null)" ] && break; sleep 0.1; done
+[ -z "$(ss -lunH "sport = :$XP" 2>/dev/null)" ] && ok ||
+    bad "a syslog source taken off beside --statsd lets its port go" "$(ss -lunH "sport = :$XP")"
 kill -0 "$SOCKETLEY_DPID" 2>/dev/null && ok || bad "the daemon is still running" ""
 # A stop lets every port go, so it ends, and a start binds them again.
 timeout 20 "$BIN" stop m >/dev/null 2>&1 && ok || bad "the runtime stops with its syslog and StatsD ports" ""

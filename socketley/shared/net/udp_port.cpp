@@ -27,6 +27,55 @@ std::unique_ptr<udp_port> open_udp(const sockaddr_storage& on, socklen_t len, bo
     return p;
 }
 
+namespace
+{
+
+std::unique_ptr<udp_port> planned_socket(const sockaddr* a, socklen_t len, size_t buf,
+                                         const std::function<void(int)>& prepare, std::string& why)
+{
+    const int fd = ::socket(a->sa_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return why = std::strerror(errno), nullptr;
+    // IPv6 alone on an IPv6 socket, so an IPv4 sender is never a mapped address and the two families bind apart.
+    const int one = 1;
+    if (a->sa_family == AF_INET6 && ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) {}
+    if (prepare)
+        prepare(fd);
+    if (::bind(fd, a, len) < 0)
+    {
+        why = std::strerror(errno);
+        ::close(fd);
+        return nullptr;
+    }
+    auto p = std::make_unique<udp_port>();
+    p->fd = fd;
+    p->buf.resize(buf);
+    return p;
+}
+
+}   // namespace
+
+bool open_udp_plan(const bind_plan& plan, size_t buf, const std::function<void(int)>& prepare, planned_udp& out,
+                   std::string& why)
+{
+    out = planned_udp{};
+    if (plan.v4 &&
+        !(out.v4 = planned_socket(reinterpret_cast<const sockaddr*>(&plan.a4), sizeof plan.a4, buf, prepare, why)))
+        return false;
+    if (plan.v6 && !(out.v6 = planned_socket(reinterpret_cast<const sockaddr*>(&plan.a6), sizeof plan.a6, buf,
+                                             prepare, out.v6_why)))
+    {
+        if (plan.v6_optional && out.v4)
+            return true;
+        why = out.v6_why;
+        if (out.v4)
+            ::close(out.v4->fd);
+        out.v4.reset();
+        return false;
+    }
+    return true;
+}
+
 bool udp_ports::arm(udp_port& p)
 {
     p.iov = iovec{p.buf.data(), p.buf.size()};
