@@ -249,6 +249,7 @@ declare -A CORPUS=(
     [fuzz_db]=db
     [fuzz_fastcgi]=fastcgi
     [fuzz_lua_json]=luajson
+    [fuzz_lua_redis_libs]=luaredislibs
     [fuzz_mcp]=mcp
     [fuzz_storage_parsers]=storageparsers
     [fuzz_ftp_session]=ftpsession

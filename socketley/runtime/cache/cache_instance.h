@@ -723,6 +723,10 @@ public:
     // Stats
     std::string stats_lines() const override;
     uint64_t m_stat_commands{0};
+    // INFO's rdb_changes_since_last_save: the commands that wrote something since the last save, each counted once,
+    // and only while there is a log to write to (Redis counts each element some commands change).
+    uint64_t m_dirty{0};
+    uint64_t m_dirty_at{UINT64_MAX};
     // CONFIG RESETSTAT's zero for evicted_keys, since the store's own count also feeds the runtime's stats.
     uint64_t m_evicted_base{0};
     // Above one shard: commands a client sent to the shared port, and those of them that named a key another shard
@@ -1424,6 +1428,8 @@ public:
 private:
     std::unique_ptr<ext_state> m_xs;
     ext_state& xs();
+    // Whether CONFIG SET save left any save points, which make FLUSHALL save.
+    bool save_points_set() const;
     void ext_command(client_connection* conn, uint32_t h, std::string_view* args, int argc);
     // A follower's or the journal's "rapply" record run again.
     void ext_apply_record(client_connection* conn, std::string_view args, std::string& rb);
@@ -1578,6 +1584,18 @@ private:
     // The handful of INFO fields a client or a monitor actually reads back,
     // and nothing invented to fill a section out.
     void build_info_reply(std::string& out, bool whole) const;
+
+    // A write that changed something: counted once per command for INFO's rdb_changes_since_last_save, and true when
+    // it is to be logged.
+    bool write_done()
+    {
+        if (!m_journal_replaying && m_dirty_at != m_stat_commands)
+        {
+            ++m_dirty;
+            m_dirty_at = m_stat_commands;
+        }
+        return mutation_log_wanted();
+    }
 
     bool mutation_log_wanted() const
     {

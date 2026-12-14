@@ -279,6 +279,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         section("Persistence");
         kv(o, "loading", "0");
         kv(o, "async_loading", "0");
+        kvi(o, "rdb_changes_since_last_save", static_cast<int64_t>(i.m_dirty));
         kv(o, "rdb_bgsave_in_progress", "0");
         kvi(o, "rdb_last_save_time",
             x.last_save_s ? x.last_save_s

@@ -411,6 +411,34 @@ const std::vector<std::pair<std::string, std::string>>& config_defaults()
     return v;
 }
 
+// Redis's HIDDEN_CONFIG parameters, with their defaults: CONFIG SET takes them and CONFIG GET answers them by exact name,
+// but no pattern lists them.
+const std::vector<std::pair<std::string, std::string>>& config_hidden()
+{
+    static const std::vector<std::pair<std::string, std::string>> v = {
+        { "repl-rdb-channel", "yes" }, { "use-exit-on-panic", "no" }, { "aof-disable-auto-gc", "no" },
+        { "lazyexpire-nested-arbitrary-keys", "yes" }, { "lua-enable-deprecated-api", "no" },
+        { "config-rewrite-source-aware", "no" }, { "req-res-logfile", "" }, { "prefetch-batch-max-size", "16" },
+        { "rdb-key-save-delay", "0" }, { "key-load-delay", "0" }, { "watchdog-period", "0" },
+        { "cluster-slot-migration-max-archived-tasks", "32" },
+        { "cluster-ping-interval", "0" }, { "cluster-slot-migration-sync-buffer-drain-timeout", "60000" },
+        { "loading-process-events-interval-bytes", "524288" },
+    };
+    return v;
+}
+
+// Every parameter CONFIG SET knows, the listed ones and the hidden ones.
+const std::vector<std::pair<std::string, std::string>>& config_settable()
+{
+    static const auto v = [] {
+        auto out = config_defaults();
+        const auto& h = config_hidden();
+        out.insert(out.end(), h.begin(), h.end());
+        return out;
+    }();
+    return v;
+}
+
 const char* policy_name(eviction_policy p)
 {
     switch (p)
@@ -509,6 +537,13 @@ void cmd_config(ext_ctx& c)
                     hit.emplace_back(k, config_value(c, k, v));
                     break;
                 }
+        for (const auto& [k, v] : config_hidden())
+            for (int i = 2; i < c.n; ++i)
+                if (lower(c.a[i]) == k)
+                {
+                    hit.emplace_back(k, config_value(c, k, v));
+                    break;
+                }
         c.out.map(hit.size());
         for (const auto& [k, v] : hit) { c.out.bulk(k); c.out.bulk(v); }
         return;
@@ -516,7 +551,7 @@ void cmd_config(ext_ctx& c)
     if (ieq(sub, "set"))
     {
         if (c.n < 4 || (c.n - 2) % 2) return c.out.arity("config|set");
-        const auto& defs = config_defaults();
+        const auto& defs = config_settable();
         // Redis 8.12.2's IMMUTABLE_CONFIG parameters, which only its startup sets.
         static constexpr std::string_view immutable[] = {
             "aclfile", "always-show-logo", "aof-rewrite-cpulist", "aof_rewrite_cpulist", "appenddirname",
@@ -530,7 +565,8 @@ void cmd_config(ext_ctx& c)
             "search-partial-indexed-docs", "search-raw-docid-encoding", "search-tiered-hnsw-buffer-limit",
             "search-workers-priority-bias-threshold", "server-cpulist", "server_cpulist", "set-proc-title",
             "socket-mark-id", "supervised", "syslog-enabled", "syslog-facility", "syslog-ident", "tcp-backlog",
-            "ts-libmr-protocol", "ts-topology-events", "unixsocket", "unixsocketperm"};
+            "ts-libmr-protocol", "ts-topology-events", "unixsocket", "unixsocketperm",
+            "lua-enable-deprecated-api", "config-rewrite-source-aware", "req-res-logfile"};
         // Names first, in order, so an unknown, immutable or protected one is refused before any value is read.
         for (int i = 2; i < c.n; i += 2)
         {
@@ -990,6 +1026,26 @@ void cmd_debug(ext_ctx& c)
         ieq(sub, "aof-flush-sleep") || ieq(sub, "aof-flush-force") || ieq(sub, "hotkeys-shift-start") ||
         ieq(sub, "enable-keymeta-runtime-registration"))
         return c.out.ok();
+    // DEBUG POPULATE count [prefix] [size]: keys prefix:0.. holding "value:N", cut or zero-padded to size, existing
+    // ones left as they are and nothing replicated, as Redis's.
+    if (ieq(sub, "populate") && c.n >= 3 && c.n <= 5)
+    {
+        int64_t count = 0, size = 0;
+        if (!pi64(c.a[2], count) || count < 0 || (c.n == 5 && (!pi64(c.a[4], size) || size < 0)))
+            return c.out.err("ERR value is out of range, must be positive");
+        const std::string prefix = c.n >= 4 ? std::string(c.a[3]) : std::string("key");
+        std::string key, val;
+        for (int64_t j = 0; j < count; ++j)
+        {
+            key = prefix + ":" + std::to_string(j);
+            c.st.check_expiry(key);
+            if (c.st.exists(key)) continue;
+            val = "value:" + std::to_string(j);
+            if (size) val.resize(static_cast<size_t>(size), '\0');
+            if (!c.st.set(key, val)) return c.out.err("OOM command not allowed when used memory > 'maxmemory'.");
+        }
+        return c.out.ok();
+    }
     // DEBUG ERROR answers the text it was given as an error, as Redis does for its tests of error replies.
     if (ieq(sub, "error") && c.n == 3) return c.out.err(c.a[2]);
     if (ieq(sub, "stringmatch-test")) return c.out.simple("Apparently Redis did not crash: test passed");
@@ -1291,6 +1347,7 @@ void cmd_save(ext_ctx& c)
         return c.out.err("ERR this cache keeps no dump: start it with --persistent <file> to save one");
     if (!c.st.save(path)) return c.out.err("ERR Error saving DB on disk");
     c.xs().last_save_s = c.now_ms() / 1000;
+    c.ci.m_dirty = 0;
     if (ieq(c.a[0], "bgsave")) return c.out.simple("Background saving started");
     c.out.ok();
 }

@@ -4,6 +4,7 @@
 
 #include "resp_parser.h"
 #include "../../shared/lua/lua_context.h"
+#include "../../shared/lua/lua_redis_libs.h"
 
 #include <openssl/evp.h>
 #include <algorithm>
@@ -555,6 +556,8 @@ void cache_script_engine::ensure_state()
     lua_pushcfunction(L, luaopen_bit);
     lua_pushliteral(L, "bit");
     lua_call(L, 1, 0);
+    // And cjson, cmsgpack and struct, the other three libraries a Redis script may count on.
+    socketley::lua_redis::open(L, static_cast<size_t>(m_box.heap_max()));
 
     // KEYS and ARGV are bound HERE, before the globals are sealed below, and
     // refilled per call thereafter.  Binding them lazily would mean the first

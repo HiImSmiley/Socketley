@@ -251,6 +251,77 @@ eq "the name before a bad value" "$(CS hz abc appendfilename x)" "ERR CONFIG SET
 eq "an unknown name first" "$(CS foo 1 appendfilename x)" "ERR Unknown option or number of arguments for CONFIG SET - 'foo'"
 eq "nothing of it applied" "$(CS hz 11 dbfilename a)|$(J redis-cli -p "$P" config get hz)" "ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config|hz|10"
 
+echo "--- rdb_changes_since_last_save counts what changed, and SAVE and a FLUSHALL under save points reset it ---"
+R() { J redis-cli -p "$P" "$@"; }
+D() { J redis-cli -p "$P" info persistence | tr '|' '\n' | grep -a '^rdb_changes_since_last_save' | cut -d: -f2 | tr -d '\r'; }
+R config set save "" >/dev/null
+R del db1 db2 db3 >/dev/null
+d0=$(D); R setbit db1 0 0 >/dev/null; R bitfield db2 set i5 0 0 >/dev/null; d1=$(D)
+eq "a new key is a change" "$((d1 - d0))" "2"
+R setbit db1 0 0 >/dev/null; R bitfield db2 set i5 0 0 >/dev/null; d2=$(D)
+eq "a bit set to what it was is not" "$((d2 - d1))" "0"
+R setbit db1 90 0 >/dev/null; R bitfield db2 set i5 90 0 >/dev/null; d3=$(D)
+eq "a string grown is" "$((d3 - d2))" "2"
+R set db3 "" >/dev/null; d4=$(D); R bitfield db3 overflow fail set u1 63 2 >/dev/null
+eq "and so is a failed BITFIELD that grew it" "$(( $(D) - d4 ))|$(R strlen db3)" "1|8"
+R set db3 x >/dev/null; R flushall >/dev/null
+eq "FLUSHALL without save points keeps the count" "$([ "$(D)" -gt 0 ] && echo more)" "more"
+R config set save "3600 1 300 100 60 10000" >/dev/null; R set db3 x >/dev/null; R flushall >/dev/null
+eq "and with them clears it" "$(D)" "0"
+R config set save "" >/dev/null; R set db3 x >/dev/null; R save >/dev/null
+eq "SAVE clears it" "$(D)" "0"
+
+echo "--- DEBUG POPULATE, and the parameters Redis keeps for its tests ---"
+R flushall >/dev/null
+eq "POPULATE makes key:N holding value:N" "$(R debug populate 3)|$(R dbsize)|$(R get key:2)" "OK|3|value:2"
+eq "with a prefix and a size, padded with zeros" "$(R debug populate 2 pfx 8)|$(R strlen pfx:1)" "OK|8"
+R set key:5 keep >/dev/null
+eq "and leaves a key that is there" "$(R debug populate 6)|$(R get key:5)|$(R dbsize)" "OK|keep|8"
+eq "a negative count" "$(R debug populate -1)" "ERR value is out of range, must be positive"
+eq "a count that is no number" "$(R debug populate abc)" "ERR value is out of range, must be positive"
+eq "rdb-key-save-delay" "$(R config set rdb-key-save-delay 100)|$(R config get rdb-key-save-delay)" "OK|rdb-key-save-delay|100"
+R config set rdb-key-save-delay 0 >/dev/null
+eq "key-load-delay" "$(R config set key-load-delay 10)" "OK"
+R config set key-load-delay 0 >/dev/null
+eq "lua-enable-deprecated-api is immutable" "$(R config set lua-enable-deprecated-api yes)" \
+   "ERR CONFIG SET failed (possibly related to argument 'lua-enable-deprecated-api') - can't set immutable config"
+eq "a hidden one answers only by its name" "$(R config get prefetch-batch-max-size)|$(R config get 'prefetch-*' | grep -c prefetch-batch)" \
+   "prefetch-batch-max-size|16|0"
+
+echo "--- cjson, cmsgpack and struct, as Redis's scripts carry them ---"
+eq "cjson.encode" "$(R eval "local r = cjson.encode({1,2,{a='x/y'}}) return r" 0)" '[1,2,{"a":"x\/y"}]'
+eq "an excessively sparse array" "$(R eval "local r = cjson.encode({[1]=1,[30]=3}) return r" 0 | sed 's/ script: .*//')" \
+   'ERR user_script:1: Cannot serialise table: excessively sparse array'
+eq "an empty array decodes to a table that encodes as an object" "$(R eval "local r = cjson.encode(cjson.decode('[]')) return r" 0)" '{}'
+eq "unless decode is asked for the array metatable" \
+   "$(R eval "cjson.decode_array_with_array_mt(true) local r = cjson.encode(cjson.decode('{\"item\": []}')) cjson.decode_array_with_array_mt(false) return r" 0)" \
+   '{"item":[]}'
+eq "which a script cannot write" \
+   "$(R eval "cjson.decode_array_with_array_mt(true) local t = cjson.decode('[]') cjson.decode_array_with_array_mt(false) getmetatable(t).__is_cjson_array = 1" 0 | sed 's/ script: .*//')" \
+   'ERR user_script:1: Attempt to modify a readonly table'
+eq "numbers" "$(R eval "local r = table.concat(cjson.decode('[0.0, -5e3, -1, 0.3e-3, 1023.2, 0e10]'), ' ') return r" 0)" \
+   '0 -5000 -1 0.0003 1023.2 0'
+eq "a decode error names the token and the character" "$(R eval "local r = cjson.decode('{\"a\":2 x') return r" 0 | sed 's/ script: .*//')" \
+   'ERR user_script:1: Expected comma or object end but found invalid token at character 8'
+eq "unicode escapes and a surrogate pair" "$(R eval "local r = cjson.decode('\"\\\\u00e9\\\\ud83d\\\\ude00\"') return r" 0)" 'é😀'
+eq "the library is read-only" "$(R eval "cjson.encode = function() return 1 end" 0 | sed 's/ script: .*//')" \
+   'ERR user_script:1: Attempt to modify a readonly table'
+eq "cmsgpack.pack's encodings" \
+   "$(R eval "local h = '' local e = cmsgpack.pack(0.1, -1099511627776, 1, 200, -200, 'abc', {1,2}, true) for i = 1, #e do h = h .. string.format('%02x', string.byte(e, i)) end return h" 0)" \
+   'cb3fb999999999999ad3ffffff000000000001ccc8d1ff38a3616263920102c3'
+eq "unpack_one and unpack_limit give the next offset, -1 at the end" \
+   "$(R eval "local e = cmsgpack.pack('a', 'bb', 'ccc') local o, v = cmsgpack.unpack_one(e) local o2, v2 = cmsgpack.unpack_limit(e, 2, o) return {o, v, o2, v2}" 0)" \
+   '2|a|-1|bb'
+eq "a table holding itself packs to a depth of 16" \
+   "$(R eval "local a = {y=5} local b = {x=a} a.x = b local re = cmsgpack.unpack(cmsgpack.pack(a)) return {re.x.x.x.x.x.x.x.x.x.x.x.x.x.x.y, tostring(re.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x)}" 0)" \
+   '5|nil'
+eq "truncated input" "$(R eval "local r = cmsgpack.unpack(string.char(0xcd, 1)) return r" 0 | sed 's/ script: .*//')" \
+   'ERR user_script:1: Missing bytes in input.'
+eq "struct.pack with byte order and alignment" \
+   "$(R eval "local h = '' local e = struct.pack('>i2<i2!4bi4', 1, 2, 3, 4) for i = 1, #e do h = h .. string.format('%02x', string.byte(e, i)) end return h" 0)" \
+   '000102000300000004000000'
+eq "struct.size" "$(R eval "local r = struct.size('i4!8db') return r" 0)" '17'
+
 echo ""
 echo "  $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] || exit 1

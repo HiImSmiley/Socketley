@@ -296,6 +296,7 @@ fuzz_corpus_of() {
         fuzz_proxy_tunnel)   corpus=proxytunnel ;;
         fuzz_event_loop)     corpus=eventloop ;;
         fuzz_lua_json)       corpus=luajson ;;
+        fuzz_lua_redis_libs) corpus=luaredislibs ;;
         fuzz_raft_msg)       corpus=raftmsg ;;
         fuzz_s3_sigv4)       corpus=s3sigv4 ;;
         fuzz_bucket_policy)  corpus=bucketpolicy ;;

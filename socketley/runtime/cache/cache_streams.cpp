@@ -327,7 +327,7 @@ struct stream_commands
         return s;
     }
 
-    bool logging() const { return ci.mutation_log_wanted(); }
+    bool logging() const { return ci.write_done(); }
 
     void nogroup_key(sv key, sv grp)
     {
@@ -2206,7 +2206,7 @@ void cache_instance::stream_text(client_connection* conn, std::string_view cmd, 
 
 void cache_instance::stream_repl(std::string_view key, const std::string_view* a, size_t n)
 {
-    if (!mutation_log_wanted()) return;
+    if (!write_done()) return;
     // The key leads the record unframed, so a space in it would move where the
     // follower reads it, the rule every other record here keeps too.
     if (SOCKETLEY_UNLIKELY(key.find(' ') != std::string_view::npos))

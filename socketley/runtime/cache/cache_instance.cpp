@@ -3333,7 +3333,7 @@ void cache_instance::resp_pop_count(client_connection* /*conn*/, std::string_vie
     {
         popped.push_back(std::move(val));
         // The key is the record's last field, which the reader takes whole.
-        if (mutation_log_wanted())
+        if (write_done())
         {
             std::string cmd = left ? "lpop " : "rpop ";
             cmd.append(args[1].data(), args[1].size());
@@ -3361,7 +3361,7 @@ void cache_instance::resp_spop_count(std::string_view* args, int argc, std::stri
     std::string member;
     while (static_cast<int64_t>(popped.size()) < count && m_store.spop(args[1], member))
     {
-        if (mutation_log_wanted())
+        if (write_done())
         {
             std::string cmd = "srem ";
             cmd.append(args[1].data(), args[1].size());
@@ -8514,7 +8514,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             rb.append(txt); rb.push_back('\n');
             // The result and not the command, for the reason the RESP spelling
             // gives: two builds may round the same addition differently.
-            if (mutation_log_wanted())
+            if (write_done())
             {
                 std::string c = "set "; c.append(key.data(), key.size());
                 c += ' '; c += txt;
@@ -8530,7 +8530,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             std::string val;
             if (!m_store.getdel(key, val)) { rb.append("nil\n", 4); return; }
             rb.append(val); rb.push_back('\n');
-            if (mutation_log_wanted())
+            if (write_done())
             { std::string c = "del "; c.append(key.data(), key.size()); replicate_command(c); }
             break;
         }
@@ -8647,7 +8647,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
                 {
                     rb.append(parts[i].data(), parts[i].size());
                     rb.push_back(' '); rb.append(val); rb.push_back('\n');
-                    if (mutation_log_wanted())
+                    if (write_done())
                     {
                         std::string c = from_head ? "lpop " : "rpop ";
                         c.append(parts[i].data(), parts[i].size());
@@ -8720,7 +8720,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             rb.append(member); rb.push_back('\n');
             // As the SREM it turned out to be: the member this process's
             // iteration order picked is not the one a follower would pick.
-            if (mutation_log_wanted())
+            if (write_done())
             {
                 std::string c = "srem "; c.append(key.data(), key.size());
                 c += ' '; c += member;
@@ -9010,7 +9010,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
                 rb.append(member); rb.push_back(' ');
                 append_score_bare(rb, score); rb.push_back('\n');
                 // The ZREM it turned out to be, for SPOP's reason.
-                if (mutation_log_wanted())
+                if (write_done())
                 {
                     std::string c = "zrem "; c.append(key.data(), key.size());
                     c += ' '; c += member;
@@ -9408,7 +9408,7 @@ void cache_instance::log_lua_mutation(std::initializer_list<std::string_view> pa
 {
     if (SOCKETLEY_UNLIKELY(!m_watching.empty() || m_ft != nullptr) && parts.size() >= 2)
         note_key_written(parts.begin()[1]);
-    if (!mutation_log_wanted())
+    if (!write_done())
         return;
     // Only the last part survives a space, because the reader splits the rest on it.
     for (auto it = parts.begin() + 1; it + 1 < parts.end(); ++it)
@@ -9979,6 +9979,7 @@ bool cache_instance::resp_fast_serve(const cache_fast_cmd& c, std::string& o)
     {
         if (SOCKETLEY_UNLIKELY(m_mode == cache_mode_readonly) || !m_store.set_hashed(c.key, c.h, c.val))
             return false;
+        ++m_dirty;
         o.append(resp::RESP_OK, 5);
     }
     ++m_stat_commands;
@@ -10178,6 +10179,7 @@ size_t cache_instance::resp_fast_lane_t(client_connection* conn, size_t off)
                             why = stop::general;
                             break;
                         }
+                        ++m_dirty;
                         std::memcpy(w, resp::RESP_OK, 5);
                         w += 5;
                     }
@@ -11167,7 +11169,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
 
     // Helper: build text command from RESP args for replication
     auto repl = [&](std::string_view* a, int n) {
-        if (!mutation_log_wanted()) return;
+        if (!write_done()) return;
         if (SOCKETLEY_UNLIKELY(!repl_faithful(a, n)))
         { repl_refuse(n > 1 ? a[1] : std::string_view{}); return; }
         std::string cmd;
@@ -11191,7 +11193,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // it.
     auto repl_unit = [&](std::string_view verb, std::string_view key,
                          std::string_view mid, std::string_view last) {
-        if (!mutation_log_wanted()) return;
+        if (!write_done()) return;
         // Only the last field survives a space, because everything before it
         // is what the reader splits on -- repl_set_effect's rule, at a third
         // door.
@@ -11219,7 +11221,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // the value "rv EX 100" with no expiry.
     auto repl_set_effect = [&](std::string_view key, std::string_view val,
                                int64_t ex_sec, int64_t px_ms) {
-        if (!mutation_log_wanted()) return;
+        if (!write_done()) return;
         // The key is not the last field here, so a space in it moves the
         // boundary the follower reads -- same rule, stated at the second door.
         if (SOCKETLEY_UNLIKELY(key.find(' ') != std::string_view::npos))
@@ -12200,7 +12202,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // The key is not the last field of a `zadd` record, so a space in
             // it moves the boundary the follower splits on -- the same rule
             // repl_set_effect states at the other door.
-            bool zlog = mutation_log_wanted();
+            bool zlog = write_done();
             if (SOCKETLEY_UNLIKELY(zlog &&
                                    args[1].find(' ') != std::string_view::npos))
             { repl_refuse(args[1]); zlog = false; }
@@ -12489,6 +12491,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             m_store.flush_all(flush_sync);
             m_has_ttl_keys = false;
             repl(args, argc);
+            // With save points set FLUSHALL saves, so nothing is left unsaved (Redis's rdbSave after a flush).
+            if (cmd_hash == fnv1a("flushall") && save_points_set()) m_dirty = 0;
             resp::encode_ok_into(rb);
             break;
         }
@@ -13098,7 +13102,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             {
                 resp::encode_bulk_into(rb, val);
                 std::string cmd = "del "; cmd.append(args[1].data(), args[1].size());
-                if (mutation_log_wanted()) replicate_command(cmd);
+                if (write_done()) replicate_command(cmd);
             }
             else resp::encode_null_into(rb);
             break;
@@ -13209,7 +13213,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                     resp::encode_array_header_into(rb, 2);
                     resp::encode_bulk_into(rb, args[i]);
                     resp::encode_bulk_into(rb, val);
-                    if (mutation_log_wanted())
+                    if (write_done())
                     {
                         std::string c = from_head ? "lpop " : "rpop ";
                         c.append(args[i].data(), args[i].size());
@@ -13308,7 +13312,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (m_store.spop(args[1], member))
             {
                 resp::encode_bulk_into(rb, member);
-                if (mutation_log_wanted())
+                if (write_done())
                 {
                     std::string cmd = "srem ";
                     cmd.append(args[1].data(), args[1].size());
@@ -13651,7 +13655,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 ++zpopped;
                 resp::encode_bulk_into(zbody, member);
                 resp::encode_bulk_into(zbody, score_text(score));
-                if (mutation_log_wanted())
+                if (write_done())
                 {
                     std::string cmd = "zrem ";
                     cmd.append(args[1].data(), args[1].size());
@@ -14122,7 +14126,7 @@ bool cache_instance::wake_one_waiter(std::string_view key)
 
     // The pop is what replicates, not the blocking: a follower running BLPOP
     // would wait for its own push and never see the leader's.
-    if (mutation_log_wanted())
+    if (write_done())
     {
         std::string cmd = w.from_head ? "lpop " : "rpop ";
         cmd.append(key.data(), key.size());
@@ -14986,6 +14990,7 @@ void cache_instance::refuse_follower_input(client_connection* conn)
 // emitter names.
 void cache_instance::replicate_command(std::string_view cmd)
 {
+    write_done();
     // Every mutation the followers would be told about is a mutation the
     // journal has to hold, in one chokepoint, so a write path added later
     // cannot reach one and miss the other.

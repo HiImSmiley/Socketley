@@ -55,6 +55,15 @@ bool edit_failed(ext_ctx& c, cache_store::edit_result r)
 
 // ─── bitmaps ───────────────────────────────────────────────────────────────
 
+// The length of the string at `key` before an edit, -1 where there is none, so an edit can tell it grew it.
+int64_t length_before(ext_ctx& c, std::string_view key)
+{
+    c.st.check_expiry(key);
+    bool wrong = false;
+    const std::string* s = c.st.string_peek(key, wrong);
+    return s ? static_cast<int64_t>(s->size()) : -1;
+}
+
 void cmd_setbit(ext_ctx& c)
 {
     if (c.n != 4) return c.out.arity("setbit");
@@ -63,10 +72,13 @@ void cmd_setbit(ext_ctx& c)
     if (c.a[3] != "0" && c.a[3] != "1") return c.out.err("ERR bit is not an integer or out of range");
     const int v = c.a[3][0] - '0';
     int old = 0;
+    const int64_t before = length_before(c, c.a[1]);
     const auto r = c.st.string_edit(c.a[1], (off >> 3) + 1, true,
                                     [&](std::string& s) { old = cache_bits::set_bit(s, off, v); });
     if (edit_failed(c, r)) return;
     c.out.integer(old);
+    // A bit set to what it was on a string that did not grow changed nothing, so nothing is told or logged.
+    if (old == v && before >= static_cast<int64_t>((off >> 3) + 1)) return;
     c.notify('$', "setbit", c.a[1]);
     c.repl();
 }
@@ -285,7 +297,7 @@ void bitfield(ext_ctx& c, bool ro)
             const uint64_t mask = op.bits == 64 ? ~uint64_t{0} : (uint64_t{1} << op.bits) - 1;
             cache_bits::set_field(*w, op.off, op.bits, static_cast<uint64_t>(nv) & mask);
             s = *w;
-            changed = true;
+            changed = changed || (static_cast<uint64_t>(nv) & mask) != raw;
             out.integer(op.k == bf_op::set ? cur : nv);
         }
     };
@@ -297,10 +309,12 @@ void bitfield(ext_ctx& c, bool ro)
         c.out.b.append(reply);
         return;
     }
+    const int64_t before = length_before(c, c.a[1]);
     const auto r = c.st.string_edit(c.a[1], need, true, [&](std::string& s) { run(&s, s); });
     if (edit_failed(c, r)) return;
     c.out.b.append(reply);
-    if (changed)
+    // A field written with the value it held changed nothing, but a string the write grew did change.
+    if (changed || before < static_cast<int64_t>(need))
     {
         c.notify('$', "setbit", c.a[1]);
         c.repl();

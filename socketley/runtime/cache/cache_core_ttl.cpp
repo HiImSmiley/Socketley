@@ -47,7 +47,7 @@ struct core_ttl
     // An effect to the followers and the journal, as ext_ctx::repl_as writes it.
     static void log(cache_instance& ci, std::string_view key, const std::vector<std::string_view>& args)
     {
-        if (!ci.mutation_log_wanted()) return;
+        if (!ci.write_done()) return;
         if (key.find(' ') != std::string_view::npos || key.find('\n') != std::string_view::npos)
         {
             ci.repl_unfaithful(key);

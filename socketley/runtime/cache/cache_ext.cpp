@@ -516,6 +516,13 @@ bool cache_instance::ext_writes(uint32_t h)
     return c && (c->flags & xf_write);
 }
 
+bool cache_instance::save_points_set() const
+{
+    if (!m_xs) return false;
+    const auto it = m_xs->config.find("save");
+    return it != m_xs->config.end() && !it->second.empty();
+}
+
 ext_state& cache_instance::xs()
 {
     if (!m_xs) m_xs = std::make_unique<ext_state>();
@@ -552,7 +559,7 @@ bool ext_ctx::readonly_refused()
 
 void ext_ctx::repl_key(std::string_view key)
 {
-    if (!ci.mutation_log_wanted()) return;
+    if (!ci.write_done()) return;
     if (key.find(' ') != std::string_view::npos || key.find('\n') != std::string_view::npos)
     {
         ci.repl_unfaithful(key);
@@ -572,7 +579,7 @@ void ext_ctx::repl()
 
 void ext_ctx::repl_as(std::string_view key, const std::vector<std::string_view>& args)
 {
-    if (!ci.mutation_log_wanted()) return;
+    if (!ci.write_done()) return;
     if (key.find(' ') != std::string_view::npos || key.find('\n') != std::string_view::npos)
     {
         ci.repl_unfaithful(key);

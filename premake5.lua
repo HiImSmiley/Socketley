@@ -3859,6 +3859,25 @@ project "fuzz_lua_json"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: cjson, cmsgpack and struct, the parsers a Redis script points at a key's bytes ───
+
+project "fuzz_lua_redis_libs"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz", "thirdparty/luajit" }
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "luajit" }
+
+    files {
+        "test/fuzz/fuzz_lua_redis_libs.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: WebSocket frame parsing (needs OpenSSL for the accept-key path) ───
 
 project "fuzz_ws_frame"
