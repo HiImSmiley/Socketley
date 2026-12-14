@@ -439,6 +439,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             kv(o, "module", "name=" + std::string(m.first) + ",ver=" + std::to_string(m.second) +
                                 ",api=1,filters=0,usedby=[],using=[],options=[]");
     }
+    // The Redis Query Engine's sections, asked for by name or by `everything` (cache_ft.cpp).
+    if (everything || has("search"))
+    {
+        if (!o.empty()) o.append("\r\n");
+        i.ft().info(o);
+    }
     if (on("commandstats", true))
     {
         section("Commandstats");

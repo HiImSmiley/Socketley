@@ -3664,6 +3664,20 @@ project "fuzz_search_segment"
     }
     fuzz_target_settings()
 
+-- The cache's FT.* commands over a small index: the Redis query language, expressions, aggregates, FT.HYBRID's
+-- arguments and the shards' parts.
+project "fuzz_search_redis"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+    files {
+        "test/fuzz/fuzz_search_redis.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+    fuzz_target_settings()
+
 -- ─── Fuzz: the MQTT codec and broker ───────────────────────────────────────
 --
 -- What every peer of an mqtt runtime reaches with its first bytes, read with

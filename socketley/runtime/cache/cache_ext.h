@@ -29,7 +29,8 @@ enum class ext_kind : uint8_t
     topk = 6,
     tdigest = 7,
     vectorset = 8,
-    array = 9
+    array = 9,
+    sugtrie = 10
 };
 
 class ext_object
