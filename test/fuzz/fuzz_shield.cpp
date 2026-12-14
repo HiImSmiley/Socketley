@@ -6,10 +6,12 @@
 //   mode 2  a report datagram (shield_link.cpp): any process of the user may send one to the shield's socket
 //   mode 3  a cookie and a task of --challenge (shared/http/challenge.cpp): a browser sends them back as it likes
 //   mode 4  a failure_bar key as each runtime spells an address (prefix_of_key)
+//   mode 5  the parts of a TLS ClientHello JA4 reads (shared/crypto/ja4.cpp), as any client may send them
 //
 // What must hold beside no report from the sanitizers: a ban file that parses renders back to the same ranges; a
 // list's prefixes are each a valid block with its bits past the prefix clear; a report that decodes encodes to bytes
-// that decode the same; a cookie or a task is taken only from the network it was made for, and one the key made is.
+// that decode the same, its fingerprint too; a cookie or a task is taken only from the network it was made for, and one
+// the key made is; a fingerprint is empty or has the shape a report would take from outside.
 
 #include <cstring>
 #include <string>
@@ -17,6 +19,7 @@
 #include <vector>
 
 #include "fuzz_common.h"
+#include "shared/crypto/ja4.h"
 #include "shared/http/challenge.h"
 #include "shared/net/list_fetch.h"
 #include "shared/net/shield_link.h"
@@ -77,7 +80,7 @@ void report_bytes(std::string_view bytes)
     FUZZ_CHECK(r.why != sh::reason::none, "a report of no reason decoded");
     sh::report back;
     FUZZ_CHECK(sh::decode_report(sh::encode_report(r), back), "a decoded report encodes to bytes that do not decode");
-    FUZZ_CHECK(back.why == r.why && back.runtime == r.runtime && same_block(back.who, r.who),
+    FUZZ_CHECK(back.why == r.why && back.runtime == r.runtime && same_block(back.who, r.who) && back.ja4 == r.ja4,
                "a report changed in a round trip");
 }
 
@@ -129,6 +132,38 @@ void key_bytes(std::string_view bytes)
         FUZZ_CHECK(b.family == AF_INET || b.family == AF_INET6, "a key read as an address of no family");
 }
 
+// A flags byte (QUIC, a server name), the legacy version, then four parts each with a two-byte length (ciphers,
+// supported_versions, signature_algorithms, ALPN), and what is left the extension types, two bytes each.
+void ja4_bytes(std::string_view bytes)
+{
+    if (bytes.size() < 3)
+        return;
+    socketley::tls::hello_view h;
+    h.quic = bytes[0] & 1;
+    h.server_name = bytes[0] & 2;
+    h.legacy_version = static_cast<uint16_t>(uint8_t(bytes[1]) << 8 | uint8_t(bytes[2]));
+    bytes.remove_prefix(3);
+    std::string_view* parts[] = {&h.ciphers, &h.supported_versions, &h.signature_algorithms, &h.alpn};
+    // Each part copied to a buffer of its own size, so a read past it is the sanitizer's to see.
+    std::vector<std::string> own;
+    own.reserve(4);
+    for (std::string_view* part : parts)
+    {
+        if (bytes.size() < 2)
+            break;
+        size_t n = size_t(uint8_t(bytes[0])) << 8 | uint8_t(bytes[1]);
+        bytes.remove_prefix(2);
+        n = std::min(n, bytes.size());
+        own.emplace_back(bytes.substr(0, n));
+        *part = own.back();
+        bytes.remove_prefix(n);
+    }
+    for (size_t i = 0; i + 1 < bytes.size(); i += 2)
+        h.extensions.push_back(static_cast<uint16_t>(uint8_t(bytes[i]) << 8 | uint8_t(bytes[i + 1])));
+    const std::string f = socketley::tls::ja4(h);
+    FUZZ_CHECK(f.empty() || socketley::tls::ja4_shaped(f), "a fingerprint not of the shape a report takes");
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -137,13 +172,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (size < 1)
         return 0;
     const std::string_view rest(reinterpret_cast<const char*>(data) + 1, size - 1);
-    switch (data[0] % 5)
+    switch (data[0] % 6)
     {
         case 0: ban_file(rest); break;
         case 1: list_text(rest); break;
         case 2: report_bytes(rest); break;
         case 3: challenge_text(rest); break;
-        default: key_bytes(rest); break;
+        case 4: key_bytes(rest); break;
+        default: ja4_bytes(rest); break;
     }
     return 0;
 }

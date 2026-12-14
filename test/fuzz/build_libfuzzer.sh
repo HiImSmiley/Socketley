@@ -551,7 +551,8 @@ want fuzz_shield && build fuzz_shield "$ROOT/test/fuzz/fuzz_shield.cpp" -std=c++
     "$ROOT/socketley/shared/crypto/key_file.cpp" "$ROOT/socketley/shared/dns/wire.cpp" \
     "$ROOT/socketley/shared/crypto/tls_context.cpp" "$ROOT/socketley/shared/crypto/ticket_keys.cpp" \
     "$ROOT/socketley/shared/crypto/cert_keeper.cpp" "$ROOT/socketley/shared/util/spare_buffers.cpp" \
-    "$ROOT/socketley/shared/crypto/ja4.cpp" -lssl -lcrypto
+    "$ROOT/socketley/shared/crypto/ja4.cpp" "$ROOT/socketley/shared/net/name_gate.cpp" \
+    "$ROOT/socketley/shared/net/idna.cpp" -lssl -lcrypto
 want fuzz_dns_validator && build fuzz_dns_validator "$ROOT/test/fuzz/fuzz_dns_validator.cpp" -std=c++23 \
     "$ROOT/socketley/shared/dns/validator.cpp" "$ROOT/socketley/shared/dns/canonical.cpp" \
     "$ROOT/socketley/shared/dns/message.cpp" "$ROOT/socketley/shared/dns/wire.cpp" -lcrypto
