@@ -85,6 +85,9 @@ public:
     void andi(uint8_t dst, int32_t imm) { op(BPF_ALU64 | BPF_AND | BPF_K, dst, 0, 0, imm); }
     void lshi(uint8_t dst, int32_t imm) { op(BPF_ALU64 | BPF_LSH | BPF_K, dst, 0, 0, imm); }
     void rshi(uint8_t dst, int32_t imm) { op(BPF_ALU64 | BPF_RSH | BPF_K, dst, 0, 0, imm); }
+    void ori(uint8_t dst, int32_t imm) { op(BPF_ALU64 | BPF_OR | BPF_K, dst, 0, 0, imm); }
+    void xori(uint8_t dst, int32_t imm) { op(BPF_ALU64 | BPF_XOR | BPF_K, dst, 0, 0, imm); }
+    void be16(uint8_t dst) { op(BPF_ALU | BPF_END | BPF_TO_BE, dst, 0, 0, 16); }
     void be32(uint8_t dst) { op(BPF_ALU | BPF_END | BPF_TO_BE, dst, 0, 0, 32); }
     void ldb(uint8_t dst, uint8_t src, int16_t off) { op(BPF_LDX | BPF_MEM | BPF_B, dst, src, off, 0); }
     void ldh(uint8_t dst, uint8_t src, int16_t off) { op(BPF_LDX | BPF_MEM | BPF_H, dst, src, off, 0); }
@@ -92,6 +95,10 @@ public:
     void lddw(uint8_t dst, uint8_t src, long off) { op(BPF_LDX | BPF_MEM | BPF_DW, dst, src, static_cast<int16_t>(off), 0); }
     void stx8(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_DW, dst, src, static_cast<int16_t>(off), 0); }
     void stx4(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_W, dst, src, static_cast<int16_t>(off), 0); }
+    void stx2(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_H, dst, src, static_cast<int16_t>(off), 0); }
+    void stx1(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_B, dst, src, static_cast<int16_t>(off), 0); }
+    void st2i(uint8_t dst, int off, int32_t imm) { op(BPF_ST | BPF_MEM | BPF_H, dst, 0, static_cast<int16_t>(off), imm); }
+    void st1i(uint8_t dst, int off, int32_t imm) { op(BPF_ST | BPF_MEM | BPF_B, dst, 0, static_cast<int16_t>(off), imm); }
     void st4i(uint8_t dst, int off, int32_t imm) { op(BPF_ST | BPF_MEM | BPF_W, dst, 0, static_cast<int16_t>(off), imm); }
     void stw(int16_t fp_off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_W, BPF_REG_10, src, fp_off, 0); }
     void stdw(int16_t fp_off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_DW, BPF_REG_10, src, fp_off, 0); }
@@ -125,6 +132,7 @@ public:
     void jgti(uint8_t r, int32_t imm, int l) { fix(l); op(BPF_JMP | BPF_JGT | BPF_K, r, 0, 0, imm); }
     void jlti(uint8_t r, int32_t imm, int l) { fix(l); op(BPF_JMP | BPF_JLT | BPF_K, r, 0, 0, imm); }
     void jseti(uint8_t r, int32_t imm, int l) { fix(l); op(BPF_JMP | BPF_JSET | BPF_K, r, 0, 0, imm); }
+    void jslti(uint8_t r, int32_t imm, int l) { fix(l); op(BPF_JMP | BPF_JSLT | BPF_K, r, 0, 0, imm); }
     // A 32-bit compare, for an immediate with its top bit set.
     void jnei32(uint8_t r, int32_t imm, int l) { fix(l); op(BPF_JMP32 | BPF_JNE | BPF_K, r, 0, 0, imm); }
     void jne(uint8_t r, uint8_t s, int l) { fix(l); op(BPF_JMP | BPF_JNE | BPF_X, r, s, 0, 0); }
@@ -199,15 +207,17 @@ private:
 };
 
 // The program loaded, its verifier log in `log` (kept so a rejected program is debuggable); the descriptor or -1.
+// `license` is what the program declares, which decides the helpers it may call: a GPL-only one needs a GPL-compatible
+// declaration, which socketley makes only for a program that calls one.
 inline int prog_load(const bpf_asm& a, uint32_t type, const char* name, char* log, uint32_t log_size,
-                     uint32_t expected_attach = 0)
+                     uint32_t expected_attach = 0, const char* license = "Apache-2.0")
 {
     union bpf_attr at{};
     at.prog_type = type;
     at.expected_attach_type = expected_attach;
     at.insns = reinterpret_cast<uint64_t>(a.code().data());
     at.insn_cnt = static_cast<uint32_t>(a.code().size());
-    at.license = reinterpret_cast<uint64_t>("Apache-2.0");
+    at.license = reinterpret_cast<uint64_t>(license);
     at.log_level = log ? 1 : 0;
     at.log_size = log ? log_size : 0;
     at.log_buf = reinterpret_cast<uint64_t>(log);

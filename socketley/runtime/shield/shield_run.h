@@ -151,6 +151,9 @@ private:
 
     std::vector<std::unique_ptr<listener>> m_traps;
     std::vector<uint16_t> m_trap_ports;
+    // The XDP SYN stage's inputs, looked at each tick: the sysctl every time, the listening ports every fifth.
+    void syn_watch(bool ports);
+    uint32_t m_syn_ticks{0};
     std::vector<uint16_t> m_daemon_ports;
     // The tarpit: descriptors of trapped connections and when each is let go, oldest first.
     std::deque<std::pair<int, int64_t>> m_tarpit;

@@ -1,11 +1,14 @@
 #include "shield_run.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -212,6 +215,7 @@ bool shield_run::start(std::string& why)
         m_table.each([&](const ip_block& p, const ban_table::entry& e) {
             m_xdp.put_ban(p, e.b.why != reason::none ? e.b.why : reason::list);
         });
+        syn_watch(true);
     }
     if (!m_xdp_off.empty())
         LOG_INFO(("shield " + std::string(m_owner.get_name()) + ": XDP off: " + m_xdp_off).c_str());
@@ -466,6 +470,8 @@ void shield_run::tick()
     if (m_stopped)
         return;
     release_tarpit(false);
+    m_xdp.renew_lease();
+    syn_watch(++m_syn_ticks % 5 == 0);
     std::vector<ban_table::change> ch;
     m_table.expire(wall::now_ms(), ch);
     if (!ch.empty())
@@ -665,6 +671,43 @@ void shield_run::daemon_ports(const std::vector<uint16_t>& ports)
             l->fd = -1;
             m_trap_ports.erase(std::remove(m_trap_ports.begin(), m_trap_ports.end(), l->port), m_trap_ports.end());
         }
+    syn_watch(true);
+}
+
+void shield_run::syn_watch(bool ports)
+{
+    if (!m_xdp.has_syn_stage())
+        return;
+    // The kernel takes a cookie it did not send only while it sends every one itself (2), which also keeps each
+    // listener's mark of a recent overflow fresh, as its check of a cookie asks.
+    char buf[8] = {};
+    const int fd = ::open("/proc/sys/net/ipv4/tcp_syncookies", O_RDONLY | O_CLOEXEC);
+    const ssize_t n = fd >= 0 ? ::read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0)
+        ::close(fd);
+    uint32_t mtu = 0;
+    for (const auto& f : m_xdp.interfaces())
+        if (f.link >= 0 || f.joined)
+        {
+            ifreq r{};
+            std::strncpy(r.ifr_name, f.name.c_str(), IFNAMSIZ - 1);
+            const int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (s >= 0 && ::ioctl(s, SIOCGIFMTU, &r) == 0 && r.ifr_mtu > 0 &&
+                (mtu == 0 || static_cast<uint32_t>(r.ifr_mtu) < mtu))
+                mtu = static_cast<uint32_t>(r.ifr_mtu);
+            if (s >= 0)
+                ::close(s);
+        }
+    m_xdp.set_syn_cookies_valid(n > 0 && buf[0] == '2', mtu);
+    if (!ports)
+        return;
+    // A port a runtime of this daemon listens on with TCP, and no other: a SYN to any other is the kernel's.
+    const std::vector<uint16_t> listening = listening_ports(false);
+    std::vector<uint16_t> ours;
+    for (uint16_t p : m_daemon_ports)
+        if (std::binary_search(listening.begin(), listening.end(), p))
+            ours.push_back(p);
+    m_xdp.set_syn_ports(ours);
 }
 
 // ── What is never banned ────────────────────────────────────────────────────
@@ -1174,6 +1217,13 @@ std::string shield_run::stats() const
         for (size_t r = 1; r < reasons; ++r)
             out += "dropped_" + std::string(reason_name(static_cast<reason>(r))) + ":" + std::to_string(d[r]) + "\n";
         line("rate_limit", m_xdp.rate());
+        if (m_xdp.has_syn_stage())
+            line("syn_cookies", m_xdp.syn_cookies());
+        if (!m_xdp.has_syn_stage())
+            out += "note:XDP SYN cookies off: " + m_xdp.syn_off() + "\n";
+        else if (!m_xdp.syn_cookies_valid())
+            out += "note:XDP SYN cookies off: net.ipv4.tcp_syncookies is not 2, so the kernel would refuse a cookie it "
+                   "did not send\n";
     }
     std::string traps;
     for (uint16_t p : m_trap_ports)

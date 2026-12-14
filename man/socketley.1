@@ -29670,7 +29670,41 @@ datagram behind either is not seen as one to a trap port. It goes into the drive
 driver takes it (native), else into the kernel's generic hook;
 .B stats
 says which. An interface that holds another program keeps it: the shield names
-that program and bans at accept alone there.
+that program and bans at accept alone there. The one exception is libxdp's
+dispatcher, which runs several programs in turn: where one holds the interface
+(as after
+.BR "xdp\-loader load" ),
+the shield opens libxdp, which is not needed otherwise, and adds its program to
+the others, ahead of them (priority 10);
+.B stats
+shows the mode with
+.BR "(libxdp)" .
+libxdp keeps such programs in bpffs, which needs root, and they outlive the
+process that added them, so the shield's program there filters only while its
+shield renews a five\-second lease each second: one whose shield died passes
+every packet, and the next shield to join takes it off. A dispatcher can only
+take programs in when it is there first; to share an interface, load the others
+through libxdp before the shield starts.
+.PP
+On Linux 6.0 and later the program also answers SYN floods. A SYN to a port a
+runtime of this daemon listens on goes to the kernel up to 10,000 a second for
+that port on one CPU; past that the program answers it itself with a SYN\-ACK
+whose sequence is the kernel's own SYN cookie, so the kernel holds nothing for
+it and takes the connection when its ACK comes. Such a SYN\-ACK offers the MSS
+of the interface and no other option, so a connection made through it has no
+window scaling, SACK or timestamps. The kernel takes a cookie it did not send
+only while
+.B net.ipv4.tcp_syncookies
+is 2, so the program answers nothing at any other value, and
+.B stats
+says so in a note. A SYN with an IPv4 header option, behind an IPv6 extension
+header, or with data (TCP Fast Open) always goes to the kernel.
+.B stats
+counts the answered ones as
+.BR syn_cookies .
+For this stage the program declares the license "Dual MIT/GPL", as the kernel's
+cookie helpers are for GPL\-compatible programs only; without the stage it
+declares "Apache\-2.0".
 .PP
 XDP needs CAP_BPF and CAP_NET_ADMIN. The packaged service gives the daemon both,
 and the daemon keeps them out of effect and hands them to the shield workers
