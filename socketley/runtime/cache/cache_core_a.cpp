@@ -164,7 +164,7 @@ bool apply_deadline(ext_ctx& c, std::string_view key, int64_t at_ms)
         c.st.del(key);
         return false;
     }
-    c.st.set_expiry_ms(key, rel);
+    c.st.set_expiry_unix_ms(key, at_ms);
     c.ttl_marked();
     return true;
 }
@@ -1105,7 +1105,7 @@ void cmd_msetex(ext_ctx& c)
         if (o.has_expire)
         {
             // A deadline already past leaves the key to expire at its next lookup, as Redis's does.
-            c.st.set_expiry_ms(key, at - c.now_ms());
+            c.st.set_expiry_unix_ms(key, at);
             c.ttl_marked();
             c.notify('g', "expire", key);
         }

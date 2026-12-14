@@ -898,7 +898,7 @@ void ext_ctx::core(const std::vector<std::string_view>& args)
 
 void cache_instance::ext_hooks_update()
 {
-    m_ext_hooks = m_xs && (!m_xs->monitors.empty() || m_xs->timing || m_xs->gate || m_xs->hot_on);
+    m_ext_hooks = m_xs && (!m_xs->monitors.empty() || !m_xs->rreplicas.empty() || m_xs->timing || m_xs->gate || m_xs->hot_on);
     m_ext_nofast = m_ext_hooks || (m_xs && m_xs->notify != 0);
     m_ks_notify = m_xs && (m_xs->notify & (nk_keyspace | nk_keyevent)) && (m_xs->notify & ~(nk_keyspace | nk_keyevent));
     m_store.log_evictions(m_ks_notify && (m_xs->notify & nk_evicted) ? &m_ks_evicted : nullptr);
@@ -1096,6 +1096,17 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     std::vector<std::string> hot_keys;
     uint64_t hot_in = 0;
     if (hot) core_c_hot_keys(args, argc, hot_keys, hot_in);
+    // SYNC replicas: the command as it came, since running it may consume its arguments, and whether it wrote.
+    const bool feed = !x.rreplicas.empty();
+    std::vector<std::string> fed;
+    const uint64_t writes0 = m_write_seq;
+    int64_t ttl0 = -2;
+    if (feed)
+    {
+        ++x.rrepl_depth;
+        fed.assign(args, args + argc);
+        if (argc > 1 && fnv1a_lower(args[0]) == fnv1a("increx")) ttl0 = m_store.expire_time(args[1], true);
+    }
     const int64_t cpu0 = x.timing || hot ? thread_cpu_ns() : 0;
     const auto t0 = std::chrono::steady_clock::now();
     if (local) process_resp_command_local(conn, args, argc);
@@ -1104,6 +1115,20 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     const int64_t cpu_ns = x.timing || hot ? thread_cpu_ns() - cpu0 : 0;
     m_in_hook = was;
+    if (feed)
+    {
+        --x.rrepl_depth;
+        // A transaction or a script is told by the effects of the commands it ran, never as itself.
+        const uint32_t fh = fnv1a_lower(fed[0]);
+        const bool container = fh == fnv1a("exec") || fh == fnv1a("eval") || fh == fnv1a("evalsha") ||
+                               fh == fnv1a("eval_ro") || fh == fnv1a("evalsha_ro") || fh == fnv1a("fcall") ||
+                               fh == fnv1a("fcall_ro");
+        const std::string_view reply = std::string_view(conn->response_buf).substr(std::min(at, conn->response_buf.size()));
+        // PUBLISH changes nothing and is propagated all the same, as Redis does outside a cluster.
+        const bool forced = fh == fnv1a("publish") && !reply.empty() && reply[0] == ':';
+        if (!container && (m_write_seq != writes0 || forced)) rrepl_effects(fed, reply, ttl0, x.rrepl_pending);
+        if (x.rrepl_depth == 0) rrepl_flush();
+    }
     // HOTKEYS: the command's CPU and bytes to the keys it names (cache_core_c.cpp).
     if (hot && x.hot_on)
         core_c_hot(*this, hot_keys, hot_in + (conn->response_buf.size() > at ? conn->response_buf.size() - at : 0),
@@ -1252,9 +1277,17 @@ bool cache_instance::wake_rerun(uint64_t seq, client_connection* c)
     const std::vector<std::string> args = m_blocked[seq].rerun;
     std::vector<std::string_view> v(args.begin(), args.end());
     const size_t mark = c->response_buf.size();
+    const uint64_t writes0 = m_write_seq;
     m_ext_waking = true;
     process_resp_command_local(c, v.data(), static_cast<int>(v.size()), fnv1a_lower(v[0]));
     m_ext_waking = false;
+    // What it did goes to the SYNC replicas as the non-blocking command Redis propagates in its place.
+    if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->rreplicas.empty()) && m_write_seq != writes0)
+    {
+        std::vector<std::vector<std::string>> fx;
+        rrepl_effects(args, std::string_view(c->response_buf).substr(mark), -2, fx);
+        for (auto& e : fx) rrepl_woken(std::move(e));
+    }
     // Still nothing for it: it keeps its place, and the key's elements are left for nobody behind it either.
     if (c->response_buf.size() == mark) return false;
     forget_waiter(seq);

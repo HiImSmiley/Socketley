@@ -520,6 +520,7 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
     m_store.punsubscribe_all(fd);
     if (SOCKETLEY_UNLIKELY(m_xs) && m_xs->monitors.erase(fd))
         ext_hooks_update();
+    if (SOCKETLEY_UNLIKELY(m_xs)) rrepl_drop(fd);
     // And a blocked pop on this descriptor, for the same reason and in the
     // same place: it holds the number, not the connection.
     drop_blocked(fd);
@@ -1472,6 +1473,8 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
                                                 std::chrono::steady_clock::now() - t0).count());
         m_has_ttl_keys = m_store.has_expiry_keys();
         m_stat_keys_expired += expired_keys.size();
+        if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->rreplicas.empty()))
+            for (const auto& key : expired_keys) rrepl_expired(key);
         if (SOCKETLEY_UNLIKELY(m_ks_notify))
             for (const auto& key : expired_keys) keyspace_notify(nk_expired, "expired", key);
         if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
@@ -8175,7 +8178,7 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
                 const int64_t now_ms = socketley::wall::now_ms();
                 // Verbatim like expireat and, like it once was, this was not
                 // replicated at all.
-                answered_expire(m_store.expire_in(key, saturating_until(unix_ms, now_ms), true),
+                answered_expire(m_store.expire_in(key, saturating_until(unix_ms, now_ms), true, unix_ms),
                                 "1\n", "0\n");
             }
             break;
@@ -11314,6 +11317,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
 
     // EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT's argument as the milliseconds left, refused as Redis refuses it: not a
     // number, seconds that do not fit as milliseconds, or a relative time that runs past 2^63 from now.
+    // The absolute deadline EXPIREAT and PEXPIREAT named, set as given rather than through the relative ms.
+    int64_t expire_unix = INT64_MIN;
     const auto expire_left_ms = [&](bool seconds, bool relative, int64_t& left) {
         int64_t when = 0;
         if (!parse_int_sv(args[2], when))
@@ -11333,6 +11338,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         if (seconds) when *= 1000;
         left = relative ? when : (when < INT64_MIN + now ? INT64_MIN : when - now);
+        expire_unix = relative ? INT64_MIN : when;
         return true;
     };
 
@@ -11406,6 +11412,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // clear it would be filed behind the mess.  redis-server answers
         // +RESET at once and then "EXEC without MULTI" -- the transaction is
         // gone, not queued.  Both protocols, because both have the queue.
+        // The commands Redis flags no-multi are refused while queueing, and the refusal aborts the EXEC.
+        if (conn->in_multi && (mh == fnv1a("sync") || mh == fnv1a("psync") || mh == fnv1a("save") ||
+                               mh == fnv1a("shutdown")))
+        {
+            conn->multi_broken = true;
+            resp::encode_error_into(rb, "Command not allowed inside a transaction");
+            return;
+        }
         if (conn->in_multi && mh != fnv1a("exec")
                            && mh != fnv1a("reset") && mh != fnv1a("quit"))
         {
@@ -12824,7 +12838,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             int64_t ms = 0;
             if (!expire_left_ms(true, false, ms)) return;
             if (!expire_gated(ms)) break;
-            answered_expire(m_store.expire_in(args[1], ms, true));
+            answered_expire(m_store.expire_in(args[1], ms, true, expire_unix));
             break;
         }
         case fnv1a("pexpireat"):
@@ -12834,7 +12848,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             int64_t ms = 0;
             if (!expire_left_ms(false, false, ms)) return;
             if (!expire_gated(ms)) break;
-            answered_expire(m_store.expire_in(args[1], ms, true));
+            answered_expire(m_store.expire_in(args[1], ms, true, expire_unix));
             break;
         }
         case fnv1a("scan"):
@@ -14126,6 +14140,8 @@ bool cache_instance::wake_one_waiter(std::string_view key)
 
     // The pop is what replicates, not the blocking: a follower running BLPOP
     // would wait for its own push and never see the leader's.
+    if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->rreplicas.empty()))
+        rrepl_woken({w.from_head ? "LPOP" : "RPOP", std::string(key)});
     if (write_done())
     {
         std::string cmd = w.from_head ? "lpop " : "rpop ";

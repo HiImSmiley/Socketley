@@ -55,6 +55,16 @@ struct ext_state
     // MONITOR: the descriptors that asked.
     std::set<int> monitors;
 
+    // SYNC and PSYNC: the links that follow this cache as Redis replicas, those already told SELECT, the bytes sent to
+    // them, how deep the commands now running are nested, and the effects the outermost one has gathered so far.
+    std::set<int> rreplicas;
+    std::set<int> rrepl_selected;
+    int64_t rrepl_offset{0};
+    int rrepl_depth{0};
+    std::vector<std::vector<std::string>> rrepl_pending;
+    // What a write woke (a blocked pop served by its push), each told after it as a unit of its own.
+    std::vector<std::vector<std::string>> rrepl_woken;
+
     // CONFIG SET values the cache keeps but does not act on beyond answering them back.
     std::map<std::string, std::string> config;
 

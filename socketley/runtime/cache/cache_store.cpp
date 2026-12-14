@@ -2,6 +2,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/ipc_framing.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/rdb_writer.h"
 #include <fstream>
 #include <cstring>
 #include <random>
@@ -485,6 +486,7 @@ const std::string* cache_store::check_expiry_and_get_ptr(std::string_view key)
             {
                 // Expired — remove
                 m_expiry.erase(eit);
+                if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
                 drop_lru(key);
                 drop_value(key);
                 return nullptr;
@@ -1126,6 +1128,16 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
     // narrowing is what fixes that; the guard behind it is about the clock's
     // period, which this file reads rather than assumes -- on a coarser
     // steady_clock the milliseconds would be most of int64 again.
+    // Added in nanoseconds and only then cut to milliseconds: cutting each clock first lost the sub-millisecond
+    // part twice, and PEXPIRETIME could answer one less than the PEXPIREAT that set it.
+    const int64_t delta_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(e->second - now_steady).count();
+    const int64_t wall_ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now_wall.time_since_epoch()).count();
+    int64_t ns = 0;
+    if (__builtin_expect(!__builtin_add_overflow(wall_ns, delta_ns, &ns), 1))
+    {
+        const int64_t ms = ns >= 0 ? ns / 1000000 : -((-ns + 999999) / 1000000);
+        return millis ? ms : rounded(ms);
+    }
     const auto delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               e->second - now_steady).count();
     const auto now_ms   = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1427,6 +1439,7 @@ void cache_store::check_expiry(std::string_view key)
 
     // Expired — remove from all containers
     m_expiry.erase(it);
+    if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
     drop_lru(key);
     drop_value(key);
 }
@@ -1726,7 +1739,32 @@ bool cache_store::set_expiry_ms(std::string_view key, int64_t ms)
     return true;
 }
 
-cache_store::expire_result cache_store::expire_in(std::string_view key, int64_t n, bool millis)
+bool cache_store::set_expiry_unix_ms(std::string_view key, int64_t unix_ms)
+{
+    if (!exists(key))
+        return false;
+    using clock = std::chrono::steady_clock;
+    static_assert(std::is_same_v<clock::period, std::nano>, "the deadline below is counted in nanoseconds");
+    // The wall clock's offset from this one is read once, in nanoseconds, so nothing is cut to a millisecond twice.
+    const int64_t wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t now = clock::now().time_since_epoch().count();
+    int64_t target = 0, delta = 0, at = 0;
+    clock::time_point tp;
+    if (__builtin_mul_overflow(unix_ms, int64_t{1000000}, &target) || __builtin_add_overflow(target, 500000, &target) ||
+        __builtin_sub_overflow(target, wall_ns, &delta) || __builtin_add_overflow(now, delta, &at))
+        tp = far_deadline(unix_ms);
+    else
+        tp = clock::time_point(clock::duration(at));
+    auto it = m_expiry.find(key);
+    if (it != m_expiry.end())
+        it->second = tp;
+    else
+        m_expiry.emplace(std::string(key), tp);
+    return true;
+}
+
+cache_store::expire_result cache_store::expire_in(std::string_view key, int64_t n, bool millis, int64_t unix_ms)
 {
     // An expired key does not exist, so it cannot be given a new deadline --
     // without this, EXPIRE on a key past its deadline but not yet swept
@@ -1745,8 +1783,9 @@ cache_store::expire_result cache_store::expire_in(std::string_view key, int64_t 
         return expire_result::deleted;
     }
 
-    if (millis) set_expiry_ms(key, n);
-    else        set_expiry(key, n);
+    if (unix_ms != INT64_MIN) set_expiry_unix_ms(key, unix_ms);
+    else if (millis)          set_expiry_ms(key, n);
+    else                      set_expiry(key, n);
     return expire_result::armed;
 }
 
@@ -1803,6 +1842,7 @@ int64_t cache_store::expire_then_pttl(std::string_view key)
             if (now >= it->second)
             {
                 m_expiry.erase(it);
+                if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
                 drop_lru(key);
                 drop_value(key);
                 return -2;
@@ -3236,6 +3276,62 @@ bool cache_store::exists(std::string_view key) const
 }
 
 // ─── Persistence ───
+
+size_t cache_store::rdb_snapshot(std::string& out) const
+{
+    namespace rdb = socketley::rdb;
+    // Version 9 names nothing newer than the plain types and ZSET_2 written here, so Redis 5 and later all load it.
+    rdb::header(out, 9);
+    rdb::aux(out, "redis-ver", "8.12.2");
+    rdb::aux(out, "redis-bits", "64");
+    rdb::select_db(out, 0);
+    rdb::resize_db(out, m_data.size() + m_lists.size() + m_sets.size() + m_hashes.size() + m_zsets.size(),
+                   m_expiry.size());
+    const auto key = [&](rdb::type t, std::string_view k) {
+        const int64_t at = expire_time(k, true);
+        if (at >= 0) rdb::expire_ms(out, at);
+        rdb::key(out, t, k);
+    };
+    for (const auto& [k, v] : m_data)
+    {
+        key(rdb::type_string, k);
+        rdb::put_string(out, v);
+    }
+    for (const auto& [k, l] : m_lists)
+    {
+        key(rdb::type_list, k);
+        rdb::put_len(out, l.size());
+        for (const auto& v : l) rdb::put_string(out, v);
+    }
+    for (const auto& [k, m] : m_sets)
+    {
+        key(rdb::type_set, k);
+        rdb::put_len(out, m.size());
+        for (const auto& v : m) rdb::put_string(out, v);
+    }
+    for (const auto& [k, h] : m_hashes)
+    {
+        key(rdb::type_hash, k);
+        rdb::put_len(out, h.size());
+        for (const auto& [f, v] : h)
+        {
+            rdb::put_string(out, f);
+            rdb::put_string(out, v);
+        }
+    }
+    for (const auto& [k, z] : m_zsets)
+    {
+        key(rdb::type_zset_2, k);
+        rdb::put_len(out, z.order.size());
+        for (const auto& [score, member] : z.order)
+        {
+            rdb::put_string(out, member);
+            rdb::put_double(out, score);
+        }
+    }
+    rdb::eof(out);
+    return m_streams.size() + m_ext.size();
+}
 
 void cache_store::dump_commands(std::string& buf) const
 {

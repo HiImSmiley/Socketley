@@ -37,7 +37,13 @@ struct core_ttl
         rec.emplace_back(hash ? "HDEL" : "SREM");
         rec.emplace_back(key);
         for (const auto& m : members) rec.emplace_back(m);
+        // What expired is no write of the command that happened to find it, so it is not counted as one.
+        const uint64_t seq = ci.m_write_seq;
         log(ci, key, rec);
+        ci.m_write_seq = seq;
+        // A Redis replica hears one HDEL or SREM per member, at once.
+        if (SOCKETLEY_UNLIKELY(ci.m_xs && !ci.m_xs->rreplicas.empty()))
+            for (const auto& m : members) ci.rrepl_send_now({hash ? "HDEL" : "SREM", std::string(key), m});
         if (!key_gone || active) ci.keyspace_notify(hash ? nk_hash : nk_set, hash ? "hexpired" : "sexpired", key);
         if (key_gone) ci.keyspace_notify(nk_generic, "del", key);
         ci.note_key_written(key);
@@ -79,6 +85,7 @@ struct core_ttl
 void cache_instance::attach_member_expiry()
 {
     m_store.on_member_expired(&core_ttl::expired, this);
+    m_store.on_key_expired(&cache_instance::rrepl_key_expired, this);
 }
 
 void cache_instance::expire_named_members(const std::string_view* args, int argc)

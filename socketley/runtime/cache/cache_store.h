@@ -298,7 +298,8 @@ public:
     // Redis's three answers, and it cannot be a bool -- "I deleted it" and "I
     // armed it" are both 1 to the client and only one of them arms a timer.
     enum class expire_result { no_such_key, armed, deleted };
-    expire_result expire_in(std::string_view key, int64_t n, bool millis);
+    // `unix_ms`, when given, is the absolute deadline `n` was computed from, set exactly so PEXPIRETIME reads it back.
+    expire_result expire_in(std::string_view key, int64_t n, bool millis, int64_t unix_ms = INT64_MIN);
     int64_t get_ttl(std::string_view key) const;    // -1 = no ttl, -2 = key not found
     bool persist(std::string_view key);
     void check_expiry(std::string_view key);
@@ -378,6 +379,9 @@ public:
     using member_expiry_observer = void (*)(void* ctx, std::string_view key, bool hash,
                                             const std::vector<std::string>& members, bool key_gone, bool active);
     void on_member_expired(member_expiry_observer fn, void* ctx) { m_on_mexp = fn; m_on_mexp_ctx = ctx; }
+    // Told of a key a read or write found past its deadline and removed, before it goes.
+    using key_expiry_observer = void (*)(void* ctx, std::string_view key);
+    void on_key_expired(key_expiry_observer fn, void* ctx) { m_on_kexp = fn; m_on_kexp_ctx = ctx; }
     // How many keys have a member with a deadline, INFO's subexpiry.
     size_t member_ttl_keys() const { return m_mttl_live; }
     // The deadlines a STORE of the set algebra gives `members`, op 'i' (the nearest of the sources'), 'u' (the
@@ -387,6 +391,8 @@ public:
 
     // --- Millisecond-precision TTL ---
     bool set_expiry_ms(std::string_view key, int64_t ms);
+    // A deadline given as a unix millisecond, kept in the middle of that millisecond so it reads back as itself.
+    bool set_expiry_unix_ms(std::string_view key, int64_t unix_ms);
     int64_t get_pttl(std::string_view key) const;  // ms; -1=no ttl, -2=not found
     // get_pttl() after check_expiry(), in one probe of the expiry map.
     int64_t expire_then_pttl(std::string_view key);
@@ -862,6 +868,9 @@ public:
     // Serialize all data as text commands into buf, for the initial full sync
     // when a follower connects.
     void dump_commands(std::string& buf) const;
+    // The keyspace as a Redis RDB a Redis replica loads (strings, lists, sets, hashes and sorted sets with their
+    // deadlines); the count of keys of other types, which the format has no plain encoding for and are left out.
+    size_t rdb_snapshot(std::string& out) const;
     // Only the keys shard `shard_i` of `shard_n` owns, for one shard of a sharded follower.
     void dump_commands(std::string& buf, uint32_t shard_i, uint32_t shard_n) const;
 
@@ -1232,6 +1241,8 @@ private:
     size_t m_mttl_members{0};
     member_expiry_observer m_on_mexp{nullptr};
     void* m_on_mexp_ctx{nullptr};
+    key_expiry_observer m_on_kexp{nullptr};
+    void* m_on_kexp_ctx{nullptr};
     void put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only = false);
     // The key's deadlines gone with the key.
     void drop_member_ttls(std::string_view key);

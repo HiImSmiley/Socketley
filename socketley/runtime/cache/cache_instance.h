@@ -727,6 +727,8 @@ public:
     // and only while there is a log to write to (Redis counts each element some commands change).
     uint64_t m_dirty{0};
     uint64_t m_dirty_at{UINT64_MAX};
+    // Every write that changed something, counted each time, so a caller can tell whether a command it ran wrote.
+    uint64_t m_write_seq{0};
     // CONFIG RESETSTAT's zero for evicted_keys, since the store's own count also feeds the runtime's stats.
     uint64_t m_evicted_base{0};
     // Above one shard: commands a client sent to the shared port, and those of them that named a key another shard
@@ -1498,6 +1500,23 @@ public:
     // Runs one command watched: MONITOR sees it after it ran, the slow log and LATENCY time it; `local` runs it in
     // place, as EXEC runs what it queued.
     void ext_run_observed(client_connection* conn, std::string_view* args, int argc, bool local);
+    // SYNC and PSYNC (cache_rrepl.cpp): a link that follows this cache as a Redis replica, its snapshot first.
+    void rrepl_attach(client_connection* conn, bool psync, std::string& out);
+    // The effects one command that wrote leaves for the replicas, as Redis propagates them; `reply` is its answer.
+    void rrepl_effects(const std::vector<std::string>& a, std::string_view reply, int64_t ttl_before,
+                       std::vector<std::vector<std::string>>& out) const;
+    // The outermost command's gathered effects to every replica, inside MULTI and EXEC when there are several.
+    void rrepl_flush();
+    // One effect to every replica at once, outside any transaction (an expired key's deletion).
+    void rrepl_send_now(std::vector<std::string> args);
+    // A blocked command's effect when a write wakes it: after that write's own, or at once outside any command.
+    void rrepl_woken(std::vector<std::string> args);
+    void rrepl_drop(int fd);
+    // An expired key's deletion to the replicas, DEL or UNLINK by lazyfree-lazy-expire.
+    void rrepl_expired(std::string_view key);
+    void rrepl_deliver(const std::string& body, bool wrap);
+    // A key the store found past its deadline: counted, and its deletion told to the replicas.
+    static void rrepl_key_expired(void* ci, std::string_view key);
     // A LATENCY sample for `event` when it reached latency-monitor-threshold.
     void ext_latency_add(const std::string& event, int64_t ms);
 private:
@@ -1589,6 +1608,7 @@ private:
     // it is to be logged.
     bool write_done()
     {
+        ++m_write_seq;
         if (!m_journal_replaying && m_dirty_at != m_stat_commands)
         {
             ++m_dirty;

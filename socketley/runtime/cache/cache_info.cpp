@@ -96,12 +96,17 @@ void cache_instance::note_error_reply(std::string_view reply)
     else if (m_error_codes.size() < 128) m_error_codes.emplace(std::string(code), 1);
 }
 
+void ext_ids(ext_state& x)
+{
+    if (x.run_id.empty()) x.run_id = hex40();
+    if (x.replid.empty()) x.replid = hex40();
+}
+
 std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool everything)
 {
     cache_instance& i = ci;
     ext_state& x = xs();
-    if (x.run_id.empty()) x.run_id = hex40();
-    if (x.replid.empty()) x.replid = hex40();
+    ext_ids(x);
     const auto has = [&](std::string_view s) {
         return std::find(want.begin(), want.end(), s) != want.end();
     };
@@ -403,12 +408,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             kv(o, "role", "master");
             size_t live = 0;
             for (const auto& fl : i.m_followers) live += fl && !fl->dead && fl->fd >= 0;
-            kv(o, "connected_slaves", live);
+            kv(o, "connected_slaves", live + x.rreplicas.size());
         }
         kv(o, "master_failover_state", "no-failover");
         kv(o, "master_replid", x.replid);
         kv(o, "master_replid2", std::string(40, '0'));
-        kv(o, "master_repl_offset", "0");
+        kv(o, "master_repl_offset", std::to_string(x.rrepl_offset));
         kv(o, "second_repl_offset", "-1");
         kv(o, "repl_backlog_active", "0");
     }

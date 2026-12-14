@@ -77,6 +77,9 @@ struct ext_ctx
     std::string info(const std::vector<std::string>& want, bool all, bool everything);
 };
 
+// The run_id and replication id INFO and PSYNC name, made the first time either is asked for.
+void ext_ids(ext_state& x);
+
 struct ext_cmd
 {
     std::string_view name;   // lower case

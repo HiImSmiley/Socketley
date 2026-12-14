@@ -1570,10 +1570,32 @@ void cmd_replicaof(ext_ctx& c)
               "--replicate <host:port>");
 }
 
+// SYNC and PSYNC make the link a Redis replica (cache_rrepl.cpp); REPLCONF takes what a replica says about itself.
 void cmd_sync(ext_ctx& c)
 {
-    refuse(c, "ERR this cache replicates with its own protocol; a follower is another socketley cache started with "
-              "--replicate");
+    if (c.h == fnv1a("replconf"))
+    {
+        if (c.n % 2 == 0) return c.out.err("ERR syntax error");
+        for (int i = 1; i < c.n; i += 2)
+        {
+            // An acknowledgement is answered with nothing, as Redis answers it.
+            if (ieq(c.a[i], "ack") || ieq(c.a[i], "fack")) return;
+            if (!(ieq(c.a[i], "listening-port") || ieq(c.a[i], "ip-address") || ieq(c.a[i], "capa") ||
+                  ieq(c.a[i], "getack") || ieq(c.a[i], "rdb-only") || ieq(c.a[i], "rdb-filter-only") ||
+                  ieq(c.a[i], "rdb-channel") || ieq(c.a[i], "main-ch-client-id")))
+                return c.out.err("ERR Unrecognized REPLCONF option: " + std::string(c.a[i]));
+        }
+        return c.out.ok();
+    }
+    if (c.in_multi()) return c.out.err("ERR Command not allowed inside a transaction");
+    const auto f = c.server();
+    if (f.shards > 1)
+        return refuse(c, "ERR a sharded cache has no single replication stream; follow it with another socketley "
+                         "cache started with --replicate");
+    if (f.role == 2)
+        return refuse(c, "ERR this cache follows its leader by --replicate; attach the replica to the leader");
+    ext_ids(c.xs());
+    c.ci.rrepl_attach(c.conn, c.h == fnv1a("psync"), c.out.b);
 }
 
 void cmd_failover(ext_ctx& c) { refuse(c, "ERR FAILOVER is not supported: this cache's roles are set by --replicate"); }
