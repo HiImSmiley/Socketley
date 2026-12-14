@@ -29640,6 +29640,16 @@ shield starts and each a runtime of this daemon is given, so a trap never takes
 a service's port.
 The address is banned once its handshake is complete, so a forged SYN bans
 nobody. With XDP, a datagram to a trap port is dropped and bans nobody.
+The connection itself is held open and never answered (a tarpit): the scanner
+waits on it until its own timeout, as the ban drops what it sends next. A
+shield holds at most 1024 for ten minutes each, fewer when its worker has fewer
+than four times as many descriptors, and lets the oldest go with a reset when
+full;
+.B stats
+counts them as
+.B tarpitted
+and
+.BR tarpit_held .
 .B SOCKETLEY_SHIELD_TRAPS
 names other ports.
 .PP

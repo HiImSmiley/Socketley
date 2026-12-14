@@ -5,6 +5,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <netinet/tcp.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -37,6 +39,9 @@ namespace
 // The ports scanners knock on and no service of a socketley host answers: telnet, MSSQL, RDP, VNC, adb, TR-069,
 // an open Redis, Winbox, and the IoT exploits' favourite.
 constexpr uint16_t default_traps[] = {23, 2323, 1433, 3389, 5900, 5555, 6379, 7547, 8291, 37215};
+// How long a trapped connection is held, and how many at most: a quarter of the worker's descriptors, up to 1024.
+constexpr int64_t tarpit_hold_ms = 10 * 60 * 1000;
+constexpr size_t tarpit_cap = 1024;
 // What one node may send in a minute before the rest of the minute is dropped.
 constexpr uint32_t node_frames_per_minute = 10000;
 constexpr int64_t flush_after_ms = 50;
@@ -237,6 +242,7 @@ void shield_run::stop()
             m_loop.close_fd(l->fd);
             l->fd = -1;
         }
+    release_tarpit(true);
     if (m_links)
         m_links->stop();
     // The programs come off with their links: a shield that stops leaves no filter behind.
@@ -457,6 +463,7 @@ void shield_run::tick()
 {
     if (m_stopped)
         return;
+    release_tarpit(false);
     std::vector<ban_table::change> ch;
     m_table.expire(wall::now_ms(), ch);
     if (!ch.empty())
@@ -519,6 +526,10 @@ void shield_run::on_cqe(struct io_uring_cqe* cqe)
 
 void shield_run::open_traps()
 {
+    rlimit nofile{};
+    m_tarpit_max = ::getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY
+                       ? std::min<size_t>(tarpit_cap, nofile.rlim_cur / 4)
+                       : tarpit_cap;
     const std::vector<uint16_t> busy_tcp = listening_ports(false);
     const std::vector<uint16_t> busy_udp = listening_ports(true);
     std::vector<uint16_t> udp;
@@ -601,10 +612,44 @@ void shield_run::trap_done(listener& l, struct io_uring_cqe* cqe)
             ++m_c.trapped;
             ban_event(who, reason::trap, "trap " + std::to_string(l.port));
         }
-        ::close(fd);
+        tarpit(fd);
     }
     if (!m_stopped && fd != -ECANCELED)
         arm_trap(l);
+}
+
+void shield_run::tarpit(int fd)
+{
+    if (m_stopped || m_tarpit_max == 0)
+    {
+        ::close(fd);
+        return;
+    }
+    if (m_tarpit.size() >= m_tarpit_max)
+    {
+        m_tarpit.front().second = 0;
+        release_tarpit(false);
+    }
+    // Nothing is ever read, and the window the scanner sees stays as small as the kernel allows.
+    const int small = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small) != 0) {}
+    if (::setsockopt(fd, IPPROTO_TCP, TCP_WINDOW_CLAMP, &small, sizeof small) != 0) {}
+    m_tarpit.emplace_back(fd, wall::now_ms() + tarpit_hold_ms);
+    ++m_c.tarpitted;
+}
+
+void shield_run::release_tarpit(bool all)
+{
+    // Let go with a reset: no FIN handshake and no TIME_WAIT on this side for a banned address.
+    const linger rst{1, 0};
+    const int64_t now = wall::now_ms();
+    while (!m_tarpit.empty() && (all || m_tarpit.front().second <= now))
+    {
+        const int fd = m_tarpit.front().first;
+        if (::setsockopt(fd, SOL_SOCKET, SO_LINGER, &rst, sizeof rst) != 0) {}
+        ::close(fd);
+        m_tarpit.pop_front();
+    }
 }
 
 void shield_run::daemon_ports(const std::vector<uint16_t>& ports)
@@ -1115,6 +1160,8 @@ std::string shield_run::stats() const
     line("never_refused", m_table.refused_never());
     line("evicted", m_table.evicted());
     line("trapped", m_c.trapped);
+    line("tarpitted", m_c.tarpitted);
+    line("tarpit_held", m_tarpit.size());
     line("script_spared", m_c.script_spared);
     for (size_t r = 1; r < reasons; ++r)
         if (m_c.by_reason[r])

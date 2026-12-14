@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -100,6 +101,9 @@ private:
     void open_traps();
     void arm_trap(listener& l);
     void trap_done(listener& l, struct io_uring_cqe* cqe);
+    // A trapped connection held open, its scanner left waiting, the oldest let go when the pit is full.
+    void tarpit(int fd);
+    void release_tarpit(bool all);
 
     // What is never banned.
     void build_never();
@@ -147,6 +151,9 @@ private:
     std::vector<std::unique_ptr<listener>> m_traps;
     std::vector<uint16_t> m_trap_ports;
     std::vector<uint16_t> m_daemon_ports;
+    // The tarpit: descriptors of trapped connections and when each is let go, oldest first.
+    std::deque<std::pair<int, int64_t>> m_tarpit;
+    size_t m_tarpit_max{0};
 
     std::vector<list_source> m_lists;
     std::thread m_fetcher;
@@ -176,7 +183,7 @@ private:
     struct counters
     {
         uint64_t reports{0}, bad_reports{0}, banned{0}, unbanned{0}, from_nodes{0}, to_nodes{0}, node_dropped{0},
-            trapped{0}, script_spared{0};
+            trapped{0}, script_spared{0}, tarpitted{0};
         std::array<uint64_t, reasons> by_reason{};
     } m_c;
 };
