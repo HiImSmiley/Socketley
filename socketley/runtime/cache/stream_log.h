@@ -13,18 +13,21 @@
 #include "../../shared/ipc/cache_command.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/nh_hash.h"
+#include "../../shared/util/wall_clock.h"
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <new>
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -177,6 +180,10 @@ public:
         uint64_t  count{0};
         consumer* owner{nullptr};
         std::set<stream_id>::iterator in_owner;   // this id in owner->pel, valid while owner is set
+        // The group's pending entries in delivery order, released ones (XNACK) first, which XREADGROUP CLAIM walks.
+        stream_id id;
+        nack*     t_prev{nullptr};
+        nack*     t_next{nullptr};
     };
     using pel_map      = std::map<stream_id, nack>;
     using consumer_map = std::map<std::string, consumer, std::less<>>;
@@ -287,6 +294,10 @@ public:
         pel_map      pel;
         pel_index    ix;                   // pel by id, see pel_index
         consumer_map consumers;
+        // The delivery-ordered list through `pel`, and the last of the released entries at its head.
+        nack*        t_head{nullptr};
+        nack*        t_tail{nullptr};
+        nack*        t_nacked{nullptr};
     };
     using group_map = std::map<std::string, group, std::less<>>;
 
@@ -770,6 +781,7 @@ public:
         {
             const size_t k = g.ix.locate(id);
             const auto at = g.ix.at(k);
+            t_unlink(g, at->second);
             g.ix.erase_at(k);
             g.pel.erase(at);
         }
@@ -789,10 +801,17 @@ public:
     // and restarted, as XREADGROUP does it.
     nack& deliver(group& g, stream_id id, consumer& c, int64_t now_ms)
     {
+        const size_t before = g.pel.size();
         nack& n = pending_entry(g, id);
         move_nack(id, n, c);
-        n.delivery_ms = now_ms;
         n.count = 1;
+        if (g.pel.size() != before)
+        {
+            n.delivery_ms = now_ms;
+            t_insert_after(g, g.t_tail, n);
+        }
+        else
+            set_delivery(g, n, now_ms);
         return n;
     }
 
@@ -806,8 +825,69 @@ public:
         {
             n.delivery_ms = now_ms;
             n.count = 1;
+            t_insert_sorted(g, n);
         }
         return n;
+    }
+
+    // A pending entry's delivery time changed, and its place in the delivery order with it (pelListUpdate).
+    void set_delivery(group& g, nack& n, int64_t ms)
+    {
+        t_unlink(g, n);
+        n.delivery_ms = ms;
+        t_insert_sorted(g, n);
+    }
+
+    // XNACK: `n` taken from its consumer and put at the end of the released entries at the head of the order, its
+    // delivery time 0 so any CLAIM finds it idle.
+    void release(group& g, nack& n)
+    {
+        if (n.owner)
+        {
+            n.owner->pel.erase(n.in_owner);
+            m_heap -= cpel_node_bytes;
+            n.owner = nullptr;
+        }
+        t_unlink(g, n);
+        n.delivery_ms = 0;
+        t_insert_after(g, g.t_nacked, n);
+        g.t_nacked = &n;
+    }
+
+    // XNACK FORCE: a released entry for `id`, which nobody holds pending, with no delivery behind it.
+    nack& release_new(group& g, stream_id id)
+    {
+        nack& n = pending_entry(g, id);
+        n.count = 0;
+        n.delivery_ms = 0;
+        t_insert_after(g, g.t_nacked, n);
+        g.t_nacked = &n;
+        return n;
+    }
+
+    // How many released entries lead the order (Redis's nacked-count).
+    static uint64_t nacked_count(const group& g)
+    {
+        uint64_t k = 0;
+        if (g.t_nacked)
+            for (const nack* n = g.t_head; n; n = n->t_next)
+            {
+                ++k;
+                if (n == g.t_nacked) break;
+            }
+        return k;
+    }
+
+    // Whether `n` is among the released entries at the head of the order.
+    static bool is_released(const group& g, const nack& n)
+    {
+        if (!g.t_nacked) return false;
+        for (const nack* p = g.t_head; p; p = p->t_next)
+        {
+            if (p == &n) return true;
+            if (p == g.t_nacked) break;
+        }
+        return false;
     }
 
     // `n`, pending under `id`, handed to `c`.
@@ -836,6 +916,7 @@ public:
             o->pel.erase(it->second.in_owner);
             m_heap -= cpel_node_bytes;
         }
+        t_unlink(g, it->second);
         g.ix.erase_at(k);
         g.pel.erase(it);
         m_heap -= nack_node_bytes;
@@ -859,8 +940,8 @@ public:
             return true;
         });
         put_u32(out, static_cast<uint32_t>(group_count()));
-        if (!m_groups) return;
-        for (const auto& [gname, g] : *m_groups)
+        const group_map none;
+        for (const auto& [gname, g] : m_groups ? *m_groups : none)
         {
             put_bytes(out, gname);
             put_id(out, g.last);
@@ -874,17 +955,181 @@ public:
                 put_u64(out, static_cast<uint64_t>(c.seen_ms));
                 put_u64(out, static_cast<uint64_t>(c.active_ms));
             }
+            // In delivery order, so a load rebuilds the order as it was; a released entry has no owner and
+            // is marked as released.
             put_u64(out, g.pel.size());
-            for (const auto& [id, n] : g.pel)
+            bool released = g.t_nacked != nullptr;
+            for (const nack* n = g.t_head; n; n = n->t_next)
             {
-                const auto oi = index.find(n.owner);
-                put_id(out, id);
-                put_u32(out, oi == index.end() ? UINT32_MAX : oi->second);
-                put_u64(out, static_cast<uint64_t>(n.delivery_ms));
-                put_u64(out, n.count);
+                const auto oi = index.find(n->owner);
+                put_id(out, n->id);
+                put_u32(out, released ? owner_released : oi == index.end() ? owner_none : oi->second);
+                put_u64(out, static_cast<uint64_t>(n->delivery_ms));
+                put_u64(out, n->count);
+                if (n == g.t_nacked) released = false;
+            }
+        }
+        // The producers' ids after the groups, a section older dumps do not have.
+        if (!m_idmp) return;
+        put_u32(out, idmp_magic);
+        put_u64(out, m_idmp->duration_s);
+        put_u64(out, m_idmp->maxsize);
+        put_u64(out, m_idmp->added);
+        put_u64(out, m_idmp->duplicates);
+        put_u32(out, static_cast<uint32_t>(m_idmp->producers.size()));
+        for (const auto& [pid, pr] : m_idmp->producers)
+        {
+            put_bytes(out, pid);
+            put_u32(out, static_cast<uint32_t>(pr.order.size()));
+            for (const idmp_item& it : pr.order)
+            {
+                put_bytes(out, it.iid);
+                put_id(out, it.id);
             }
         }
     }
+
+    // ─── Idempotent producers (XADD IDMP and IDMPAUTO, Redis 8.6) ──────────
+
+    struct idmp_item
+    {
+        std::string iid;
+        stream_id   id;
+    };
+    struct idmp_producer
+    {
+        std::list<idmp_item> order;   // oldest first, the order they expire and are evicted in
+        std::unordered_map<std::string_view, std::list<idmp_item>::iterator> by_iid;
+    };
+    static constexpr uint64_t idmp_default = 100;
+    struct idmp_state
+    {
+        uint64_t duration_s{idmp_default};
+        uint64_t maxsize{idmp_default};
+        uint64_t added{0};
+        uint64_t duplicates{0};
+        int64_t  swept_ms{0};          // when ids were last let go, at most once a tick as Redis's cron does
+        std::map<std::string, idmp_producer, std::less<>> producers;
+    };
+
+    uint64_t idmp_duration()   const { return m_idmp ? m_idmp->duration_s : idmp_default; }
+    uint64_t idmp_maxsize()    const { return m_idmp ? m_idmp->maxsize : idmp_default; }
+    uint64_t idmp_added()      const { return m_idmp ? m_idmp->added : 0; }
+    uint64_t idmp_duplicates() const { return m_idmp ? m_idmp->duplicates : 0; }
+
+    // A new stream's settings, the server's stream-idmp-duration and stream-idmp-maxsize when it was made.
+    void idmp_defaults(uint64_t duration_s, uint64_t maxsize)
+    {
+        if (duration_s == idmp_default && maxsize == idmp_default) return;
+        idmp_state& st = idmp();
+        st.duration_s = duration_s;
+        st.maxsize = maxsize;
+    }
+
+    // XCFGSET: true when a value changed, which forgets every producer, -1 for one not given.
+    bool idmp_configure(int64_t duration_s, int64_t maxsize)
+    {
+        const bool d = duration_s >= 0 && static_cast<uint64_t>(duration_s) != idmp_duration();
+        const bool m = maxsize >= 0 && static_cast<uint64_t>(maxsize) != idmp_maxsize();
+        if (!d && !m) return false;
+        idmp_state& st = idmp();
+        if (d) st.duration_s = static_cast<uint64_t>(duration_s);
+        if (m) st.maxsize = static_cast<uint64_t>(maxsize);
+        idmp_clear();
+        return true;
+    }
+
+    // The entry `iid` of producer `pid` became, once the ids older than the duration are let go; a hit is a
+    // duplicate and counted as one when `count` says so.
+    bool idmp_find(std::string_view pid, std::string_view iid, int64_t now_ms, stream_id& id, bool count)
+    {
+        if (!m_idmp) return false;
+        idmp_expire(now_ms);
+        const auto pi = m_idmp->producers.find(pid);
+        if (pi == m_idmp->producers.end()) return false;
+        const auto it = pi->second.by_iid.find(iid);
+        if (it == pi->second.by_iid.end()) return false;
+        id = it->second->id;
+        if (count) ++m_idmp->duplicates;
+        return true;
+    }
+
+    // `iid` of producer `pid` is the entry `id`, a mapping still held for it replaced, and the oldest let go past
+    // the stream's maxsize.
+    void idmp_insert(std::string_view pid, std::string_view iid, stream_id id)
+    {
+        idmp_state& st = idmp();
+        auto pi = st.producers.find(pid);
+        if (pi == st.producers.end())
+        {
+            pi = st.producers.emplace(std::string(pid), idmp_producer{}).first;
+            m_heap += idmp_producer_bytes + name_bytes(pid.size());
+        }
+        idmp_producer& p = pi->second;
+        ++st.added;
+        if (st.swept_ms == 0) st.swept_ms = socketley::wall::now_ms();
+        if (const auto old = p.by_iid.find(iid); old != p.by_iid.end())
+        {
+            // The newest is updated in place, as Redis does; an older one moves to the end.
+            if (std::next(old->second) == p.order.end()) { old->second->id = id; return; }
+            idmp_drop(p, old->second);
+        }
+        p.order.push_back({ std::string(iid), id });
+        p.by_iid.emplace(p.order.back().iid, std::prev(p.order.end()));
+        m_heap += idmp_item_bytes(iid.size());
+        while (p.by_iid.size() > st.maxsize) idmp_drop(p, p.order.begin());
+    }
+
+    // Redis lets ids go in its cron once a second, so one past the duration is still found until then.
+    static constexpr int64_t idmp_tick_ms = 1000;
+
+    // Lets go of every id older than the duration, oldest first per producer, and of producers left with none.
+    void idmp_expire(int64_t now_ms)
+    {
+        if (!m_idmp || m_idmp->producers.empty() || !idmp_due(now_ms)) return;
+        m_idmp->swept_ms = now_ms;
+        const int64_t edge = now_ms - static_cast<int64_t>(m_idmp->duration_s * 1000);
+        for (auto pi = m_idmp->producers.begin(); pi != m_idmp->producers.end();)
+        {
+            idmp_producer& p = pi->second;
+            while (!p.order.empty() && static_cast<int64_t>(p.order.front().id.ms) <= edge) idmp_drop(p, p.order.begin());
+            if (p.order.empty())
+            {
+                m_heap -= idmp_producer_bytes + name_bytes(pi->first.size());
+                pi = m_idmp->producers.erase(pi);
+            }
+            else
+                ++pi;
+        }
+    }
+
+    // How many producers and ids XINFO STREAM counts, those past the duration already gone.
+    void idmp_tracked(int64_t now_ms, uint64_t& pids, uint64_t& iids) const
+    {
+        pids = iids = 0;
+        if (!m_idmp) return;
+        const int64_t edge = idmp_due(now_ms) ? now_ms - static_cast<int64_t>(m_idmp->duration_s * 1000) : INT64_MIN;
+        for (const auto& [name, p] : m_idmp->producers)
+        {
+            uint64_t gone = 0;
+            for (const idmp_item& it : p.order)
+            {
+                if (static_cast<int64_t>(it.id.ms) > edge) break;
+                ++gone;
+            }
+            if (gone == p.order.size()) continue;
+            ++pids;
+            iids += p.order.size() - gone;
+        }
+    }
+
+    // The producers and their ids as they stand, for a rewrite of the journal.
+    const idmp_state* idmp_view() const { return m_idmp.get(); }
+
+    // The owner index of a pending entry nobody holds, and of one XNACK released.
+    static constexpr uint32_t owner_none = UINT32_MAX;
+    static constexpr uint32_t owner_released = UINT32_MAX - 1;
+    static constexpr uint32_t idmp_magic = 0x504d4449;   // "IDMP"
 
     // Into an empty stream, false for bytes serialize() could not have written.
     bool deserialize(std::string_view in)
@@ -953,13 +1198,42 @@ public:
                 if (!get_id(p, end, id) || !get_u32(p, end, owner) || !get_u64(p, end, when)
                     || !get_u64(p, end, count))
                     return false;
-                if (owner >= cons.size() || g->ix.locate(id) != pel_index::npos) return false;
+                if (g->ix.locate(id) != pel_index::npos) return false;
+                if (owner == owner_released)
+                {
+                    release_new(*g, id).count = count;
+                    continue;
+                }
+                if (owner != owner_none && owner >= cons.size()) return false;
                 nack& nk = force_nack(*g, id, static_cast<int64_t>(when));
-                move_nack(id, nk, *cons[owner]);
-                nk.delivery_ms = static_cast<int64_t>(when);
+                if (owner != owner_none) move_nack(id, nk, *cons[owner]);
                 nk.count = count;
             }
         }
+        if (p == end) return true;
+        uint32_t magic = 0, np = 0;
+        uint64_t dur = 0, maxsize = 0, iadded = 0, idups = 0;
+        if (!get_u32(p, end, magic) || magic != idmp_magic || !get_u64(p, end, dur) || !get_u64(p, end, maxsize)
+            || !get_u64(p, end, iadded) || !get_u64(p, end, idups) || !get_u32(p, end, np) || dur == 0 || maxsize == 0)
+            return false;
+        idmp_state& st = idmp();
+        st.duration_s = dur;
+        st.maxsize = maxsize;
+        for (uint32_t k = 0; k < np; ++k)
+        {
+            std::string_view pid;
+            uint32_t ni = 0;
+            if (!get_bytes(p, end, pid) || !get_u32(p, end, ni) || ni > static_cast<size_t>(end - p) / 20) return false;
+            for (uint32_t j = 0; j < ni; ++j)
+            {
+                std::string_view iid;
+                stream_id id;
+                if (!get_bytes(p, end, iid) || !get_id(p, end, id)) return false;
+                idmp_insert(pid, iid, id);
+            }
+        }
+        st.added = iadded;
+        st.duplicates = idups;
         return p == end;
     }
 
@@ -972,10 +1246,82 @@ private:
         // Deliveries come in id order, so the new id is usually past every pending one.
         const auto it = (g.pel.empty() || g.pel.rbegin()->first < id) ? g.pel.emplace_hint(g.pel.end(), id, nack{})
                                                                      : g.pel.emplace(id, nack{}).first;
+        it->second.id = id;
         const size_t ix_before = g.ix.heap_bytes();
         g.ix.insert(it);
         m_heap += nack_node_bytes + (g.ix.heap_bytes() - ix_before);
         return it->second;
+    }
+
+    // Whether a tick has passed since the last sweep; the first look only starts the clock.
+    bool idmp_due(int64_t now_ms) const
+    {
+        return m_idmp->swept_ms != 0 && now_ms - m_idmp->swept_ms >= idmp_tick_ms;
+    }
+
+    idmp_state& idmp()
+    {
+        if (!m_idmp)
+        {
+            m_idmp = std::make_unique<idmp_state>();
+            m_heap += malloc_chunk_bytes(sizeof(idmp_state));
+        }
+        return *m_idmp;
+    }
+
+    void idmp_drop(idmp_producer& p, std::list<idmp_item>::iterator it)
+    {
+        m_heap -= idmp_item_bytes(it->iid.size());
+        p.by_iid.erase(it->iid);
+        p.order.erase(it);
+    }
+
+    void idmp_clear()
+    {
+        if (!m_idmp) return;
+        for (const auto& [name, p] : m_idmp->producers)
+        {
+            m_heap -= idmp_producer_bytes + name_bytes(name.size());
+            for (const idmp_item& it : p.order) m_heap -= idmp_item_bytes(it.iid.size());
+        }
+        m_idmp->producers.clear();
+    }
+
+    // ─── The delivery order (Redis's PEL time list) ─────────────────────────
+
+    static void t_insert_after(group& g, nack* after, nack& n)
+    {
+        n.t_prev = after;
+        n.t_next = after ? after->t_next : g.t_head;
+        if (n.t_next) n.t_next->t_prev = &n;
+        else          g.t_tail = &n;
+        if (after) after->t_next = &n;
+        else       g.t_head = &n;
+    }
+
+    static void t_unlink(group& g, nack& n)
+    {
+        const bool linked = n.t_prev || n.t_next || g.t_head == &n;
+        if (!linked) return;
+        if (g.t_nacked == &n) g.t_nacked = n.t_prev;
+        if (n.t_prev) n.t_prev->t_next = n.t_next;
+        else          g.t_head = n.t_next;
+        if (n.t_next) n.t_next->t_prev = n.t_prev;
+        else          g.t_tail = n.t_prev;
+        n.t_prev = n.t_next = nullptr;
+    }
+
+    // By delivery time from the tail back, never into the released entries at the head (pelListInsertSorted).
+    static void t_insert_sorted(group& g, nack& n)
+    {
+        if (!g.t_head || n.delivery_ms >= g.t_tail->delivery_ms)
+        {
+            t_insert_after(g, g.t_tail, n);
+            return;
+        }
+        nack* at = g.t_tail;
+        while (at && at != g.t_nacked && at->delivery_ms > n.delivery_ms) at = at->t_prev;
+        t_insert_after(g, at, n);
     }
 
     struct block
@@ -998,6 +1344,14 @@ private:
     static constexpr size_t consumer_node_bytes = malloc_chunk_bytes(rb_node + sizeof(consumer_map::value_type));
     static constexpr size_t nack_node_bytes     = malloc_chunk_bytes(rb_node + sizeof(pel_map::value_type));
     static constexpr size_t cpel_node_bytes     = malloc_chunk_bytes(rb_node + sizeof(stream_id));
+    static constexpr size_t idmp_producer_bytes =
+        malloc_chunk_bytes(rb_node + sizeof(std::pair<const std::string, idmp_producer>)) + malloc_chunk_bytes(8);
+    // An id's list node, its hash node and bucket, and its text when that outgrows the string's own buffer.
+    static size_t idmp_item_bytes(size_t len)
+    {
+        return malloc_chunk_bytes(16 + sizeof(idmp_item)) + malloc_chunk_bytes(16 + sizeof(std::string_view) + 8) + 8
+             + name_bytes(len);
+    }
 
     static size_t heap(size_t n) { return n ? malloc_chunk_bytes(n) : 0; }
     static size_t name_bytes(size_t len)
@@ -1250,6 +1604,7 @@ private:
         for (size_t b = m_head; b < m_blocks.size(); ++b) std::free(m_blocks[b].buf);
         m_blocks.clear();
         m_groups.reset();
+        m_idmp.reset();
     }
 
     void steal(stream_log& o) noexcept
@@ -1262,6 +1617,7 @@ private:
         m_last_live = o.m_last_live;
         m_max_deleted = o.m_max_deleted;
         m_groups = std::move(o.m_groups);
+        m_idmp = std::move(o.m_idmp);
         m_heap = o.m_heap;
         o.m_blocks.clear();
         o.m_head = 0;
@@ -1313,5 +1669,6 @@ private:
     stream_id                  m_last_live;
     stream_id                  m_max_deleted;
     std::unique_ptr<group_map> m_groups;
+    std::unique_ptr<idmp_state> m_idmp;           // none until a producer or a setting needs one
     size_t                     m_heap{0};
 };

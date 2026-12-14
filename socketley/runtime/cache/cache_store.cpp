@@ -3386,6 +3386,19 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         const std::string last = st.last_id().str(), maxdel = st.max_deleted().str(),
                           added = std::to_string(st.entries_added());
         record({ "XSETID", key, last, "ENTRIESADDED", added, "MAXDELETEDID", maxdel });
+        if (const stream_log::idmp_state* im = st.idmp_view())
+        {
+            const std::string d = std::to_string(im->duration_s), m = std::to_string(im->maxsize);
+            record({ "XCFGSET", key, "IDMP-DURATION", d, "IDMP-MAXSIZE", m });
+            for (const auto& [pid, pr] : im->producers)
+                for (const stream_log::idmp_item& it : pr.order)
+                {
+                    stream_log::entry e;
+                    if (!st.find(it.id, e)) continue;
+                    const std::string idt = it.id.str();
+                    record({ "XIDMPRECORD", key, pid, it.iid, idt });
+                }
+        }
         if (!st.groups()) continue;
         for (const auto& [gname, g] : *st.groups())
         {
@@ -3396,12 +3409,15 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
                 const std::string seen = std::to_string(c.seen_ms), active = std::to_string(c.active_ms);
                 record({ "XCONSUMER", key, gname, cname, seen, active });
             }
-            for (const auto& [id, n] : g.pel)
+            // In delivery order, so the follower's order is the same; a released entry is recorded as one.
+            bool released = g.t_nacked != nullptr;
+            for (const stream_log::nack* n = g.t_head; n; n = n->t_next)
             {
-                if (!n.owner) continue;
-                const std::string idt = id.str(), when = std::to_string(n.delivery_ms),
-                                  count = std::to_string(n.count);
-                record({ "XNACK", key, gname, n.owner->name, idt, when, count });
+                const std::string idt = n->id.str(), when = std::to_string(n->delivery_ms),
+                                  count = std::to_string(n->count);
+                if (released)                record({ "XNACK", key, gname, "", idt, "0", count, "RELEASED" });
+                else if (n->owner)           record({ "XNACK", key, gname, n->owner->name, idt, when, count });
+                if (n == g.t_nacked) released = false;
             }
         }
     }

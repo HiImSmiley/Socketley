@@ -142,7 +142,91 @@ R xgroup create er2 g 0 mkstream entriesread 5 >/dev/null
 eq 'MKSTREAM caps it at nought' "$(R xinfo groups er2)" "name|g|consumers|0|pending|0|last-delivered-id|0-0|entries-read|0|lag|0"
 R del er er2 >/dev/null
 
+echo "--- 2c. XNACK and XREADGROUP CLAIM (Redis 8.8), the answers of redis-server 8.12.2 ---"
+R del nk >/dev/null
+R xadd nk 1-0 f v1 >/dev/null; R xadd nk 2-0 f v2 >/dev/null; R xadd nk 3-0 f v3 >/dev/null; R xadd nk 4-0 f v4 >/dev/null
+R xgroup create nk g 0 >/dev/null
+R xreadgroup group g c1 count 3 streams nk '>' >/dev/null
+eq 'XNACK nk g FAIL IDS 2 1-0 2-0' "$(R XNACK nk g FAIL IDS 2 1-0 2-0)" '2'
+eq 'XNACK nk g SILENT IDS 1 3-0 RETRYCOUNT 7' "$(R XNACK nk g SILENT IDS 1 3-0 RETRYCOUNT 7)" '1'
+eq 'XNACK nk g FATAL IDS 1 4-0 FORCE' "$(R XNACK nk g FATAL IDS 1 4-0 FORCE)" '1'
+eq 'XNACK nk g FAIL IDS 1 9-0 FORCE' "$(R XNACK nk g FAIL IDS 1 9-0 FORCE)" '0'
+eq 'XPENDING nk g' "$(R XPENDING nk g)" '4|1-0|4-0'
+eq 'XPENDING nk g - + 10' "$(R XPENDING nk g - + 10)" '1-0||-1|1|2-0||-1|1|3-0||-1|7|4-0||-1|9223372036854775807'
+eq 'XPENDING nk g IDLE 100000 - + 10' "$(R XPENDING nk g IDLE 100000 - + 10)" '1-0||-1|1|2-0||-1|1|3-0||-1|7|4-0||-1|9223372036854775807'
+eq 'xinfo groups nk' "$(R xinfo groups nk)" 'name|g|consumers|1|pending|4|last-delivered-id|3-0|entries-read|3|lag|1'
+eq 'nacked-count' "$(R xinfo stream nk full | tr '\n' ' ' | grep -o 'nacked-count|[0-9]*')" 'nacked-count|4'
+eq 'XNACK nk g PANIC IDS 1 1-0' "$(R XNACK nk g PANIC IDS 1 1-0)" 'ERR mode must be SILENT, FAIL, or FATAL'
+eq 'XNACK nk g FAIL IDS 0 1-0' "$(R XNACK nk g FAIL IDS 0 1-0)" 'ERR numids must be a positive integer'
+eq 'XNACK nk g FAIL IDS 3 1-0' "$(R XNACK nk g FAIL IDS 3 1-0)" 'ERR number of IDs doesn'"'"'t match numids'
+eq 'XNACK nk g FAIL IDS 1 1-0 RETRYCOUNT -1' "$(R XNACK nk g FAIL IDS 1 1-0 RETRYCOUNT -1)" 'ERR Invalid RETRYCOUNT value, must be >= 0'
+eq 'XNACK nk g FAIL FORCE 1-0 x' "$(R XNACK nk g FAIL FORCE 1-0 x)" 'ERR Unrecognized XNACK option '"'"'1-0'"'"''
+eq 'XNACK nk g FAIL FORCE RETRYCOUNT 1' "$(R XNACK nk g FAIL FORCE RETRYCOUNT 1)" 'ERR syntax error, expected IDS keyword'
+eq 'XNACK nk nog FAIL IDS 1 1-0' "$(R XNACK nk nog FAIL IDS 1 1-0)" 'NOGROUP No such key '"'"'nk'"'"' or consumer group '"'"'nog'"'"''
+# The idle time of a released entry is the whole clock, so it is left out.
+eq 'XREADGROUP CLAIM 0 takes the released entries first' \
+   "$(R XREADGROUP GROUP g c2 CLAIM 0 COUNT 2 STREAMS nk '>' | awk -F'|' -v OFS='|' '{$5="";$10=""; print}')" 'nk|1-0|f|v1||1|2-0|f|v2||1'
+eq 'XREADGROUP CLAIM x' "$(R XREADGROUP GROUP g c2 CLAIM x STREAMS nk '>')" 'ERR min-idle-time is not an integer or out of range'
+eq 'XREADGROUP CLAIM -1' "$(R XREADGROUP GROUP g c2 CLAIM -1 STREAMS nk '>')" 'ERR min-idle-time must be a positive integer'
+eq 'the claimed are c2'"'"'s, counted once more' "$(R XPENDING nk g - + 10 | awk -F'|' -v OFS='|' '{$3="";$7=""; print}')" '1-0|c2||2|2-0|c2||2|3-0||-1|7|4-0||-1|9223372036854775807'
+R xadd nk 5-0 f v5 >/dev/null
+R xclaim nk g c3 0 4-0 TIME 1000 JUSTID >/dev/null
+eq 'a history read ignores CLAIM' "$(R XREADGROUP GROUP g c3 CLAIM 0 STREAMS nk 0)" 'nk|4-0|f|v4'
+eq 'XNACK nk g FAIL IDS 2 2-0 4-0' "$(R XNACK nk g FAIL IDS 2 2-0 4-0)" '2'
+eq 'XACK nk g 2-0' "$(R XACK nk g 2-0)" '1'
+eq 'XAUTOCLAIM takes released entries' "$(R XAUTOCLAIM nk g c4 0 0-0 COUNT 10 JUSTID)" '0-0|1-0|3-0|4-0'
+eq 'XPENDING nk g' "$(R XPENDING nk g)" '3|1-0|4-0|c4|3'
+# A blocked CLAIM is served by an XNACK, and by the clock once an entry has lain idle long enough.
+R xnack nk g fail ids 1 3-0 >/dev/null
+R xreadgroup group g c4 claim 0 streams nk '>' >/dev/null
+redis-cli -p "$P" xreadgroup group g c5 block 5000 claim 60000 streams nk '>' > "$WORK/blk1" 2>&1 &
+BP=$!
+sleep 0.3
+R xnack nk g silent ids 1 4-0 >/dev/null
+for _ in $(seq 1 40); do kill -0 "$BP" 2>/dev/null || break; sleep 0.1; done
+eq 'an XNACK wakes a blocked CLAIM' "$(paste -sd'|' "$WORK/blk1" | awk -F'|' -v OFS='|' '{$5=""; print}')" 'nk|4-0|f|v4||0'
+t0=$(date +%s%N)
+eq 'the clock wakes it' "$(R xreadgroup group g c6 block 5000 claim 300 streams nk '>' | awk -F'|' -v OFS='|' '{$5="";$10="";$15=""; print}')" 'nk|3-0|f|v3||8|1-0|f|v1||3|5-0|f|v5||1'
+t1=$(( ($(date +%s%N) - t0) / 1000000 ))
+[ "$t1" -lt 3000 ] && ok wake || bad "woken by the clock" "after ${t1} ms"
+R xnack nk g fail ids 1 5-0 force >/dev/null
+for _ in $(seq 1 50); do [ "$(FR xpending nk g - + 10 | awk -F'|' '{print $NF}')" = "1" ] && break; sleep 0.1; done
+eq "the follower holds the same released entries" "$(FR xpending nk g - + 10 | awk -F'|' -v OFS='|' '{for(i=3;i<=NF;i+=4) if($i!="-1") $i=""; print}')" \
+   "$(R xpending nk g - + 10 | awk -F'|' -v OFS='|' '{for(i=3;i<=NF;i+=4) if($i!="-1") $i=""; print}')"
+
+echo "--- 2d. XADD IDMP and IDMPAUTO, XCFGSET (Redis 8.6), the answers of redis-server 8.12.2 ---"
+IDF() { R xinfo stream "$1" | grep -o 'idmp-duration.*iids-duplicates|[0-9]*'; }
+R del im im2 >/dev/null
+A=$(R xadd im idmp p1 i1 '*' f v)
+eq 'a second XADD IDMP answers the first entry' "$(R xadd im idmp p1 i1 '*' f other)" "$A"
+eq 'and adds nothing' "$(R xlen im)" 1
+B=$(R xadd im idmpauto p2 '*' a 1 b 2)
+eq 'IDMPAUTO knows the same fields in any order' "$(R xadd im idmpauto p2 '*' b 2 a 1)" "$B"
+eq 'IDMP with an id' "$(R xadd im idmp p1 i1 1-1 f v)" 'ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs'
+eq 'IDMP twice' "$(R xadd im idmp p1 i1 idmpauto p1 '*' f v)" 'ERR syntax error, IDMP/IDMPAUTO specified multiple times'
+eq 'XINFO STREAM counts producers, ids and duplicates' "$(IDF im)" 'idmp-duration|100|idmp-maxsize|100|pids-tracked|2|iids-tracked|2|iids-added|2|iids-duplicates|2'
+eq 'XCFGSET im IDMP-DURATION 1' "$(R xcfgset im idmp-duration 1)" OK
+eq 'which forgets the ids' "$(IDF im)" 'idmp-duration|1|idmp-maxsize|100|pids-tracked|0|iids-tracked|0|iids-added|2|iids-duplicates|2'
+eq 'XCFGSET im IDMP-DURATION 0' "$(R xcfgset im idmp-duration 0)" 'ERR IDMP-DURATION must be between 1 and 86400 seconds'
+C=$(R xadd im idmp p3 i1 '*' f v)
+sleep 2.2
+D=$(R xadd im idmp p3 i1 '*' f v)
+[ "$C" != "$D" ] && ok expiry || bad "an id past the duration is let go" "both $C"
+R xcfgset im idmp-duration 100 >/dev/null
+E=$(R xadd im idmp p4 i1 '*' f v)
+eq 'XIDMPRECORD with another entry' "$(R xidmprecord im p4 i1 "$A")" 'ERR IID already exists for this producer with a different stream ID'
+eq 'CONFIG SET stream-idmp-maxsize 10001' "$(R config set stream-idmp-maxsize 10001)" "ERR CONFIG SET failed (possibly related to argument 'stream-idmp-maxsize') - argument must be between 1 and 10000 inclusive"
+R config set stream-idmp-maxsize 7 >/dev/null
+R xadd im2 1-1 f v >/dev/null
+eq 'a new stream takes the server'"'"'s settings' "$(IDF im2)" 'idmp-duration|100|idmp-maxsize|7|pids-tracked|0|iids-tracked|0|iids-added|0|iids-duplicates|0'
+R config set stream-idmp-maxsize 100 >/dev/null
+for _ in $(seq 1 50); do [ "$(FR xlen im)" = "$(R xlen im)" ] && break; sleep 0.1; done
+eq "the follower holds the same producers" "$(FR xinfo stream im | grep -o 'idmp-duration.*iids-tracked|[0-9]*')" "$(R xinfo stream im | grep -o 'idmp-duration.*iids-tracked|[0-9]*')"
+
 echo "--- 3. across a restart ---"
+IMI=$(IDF im)
+NKP=$(R xpending nk g - + 10 | awk -F'|' -v OFS='|' '{for(i=3;i<=NF;i+=4) if($i!="-1") $i=""; print}')
+NKN=$(R xinfo stream nk full | tr '\n' ' ' | grep -o 'nacked-count|[0-9]*')
 R xadd k 1-1 a 1 >/dev/null; R xadd k 2-1 a 2 >/dev/null; R xadd k 3-1 a 3 >/dev/null
 R xgroup create k g 0 >/dev/null
 R xreadgroup group g c count 2 streams k '>' >/dev/null
@@ -154,6 +238,10 @@ up "$P" || bad "restart" "the cache never came back"
 eq "the stream is back" "$(R xrange k - +)" "2-1|a|2|3-1|a|3"
 eq "with its pending list" "$(R xpending k g)" "1|2-1|2-1|c|1"
 eq "and ACKED still sees it" "$(R xdelex k acked ids 2 2-1 3-1)" "2|2"
+eq "the released entries are back, first in line" "$(R xpending nk g - + 10 | awk -F'|' -v OFS='|' '{for(i=3;i<=NF;i+=4) if($i!="-1") $i=""; print}')" "$NKP"
+eq "the producers are back" "$(IDF im)" "$IMI"
+eq "and still answer a duplicate" "$(R xadd im idmp p4 i1 '*' f again)" "$E"
+eq "and still released" "$(R xinfo stream nk full | tr '\n' ' ' | grep -o 'nacked-count|[0-9]*')" "$NKN"
 
 echo "--- 4. --shards 4 ---"
 "$BIN" create cache r8streams -p "$PS" --shards 4 -s >/dev/null 2>&1 || bad "create sharded" "$(tail -3 "$SOCKETLEY_DLOG")"

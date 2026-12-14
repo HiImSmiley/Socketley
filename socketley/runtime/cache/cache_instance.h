@@ -1348,6 +1348,10 @@ private:
         std::string              consumer;
         uint64_t                 count{0};
         bool                     noack{false};
+        // XREADGROUP CLAIM's min idle time (-1 without), and the wall-clock ms past which a pending entry is
+        // claimable, when the tick runs the read again.
+        int64_t                  claim{-1};
+        int64_t                  claim_due{0};
         // A command of Redis 8's families waiting (BZPOPMIN, BLMPOP, BLMOVE ...): run again as it came when a key
         // it waits on is ready, served when it answers; `timeout_reply` is its answer when the time runs out.
         std::vector<std::string> rerun;
@@ -1506,9 +1510,11 @@ private:
     void stream_signal(std::string_view key);
     void serve_stream_ready();
     void serve_stream_waiter(uint64_t seq, std::string_view key);
+    // When a waiting XREADGROUP CLAIM next finds an entry idle long enough, as Redis's trackStreamClaimTimeouts reckons.
+    int64_t stream_claim_due(const blocked_pop& w, int64_t now_ms);
     bool block_stream(client_connection* conn, const std::string_view* keys, const stream_id* ids,
                       size_t n, std::string_view group, std::string_view consumer,
-                      uint64_t count, bool noack, int64_t timeout_ms);
+                      uint64_t count, bool noack, int64_t timeout_ms, int64_t claim = -1);
     // A reply that did not come from this connection's own command, put on its
     // wire, and what it pipelined behind the wait run.
     void deliver_late(client_connection* c, std::string_view resp_reply);

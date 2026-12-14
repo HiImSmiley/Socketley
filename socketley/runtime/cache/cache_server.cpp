@@ -589,6 +589,10 @@ void cmd_config(ext_ctx& c)
                     if (!notify_bit(ch)) return fail("Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.");
             int64_t n = 0;
             if (name == "maxmemory" && !parse_memory(v, n)) return fail("argument must be a memory value");
+            if (name == "stream-idmp-duration" && (!pi64(v, n) || n < 1 || n > 86400))
+                return fail("argument must be between 1 and 86400 inclusive");
+            if (name == "stream-idmp-maxsize" && (!pi64(v, n) || n < 1 || n > 10000))
+                return fail("argument must be between 1 and 10000 inclusive");
             if (name == "hz" && (!pi64(v, n) || n < 0 || n > 2147483647))
                 return fail("argument must be between 0 and 2147483647 inclusive");
             if ((name == "proto-max-bulk-len" || name == "client-query-buffer-limit") &&

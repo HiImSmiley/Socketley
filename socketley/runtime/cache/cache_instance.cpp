@@ -14149,6 +14149,8 @@ void cache_instance::sweep_blocked()
     // Collected first: forget_waiter rehashes the map it is walking.
     std::vector<uint64_t> expired;
     std::vector<std::pair<uint64_t, std::string>> orphaned;
+    std::vector<uint64_t> claim_due;
+    const int64_t wall_ms = socketley::wall::now_ms();
     for (const auto& [seq, w] : m_blocked)
     {
         // A group reader whose stream was deleted or replaced waits for a
@@ -14158,12 +14160,28 @@ void cache_instance::sweep_blocked()
             const auto gone = std::find_if(w.keys.begin(), w.keys.end(),
                 [&](const std::string& k) { return !m_store.stream_find(k); });
             if (gone != w.keys.end()) { orphaned.emplace_back(seq, *gone); continue; }
+            // An XREADGROUP CLAIM whose oldest pending entry has now lain idle long enough is run again.
+            if (w.claim >= 0 && w.claim_due < wall_ms) claim_due.push_back(seq);
         }
         if (w.deadline.time_since_epoch().count() != 0 && now >= w.deadline)
             expired.push_back(seq);
     }
     for (const auto& [seq, key] : orphaned)
         serve_stream_waiter(seq, key);
+    for (const uint64_t seq : claim_due)
+    {
+        auto bi = m_blocked.find(seq);
+        if (bi == m_blocked.end()) continue;
+        // Copied, because a served waiter is gone with its key list.
+        const std::vector<std::string> keys = bi->second.keys;
+        for (const std::string& k : keys)
+        {
+            serve_stream_waiter(seq, k);
+            if (m_blocked.find(seq) == m_blocked.end()) break;
+        }
+        bi = m_blocked.find(seq);
+        if (bi != m_blocked.end()) bi->second.claim_due = stream_claim_due(bi->second, wall_ms);
+    }
 
     for (const uint64_t seq : expired)
     {

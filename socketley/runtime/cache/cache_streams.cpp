@@ -7,7 +7,9 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/ascii.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/util/xxhash.h"
 
+#include <bit>
 #include <chrono>
 #include <cstring>
 
@@ -74,6 +76,71 @@ void put_entry(std::string& rb, const stream_log::entry& e)
     e.each([&](sv f, sv v) { resp::encode_bulk_into(rb, f); resp::encode_bulk_into(rb, v); });
 }
 
+// An entry as XREADGROUP CLAIM answers it: id, fields, how long it lay idle and how often it was delivered.
+void put_claimed(std::string& rb, const stream_log::entry& e, int64_t idle, int64_t count)
+{
+    rb.append("*4\r\n", 4);
+    put_id(rb, e.id);
+    resp::encode_array_header_into(rb, static_cast<int>(2 * e.pairs()));
+    e.each([&](sv f, sv v) { resp::encode_bulk_into(rb, f); resp::encode_bulk_into(rb, v); });
+    resp::encode_integer_into(rb, idle);
+    resp::encode_integer_into(rb, count);
+}
+
+// A delivery counted, except past FATAL's LLONG_MAX, which stays.
+void bump(uint64_t& count)
+{
+    if (count < static_cast<uint64_t>(INT64_MAX)) ++count;
+}
+
+// When the first pending entry still in the stream was delivered, in the group's delivery order; false for none.
+bool first_delivery(const stream_inner& s, const stream_log::group& g, int64_t& when)
+{
+    for (const stream_log::nack* nk = g.t_head; nk; nk = nk->t_next)
+    {
+        stream_log::entry e;
+        if (!s.find(nk->id, e)) continue;
+        when = nk->delivery_ms;
+        return true;
+    }
+    return false;
+}
+
+// IDMPAUTO's id for a message: 128 bits from its field-value pairs, the same whatever order they come in.
+std::string idmp_auto_iid(const sv* fv, size_t pairs)
+{
+    uint64_t sum_a = 0, sum_b = 0, xor_a = 0, xor_b = 0;
+    std::string buf;
+    for (size_t i = 0; i < pairs; ++i)
+    {
+        // The field's length between field and value, so "ab"+"c" and "a"+"bc" differ.
+        const sv f = fv[2 * i], v = fv[2 * i + 1];
+        const uint64_t flen = f.size();
+        buf.assign(f.data(), f.size());
+        buf.append(reinterpret_cast<const char*>(&flen), sizeof(flen));
+        buf.append(v.data(), v.size());
+        const uint64_t ha = socketley::xxhash::xxh64(buf.data(), buf.size(), 0x6964'6d70'6175'746full);
+        const uint64_t hb = socketley::xxhash::xxh64(buf.data(), buf.size(), 0x7061'6972'6861'7368ull);
+        sum_a += ha;
+        sum_b += hb;
+        xor_a ^= ha;
+        xor_b ^= hb;
+    }
+    const uint64_t lo = sum_a ^ std::rotl(xor_b, 1), hi = sum_b ^ std::rotl(xor_a, 1);
+    std::string out(16, '\0');
+    std::memcpy(out.data(), &lo, 8);
+    std::memcpy(out.data() + 8, &hi, 8);
+    return out;
+}
+
+// Whether XREADGROUP CLAIM `claim` finds an entry to take now, measured as Redis does, in unsigned milliseconds.
+bool stream_claimable(const stream_inner& s, const stream_log::group& g, int64_t claim, int64_t now)
+{
+    int64_t when = 0;
+    return first_delivery(s, g, when)
+        && static_cast<uint64_t>(now) - static_cast<uint64_t>(when) >= static_cast<uint64_t>(claim);
+}
+
 void put_null(std::string& rb)       { rb.append("$-1\r\n", 5); }
 void put_null_array(std::string& rb) { rb.append("*-1\r\n", 5); }
 
@@ -96,6 +163,10 @@ struct trim_args
     bool      seq_given{true};
     stream_id id;
     int       strategy{-1};   // KEEPREF (0, the default), DELREF (1) or ACKED (2)
+    // XADD's IDMP producer and id, or IDMPAUTO's producer with the id taken from the fields.
+    sv        idmp_pid;
+    sv        idmp_iid;
+    bool      idmp_auto{false};
 };
 
 // The trim `t` asks for, by its strategy.
@@ -106,7 +177,8 @@ uint64_t run_trim(stream_inner& st, const trim_args& t)
 
 // Redis's streamParseAddOrTrimArgsOrReply, answering the id's position or -1
 // with the error already written.
-int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb)
+// `obey` is a record's XADD, whose IDMP comes with the id its primary gave it.
+int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb, bool obey = false)
 {
     using by = stream_log::trim_by;
     bool limit_given = false;
@@ -156,9 +228,34 @@ int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb)
             t.strategy = iequals(o, "keepref") ? 0 : iequals(o, "delref") ? 1 : 2;
         else if (xadd && iequals(o, "nomkstream"))
             t.nomkstream = true;
+        else if (xadd && ((iequals(o, "idmpauto") && more) || (iequals(o, "idmp") && more >= 2)))
+        {
+            const bool autoid = iequals(o, "idmpauto");
+            if (!t.idmp_pid.empty() || t.idmp_auto)
+            {
+                err(rb, "syntax error, IDMP/IDMPAUTO specified multiple times");
+                return -1;
+            }
+            if (a[i + 1].empty())
+            {
+                err(rb, autoid ? "syntax error, IDMPAUTO requires a non-empty producer ID"
+                               : "syntax error, IDMP requires a non-empty producer ID");
+                return -1;
+            }
+            if (!autoid && a[i + 2].empty()) { err(rb, "syntax error, IDMP requires a non-empty idempotent ID"); return -1; }
+            t.idmp_pid = a[i + 1];
+            t.idmp_auto = autoid;
+            if (!autoid) t.idmp_iid = a[i + 2];
+            i += autoid ? 1 : 2;
+        }
         else if (xadd)
         {
             if (!stream_parse_id(o, t.id, 0, true, &t.seq_given)) { err(rb, bad_id); return -1; }
+            if (!t.idmp_pid.empty() && !obey)
+            {
+                err(rb, "syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs");
+                return -1;
+            }
             t.id_given = true;
             break;
         }
@@ -264,6 +361,13 @@ struct stream_commands
         ci.stream_repl(key, { "XCONSUMER", key, gname, c.name, seen, active });
     }
 
+    void repl_released(sv key, sv gname, stream_id id, const stream_log::nack& n)
+    {
+        if (!logging()) return;
+        const std::string idt = id_text(id), count = std::to_string(n.count);
+        ci.stream_repl(key, { "XNACK", key, gname, "", idt, "0", count, "RELEASED" });
+    }
+
     void repl_nack(sv key, sv gname, sv cname, stream_id id, const stream_log::nack& n)
     {
         if (!logging()) return;
@@ -279,7 +383,7 @@ struct stream_commands
         if (argc < 5) { err_arity(rb, "xadd"); return; }
         if (readonly()) return;
         trim_args t;
-        const int idpos = parse_trim(a, argc, true, t, rb);
+        const int idpos = parse_trim(a, argc, true, t, rb, ci.m_stream_internal);
         if (idpos < 0) return;
         const int fpos = idpos + 1;
         if (argc - fpos < 2 || (argc - fpos) % 2) { err_arity(rb, "xadd"); return; }
@@ -294,6 +398,19 @@ struct stream_commands
         stream_inner* s = lookup(key, bad);
         if (bad) return;
         if (!s && t.nomkstream) { put_null(rb); return; }
+
+        // An id this producer already sent answers the entry it became, and adds nothing (a record's always adds).
+        const int64_t now_ms = socketley::wall::now_ms();
+        std::string auto_iid;
+        if (t.idmp_auto) auto_iid = idmp_auto_iid(a + fpos, static_cast<size_t>(argc - fpos) / 2);
+        const sv iid = t.idmp_auto ? sv(auto_iid) : t.idmp_iid;
+        if (s && !t.idmp_pid.empty() && !t.id_given)
+        {
+            stream_id was;
+            bool dup = false;
+            ci.m_store.stream_change(key, *s, [&](stream_inner& st) { dup = st.idmp_find(t.idmp_pid, iid, now_ms, was, true); });
+            if (dup) { put_id(rb, was); return; }
+        }
 
         const stream_id last = s ? s->last_id() : stream_id{};
         if (last == stream_id::max())
@@ -331,6 +448,7 @@ struct stream_commands
         const size_t pairs = static_cast<size_t>(argc - fpos) / 2;
         const size_t growth = s ? s->append_growth(id, a + fpos, pairs)
                                 : stream_inner{}.append_growth(id, a + fpos, pairs);
+        const bool made = !s;
         if (!s)                                        s = ci.m_store.stream_make(key, growth);
         else if (ci.m_store.stream_admit(key, growth)) s = ci.m_store.stream_find(key);
         else                                           s = nullptr;
@@ -338,7 +456,9 @@ struct stream_commands
 
         uint64_t trimmed = 0;
         ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
+            if (made) st.idmp_defaults(idmp_setting("stream-idmp-duration"), idmp_setting("stream-idmp-maxsize"));
             st.append(id, a + fpos, pairs);
+            if (!t.idmp_pid.empty()) st.idmp_insert(t.idmp_pid, iid, id);
             if (t.spec.by != stream_log::trim_by::none) trimmed = run_trim(st, t);
         });
         char idb[stream_id::text_max];
@@ -351,6 +471,12 @@ struct stream_commands
             r.reserve(static_cast<size_t>(argc - fpos) + 3);
             r.push_back("XADD");
             r.push_back(key);
+            if (!t.idmp_pid.empty())
+            {
+                r.push_back("IDMP");
+                r.push_back(t.idmp_pid);
+                r.push_back(iid);
+            }
             r.push_back(ids);
             r.insert(r.end(), a + fpos, a + argc);
             ci.stream_repl(key, r.data(), r.size());
@@ -415,8 +541,11 @@ struct stream_commands
     // a group's deliveries recorded and replicated as they are made.
     // `budget` is MAXSIZE's: once the reply holds that many bytes no further entry is added, and `before` entries
     // were already served by the streams ahead of this one; the answer is how many this stream served.
+    // `claim` is CLAIM's min idle time, -1 without it: pending entries idle that long come first, and with
+    // `claim_only` nothing else does.
     uint64_t serve(sv key, stream_inner& s, stream_id gt, uint64_t count, group* g, sv gname,
-                   sv cname, bool noack, bool history, std::string& out, size_t budget = 0, uint64_t before = 0)
+                   sv cname, bool noack, bool history, std::string& out, size_t budget = 0, uint64_t before = 0,
+                   int64_t claim = -1, bool claim_only = false)
     {
         std::string body;
         uint64_t n = 0;
@@ -451,8 +580,8 @@ struct stream_commands
                         {
                             put_entry(body, e);
                             stream_log::nack* nk = st.find_nack(*g, *it);
-                            nk->delivery_ms = now;
-                            ++nk->count;
+                            st.set_delivery(*g, *nk, now);
+                            bump(nk->count);
                             repl_nack(key, gname, cname, *it, *nk);
                             c->active_ms = now;
                         }
@@ -465,17 +594,42 @@ struct stream_commands
                         ++n;
                     }
                 }
-                else if (gt.incr())
+                else
                 {
+                    if (claim >= 0)
+                    {
+                        // Up to the tail as it stood, since a claimed entry moves to the tail (Redis's loop guard).
+                        stream_log::nack* const tail = g->t_tail;
+                        for (stream_log::nack* nk = g->t_head; nk && more();)
+                        {
+                            stream_log::nack* const next = nk->t_next;
+                            const uint64_t idle = static_cast<uint64_t>(now) - static_cast<uint64_t>(nk->delivery_ms);
+                            if (idle < static_cast<uint64_t>(claim)) break;
+                            stream_log::entry e;
+                            if (st.find(nk->id, e))
+                            {
+                                put_claimed(body, e, static_cast<int64_t>(idle), static_cast<int64_t>(nk->count));
+                                st.move_nack(nk->id, *nk, *c);
+                                bump(nk->count);
+                                st.set_delivery(*g, *nk, now);
+                                c->active_ms = now;
+                                repl_nack(key, gname, cname, nk->id, *nk);
+                                ++n;
+                            }
+                            nk = nk == tail ? nullptr : next;
+                        }
+                    }
                     bool moved = false;
-                    st.walk(gt, stream_id::max(), false, [&](const stream_log::entry& e) {
-                        if (e.id > g->last) { st.advance(*g, e.id); moved = true; }
-                        put_entry(body, e);
-                        if (!noack)
-                            repl_nack(key, gname, cname, e.id, st.deliver(*g, e.id, *c, now));
-                        ++n;
-                        return more();
-                    });
+                    if (!claim_only && more() && gt.incr())
+                        st.walk(gt, stream_id::max(), false, [&](const stream_log::entry& e) {
+                            if (e.id > g->last) { st.advance(*g, e.id); moved = true; }
+                            if (claim >= 0) put_claimed(body, e, 0, 0);
+                            else            put_entry(body, e);
+                            if (!noack)
+                                repl_nack(key, gname, cname, e.id, st.deliver(*g, e.id, *c, now));
+                            ++n;
+                            return more();
+                        });
                     // Only a delivery the group keeps pending makes its consumer active; a NOACK read does not.
                     if (n && !noack) c->active_ms = now;
                     if (moved) repl_group(key, gname, *g);
@@ -494,7 +648,7 @@ struct stream_commands
     {
         if (argc < (grp ? 7 : 4)) { err_arity(rb, grp ? "xreadgroup" : "xread"); return; }
         if (grp && readonly()) return;
-        int64_t timeout = -1, count = 0, maxcount = 0, maxsize = 0;
+        int64_t timeout = -1, count = 0, maxcount = 0, maxsize = 0, claim = -1;
         int sarg = 0, ns = 0;
         bool noack = false, has_group = false;
         sv gname, cname;
@@ -523,10 +677,12 @@ struct stream_commands
                 if (!stream_strict_ll(a[i], v)) { err(rb, not_int); return; }
                 if (v <= 0) { err(rb, mc ? "MAXCOUNT must be a positive integer" : "MAXSIZE must be a positive integer"); return; }
             }
-            else if (iequals(o, "claim") && more && !grp)
+            else if (iequals(o, "claim") && more)
             {
-                err(rb, "The CLAIM option is only supported by XREADGROUP. You called XREAD instead.");
-                return;
+                if (!grp) { err(rb, "The CLAIM option is only supported by XREADGROUP. You called XREAD instead."); return; }
+                ++i;
+                if (!stream_strict_ll(a[i], claim)) { err(rb, "min-idle-time is not an integer or out of range"); return; }
+                if (claim < 0) { err(rb, "min-idle-time must be a positive integer"); return; }
             }
             else if (iequals(o, "streams") && more)
             {
@@ -642,12 +798,16 @@ struct stream_commands
             stream_inner* s = ci.m_store.stream_find(key);
             if (!s) continue;
             stream_id gt = ids[static_cast<size_t>(i)];
-            bool sync = false, history = false;
+            bool sync = false, history = false, claim_only = false;
             group* g = has_group ? groups[static_cast<size_t>(i)] : nullptr;
             if (g)
             {
+                const bool claimable = claim >= 0 && stream_claimable(*s, *g, claim, socketley::wall::now_ms());
                 if (gt != stream_id::max()) sync = history = true;
                 else if (s->size() && s->last_live() > g->last) { sync = true; gt = g->last; }
+                // A history read ignores CLAIM, and so does every stream after it, as in Redis.
+                if (history) claim = -1;
+                else if (!sync && claimable) sync = claim_only = true;
             }
             else if (s->size() && s->last_live() > gt)
                 sync = true;
@@ -671,7 +831,7 @@ struct stream_commands
                 const uint64_t left = static_cast<uint64_t>(maxcount) - total;
                 if (want == 0 || left < want) want = left;
             }
-            total += serve(key, *s, gt, want, g, gname, cname, noack, history, body, budget, total);
+            total += serve(key, *s, gt, want, g, gname, cname, noack, history, body, budget, total, claim, claim_only);
         }
         if (served)
         {
@@ -690,7 +850,7 @@ struct stream_commands
         }
         if (maxcount && (count == 0 || maxcount < count)) count = maxcount;
         ci.block_stream(conn, a + sarg, ids.data(), static_cast<size_t>(ns), gname, cname,
-                        static_cast<uint64_t>(count), noack, timeout);
+                        static_cast<uint64_t>(count), noack, timeout, claim);
     }
 
     // ─── XDEL, XTRIM ────────────────────────────────────────────────────────
@@ -973,6 +1133,7 @@ struct stream_commands
             if (!s) { err_code(rb, oom); return; }
             bool fresh = false;
             ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
+                if (made) st.idmp_defaults(idmp_setting("stream-idmp-duration"), idmp_setting("stream-idmp-maxsize"));
                 entries_read = clamp_read(entries_read, st);
                 fresh = st.create_group(gname, id, entries_read) != nullptr;
             });
@@ -1190,14 +1351,15 @@ struct stream_commands
         body.clear();
         int n = 0;
         const auto one = [&](stream_id id, const stream_log::nack& nk) {
-            if (minidle && now - nk.delivery_ms < minidle) return;
+            // A released entry has no owner and no idle time, and any IDLE filter lets it through.
+            if (nk.owner && minidle && now - nk.delivery_ms < minidle) return;
             ++n;
             --count;
             body.append("*4\r\n", 4);
             put_id(body, id);
             resp::encode_bulk_into(body, nk.owner ? nk.owner->name : sv{});
-            const int64_t idle = now - nk.delivery_ms;
-            resp::encode_integer_into(body, idle < 0 ? 0 : idle);
+            const int64_t idle = nk.owner ? std::max<int64_t>(now - nk.delivery_ms, 0) : -1;
+            resp::encode_integer_into(body, idle);
             resp::encode_integer_into(body, static_cast<int64_t>(nk.count));
         };
         if (only)
@@ -1304,9 +1466,9 @@ struct stream_commands
                     c->seen_ms = now;
                 }
                 st.move_nack(id, *nk, *c);
-                nk->delivery_ms = delivery;
+                st.set_delivery(*g, *nk, delivery);
                 if (retry >= 0) nk->count = static_cast<uint64_t>(retry);
-                else if (!justid) ++nk->count;
+                else if (!justid) bump(nk->count);
                 if (justid) put_id(body, id);
                 else        put_entry(body, e);
                 ++n;
@@ -1379,7 +1541,7 @@ struct stream_commands
                     if (logging()) { const std::string t = id_text(id); ci.stream_repl(key, { "XACK", key, gname, t }); }
                     continue;
                 }
-                if (minidle && now - nk.delivery_ms < minidle) continue;
+                if (nk.owner && minidle && now - nk.delivery_ms < minidle) continue;
                 if (!c)
                 {
                     c = st.find_consumer(*g, cname);
@@ -1387,8 +1549,8 @@ struct stream_commands
                     c->seen_ms = now;
                 }
                 st.move_nack(id, nk, *c);
-                nk.delivery_ms = now;
-                if (!justid) ++nk.count;
+                st.set_delivery(*g, nk, now);
+                if (!justid) bump(nk.count);
                 if (justid) put_id(body, id);
                 else        put_entry(body, e);
                 ++n;
@@ -1538,12 +1700,15 @@ struct stream_commands
         resp::encode_integer_into(rb, static_cast<int64_t>(s->entries_added()));
         resp::encode_bulk_into(rb, "recorded-first-entry-id");
         put_id(rb, s->first_id());
-        // Redis 8.6's idempotent producers, at the defaults and with nothing tracked, as IDMP is not taken here.
-        for (const sv f : { sv("idmp-duration"), sv("idmp-maxsize"), sv("pids-tracked"), sv("iids-tracked"),
-                            sv("iids-added"), sv("iids-duplicates") })
+        uint64_t pids = 0, iids = 0;
+        s->idmp_tracked(socketley::wall::now_ms(), pids, iids);
+        const uint64_t idmp[] = { s->idmp_duration(), s->idmp_maxsize(), pids, iids, s->idmp_added(), s->idmp_duplicates() };
+        const sv idmp_names[] = { "idmp-duration", "idmp-maxsize", "pids-tracked", "iids-tracked", "iids-added",
+                                  "iids-duplicates" };
+        for (size_t k = 0; k < 6; ++k)
         {
-            resp::encode_bulk_into(rb, f);
-            resp::encode_integer_into(rb, f == "idmp-duration" || f == "idmp-maxsize" ? 100 : 0);
+            resp::encode_bulk_into(rb, idmp_names[k]);
+            resp::encode_integer_into(rb, static_cast<int64_t>(idmp[k]));
         }
         if (!full)
         {
@@ -1588,9 +1753,8 @@ struct stream_commands
             put_group_lag(rb, *s, g);
             resp::encode_bulk_into(rb, "pel-count");
             resp::encode_integer_into(rb, static_cast<int64_t>(g.pel.size()));
-            // XNACK's count (Redis 8.8), which nothing here raises.
             resp::encode_bulk_into(rb, "nacked-count");
-            resp::encode_integer_into(rb, 0);
+            resp::encode_integer_into(rb, static_cast<int64_t>(stream_log::nacked_count(g)));
             resp::encode_bulk_into(rb, "pending");
             const uint64_t pn = cap && g.pel.size() > cap ? cap : g.pel.size();
             resp::encode_array_header_into(rb, static_cast<int>(pn));
@@ -1632,25 +1796,198 @@ struct stream_commands
         }
     }
 
+    // ─── XCFGSET, XIDMPRECORD ───────────────────────────────────────────────
+
+    // A server setting for new streams' idempotent producers, its default when it was never set.
+    uint64_t idmp_setting(std::string_view name)
+    {
+        const auto& cfg = ci.xs().config;
+        const auto it = cfg.find(std::string(name));
+        int64_t v = 0;
+        if (it == cfg.end() || !stream_strict_ll(it->second, v) || v < 1) return stream_log::idmp_default;
+        return static_cast<uint64_t>(v);
+    }
+
+    // XCFGSET key [IDMP-DURATION seconds] [IDMP-MAXSIZE entries]: a changed value forgets every producer's ids.
+    void xcfgset(sv* a, int argc)
+    {
+        if (argc < 2) { err_arity(rb, "xcfgset"); return; }
+        if (readonly()) return;
+        bool bad = false;
+        stream_inner* s = lookup(a[1], bad);
+        if (bad) return;
+        if (!s) { err(rb, "no such key"); return; }
+        int64_t duration = -1, maxsize = -1;
+        for (int i = 2; i < argc; ++i)
+        {
+            const bool more = argc - i - 1 > 0;
+            const bool dur = iequals(a[i], "idmp-duration");
+            if ((dur || iequals(a[i], "idmp-maxsize")) && more)
+            {
+                int64_t& v = dur ? duration : maxsize;
+                if (v != -1) { err(rb, dur ? "IDMP-DURATION specified multiple times" : "IDMP-MAXSIZE specified multiple times"); return; }
+                ++i;
+                if (!stream_strict_ll(a[i], v)) { err(rb, not_int); return; }
+                if (dur && (v < 1 || v > 86400)) { err(rb, "IDMP-DURATION must be between 1 and 86400 seconds"); return; }
+                if (!dur && (v < 1 || v > 10000)) { err(rb, "IDMP-MAXSIZE must be between 1 and 10000 entries"); return; }
+            }
+            else { err(rb, syntax); return; }
+        }
+        if (duration == -1 && maxsize == -1) { err(rb, "At least one parameter must be specified"); return; }
+        bool changed = false;
+        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) { changed = st.idmp_configure(duration, maxsize); });
+        resp::encode_ok_into(rb);
+        if (changed && logging())
+        {
+            const std::string d = std::to_string(s->idmp_duration()), m = std::to_string(s->idmp_maxsize());
+            ci.stream_repl(a[1], { "XCFGSET", a[1], "IDMP-DURATION", d, "IDMP-MAXSIZE", m });
+        }
+    }
+
+    // XIDMPRECORD key pid iid id: producer `pid`'s id `iid` is the entry `id`, which must be in the stream.
+    void xidmprecord(sv* a, int argc)
+    {
+        if (argc != 5) { err_arity(rb, "xidmprecord"); return; }
+        if (readonly()) return;
+        stream_id id;
+        if (!stream_parse_id(a[4], id, 0, true, nullptr)) { err(rb, bad_id); return; }
+        if (a[2].empty()) { err(rb, "producer ID must be non-empty"); return; }
+        if (a[3].empty()) { err(rb, "idempotent ID must be non-empty"); return; }
+        bool bad = false;
+        stream_inner* s = lookup(a[1], bad);
+        if (bad) return;
+        if (!s) { err(rb, "no such key"); return; }
+        stream_log::entry e;
+        if (!s->find(id, e)) { err(rb, "No such message in stream"); return; }
+        stream_id was;
+        bool same = false, other = false;
+        ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) {
+            if (st.idmp_find(a[2], a[3], socketley::wall::now_ms(), was, false))
+            {
+                same = was == id;
+                other = !same;
+            }
+            // A record's id replaces one still held here, which its primary had already let go of.
+            if (!same && (!other || ci.m_stream_internal)) st.idmp_insert(a[2], a[3], id);
+        });
+        if (other && !ci.m_stream_internal) { err(rb, "IID already exists for this producer with a different stream ID"); return; }
+        resp::encode_ok_into(rb);
+        if (!same && logging())
+            ci.stream_repl(a[1], { "XIDMPRECORD", a[1], a[2], a[3], a[4] });
+    }
+
+    // ─── XNACK ──────────────────────────────────────────────────────────────
+
+    // XNACK key group SILENT|FAIL|FATAL IDS numids id... [RETRYCOUNT n] [FORCE]: pending entries taken from their
+    // consumers and put first in line for any XREADGROUP CLAIM.
+    void xnack(sv* a, int argc)
+    {
+        if (argc < 7) { err_arity(rb, "xnack"); return; }
+        if (readonly()) return;
+        bool bad = false;
+        stream_inner* s = lookup(a[1], bad);
+        if (bad) return;
+        group* g = s ? s->find_group(a[2]) : nullptr;
+        if (!g) { nogroup_key(a[1], a[2]); return; }
+        enum { silent, fail, fatal } mode;
+        if (iequals(a[3], "silent"))     mode = silent;
+        else if (iequals(a[3], "fail"))  mode = fail;
+        else if (iequals(a[3], "fatal")) mode = fatal;
+        else { err(rb, "mode must be SILENT, FAIL, or FATAL"); return; }
+        int first = 0;
+        int64_t numids = 0, retry = -1;
+        bool force = false;
+        for (int i = 4; i < argc; ++i)
+        {
+            const int more = argc - 1 - i;
+            if (iequals(a[i], "ids") && more)
+            {
+                if (!stream_strict_ll(a[i + 1], numids) || numids < 1 || numids > INT32_MAX)
+                { err(rb, "numids must be a positive integer"); return; }
+                first = i + 2;
+                if (numids > argc - first) { err(rb, "number of IDs doesn't match numids"); return; }
+                i = first + static_cast<int>(numids) - 1;
+            }
+            else if (iequals(a[i], "force")) force = true;
+            else if (iequals(a[i], "retrycount") && more)
+            {
+                ++i;
+                if (!stream_strict_ll(a[i], retry)) { err(rb, not_int); return; }
+                if (retry < 0) { err(rb, "Invalid RETRYCOUNT value, must be >= 0"); return; }
+            }
+            else
+            {
+                rb.append("-ERR Unrecognized XNACK option '");
+                resp::append_one_line(rb, a[i]);
+                rb.append("'\r\n");
+                return;
+            }
+        }
+        if (first == 0) { err(rb, "syntax error, expected IDS keyword"); return; }
+        std::vector<stream_id> ids(static_cast<size_t>(numids));
+        for (int64_t j = 0; j < numids; ++j)
+            if (!stream_parse_id(a[first + j], ids[static_cast<size_t>(j)], 0, true, nullptr)) { err(rb, bad_id); return; }
+
+        const auto set_count = [&](uint64_t& count) {
+            if (retry >= 0)          count = static_cast<uint64_t>(retry);
+            else if (mode == silent) count -= count > 0;
+            else if (mode == fatal)  count = static_cast<uint64_t>(INT64_MAX);
+        };
+        const sv key = a[1], gname = a[2];
+        int64_t nacked = 0;
+        ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
+            for (const stream_id& id : ids)
+            {
+                stream_log::nack* nk = st.find_nack(*g, id);
+                if (nk)
+                {
+                    set_count(nk->count);
+                    st.release(*g, *nk);
+                }
+                else
+                {
+                    stream_log::entry e;
+                    if (!force || !st.find(id, e)) continue;
+                    nk = &st.release_new(*g, id);
+                    set_count(nk->count);
+                }
+                ++nacked;
+                repl_released(key, gname, id, *nk);
+            }
+        });
+        if (nacked) ci.stream_signal(key);
+        resp::encode_integer_into(rb, nacked);
+    }
+
     // ─── The two verbs only a replication record may carry ──────────────────
 
-    // XNACK key group consumer id delivery-ms count: one pending entry, exactly.
-    void xnack(sv* a, int argc)
+    // XNACK key group consumer id delivery-ms count [RELEASED]: one pending entry, exactly, released ones put at the
+    // end of the released entries and owned by nobody.
+    void xnack_record(sv* a, int argc)
     {
         stream_id id;
         int64_t when = 0, count = 0;
-        if (argc != 7 || !stream_parse_id(a[4], id, 0, true, nullptr)
+        const bool released = argc == 8 && iequals(a[7], "released");
+        if ((argc != 7 && !released) || !stream_parse_id(a[4], id, 0, true, nullptr)
             || !stream_strict_ll(a[5], when) || !stream_strict_ll(a[6], count) || count < 0)
         { err(rb, syntax); return; }
         stream_inner* s = ci.m_store.stream_find(a[1]);
         group* g = s ? s->find_group(a[2]) : nullptr;
         if (!g) { nogroup_key(a[1], a[2]); return; }
         ci.m_store.stream_change(a[1], *s, [&](stream_inner& st) {
+            if (released)
+            {
+                stream_log::nack* nk = st.find_nack(*g, id);
+                if (nk) st.release(*g, *nk);
+                else    nk = &st.release_new(*g, id);
+                nk->count = static_cast<uint64_t>(count);
+                return;
+            }
             consumer* c = st.find_consumer(*g, a[3]);
             if (!c) c = st.create_consumer(*g, a[3], when);
             stream_log::nack& nk = st.force_nack(*g, id, when);
             st.move_nack(id, nk, *c);
-            nk.delivery_ms = when;
+            st.set_delivery(*g, nk, when);
             nk.count = static_cast<uint64_t>(count);
         });
         resp::encode_ok_into(rb);
@@ -1700,12 +2037,22 @@ void cache_instance::stream_command(client_connection* conn, uint32_t h, std::st
         case fnv1a("xinfo"):      x.xinfo(args, argc); break;
         case fnv1a("xdelex"):     x.xdelex(args, argc); break;
         case fnv1a("xackdel"):    x.xackdel(args, argc); break;
+        case fnv1a("xcfgset"):     x.xcfgset(args, argc); break;
+        case fnv1a("xidmprecord"): x.xidmprecord(args, argc); break;
         case fnv1a("xnack"):
+        {
+            // A record names a consumer and then an id where the command has its mode and its options.
+            stream_id rid;
+            if (m_stream_internal && (argc == 7 || argc == 8) && stream_parse_id(args[4], rid, 0, true, nullptr))
+                x.xnack_record(args, argc);
+            else
+                x.xnack(args, argc);
+            break;
+        }
         case fnv1a("xconsumer"):
             if (m_stream_internal)
             {
-                if (h == fnv1a("xnack")) x.xnack(args, argc);
-                else                     x.xconsumer(args, argc);
+                x.xconsumer(args, argc);
                 break;
             }
             [[fallthrough]];
@@ -1946,17 +2293,34 @@ void cache_instance::serve_stream_waiter(uint64_t seq, std::string_view key)
         }
         if (reply.empty())
         {
-            if (!(s->last_id() > gt)) return;
+            const bool fresh = s->last_id() > gt;
+            const int64_t claim = g ? w.claim : -1;
+            if (!fresh && !(claim >= 0 && stream_claimable(*s, *g, claim, socketley::wall::now_ms()))) return;
             const std::string gname = w.group, cname = w.consumer;
             const uint64_t count = w.count;
             const bool noack = w.noack;
             reply.append("*1\r\n", 4);
             stream_commands x{ *this, reply };
-            x.serve(key, *s, gt, count, g, gname, cname, noack, false, reply);
+            x.serve(key, *s, fresh ? gt : stream_id::max(), count, g, gname, cname, noack, false, reply, 0, 0,
+                    claim, !fresh);
         }
     }
     forget_waiter(seq);
     deliver_late(c, reply);
+}
+
+int64_t cache_instance::stream_claim_due(const blocked_pop& w, int64_t now_ms)
+{
+    // The earliest first delivery over the keys, or now when nothing is pending, plus the min idle time.
+    int64_t first = INT64_MAX;
+    for (const std::string& k : w.keys)
+    {
+        const stream_inner* s = m_store.stream_find(k);
+        const stream_log::group* g = s ? s->find_group(w.group) : nullptr;
+        int64_t when = 0;
+        if (g && first_delivery(*s, *g, when) && when < first) first = when;
+    }
+    return (first == INT64_MAX ? now_ms : first) + w.claim;
 }
 
 void cache_instance::deliver_late(client_connection* c, std::string_view resp_reply)
@@ -1988,7 +2352,7 @@ void cache_instance::deliver_late(client_connection* c, std::string_view resp_re
 bool cache_instance::block_stream(client_connection* conn, const std::string_view* keys,
                                   const stream_id* ids, size_t n, std::string_view group,
                                   std::string_view consumer, uint64_t count, bool noack,
-                                  int64_t timeout_ms)
+                                  int64_t timeout_ms, int64_t claim)
 {
     // One waiter per descriptor, block_pop()'s invariant for the same reason.
     if (SOCKETLEY_UNLIKELY(conn->blocked))
@@ -2002,6 +2366,7 @@ bool cache_instance::block_stream(client_connection* conn, const std::string_vie
     w.consumer = consumer;
     w.count    = count ? count : 1000;          // Redis's XREAD_BLOCKED_DEFAULT_COUNT
     w.noack    = noack;
+    w.claim    = claim;
     for (size_t i = 0; i < n; ++i)
     {
         // A key named twice waits once, on its first id, as Redis's does.
@@ -2009,6 +2374,7 @@ bool cache_instance::block_stream(client_connection* conn, const std::string_vie
         w.keys.emplace_back(keys[i]);
         w.after.push_back(ids[i]);
     }
+    if (claim >= 0) w.claim_due = stream_claim_due(w, socketley::wall::now_ms());
     // As BLPOP's: a wait past some thirty years would overflow the clock into the past.
     if (timeout_ms > 0 && timeout_ms < 1'000'000'000'000LL)
         w.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
