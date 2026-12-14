@@ -1352,13 +1352,15 @@ struct core_c
             if (auto b = ci.m_blocked.find(seq); b != ci.m_blocked.end()) b->second.deadline = deadline;
     }
 
-    // The pause ends: what it held is due at once, and runs from the block timer, outside the command that ended it.
+    // The pause ends: what it held runs now on one shard, as Redis runs it before the next command; on a cache of
+    // shards it runs from the block timer, outside the command or the crossing that ended the pause.
     static void unpause(cache_instance& ci)
     {
         core_state& s = cs(ci);
         s.pause_until = 0;
         s.pause_all = false;
         regate(ci);
+        if (ci.m_shard_n <= 1) return resume_all(ci);
         const auto now = std::chrono::steady_clock::now();
         for (uint64_t seq : s.paused)
             if (auto b = ci.m_blocked.find(seq); b != ci.m_blocked.end()) b->second.deadline = now;
