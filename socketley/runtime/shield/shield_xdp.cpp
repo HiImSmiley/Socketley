@@ -30,19 +30,25 @@ using bpf::bpf_asm;
 constexpr int32_t xdp_drop = 1;
 constexpr int32_t xdp_pass = 2;
 
-// The stack, below the frame pointer.
-constexpr int16_t K4 = -8;      // the IPv4 trie's key: prefix length, address
-constexpr int16_t K6 = -32;     // the IPv6 trie's key: prefix length, 16 bytes of address
-constexpr int16_t KR = -40;     // a source's bucket key: the IPv4 address, or the first 64 bits of the IPv6 one
-constexpr int16_t VR = -56;     // a fresh bucket: when it was last filled, and its credit in nanoseconds
-constexpr int16_t KC = -60;     // a counter's index
-constexpr int16_t KP = -64;     // a trap port, or the config's index
+// The keys and a fresh bucket are written to a per-CPU scratch value, never to the stack: the verifier fences every
+// first store to a stack slot of a loader without CAP_PERFMON (Spectre v4), and three fences doubled what a dropped
+// packet cost (S1: 158-204 ns against 101-128 ns for the same lookups unfenced).
+constexpr int16_t K4 = 0;       // the IPv4 trie's key: prefix length, address
+constexpr int16_t K6 = 8;       // the IPv6 trie's key: prefix length, 16 bytes of address
+constexpr int16_t KR = 32;      // a source's bucket key: the IPv4 address, or the first 64 bits of the IPv6 one
+constexpr int16_t VR = 40;      // a fresh bucket: when it was last filled, and its credit in nanoseconds
+constexpr int16_t KC = 56;      // a counter's index
+constexpr int16_t KP = 60;      // a trap port
+constexpr uint32_t scratch_size = 64;
 
-// The config array's one value: the nanoseconds of credit one packet costs, and the most credit a bucket holds.
+// The config array's one value: the nanoseconds of credit one packet costs, the most credit a bucket holds, and a
+// zero, the scratch array's key.
 struct config_val
 {
     uint64_t cost_ns;
     uint64_t burst_ns;
+    uint32_t zero;
+    uint32_t pad;
 };
 
 struct lpm4
@@ -61,8 +67,10 @@ int map_lpm(uint32_t key, uint32_t entries, const char* name)
     return bpf::map_create(BPF_MAP_TYPE_LPM_TRIE, key, 4, entries, name, BPF_F_NO_PREALLOC);
 }
 
-// The program: r7 the packet's start, r8 its end, r9 its network header; r6 holds a map value across a call.
-bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, int config, int traps, int counts)
+// The program: r7 the packet's start, r8 its end, r9 its network header, r6 the scratch; past the headers r7 holds
+// the config and r8 a bucket across the clock's call.
+bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, int config, int traps, int counts,
+           int scratch)
 {
     const int pass = a.label(), drop_rate = a.label(), l3 = a.label(), v4 = a.label(), v6 = a.label(),
               rate = a.label(), banned = a.label(), tag2 = a.label(), new_bucket = a.label(), capped = a.label(),
@@ -71,18 +79,25 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     // A datagram's destination port (r1, network order) in the trap array: dropped there, else on to `next`.
     const auto trap = [&](int next) {
         a.op(BPF_ALU | BPF_END | BPF_TO_BE, BPF_REG_1, 0, 0, 16);
-        a.stw(KP, BPF_REG_1);
-        a.lookup(traps, KP);
+        a.stx4(BPF_REG_6, KP, BPF_REG_1);
+        a.lookup_at(traps, BPF_REG_6, KP);
         a.jeqi(BPF_REG_0, 0, next);
         a.ldw(BPF_REG_1, BPF_REG_0, 0);
         a.jeqi(BPF_REG_1, 0, next);
-        a.stwi(KC, static_cast<int32_t>(reason::udp_trap));
-        a.bump(counts, KC);
+        a.st4i(BPF_REG_6, KC, static_cast<int32_t>(reason::udp_trap));
+        a.mov(BPF_REG_1, BPF_REG_6);
+        a.addi(BPF_REG_1, KC);
+        a.bump_by(counts, BPF_REG_1);
         a.ret(xdp_drop);
     };
 
     a.ldw(BPF_REG_7, BPF_REG_1, offsetof(xdp_md, data));
     a.ldw(BPF_REG_8, BPF_REG_1, offsetof(xdp_md, data_end));
+    a.ld_map(BPF_REG_1, scratch);
+    a.ld_map_value(BPF_REG_2, config, offsetof(config_val, zero));
+    a.call(BPF_FUNC_map_lookup_elem);
+    a.jeqi(BPF_REG_0, 0, pass);
+    a.mov(BPF_REG_6, BPF_REG_0);
     a.mov(BPF_REG_2, BPF_REG_7);
     a.addi(BPF_REG_2, 14);
     a.jgt(BPF_REG_2, BPF_REG_8, pass);
@@ -115,11 +130,11 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     a.addi(BPF_REG_2, 20);
     a.jgt(BPF_REG_2, BPF_REG_8, pass);
     a.ldw(BPF_REG_4, BPF_REG_9, 12);
-    a.stwi(K4, 32);
-    a.stw(K4 + 4, BPF_REG_4);
-    a.lookup(allow4, K4);
+    a.st4i(BPF_REG_6, K4, 32);
+    a.stx4(BPF_REG_6, K4 + 4, BPF_REG_4);
+    a.lookup_at(allow4, BPF_REG_6, K4);
     a.jnei(BPF_REG_0, 0, pass);
-    a.lookup(ban4, K4);
+    a.lookup_at(ban4, BPF_REG_6, K4);
     a.jnei(BPF_REG_0, 0, banned);
     a.ldb(BPF_REG_1, BPF_REG_9, 9);
     {
@@ -139,8 +154,7 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     }
     a.bind(v4_rate);
     a.ldw(BPF_REG_4, BPF_REG_9, 12);
-    a.stdwi(KR, 0);
-    a.stw(KR, BPF_REG_4);
+    a.stx8(BPF_REG_6, KR, BPF_REG_4);   // the address and four zero bytes: a load of 32 bits clears the top
     a.jmp(rate);
 
     // IPv6, without walking extension headers: a datagram behind one is not seen as one.
@@ -148,15 +162,15 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     a.mov(BPF_REG_2, BPF_REG_9);
     a.addi(BPF_REG_2, 40);
     a.jgt(BPF_REG_2, BPF_REG_8, pass);
-    a.stwi(K6, 128);
+    a.st4i(BPF_REG_6, K6, 128);
     for (int w = 0; w < 4; ++w)
     {
         a.ldw(BPF_REG_4, BPF_REG_9, static_cast<size_t>(8 + 4 * w));
-        a.stw(static_cast<int16_t>(K6 + 4 + 4 * w), BPF_REG_4);
+        a.stx4(BPF_REG_6, K6 + 4 + 4 * w, BPF_REG_4);
     }
-    a.lookup(allow6, K6);
+    a.lookup_at(allow6, BPF_REG_6, K6);
     a.jnei(BPF_REG_0, 0, pass);
-    a.lookup(ban6, K6);
+    a.lookup_at(ban6, BPF_REG_6, K6);
     a.jnei(BPF_REG_0, 0, banned);
     a.ldb(BPF_REG_1, BPF_REG_9, 6);
     {
@@ -171,32 +185,29 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     }
     a.bind(v6_rate);
     a.ldw(BPF_REG_4, BPF_REG_9, 8);
-    a.stw(KR, BPF_REG_4);
+    a.stx4(BPF_REG_6, KR, BPF_REG_4);
     a.ldw(BPF_REG_4, BPF_REG_9, 12);
-    a.stw(KR + 4, BPF_REG_4);
+    a.stx4(BPF_REG_6, KR + 4, BPF_REG_4);
     a.jmp(rate);
 
     // A source's bucket: credit in nanoseconds, filled by the time that passed up to the burst, a packet's cost taken.
     a.bind(rate);
-    a.stwi(KP, 0);
-    a.lookup(config, KP);
-    a.jeqi(BPF_REG_0, 0, pass);
-    a.mov(BPF_REG_6, BPF_REG_0);
-    a.lookup(rates, KR);
+    a.ld_map_value(BPF_REG_7, config, 0);
+    a.lookup_at(rates, BPF_REG_6, KR);
     a.jeqi(BPF_REG_0, 0, new_bucket);
-    a.stdw(VR, BPF_REG_0);   // the bucket's pointer kept across the clock's call
+    a.mov(BPF_REG_8, BPF_REG_0);
     a.call(BPF_FUNC_ktime_get_ns);
-    a.lddw(BPF_REG_1, BPF_REG_10, VR);
+    a.mov(BPF_REG_1, BPF_REG_8);
     a.lddw(BPF_REG_2, BPF_REG_1, 0);    // filled at
     a.lddw(BPF_REG_3, BPF_REG_1, 8);    // credit
     a.stx8(BPF_REG_1, 0, BPF_REG_0);
     a.sub(BPF_REG_0, BPF_REG_2);
     a.add(BPF_REG_3, BPF_REG_0);
-    a.lddw(BPF_REG_4, BPF_REG_6, 8);    // burst
+    a.lddw(BPF_REG_4, BPF_REG_7, 8);    // burst
     a.jge(BPF_REG_4, BPF_REG_3, capped);
     a.mov(BPF_REG_3, BPF_REG_4);
     a.bind(capped);
-    a.lddw(BPF_REG_4, BPF_REG_6, 0);    // cost
+    a.lddw(BPF_REG_4, BPF_REG_7, 0);    // cost
     {
         const int afford = a.label();
         a.jge(BPF_REG_3, BPF_REG_4, afford);
@@ -211,25 +222,25 @@ bool build(bpf_asm& a, int ban4, int ban6, int allow4, int allow6, int rates, in
     // The first packet of a source: its bucket starts full, less this packet.
     a.bind(new_bucket);
     a.call(BPF_FUNC_ktime_get_ns);
-    a.stdw(VR, BPF_REG_0);
-    a.lddw(BPF_REG_3, BPF_REG_6, 8);
-    a.lddw(BPF_REG_4, BPF_REG_6, 0);
+    a.stx8(BPF_REG_6, VR, BPF_REG_0);
+    a.lddw(BPF_REG_3, BPF_REG_7, 8);
+    a.lddw(BPF_REG_4, BPF_REG_7, 0);
     a.sub(BPF_REG_3, BPF_REG_4);
-    a.stdw(VR + 8, BPF_REG_3);
-    a.update(rates, KR, VR, BPF_ANY);
+    a.stx8(BPF_REG_6, VR + 8, BPF_REG_3);
+    a.update_at(rates, BPF_REG_6, KR, VR, BPF_ANY);
     a.jmp(pass);
 
     a.bind(drop_rate);
-    a.stwi(KC, static_cast<int32_t>(reason::rate));
-    a.bump(counts, KC);
+    a.st4i(BPF_REG_6, KC, static_cast<int32_t>(reason::rate));
+    a.mov(BPF_REG_1, BPF_REG_6);
+    a.addi(BPF_REG_1, KC);
+    a.bump_by(counts, BPF_REG_1);
     a.ret(xdp_drop);
 
-    // A ban's value is its reason, which names the counter.
+    // A ban's value is its reason, the counter's index as it is: the counter array has none past the last reason.
     a.bind(banned);
-    a.ldw(BPF_REG_1, BPF_REG_0, 0);
-    a.andi(BPF_REG_1, 0x0f);
-    a.stw(KC, BPF_REG_1);
-    a.bump(counts, KC);
+    a.mov(BPF_REG_1, BPF_REG_0);
+    a.bump_by(counts, BPF_REG_1);
     a.ret(xdp_drop);
 
     a.bind(pass);
@@ -331,7 +342,7 @@ void put_lpm(int v4, int v6, const ip_block& p, const uint32_t* value)
 xdp_filter::~xdp_filter()
 {
     detach_all();
-    for (int fd : {m_prog, m_ban4, m_ban6, m_allow4, m_allow6, m_rates, m_config, m_traps, m_counts})
+    for (int fd : {m_prog, m_ban4, m_ban6, m_allow4, m_allow6, m_rates, m_config, m_traps, m_counts, m_scratch})
         if (fd >= 0)
             ::close(fd);
 }
@@ -346,15 +357,16 @@ bool xdp_filter::load(std::string& why)
     m_config = bpf::map_create(BPF_MAP_TYPE_ARRAY, 4, sizeof(config_val), 1, "skl_shield_cfg");
     m_traps = bpf::map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 65536, "skl_shield_trap");
     m_counts = bpf::map_create(BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, reasons, "skl_shield_cnt");
+    m_scratch = bpf::map_create(BPF_MAP_TYPE_PERCPU_ARRAY, 4, scratch_size, 1, "skl_shield_tmp");
     if (m_ban4 < 0 || m_ban6 < 0 || m_allow4 < 0 || m_allow6 < 0 || m_rates < 0 || m_config < 0 || m_traps < 0 ||
-        m_counts < 0)
+        m_counts < 0 || m_scratch < 0)
     {
         why = errno == EPERM ? "no CAP_BPF to make its maps" : std::string("its maps could not be made: ") + std::strerror(errno);
         return false;
     }
     set_rate(m_rate);
     bpf_asm a;
-    if (!build(a, m_ban4, m_ban6, m_allow4, m_allow6, m_rates, m_config, m_traps, m_counts))
+    if (!build(a, m_ban4, m_ban6, m_allow4, m_allow6, m_rates, m_config, m_traps, m_counts, m_scratch))
     {
         why = "the program has a jump to nowhere";
         return false;
@@ -508,7 +520,7 @@ void xdp_filter::set_rate(uint64_t per_second)
     if (m_config < 0)
         return;
     // A second's worth of packets may come at once.
-    const config_val c{1000000000ull / m_rate, 1000000000ull};
+    const config_val c{1000000000ull / m_rate, 1000000000ull, 0, 0};
     const uint32_t zero = 0;
     bpf::map_put(m_config, &zero, &c, BPF_ANY);
 }

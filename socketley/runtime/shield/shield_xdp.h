@@ -66,6 +66,7 @@ public:
 
 private:
     int m_ban4{-1}, m_ban6{-1}, m_allow4{-1}, m_allow6{-1}, m_rates{-1}, m_config{-1}, m_traps{-1}, m_counts{-1};
+    int m_scratch{-1};
     int m_prog{-1};
     uint64_t m_rate{default_rate};
     std::vector<uint16_t> m_udp_traps;

@@ -92,6 +92,7 @@ public:
     void lddw(uint8_t dst, uint8_t src, long off) { op(BPF_LDX | BPF_MEM | BPF_DW, dst, src, static_cast<int16_t>(off), 0); }
     void stx8(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_DW, dst, src, static_cast<int16_t>(off), 0); }
     void stx4(uint8_t dst, int off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_W, dst, src, static_cast<int16_t>(off), 0); }
+    void st4i(uint8_t dst, int off, int32_t imm) { op(BPF_ST | BPF_MEM | BPF_W, dst, 0, static_cast<int16_t>(off), imm); }
     void stw(int16_t fp_off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_W, BPF_REG_10, src, fp_off, 0); }
     void stdw(int16_t fp_off, uint8_t src) { op(BPF_STX | BPF_MEM | BPF_DW, BPF_REG_10, src, fp_off, 0); }
     void stwi(int16_t fp_off, int32_t imm) { op(BPF_ST | BPF_MEM | BPF_W, BPF_REG_10, 0, fp_off, imm); }
@@ -110,6 +111,12 @@ public:
     {
         op(BPF_LD | BPF_DW | BPF_IMM, dst, BPF_PSEUDO_MAP_FD, 0, fd);
         op(0, 0, 0, 0, 0);
+    }
+    // A pointer to byte `off` of a one-entry array's value, without a lookup (BPF_PSEUDO_MAP_VALUE, Linux 5.2).
+    void ld_map_value(uint8_t dst, int fd, int32_t off)
+    {
+        op(BPF_LD | BPF_DW | BPF_IMM, dst, BPF_PSEUDO_MAP_VALUE, 0, fd);
+        op(0, 0, 0, 0, off);
     }
 
     void jmp(int l) { fix(l); op(BPF_JMP | BPF_JA, 0, 0, 0, 0); }
@@ -144,6 +151,27 @@ public:
     {
         const int none = label();
         lookup(map, key); jeqi(BPF_REG_0, 0, none);
+        movi(BPF_REG_1, 1);
+        op(BPF_STX | BPF_ATOMIC | BPF_DW, BPF_REG_0, BPF_REG_1, 0, BPF_ADD);
+        bind(none);
+    }
+
+    // The same with the key and value at offsets from `base`, a register holding a map's value: a store there is not
+    // fenced as one to the stack is for a loader without CAP_PERFMON (Spectre v4), which costs a barrier each.
+    void lookup_at(int map, uint8_t base, int16_t key)
+    {
+        ld_map(BPF_REG_1, map); mov(BPF_REG_2, base); addi(BPF_REG_2, key); call(BPF_FUNC_map_lookup_elem);
+    }
+    void update_at(int map, uint8_t base, int16_t key, int16_t value, int32_t flags)
+    {
+        ld_map(BPF_REG_1, map); mov(BPF_REG_2, base); addi(BPF_REG_2, key); mov(BPF_REG_3, base); addi(BPF_REG_3, value);
+        movi(BPF_REG_4, flags); call(BPF_FUNC_map_update_elem);
+    }
+    // Adds one to a u64 array slot whose u32 index `key` (a register, not r1) points at.
+    void bump_by(int map, uint8_t key)
+    {
+        const int none = label();
+        mov(BPF_REG_2, key); ld_map(BPF_REG_1, map); call(BPF_FUNC_map_lookup_elem); jeqi(BPF_REG_0, 0, none);
         movi(BPF_REG_1, 1);
         op(BPF_STX | BPF_ATOMIC | BPF_DW, BPF_REG_0, BPF_REG_1, 0, BPF_ADD);
         bind(none);

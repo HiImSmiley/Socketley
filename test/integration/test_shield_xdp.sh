@@ -14,6 +14,8 @@
 #   * a second shield on the same interface replacing the first's program
 #   * a shield that stops and leaves its program on the interface
 #   * the shield's rights in any other worker
+#   * a store to the stack in the program, which the verifier fences for a loader without CAP_PERFMON (S1: three
+#     fences put 139 ns on a dropped packet at 8 cores where the same lookups unfenced cost 97)
 set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -64,6 +66,15 @@ stage() {
     st=""; for _ in $(seq 1 30); do st=$("$BIN" stats sh 2>&1); printf '%s' "$st" | grep -q "^xdp:\(native\|generic\)" && break; sleep 0.1; done
     has "XDP is attached to sx0, and stats says how" "$st" "xdp_interfaces:sx0=(native|generic)"
     has "the kernel shows the program on sx0" "$(ip -d link show sx0)" "prog/xdp"
+    # The program as the verifier rewrote it; /usr/sbin/bpftool is a wrapper that refuses a kernel it has no tools for.
+    bt=$(ls /usr/lib/linux-tools-*/bpftool 2>/dev/null | tail -1)
+    xid=$(ip -d link show sx0 | sed -n 's|.*prog/xdp id \([0-9]*\).*|\1|p' | head -1)
+    if [ -n "$bt" ] && [ -n "$xid" ]; then
+        check "the program has no speculation barrier for a packet to pay" \
+            "$(sudo -n "$bt" prog dump xlated id "$xid" | grep -c nospec)" 0
+    else
+        echo "  (no bpftool for this kernel: the barriers are not counted)"
+    fi
     sw=$("$BIN" stats sh 2>/dev/null | sed -n 's/^pid://p' | head -1)
     cw=$("$BIN" stats c 2>/dev/null | sed -n 's/^pid://p' | head -1)
     check "the shield's worker holds CAP_BPF and CAP_NET_ADMIN in effect" \
@@ -139,7 +150,9 @@ import socket; s = socket.create_connection(("10.80.0.1", 2323), timeout=2, sour
     # The shield stopped: the program is gone with its worker.
     runtime_stop_reaped "$BIN" sh >/dev/null
     check "a stopped shield leaves no program on sx0" "$(ip -d link show sx0 | grep -c 'prog/xdp')" 0
-    check "and its bans no longer hold" "$(get 10.80.0.2)" hello
+    # A runtime looks at the ban file again within 100 ms, so the first try may come before it has.
+    r=""; for _ in $(seq 1 20); do r=$(get 10.80.0.2); [ "$r" = hello ] && break; sleep 0.1; done
+    check "and its bans no longer hold" "$r" hello
 
     [ "$FAIL" -gt 0 ] && tail -10 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'
     echo "  $PASS passed, $FAIL failed"
