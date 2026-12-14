@@ -286,20 +286,30 @@ bool challenge::configure(std::string_view runtime, std::string_view spec, std::
         }
     }
     m_secret = std::move(key);
+    forget_weeks();
     m_on = true;
     return true;
 }
 
-std::string challenge::key_of(int64_t epoch) const
+const crypto::hmac_sha256_key& challenge::key_of(int64_t epoch) const
 {
-    return crypto::hmac_sha256(m_secret, "socketley-challenge-week-" + std::to_string(epoch));
+    week& w = m_weeks[epoch & 1];
+    if (w.epoch != epoch)
+    {
+        // A key OpenSSL could not make signs nothing, and an empty MAC matches no cookie or task.
+        const std::string k = crypto::hmac_sha256(m_secret, "socketley-challenge-week-" + std::to_string(epoch));
+        if (k.size() != crypto::sha256_bytes || !w.key.set(k))
+            w.key.set_none();
+        w.epoch = epoch;
+    }
+    return w.key;
 }
 
 std::string challenge::make_cookie(const ip_block& net, int64_t now_s, uint32_t bits) const
 {
     const int64_t epoch = now_s / week_s, end = now_s + pass_s;
     const std::string body = "1." + std::to_string(epoch) + "." + std::to_string(end) + "." + std::to_string(bits);
-    return body + "." + base64url::encode(crypto::hmac_sha256(key_of(epoch), body + "|" + net_text(network_of(net))).substr(0, 18));
+    return body + "." + base64url::encode(key_of(epoch).sign(body + "|" + net_text(network_of(net))).substr(0, 18));
 }
 
 bool challenge::split_cookie(std::string_view v, int64_t& epoch, int64_t& end, uint32_t& bits, std::string_view& mac)
@@ -330,7 +340,7 @@ bool challenge::cookie_ok(std::string_view value, const ip_block& net, int64_t n
         return false;
     const std::string_view body = value.substr(0, value.size() - mac.size() - 1);
     const std::string want =
-        base64url::encode(crypto::hmac_sha256(key_of(epoch), std::string(body) + "|" + net_text(network_of(net))).substr(0, 18));
+        base64url::encode(key_of(epoch).sign(std::string(body) + "|" + net_text(network_of(net))).substr(0, 18));
     return equal_mac(want, mac);
 }
 
@@ -339,7 +349,7 @@ std::string challenge::make_task(const ip_block& net, int64_t now_s, uint32_t bi
     const int64_t epoch = now_s / week_s, end = now_s + task_s;
     const std::string body = std::to_string(epoch) + "-" + std::to_string(end) + "-" + std::to_string(bits) + "-" +
                              random_hex(8);
-    return body + "-" + hex_encode(crypto::hmac_sha256(key_of(epoch), "task|" + body + "|" + net_text(network_of(net))).substr(0, 12));
+    return body + "-" + hex_encode(key_of(epoch).sign("task|" + body + "|" + net_text(network_of(net))).substr(0, 12));
 }
 
 bool challenge::split_task(std::string_view v, int64_t& epoch, int64_t& end, uint32_t& bits, std::string_view& nonce,
@@ -374,7 +384,7 @@ bool challenge::task_ok(std::string_view task, const ip_block& net, int64_t now_
         return false;
     const std::string_view body = task.substr(0, task.size() - mac.size() - 1);
     const std::string want =
-        hex_encode(crypto::hmac_sha256(key_of(epoch), "task|" + std::string(body) + "|" + net_text(network_of(net))).substr(0, 12));
+        hex_encode(key_of(epoch).sign("task|" + std::string(body) + "|" + net_text(network_of(net))).substr(0, 12));
     return equal_mac(want, mac);
 }
 

@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../crypto/mac.h"
 #include "../net/ip_block.h"
 
 namespace socketley::shield
@@ -86,14 +87,17 @@ public:
     static bool crawler_host(std::string_view crawler, std::string_view host);
 
     // The keys, for a test that mints a pass: the week's key derived from `secret`.
-    void set_secret(std::string_view secret) { m_secret = std::string(secret); m_on = true; }
+    void set_secret(std::string_view secret) { m_secret = std::string(secret); m_on = true; forget_weeks(); }
     std::string make_cookie(const ip_block& net, int64_t now_s, uint32_t bits) const;
     bool cookie_ok(std::string_view value, const ip_block& net, int64_t now_s) const;
     std::string make_task(const ip_block& net, int64_t now_s, uint32_t bits) const;
     bool task_ok(std::string_view task, const ip_block& net, int64_t now_s, uint32_t& bits) const;
 
 private:
-    std::string key_of(int64_t epoch) const;
+    // The week's key, derived from the secret once a week rather than once a request: this week's and last week's
+    // are kept, in the slot of their epoch's parity.
+    const crypto::hmac_sha256_key& key_of(int64_t epoch) const;
+    void forget_weeks() { m_weeks[0].epoch = m_weeks[1].epoch = -1; }
     std::string page(std::string_view task, uint32_t bits, std::string_view back) const;
     answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s, std::string_view ja4);
     // What is known of a crawler's address: 0 nothing yet, 1 asked, 2 verified, 3 not one.
@@ -103,6 +107,12 @@ private:
     bool m_on{false};
     bool m_crawlers{true};
     std::string m_runtime, m_secret;
+    struct week
+    {
+        int64_t epoch{-1};
+        crypto::hmac_sha256_key key;
+    };
+    mutable week m_weeks[2];
     socketley::shield::link* m_report{nullptr};
 
     // Tasks taken, until they would have ended anyway.
