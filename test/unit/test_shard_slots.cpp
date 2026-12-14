@@ -2,6 +2,7 @@
 #include "doctest.h"
 #include "../../socketley/shared/ipc/shard_slots.h"
 #include "../../socketley/shared/ipc/shard_batch.h"
+#include "../../socketley/shared/ipc/shard_holders.h"
 
 #include <atomic>
 #include <chrono>
@@ -271,4 +272,83 @@ TEST_CASE("a shard that died with questions out gets its cells back, and what it
     std::atomic<int> counts[2]{};
     CHECK(shard_batch::await(b->checks, b->slots, other, 1, 1, 4, judge{counts, counts + 1}));
     ::munmap(b, sizeof(*b));
+}
+
+namespace
+{
+
+shard_holders::region* shared_holders()
+{
+    void* p = ::mmap(nullptr, sizeof(shard_holders::region), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(p != MAP_FAILED);
+    return static_cast<shard_holders::region*>(p);
+}
+
+}   // namespace
+
+TEST_CASE("a shard writes alone only while no other shard held the key since it read it, and once another let go, after a read")
+{
+    shard_holders::region* r = shared_holders();
+    const uint32_t i = shard_holders::slot_of("/state/mail/alice");
+    shard_holders::hold(*r, i, 0);
+    const uint64_t read = shard_holders::sole_epoch(*r, i, 0);
+    REQUIRE(read != shard_holders::no_epoch);
+    CHECK(shard_holders::begin_lone(*r, i, 0, read));
+    shard_holders::end_lone(*r, i);
+    // Another shard takes it: no lone write from the epoch read before, nor from none.
+    shard_holders::hold(*r, i, 2);
+    CHECK(shard_holders::sole_epoch(*r, i, 0) == shard_holders::no_epoch);
+    CHECK_FALSE(shard_holders::begin_lone(*r, i, 0, read));
+    CHECK_FALSE(shard_holders::begin_lone(*r, i, 0, shard_holders::no_epoch));
+    CHECK(r->slots[i].writing.load() == 0);
+    // It let go: alone again, but not from what was read before it came.
+    shard_holders::let_go(*r, i, 2);
+    const uint64_t again = shard_holders::sole_epoch(*r, i, 0);
+    REQUIRE(again != shard_holders::no_epoch);
+    CHECK(again != read);
+    CHECK_FALSE(shard_holders::begin_lone(*r, i, 0, read));
+    CHECK(shard_holders::begin_lone(*r, i, 0, again));
+    shard_holders::end_lone(*r, i);
+    ::munmap(r, sizeof(*r));
+}
+
+TEST_CASE("a shard that takes a key waits for the lone write under way in another process")
+{
+    shard_holders::region* r = shared_holders();
+    auto* waited = static_cast<std::atomic<long>*>(
+        ::mmap(nullptr, sizeof(std::atomic<long>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(waited != MAP_FAILED);
+    const uint32_t i = 7;
+    shard_holders::hold(*r, i, 0);
+    REQUIRE(shard_holders::begin_lone(*r, i, 0, shard_holders::sole_epoch(*r, i, 0)));
+    const pid_t pid = ::fork();
+    if (pid == 0)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        shard_holders::hold(*r, i, 3);
+        waited->store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+        ::_exit(0);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    shard_holders::end_lone(*r, i);
+    CHECK(exits_ok(pid, 5000));
+    CHECK(waited->load() >= 80);
+    CHECK(shard_holders::sole_epoch(*r, i, 0) == shard_holders::no_epoch);
+    ::munmap(waited, sizeof(std::atomic<long>));
+    ::munmap(r, sizeof(*r));
+}
+
+TEST_CASE("a shard that died holding keys, one in a lone write, lets them go when it starts again")
+{
+    shard_holders::region* r = shared_holders();
+    shard_holders::hold(*r, 1, 0);
+    shard_holders::hold(*r, 1, 3);
+    shard_holders::hold(*r, 2, 3);
+    shard_holders::let_go(*r, 1, 0);
+    REQUIRE(shard_holders::begin_lone(*r, 2, 3, shard_holders::sole_epoch(*r, 2, 3)));
+    shard_holders::reclaim(*r, 3);   // shard 3 died in its lone write and starts again
+    CHECK(static_cast<uint32_t>(r->slots[1].word.load()) == 0);
+    CHECK(static_cast<uint32_t>(r->slots[2].word.load()) == 0);
+    CHECK(r->slots[2].writing.load() == 0);
+    ::munmap(r, sizeof(*r));
 }

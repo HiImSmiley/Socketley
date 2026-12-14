@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "mail_mime.h"
+#include "../../shared/ipc/shard_holders.h"
 #include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -302,6 +303,8 @@ public:
     uint64_t journal_writes() const { return m_journal_writes; }
     // The times this shard read a user's index whole, where it could not follow what was written to it.
     uint64_t rereads() const { return m_rereads; }
+    // The appends made while no other shard held the user, without its lock and stats.
+    uint64_t lone_writes() const { return m_lone_writes; }
     // The folder listings in the bucket this shard made.
     uint64_t listings() const { return m_listings; }
     // The users whose index this shard holds.
@@ -388,6 +391,12 @@ private:
         int64_t caught_ms{0};
         // Answers owed for it from the storage or a thread, which would read it again were it let go before they came.
         uint32_t owed{0};
+        // This shard's mark in the region the shards share (shard_holders.h), its slot, the epoch since which no other
+        // shard held the user with every line read here, and whether the change under way writes without the lock.
+        bool held{false};
+        bool lone{false};
+        uint32_t hold_slot{0};
+        uint64_t sole_since{shard_holders::no_epoch};
     };
     // What a shard had seen of a folder, by its UIDVALIDITY: the lowest UID still \Recent there, else its UIDNEXT, so a
     // message from there on is new to the shard however it was read again, a fold of the journal between or not.
@@ -414,6 +423,7 @@ private:
     uint64_t m_renames_copied{0};
     uint64_t m_folds_lost{0};
     uint64_t m_journal_writes{0};
+    uint64_t m_lone_writes{0};
     uint64_t m_rereads{0};
     uint64_t m_listings{0};
     user_state& user(const std::string& name);
@@ -422,8 +432,13 @@ private:
     std::shared_ptr<void> owe(const std::string& name);
     // Whether nothing here holds the user's folders or waits on its files, so its state may be let go.
     bool unused(const user_state& u) const;
-    // No other process writes `u`'s journal now: the runtime has one shard and no fold of its own is running.
+    // No other process writes `u`'s journal now: no fold of its own is running, and the runtime has one shard or no
+    // other shard held the user since this one read it whole.
     bool alone(const user_state& u) const;
+    // The user marked as held by this shard, before it reads or writes the user's files; let go once it goes quiet.
+    void hold(user_state& u);
+    void unhold(user_state& u);
+    shard_holders::region* holders() const;
     // The state of a user some shard keeps an index for, or null, nothing made for a name no mail or sign-in made.
     user_state* indexed(const std::string& name);
     // A filter held in memory and counted against what every user's may take together.

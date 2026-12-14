@@ -4651,6 +4651,7 @@ std::string mail_run::stats() const
         put(out, "imap_folds", m_imap->folds());
         put(out, "imap_folds_lost", m_imap->folds_lost());
         put(out, "imap_journal_writes", m_imap->journal_writes());
+        put(out, "imap_journal_lone_writes", m_imap->lone_writes());
         put(out, "imap_rereads", m_imap->rereads());
         put(out, "imap_listings", m_imap->listings());
         put(out, "imap_renames_moved", m_imap->renames_moved());

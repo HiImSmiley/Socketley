@@ -733,6 +733,7 @@ void imap_store::let_go(const std::string& name)
     if (it->second.loaded)
         m_let_go[name] = marks_of(it->second.folders);
     m_filter_bytes -= it->second.filters_bytes;
+    unhold(it->second);
     m_users.erase(it);
 }
 
@@ -1164,6 +1165,7 @@ imap_store::seen_marks imap_store::marks_of(const std::map<std::string, std::sha
 void imap_store::reload(user_state& u, const seen_marks* seen)
 {
     ++m_rereads;
+    hold(u);
     // Read under the user's lock, shared, so a compaction is not caught between its snapshot and its journal, and
     // parsed after it is let go, so no shard's writer waits on the parse.
     const std::string& base = u.base;
@@ -1323,33 +1325,75 @@ void imap_store::refresh(const std::string& name)
         catch_up(it->second);
 }
 
+shard_holders::region* imap_store::holders() const
+{
+    return m_run.owner().user_holders();
+}
+
 bool imap_store::alone(const user_state& u) const
 {
-    return m_run.shards() <= 1 && !u.compacting;
+    if (u.compacting)
+        return false;
+    if (m_run.shards() <= 1)
+        return true;
+    const shard_holders::region* h = holders();
+    return h && u.held && u.sole_since != shard_holders::no_epoch &&
+           shard_holders::sole_epoch(*h, u.hold_slot, m_run.shard()) == u.sole_since;
+}
+
+void imap_store::hold(user_state& u)
+{
+    shard_holders::region* h = u.held || u.base.empty() ? nullptr : holders();
+    if (!h)
+        return;
+    u.hold_slot = shard_holders::slot_of(u.base);
+    shard_holders::hold(*h, u.hold_slot, m_run.shard());
+    u.held = true;
+    u.sole_since = shard_holders::no_epoch;
+}
+
+void imap_store::unhold(user_state& u)
+{
+    if (!u.held)
+        return;
+    if (shard_holders::region* h = holders())
+        shard_holders::let_go(*h, u.hold_slot, m_run.shard());
+    u.held = false;
+    u.sole_since = shard_holders::no_epoch;
 }
 
 void imap_store::catch_up(user_state& u)
 {
     u.caught_ms = wall::now_ms_coarse();
-    // A runtime of one shard is the only writer of its journals: nothing is there that it has not read.
+    // A journal no other process wrote to since this shard read it holds nothing it has not read.
     if (alone(u))
         return;
+    hold(u);
+    // No other shard holding the user now, what is read to the end below is all there is until one takes it.
+    const shard_holders::region* h = holders();
+    const uint64_t sole = h && u.held && !u.compacting ? shard_holders::sole_epoch(*h, u.hold_slot, m_run.shard())
+                                                       : shard_holders::no_epoch;
     const std::string log = u.base + ".log";
     struct stat st{};
     if (::stat(log.c_str(), &st) != 0)
     {
         if (u.log_ino)
             reload(u);
+        u.sole_since = sole;
         return;
     }
     const bool moved = static_cast<uint64_t>(st.st_ino) != u.log_ino;
     if (moved ? !follow_fold(u, st) : static_cast<uint64_t>(st.st_size) < u.log_off)
     {
         reload(u);
+        u.sole_since = sole;
         return;
     }
     if (static_cast<uint64_t>(st.st_size) == u.log_off)
+    {
+        u.sole_since = sole;
         return;
+    }
     // The lines another shard appended, up to the last whole one, read from the file the stat saw: a compaction that
     // moved a new journal into place since is read whole instead.
     const int fd = ::open(log.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1359,6 +1403,7 @@ void imap_store::catch_up(user_state& u)
     {
         ::close(fd);
         reload(u);
+        u.sole_since = sole;
         return;
     }
     else
@@ -1374,6 +1419,8 @@ void imap_store::catch_up(user_state& u)
         return;
     apply(u, std::string_view(more).substr(0, whole + 1), true);
     u.log_off += whole + 1;
+    if (whole + 1 == more.size())
+        u.sole_since = sole;
 }
 
 bool imap_store::follow_fold(user_state& u, const struct stat& st)
@@ -1430,9 +1477,15 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
         std::filesystem::create_directories(std::filesystem::path(base).parent_path(), ec);
         u.dir_made = !ec;
     }
-    // Held only for a read of what is new and an append: no shard waits on another's disk, and a runtime of one shard
-    // takes it only while its own fold runs beside it.
-    const bool sole = alone(u);
+    // Held only for a read of what is new and an append: no shard waits on another's disk, and a runtime of one shard,
+    // or a shard no other held the user on since it read it whole, takes it only while its own fold runs beside it.
+    hold(u);
+    const bool outer = !u.locked;
+    shard_holders::region* h = holders();
+    if (outer)
+        u.lone = h && u.held && !u.compacting &&
+                 shard_holders::begin_lone(*h, u.hold_slot, m_run.shard(), u.sole_since);
+    const bool sole = (m_run.shards() <= 1 && !u.compacting) || u.lone;
     if (!sole && !u.locked && u.lock_fd.fd < 0)
         u.lock_fd.reset(::open((base + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
     const int lock = u.locked || sole ? -1 : u.lock_fd.fd;
@@ -1443,7 +1496,6 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
         u.lock_fd.reset();
         return false;
     }
-    const bool outer = !u.locked;
     bool written = true;
     u.locked = true;
     catch_up(u);
@@ -1482,6 +1534,7 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
                 u.log_off += lines.size();
                 u.unsynced = true;
                 ++m_journal_writes;
+                m_lone_writes += u.lone;
             }
             else
             {
@@ -1500,7 +1553,12 @@ bool imap_store::mutate(const std::string& name, const std::function<void(user_s
     if (!written)
         reload(u);
     if (outer)
+    {
         u.locked = false;
+        if (u.lone)
+            shard_holders::end_lone(*h, u.hold_slot);
+        u.lone = false;
+    }
     if (lock >= 0 && ::flock(lock, LOCK_UN) != 0)
         u.lock_fd.reset();
     return written;
@@ -1869,9 +1927,10 @@ void imap_store::tick(int64_t)
         const int64_t quiet = u.loaded && now - u.used_ms > 2000 && unused(u) ? 0 : quiet_ms;
         if (!u.loaded || (now - u.used_ms > quiet && !u.unsynced && !u.compacting && !fold_due()))
         {
-            // A user not in use keeps no descriptor.
+            // A user not in use keeps no descriptor, and no mark that sends another shard's writes the long way.
             u.lock_fd.reset();
             u.log_fd.reset();
+            unhold(u);
             if (u.loaded && now - u.used_ms > let_go_ms && m_run.owner().get_shard_index() != 0 && unused(u))
             {
                 m_let_go[name] = marks_of(u.folders);

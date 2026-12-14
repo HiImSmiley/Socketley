@@ -7,7 +7,9 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/ipc/memfd_region.h"
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/ipc/shard_holders.h"
 #include "../../shared/runtime/retired_runs.h"
 #include "../../shared/runtime/runtime_instance.h"
 
@@ -205,7 +207,22 @@ public:
 
     socketley::mail::mail_run* run() const { return m_run.get(); }
 
+    // Which shards hold each user's IMAP index, so a shard that alone holds one writes it without the lock.
+    size_t shared_region_size() const override
+    {
+        return get_shards() > 1 && get_shards() <= shard_holders::max_shards ? sizeof(shard_holders::region) : 0;
+    }
+    const char* shared_region_name() const override { return "socketley-mail-holders"; }
+    bool format_shared_region(void*, size_t len) const override { return len >= sizeof(shard_holders::region); }
+    bool adopt_shared_region(void* base, size_t len) override;
+    shard_holders::region* user_holders() const
+    {
+        return m_holders.size() >= sizeof(shard_holders::region) ? static_cast<shard_holders::region*>(m_holders.base())
+                                                                  : nullptr;
+    }
+
 private:
+    memfd_region::mapping m_holders;
     uint16_t    m_submission{0};
     uint16_t    m_submissions{0};
     uint16_t    m_imap{0};

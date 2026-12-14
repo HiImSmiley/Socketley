@@ -173,6 +173,17 @@ mail_instance::mail_instance(std::string_view name) : runtime_instance(runtime_m
 
 mail_instance::~mail_instance() = default;
 
+bool mail_instance::adopt_shared_region(void* base, size_t len)
+{
+    if (!base || len < sizeof(shard_holders::region) || m_holders.base() ||
+        get_shard_index() >= shard_holders::max_shards)
+        return false;
+    // What this shard held when its last process died is let go before it reads again.
+    shard_holders::reclaim(*static_cast<shard_holders::region*>(base), get_shard_index());
+    m_holders = memfd_region::mapping(base, len);
+    return true;
+}
+
 std::vector<std::string> mail_instance::domains() const
 {
     std::vector<std::string> out;

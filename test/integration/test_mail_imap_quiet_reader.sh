@@ -1,21 +1,12 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory and port window, so it runs beside the others
-# Integration test: deliveries on shard 0 while another shard folds the same user's IMAP journal.
-#
-# A delivery handed add_message() a reference into the user's folder map; the fold another shard made sent shard 0's
-# next delivery through reload(), which frees that map's nodes, and the delivery read its folder out of freed memory:
-# SMTP to sixteen mailboxes on four shards killed shard 0 with SIGSEGV two runs in three.  The daemon runs with
-# MALLOC_PERTURB_ and without glibc's tcache and fast bins, which keep a freed node as it was, so the node is garbage at
-# once and the read fails every time rather than when the memory is taken again.
+# Integration test: a shard where no session holds a user stops reading the user's IMAP journal two seconds after its
+# last use, so it neither replays nor folds what shard 0 writes there, and reads what it missed once asked again.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * a folder read through a reference a reload freed: shard 0 dies and is started again, its deliveries deferred
-#   * a delivery that found its folder gone and so never reached the index
-#   * a run that never folded on another shard, which would test nothing
-#   * a journal written once a delivery, where the deliveries of a turn share one lock, stat and write
-#   * shard 0 reading alice's whole index again after each fold of another shard, where it can go on from the new
-#     journal: the fold copies the lines that came while it ran, so the reread came on every fold under load
+#   * a shard that only counted a mailbox once replaying every line shard 0 writes to it, and folding it
+#   * a shard that went quiet and then answers without the messages that came meanwhile
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
