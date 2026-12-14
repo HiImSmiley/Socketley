@@ -19,6 +19,7 @@
 #include <unordered_set>
 
 #include "../../shared/ipc/cache_command.h"
+#include "../../shared/util/long_double_text.h"
 #include "../../shared/util/wall_clock.h"
 
 // What reaches into the instance: the counters, the replication record of an effect, the store's observer.
@@ -694,41 +695,10 @@ void cmd_hsetex(ext_ctx& c)
 
 // ─── HINCRBYFLOAT ──────────────────────────────────────────────────────────
 
-// A long double as Redis's string2ld reads one: no spaces, no nan, no overflow.
-bool parse_ld(std::string_view s, long double& v)
-{
-    if (s.empty() || s.size() >= 5 * 1024) return false;
-    if (std::isspace(static_cast<unsigned char>(s[0]))) return false;
-    const std::string buf(s);
-    char* end = nullptr;
-    errno = 0;
-    const long double d = std::strtold(buf.c_str(), &end);
-    if (end != buf.c_str() + buf.size()) return false;
-    if (errno == ERANGE && (d == HUGE_VALL || d == -HUGE_VALL || std::fpclassify(d) == FP_ZERO)) return false;
-    if (std::isnan(d)) return false;
-    v = d;
-    return true;
-}
-
-// A long double as Redis writes one for people: seventeen decimals, the zeros that trail them dropped.
-std::string ld_text(long double v)
-{
-    char buf[5200];
-    int l = std::snprintf(buf, sizeof buf, "%.17Lf", v);
-    if (l <= 0) return "0";
-    if (std::memchr(buf, '.', static_cast<size_t>(l)))
-    {
-        while (buf[l - 1] == '0') --l;
-        if (buf[l - 1] == '.') --l;
-    }
-    if (l == 2 && buf[0] == '-' && buf[1] == '0') return "0";
-    return std::string(buf, static_cast<size_t>(l));
-}
-
 void cmd_hincrbyfloat(ext_ctx& c)
 {
     long double incr = 0;
-    if (!parse_ld(c.a[3], incr)) return c.out.not_float();
+    if (!socketley::parse_ld(c.a[3], incr)) return c.out.not_float();
     if (std::isinf(incr)) return c.out.err("ERR value is NaN or Infinity");
     const std::string_view key = c.a[1], f = c.a[2];
     const held h = holds(c, key);
@@ -737,11 +707,11 @@ void cmd_hincrbyfloat(ext_ctx& c)
     if (const hash_inner* hp = c.st.hash_ptr(key))
     {
         std::string_view cur;
-        if (hp->get(f, cur) && !parse_ld(cur, value)) return c.out.err("ERR hash value is not a float");
+        if (hp->get(f, cur) && !socketley::parse_ld(cur, value)) return c.out.err("ERR hash value is not a float");
     }
     value += incr;
     if (std::isnan(value) || std::isinf(value)) return c.out.err("ERR increment would produce NaN or Infinity");
-    const std::string text = ld_text(value);
+    const std::string text = socketley::ld_text(value);
     if (!c.st.hset(key, f, text, nullptr, true)) return c.out.err(oom_text);
     c.out.bulk(text);
     // Its own notification comes from the core's watch over every command (cache_core_a.cpp).

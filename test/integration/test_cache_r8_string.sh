@@ -395,6 +395,15 @@ eq "SET GET PXAT in the past with no value stores nothing" "$(R set pastk v GET 
 R set pastk v >/dev/null; R set pastk w PXAT 1000 >/dev/null; R increx pastn byint 1 pxat 1000 >/dev/null
 eq "and counts an expired key each time, as INCREX does" "$(( $(expired) - b ))|$(R exists pastk pastn)" "3|0"
 eq "INCRBYFLOAT after the refusals" "$(R incrbyfloat ifs 1.5)" "2.5"
+echo "--- INCRBYFLOAT sums in long double and writes seventeen decimals, as Redis 8.12.2 does ---"
+md5() { printf %s "$1" | md5sum | cut -c1-32; }
+R set ldp 0.1 >/dev/null; R set ldb 1e308 >/dev/null
+eq "0.1 + 0.2 is 0.3, not a double's 0.30000000000000004" "$(R incrbyfloat ldp 0.2)" "0.3"
+eq "a sum below seventeen decimals is 0" "$(R incrbyfloat ldn 1.1e-30)" "0"
+eq "1e308 + 1e308 is past a double and inside a long double" "$(md5 "$(R incrbyfloat ldb 1e308)")|$(R strlen ldb)" "896da062d987190b30da12e584c4e5a7|309"
+eq "and comes back down" "$(R incrbyfloat ldb -1e308 | cut -c1-12)" "999999999999"
+eq "an increment of 1e4000 is a long double's number" "$(md5 "$(R incrbyfloat ld4 1e4000)")|$(R strlen ld4)" "e04646b6a2575e5117baad4b1ea190e2|4000"
+eq "and its 4000 digits read back as one" "$(R incrbyfloat ld4 -1e4000)" "0"
 eq "the cache is still there" "$(R ping)" "PONG"
 
 echo ""

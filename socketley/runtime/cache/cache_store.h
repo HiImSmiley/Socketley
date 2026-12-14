@@ -577,7 +577,9 @@ public:
     // the same rules lrange and zrange follow here.
     bool   getrange(std::string_view key, int64_t start, int64_t end, std::string& out) const;
     size_t setrange(std::string_view key, size_t offset, std::string_view value);
-    bool   incrbyfloat(std::string_view key, double delta, double& result);
+    // INCRBYFLOAT in long double as Redis sums it, the stored result's text in `text`; false for a value that is no
+    // float or a sum that is none.
+    bool   incrbyfloat(std::string_view key, long double delta, std::string& text);
     bool   getdel(std::string_view key, std::string& out);
 
     // --- Lists, the positional spellings ---

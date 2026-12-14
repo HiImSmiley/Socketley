@@ -2,6 +2,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/ipc_framing.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/long_double_text.h"
 #include "../../shared/util/rdb_object.h"
 #include "../../shared/util/rdb_writer.h"
 #include <fstream>
@@ -2419,23 +2420,17 @@ size_t cache_store::setrange(std::string_view key, size_t offset, std::string_vi
     return it->second.size();
 }
 
-bool cache_store::incrbyfloat(std::string_view key, double delta, double& result)
+bool cache_store::incrbyfloat(std::string_view key, long double delta, std::string& text)
 {
     encoding_forget(key);
     check_expiry(key);
 
     // The same shortcut incr() takes, and for the same reason.
-    double val = 0;
+    long double val = 0;
     auto it = m_data.find(key);
     if (it != m_data.end())
     {
-        const std::string& cur = it->second;
-        char* end = nullptr;
-        errno = 0;
-        val = std::strtod(cur.c_str(), &end);
-        if (end != cur.c_str() + cur.size() || cur.empty() || errno == ERANGE
-            || std::isspace(static_cast<unsigned char>(cur[0])))
-            return false;
+        if (!socketley::parse_ld(it->second, val)) return false;
     }
     else if (has_type_conflict_for_string(key))
         return false;
@@ -2444,17 +2439,13 @@ bool cache_store::incrbyfloat(std::string_view key, double delta, double& result
     if (!std::isfinite(val))
         return false;   // Redis refuses NaN and infinity rather than storing them
 
-    result = val;
-
-    const std::string txt = cache_float_text(val);
-    if (txt.empty())
-        return false;
+    text = socketley::ld_text(val);
 
     // set() drops the deadline, which INCRBYFLOAT keeps.
     std::optional<std::chrono::steady_clock::time_point> deadline;
     if (auto eit = m_expiry.find(key); eit != m_expiry.end())
         deadline = eit->second;
-    if (!set(key, txt))
+    if (!set(key, text))
         return false;
     if (deadline)
         m_expiry.insert_or_assign(std::string(key), *deadline);

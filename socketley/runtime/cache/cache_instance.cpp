@@ -6,6 +6,7 @@
 
 #include <bit>
 #include "../../shared/ipc/worker_protocol.h"
+#include "../../shared/util/long_double_text.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/net/conn_reachability.h"
 #include "../../shared/loop/blocking_write.h"
@@ -8544,10 +8545,10 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             if (key.empty() || d_s.empty())
             { rb.append("usage: incrbyfloat key delta\n", 29); return; }
             if (m_mode == cache_mode_readonly) { rb.append("error: readonly mode\n", 21); return; }
-            double d = 0, out = 0;
-            if (!parse_double_sv(d_s, d)) { rb.append("error: not a float\n", 19); return; }
-            if (!m_store.incrbyfloat(key, d, out)) { rb.append("error: not a float\n", 19); return; }
-            const std::string txt = cache_float_text(out);
+            long double d = 0;
+            std::string txt;
+            if (!socketley::parse_ld(d_s, d)) { rb.append("error: not a float\n", 19); return; }
+            if (!m_store.incrbyfloat(key, d, txt)) { rb.append("error: not a float\n", 19); return; }
             rb.append(txt); rb.push_back('\n');
             // The result and not the command, for the reason the RESP spelling
             // gives: two builds may round the same addition differently.
@@ -13183,33 +13184,23 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            // Redis checks the key's type, then the increment, then the sum, and an infinity is a number until it sums.
+            // Redis checks the key's type, then the increment, then the sum, all in long double, and an infinity is a number until it sums.
             if (m_has_ttl_keys) m_store.check_expiry(args[1]);
             if (SOCKETLEY_UNLIKELY(m_store.holds_other_type(args[1], 's')))
             { resp::encode_error_code_into(rb, wrongtype_msg); break; }
             static constexpr const char* no_sum = "ERR increment would produce NaN or Infinity";
-            double d = 0;
-            if (!parse_double_sv(args[2], d))
-            {
-                std::string_view inc = args[2];
-                if (!inc.empty() && (inc[0] == '+' || inc[0] == '-')) inc.remove_prefix(1);
-                const bool inf = fnv1a_lower(inc) == fnv1a("inf") || fnv1a_lower(inc) == fnv1a("infinity");
-                resp::encode_error_code_into(rb, inf ? no_sum : "ERR value is not a valid float");
-                break;
-            }
-            double out = 0;
-            if (!m_store.incrbyfloat(args[1], d, out))
+            long double d = 0;
+            if (!socketley::parse_ld(args[2], d)) { resp::encode_error_code_into(rb, "ERR value is not a valid float"); break; }
+            std::string txt;
+            if (!m_store.incrbyfloat(args[1], d, txt))
             {
                 // Refused either because the stored value is no float or because the sum is none.
                 std::string cur;
-                char* end = nullptr;
-                const bool num = !m_store.get(args[1], cur) ||
-                                 (!cur.empty() && !std::isspace(static_cast<unsigned char>(cur[0])) &&
-                                  (std::strtod(cur.c_str(), &end), end == cur.c_str() + cur.size()));
+                long double was = 0;
+                const bool num = !m_store.get(args[1], cur) || socketley::parse_ld(cur, was);
                 resp::encode_error_code_into(rb, num ? no_sum : "ERR value is not a valid float");
                 break;
             }
-            const std::string txt = cache_float_text(out);
             resp::encode_bulk_into(rb, txt);
             repl_set_effect(args[1], txt, 0, 0);
             break;
