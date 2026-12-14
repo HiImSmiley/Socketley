@@ -639,16 +639,30 @@ static std::vector<uint32_t> shard_order(uint64_t mask)
 }
 
 // A shard set that fits the daemon's CPUs gives each shard one of them, so two loops are never stacked on a core
-// while another idles, with the sets of several runtimes taking the CPUs after each other in shard_order.
+// while another idles, with the sets of several runtimes taking the CPUs after each other in shard_order, and no two
+// sets' shard 0 on one CPU while a CPU is left without one.
 static cpu_set_spec shard_cpus(const cpu_set_spec& set, const std::string& name, uint32_t shards, uint32_t index)
 {
     if (shards <= 1 || set.all || shards > set.count())
         return set;
     static std::unordered_map<std::string, uint32_t, string_hash, string_equal> bases;
     static uint32_t next = 0;
+    static uint64_t zeros = 0;   // the places in shard_order an earlier set's shard 0 took
     const auto [it, fresh] = bases.try_emplace(name, next);
     if (fresh)
-        next += shards;
+    {
+        // A set that wraps round starts on a CPU no other set's shard 0 is on, as shard 0 carries the one-shard work
+        // of most types (mail's intake, db's and idp's writes): mail's and storage's on one CPU made SMTP 0.68x.
+        const uint32_t n = set.count();
+        for (uint32_t step = 0; step < n; ++step)
+            if (!((zeros >> ((next + step) % n)) & 1))
+            {
+                it->second = next + step;
+                break;
+            }
+        zeros |= uint64_t{1} << (it->second % n);
+        next = it->second + shards;
+    }
     const std::vector<uint32_t> order = shard_order(set.mask);
     cpu_set_spec one;
     one.all = false;

@@ -16,6 +16,8 @@
 #                   four a shard, the slots the shards share keeping four at work, so a
 #                   shard whose sign-ins wait hashes on the core of one that has none
 #   one shard       a runtime of one shard keeps the set as before
+#   shard 0 apart   two more sets of four, which wrap round the four CPUs, put their shard 0 where no other set's
+#                   is: mail's and storage's shard 0 on one CPU made mail's SMTP 0.68x of one shard
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -39,9 +41,9 @@ daemon_start "$BIN"
 unset SOCKETLEY_CPUS
 
 cleanup() {
-    for n in pa pb pc; do "$BIN" stop $n >/dev/null 2>&1 || true; done
+    for n in pa pb pc pd pe; do "$BIN" stop $n >/dev/null 2>&1 || true; done
     sleep 0.2
-    for n in pa pb pc; do "$BIN" remove $n >/dev/null 2>&1 || true; done
+    for n in pa pb pc pd pe; do "$BIN" remove $n >/dev/null 2>&1 || true; done
     daemon_stop
 }
 trap cleanup EXIT
@@ -108,6 +110,14 @@ PA_CPUS=$("$BIN" stats pa 2>&1 | awk -F: '/^cpus:/ {gsub(/ /, "", $2); print $2}
 PA_IN=0
 for c in $PA_CPUS; do printf '%s\n' "${LOOPS[@]}" | grep -qx "$c" && PA_IN=$((PA_IN + 1)); done
 check "stats names each shard's CPU" "$(echo $PA_CPUS | wc -w) of them loops: $PA_IN" "2 of them loops: 2"
+
+# The CPU of a runtime's shard 0, as its stats say.
+shard0_cpu() { "$BIN" stats "$1" 2>&1 | awk '/^\[shard / {s = $2} /^cpus:/ && s == "0]" {sub(/^cpus: */, ""); print; exit}'; }
+"$BIN" create server pd -p $((SL_PORT_BASE+1413)) --shards 4 -s >/dev/null 2>&1
+"$BIN" create server pe -p $((SL_PORT_BASE+1414)) --shards 4 -s >/dev/null 2>&1
+sleep 1.5
+ZEROS="$(shard0_cpu pa) $(shard0_cpu pb) $(shard0_cpu pd) $(shard0_cpu pe)"
+check "four sets' shard 0 are on four CPUs" "$(printf '%s\n' $ZEROS | sort -u | wc -l) of: $ZEROS" "4 of: $ZEROS"
 
 echo
 echo "shard cpus: PASS=$PASS FAIL=$FAIL"
