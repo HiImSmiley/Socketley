@@ -10,7 +10,9 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/ipc/memfd_region.h"
 #include "../../shared/ipc/request_channel.h"
+#include "../../shared/ipc/shard_slots.h"
 #include "../../shared/runtime/runtime_instance.h"
 #include "shared/runtime/retired_runs.h"
 
@@ -100,7 +102,15 @@ public:
     void listen_addresses(std::vector<std::string>& out) const override;
     uint16_t effective_port() const override;
 
+    // The hashing slots the shards share, so a shard's scrypt runs on another shard's idle core; null on one shard.
+    size_t shared_region_size() const override { return get_shards() > 1 ? sizeof(shard_slots::region) : 0; }
+    const char* shared_region_name() const override { return "socketley-idp-hash"; }
+    bool format_shared_region(void*, size_t len) const override { return len >= sizeof(shard_slots::region); }
+    bool adopt_shared_region(void* base, size_t len) override;
+    shard_slots::region* hash_slots() const { return shard_slots::adopt(m_hash_region.base(), m_hash_region.size()); }
+
 private:
+    memfd_region::mapping m_hash_region;
     std::string m_clients;
     std::string m_issuer;
     std::string m_cookie_domain;

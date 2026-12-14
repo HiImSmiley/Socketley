@@ -12,7 +12,9 @@
 #                   the first two twice -- the second set starts after the first
 #   stats           `stats` says the CPU each shard runs on, not the set
 #   helpers         a worker's own threads keep the daemon's whole set, and the
-#                   idp counts them for the CPUs it has and not for its loop's one
+#                   idp counts them for the CPUs it has and not for its loop's one:
+#                   four a shard, the slots the shards share keeping four at work, so a
+#                   shard whose sign-ins wait hashes on the core of one that has none
 #   one shard       a runtime of one shard keeps the set as before
 set -uo pipefail
 
@@ -49,13 +51,13 @@ allowed() { awk '/^Cpus_allowed_list:/ {print $2}' "/proc/$1/task/$2/status" 2>/
 
 "$BIN" create server pa -p $((SL_PORT_BASE+1410)) --shards 2 -s >/dev/null 2>&1
 # An idp, because its password hashing is a pool of threads a shard starts at
-# its first sign-in, two a shard here: four for four CPUs, shared out.
+# its first sign-in, four a shard here: one for each of the four CPUs.
 PB=$((SL_PORT_BASE+1411))
 "$BIN" create idp pb -p $PB --issuer "http://127.0.0.1:$PB" --shards 2 -s >/dev/null 2>&1
 "$BIN" create server pc -p $((SL_PORT_BASE+1412)) -s >/dev/null 2>&1
 sleep 1.5
 # Until both idp shards have had a sign-in, since the kernel picks the shard and a pool starts at its first: the
-# threads of every worker other than its loop, counted until there are four or forty sign-ins have gone.  With the
+# threads of every worker other than its loop, counted until there are eight or forty sign-ins have gone.  With the
 # right password, because five wrong ones from one address bar it at every shard, and five tries all land on one
 # shard one time in sixteen.
 "$BIN" idp-user pb add hasher --password hasher-password-1 >/dev/null 2>&1 || bad "an account to sign in as is made"
@@ -66,7 +68,7 @@ helper_threads() {
 }
 for _ in $(seq 1 40); do
     curl -s -o /dev/null -d 'username=hasher&password=hasher-password-1&rd=/' "http://127.0.0.1:$PB/login"
-    [ "$(helper_threads)" -ge 4 ] && break
+    [ "$(helper_threads)" -ge 8 ] && break
     sleep 0.1
 done
 sleep 0.5
@@ -99,7 +101,7 @@ check "and on four different ones" "$(printf '%s\n' "${LOOPS[@]}" | sort -u | tr
 check "the one-shard runtime keeps the whole set" "${SINGLE# }" "0-3"
 [ "$HELPERS" -gt 0 ] || bad "a worker has helper threads to look at"
 check "every helper thread of a worker keeps the whole set" "$HELPERS_WIDE of $HELPERS" "$((HELPERS - SANITIZER_THREADS)) of $HELPERS"
-check "and the idp's two shards start four hashing threads between them" "$HASHERS" "4"
+check "and each of the idp's two shards starts four hashing threads" "$HASHERS" "8"
 # Two of the four loops' CPUs, each its own: which two follows the topology (one thread of every core first), so on a
 # machine whose siblings are numbered side by side the first set takes 0 and 2.
 PA_CPUS=$("$BIN" stats pa 2>&1 | awk -F: '/^cpus:/ {gsub(/ /, "", $2); print $2}' | sort -u)

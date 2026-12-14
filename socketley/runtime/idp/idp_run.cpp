@@ -292,12 +292,12 @@ namespace
 constexpr std::string_view carried[] = {"client_id", "redirect_uri", "response_type", "scope", "state", "nonce",
                                         "code_challenge", "code_challenge_method", "resource", "rd"};
 
-// One scrypt holds 16 MiB and a thread makes up to four at once, so four threads are sixteen at most, shared out
-// among the shards with shard i taking one of the remainder, where rounding up per shard made six at three shards.
-unsigned hash_threads(uint32_t shards, uint32_t shard)
+// One scrypt holds 16 MiB and a thread makes up to four at once, so four threads are sixteen at most: with the slots
+// the shards share every shard starts all four and the slots keep four at work, else they are shared out.
+unsigned hash_threads(uint32_t shards, uint32_t shard, bool slots)
 {
     const unsigned all = std::clamp(event_loop::helper_cpu_count(), 1u, 4u);
-    return std::max(1u, all / shards + (shard < all % shards ? 1u : 0u));
+    return slots ? all : std::max(1u, all / shards + (shard < all % shards ? 1u : 0u));
 }
 
 }   // namespace
@@ -309,7 +309,7 @@ std::span<const std::string_view> idp_run::carried_params()
 
 idp_run::idp_run(idp_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_io(loop, this), m_http(loop, this, owner, *this, max_conns),
-      m_hash(hash_threads(std::max<uint32_t>(1, owner.get_shards()), owner.get_shard_index()))
+      m_hash(hash_threads(std::max<uint32_t>(1, owner.get_shards()), owner.get_shard_index(), owner.hash_slots()))
 {
 }
 
@@ -2011,8 +2011,11 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
         m_checks->waiting.push_back({hash, std::string(password), real, std::move(counted)});
     }
     // A piece of work for each check, which takes whatever checks wait, so the thread that is free makes them together.
-    m_hash.submit(m_hash.next_lane(), [checks = m_checks, pool = &m_hash, alive = m_alive]
+    m_hash.submit(m_hash.next_lane(), [checks = m_checks, pool = &m_hash, alive = m_alive, slots = m_owner.hash_slots(),
+                                        shard = m_owner.get_shard_index()]
     {
+        // The slot taken first, so the checks that come while another shard hashes join this batch.
+        const shard_slots::held slot(slots, pool->threads(), shard);
         std::vector<password_checks::check> batch;
         {
             std::lock_guard<std::mutex> g(checks->mu);
@@ -2037,7 +2040,12 @@ void idp_run::check_hash(std::string hash, bool real, std::string_view password,
 void idp_run::hash_password(std::string_view password, std::function<void(std::string)> then)
 {
     auto result = std::make_shared<std::string>();
-    auto work = [pw = std::string(password), result] { *result = socketley::crypto::password_hash(pw); };
+    auto work = [pw = std::string(password), result, slots = m_owner.hash_slots(), pool = &m_hash,
+                 shard = m_owner.get_shard_index()]
+    {
+        const shard_slots::held slot(slots, pool->threads(), shard);
+        *result = socketley::crypto::password_hash(pw);
+    };
     m_hash.submit(m_hash.next_lane(), std::move(work), [alive = m_alive, result, then = std::move(then)] {
         if (*alive)
             then(std::move(*result));

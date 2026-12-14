@@ -67,6 +67,17 @@ void idp_instance::on_cqe(struct io_uring_cqe*)
     // Every completion belongs to the run, which is its own owner; nothing lands here.
 }
 
+bool idp_instance::adopt_shared_region(void* base, size_t len)
+{
+    shard_slots::region* r = shard_slots::adopt(base, len);
+    if (!r || m_hash_region.base())
+        return false;
+    // What this shard held when its last process died is given back before it hashes again.
+    shard_slots::reclaim(*r, get_shard_index());
+    m_hash_region = memfd_region::mapping(base, len);
+    return true;
+}
+
 bool idp_instance::setup(event_loop& loop)
 {
     auto run = std::make_unique<socketley::idp::idp_run>(*this, loop);
