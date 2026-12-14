@@ -140,6 +140,29 @@ std::string_view display_name(const resp_command_info& c)
     return crlf == std::string_view::npos ? c.name : bulk_at(c.info3, crlf + 2);
 }
 
+// A subcommand's own COMMAND INFO entry and its name as Redis spells it, out of its container's entry, whose tenth
+// element lists its subcommands' entries.
+std::pair<std::string_view, std::string_view> sub_entry(const resp_command_info& c, std::string_view full)
+{
+    const std::string_view s = c.info3;
+    size_t at = s.find("\r\n");
+    if (at == std::string_view::npos) return {};
+    at += 2;
+    for (int i = 0; i < 9 && at < s.size(); ++i) at = skip3(s, at);
+    if (at >= s.size() || (s[at] != '*' && s[at] != '~')) return {};
+    const size_t crlf = s.find("\r\n", at);
+    const int64_t n = std::atoll(std::string(s.substr(at + 1, crlf - at - 1)).c_str());
+    at = crlf + 2;
+    for (int64_t i = 0; i < n && at < s.size(); ++i)
+    {
+        const size_t end = skip3(s, at);
+        const std::string_view name = bulk_at(s, s.find("\r\n", at) + 2);
+        if (name.size() == full.size() && lower(name) == lower(full)) return {s.substr(at, end - at), name};
+        at = end;
+    }
+    return {};
+}
+
 std::vector<std::string_view> acl_cats(const resp_command_info& c)
 {
     std::vector<std::string_view> out;
@@ -246,6 +269,16 @@ void cmd_command(ext_ctx& c)
             if (kind == 3 && !socketley::glob_match(lower(what), e.name)) continue;
             names.push_back(top ? display_name(e) : e.name);
         }
+        // Unfiltered, Redis also lists the subcommands a module registered, under their own names.
+        if (kind == 0)
+            for (const auto& e : resp_command_table)
+            {
+                const size_t bar = e.name.find('|');
+                if (bar == std::string_view::npos) continue;
+                const resp_command_info* box = cache_command_info(e.name.substr(0, bar));
+                if (!box || module_of(*box).empty()) continue;
+                if (const auto se = sub_entry(*box, e.name); !se.second.empty()) names.push_back(se.second);
+            }
         c.out.arr(names.size());
         for (auto nm : names) c.out.bulk(nm);
         return;
@@ -265,7 +298,12 @@ void cmd_command(ext_ctx& c)
         for (int i = 2; i < c.n; ++i)
         {
             const resp_command_info* e = cache_command_info(c.a[i]);
+            const size_t bar = c.a[i].find('|');
             if (e && !e->info3.empty()) put3(c, e->info3);
+            else if (const resp_command_info* box = bar == std::string_view::npos ? nullptr
+                                                                                  : cache_command_info(c.a[i].substr(0, bar));
+                     box && !sub_entry(*box, c.a[i]).first.empty())
+                put3(c, sub_entry(*box, c.a[i]).first);
             else c.out.null_array();
         }
         return;
