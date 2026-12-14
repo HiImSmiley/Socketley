@@ -527,7 +527,8 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
     // watched; drop_watches is the fallback for the case without one.
     if (conn) unwatch_all(conn); else drop_watches(fd);
     // Its tracking ends with it, and a descriptor reissued to someone else inherits none of its keys (the epoch).
-    if (conn) tracking_off(conn); else m_trackers.erase(fd);
+    if (conn) tracking_off(conn);
+    else if (m_trackers.erase(fd) && m_trackers.empty()) m_tracked.clear();
     if (SOCKETLEY_UNLIKELY(!m_trackers.empty())) tracking_target_gone(fd);
     // A follower registered on this descriptor goes with it, because it holds
     // no reference of its own and would otherwise point replication at a

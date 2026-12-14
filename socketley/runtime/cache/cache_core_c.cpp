@@ -859,6 +859,15 @@ struct core_c
         regate(ci);
     }
 
+    static void acl_denials(cache_instance& ci, uint64_t (&out)[4])
+    {
+        const core_state& s = cs(ci);
+        out[0] = s.auth_failures;
+        out[1] = s.denied_cmd;
+        out[2] = s.denied_key;
+        out[3] = s.denied_channel;
+    }
+
     // Whether the gate runs before every command, and the hooks with it.
     static void regate(cache_instance& ci)
     {
@@ -3288,6 +3297,8 @@ bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::
 void core_c_paused_due(cache_instance& ci, uint64_t seq) { core_c::paused_due(ci, seq); }
 
 void core_c_requirepass(cache_instance& ci, std::string_view pass) { core_c::requirepass(ci, pass); }
+
+void core_c_acl_denials(cache_instance& ci, uint64_t (&out)[4]) { core_c::acl_denials(ci, out); }
 
 // ─── what fuzz_cache_rules reaches ─────────────────────────────────────────
 

@@ -73,10 +73,17 @@ std::string cache_instance::backup_dir(std::string_view name) const
     return d;
 }
 
+std::string cache_instance::backup_stem()
+{
+    const auto it = xs().config.find("appendfilename");
+    return it != xs().config.end() && !it->second.empty() ? it->second : std::string("appendonly.aof");
+}
+
 bool cache_instance::backup_begin(const std::string& dir, std::string& err)
 {
     ext_state& x = xs();
-    const std::string base = dir + "/" + name_of(shard_dump_path(m_shard_i));
+    // Redis's names for the three files, which clients check, around this cache's own dump and journal formats.
+    const std::string base = dir + "/" + backup_stem() + ".1.base.rdb";
     const std::string head = dump_header();
     x.backup_start_s = unix_s();
     if (!m_store.save(base, head))
@@ -86,7 +93,7 @@ bool cache_instance::backup_begin(const std::string& dir, std::string& err)
     }
     x.backup_base = base;
     // Opened in the same turn as the BASE was taken, so no write falls between the two.
-    if (!m_backup_journal.open_append(base + ".journal", head))
+    if (!m_backup_journal.open_append(dir + "/" + backup_stem() + ".1.incr.aof", head))
     {
         err = "failed to open the INCR journal";
         return false;
@@ -111,8 +118,9 @@ bool cache_instance::backup_seal(std::string& err)
     }
     m_backup_journal.close();
     m_backup_on = false;
-    x.backup_incr = x.backup_base + ".journal";
-    const std::string manifest = x.backup_base + ".manifest";
+    const std::string dir = dir_of(x.backup_base) + "/";
+    x.backup_incr = dir + backup_stem() + ".1.incr.aof";
+    const std::string manifest = dir + backup_stem() + ".manifest";
     const std::string text = "file " + name_of(x.backup_base) + " seq 1 type b\nfile " + name_of(x.backup_incr) +
                              " seq 1 type i\n";
     if (!write_durably(manifest, text))

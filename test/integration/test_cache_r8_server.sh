@@ -134,16 +134,16 @@ eq "state incrementing" "$(R backup status | cut -d'|' -f1-2)" "state|incrementi
 eq "info: in progress" "$(redis-cli -p "$P" info persistence | tr -d '\r' | grep '^backup_in_progress:')" "backup_in_progress:1"
 eq "start again" "$(R backup start)" "ERR A backup is already in progress, ABORT it first"
 eq "cleanup while in progress" "$(R backup cleanup)" "ERR Backup is in progress"
-eq "list holds the BASE" "$(R backup list)" "$B/c.dump"
+eq "list holds the BASE" "$(R backup list)" "$B/appendonly.aof.1.base.rdb"
 R set b 2 >/dev/null; R incr a >/dev/null; R expire b 1000 >/dev/null; R del a >/dev/null; R set a 3 >/dev/null
 eq "seal" "$(R backup seal)" "OK"
 eq "state sealed" "$(R backup status | cut -d'|' -f1-4)" "state|sealed|error|"
-eq "list after seal" "$(R backup list)" "$B/c.dump|$B/c.dump.journal|$B/c.dump.manifest"
-eq "manifest" "$(paste -sd'|' "$B/c.dump.manifest")" "file c.dump seq 1 type b|file c.dump.journal seq 1 type i"
+eq "list after seal" "$(R backup list)" "$B/appendonly.aof.1.base.rdb|$B/appendonly.aof.1.incr.aof|$B/appendonly.aof.manifest"
+eq "manifest" "$(paste -sd'|' "$B/appendonly.aof.manifest")" "file appendonly.aof.1.base.rdb seq 1 type b|file appendonly.aof.1.incr.aof seq 1 type i"
 eq "start over a sealed one" "$(R backup start)" "ERR A sealed backup exists, CLEANUP it first"
 R set later 1 >/dev/null
 mkdir -p "$WORK/back"
-cp "$B/c.dump" "$WORK/back/r.dump"; cp "$B/c.dump.journal" "$WORK/back/r.dump.journal"
+cp "$B/appendonly.aof.1.base.rdb" "$WORK/back/r.dump"; cp "$B/appendonly.aof.1.incr.aof" "$WORK/back/r.dump.journal"
 "$BIN" create cache r8srvr -p "$PR" --persistent "$WORK/back/r.dump" --persistent-interval 1 -s >/dev/null 2>&1 \
     || bad "create restored" "$(tail -3 "$SOCKETLEY_DLOG")"
 up "$PR" || bad "restored cache answers" "no PONG"
@@ -167,7 +167,7 @@ eq "start inside MULTI" \
    "OK|QUEUED|QUEUED|QUEUED|OK|OK|OK"
 eq "transaction's backup incrementing" "$(R backup status | cut -d'|' -f1-2)" "state|incrementing"
 R backup seal >/dev/null
-rm -rf "$WORK/back"; mkdir -p "$WORK/back"; cp "$B/c.dump" "$WORK/back/r.dump"
+rm -rf "$WORK/back"; mkdir -p "$WORK/back"; cp "$B/appendonly.aof.1.base.rdb" "$WORK/back/r.dump"
 "$BIN" create cache r8srvr2 -p "$PR" --persistent "$WORK/back/r.dump" -s >/dev/null 2>&1 || bad "create BASE only" "$(tail -3 "$SOCKETLEY_DLOG")"
 up "$PR" || bad "BASE-only cache answers" "no PONG"
 eq "BASE holds the whole transaction" "$(J redis-cli -p "$PR" mget tb ta)" "before|after"
@@ -219,6 +219,37 @@ eq "a wrong one is not" "$(printf 'AUTH nope\r\n' | redis-cli -p "$P" | grep -v 
 eq "ACL shows it" "$(printf 'AUTH sesame\r\nACL LIST\r\n' | redis-cli -p "$P" | tail -1 | cut -d' ' -f1-3)" "user default on"
 eq "requirepass cleared" "$(printf 'AUTH sesame\r\nCONFIG SET requirepass \"\"\r\n' | redis-cli -p "$P" | tail -1)" "OK"
 eq "and nobody is asked again" "$(R ping)" "PONG"
+
+echo "--- INFO stats: the tracking table and the ACL refusals, as Redis 8.12.2 counts them ---"
+R flushall >/dev/null; R set tk 1 >/dev/null
+# INFO stats a line each, as R would join them into one.
+I() { redis-cli -p "$P" info stats | tr -d '\r'; }
+TS() { printf "$1" | redis-cli -p "$P" | tr -d '\r' | grep -a "^tracking_total" | paste -sd'|'; }
+eq "a tracked read enters the table" "$(TS 'HELLO 3\r\nCLIENT TRACKING ON\r\nGET tk\r\nINFO stats\r\n')" \
+   "tracking_total_keys:1|tracking_total_items:1|tracking_total_prefixes:0"
+eq "broadcast prefixes are counted" "$(TS 'HELLO 3\r\nCLIENT TRACKING ON BCAST PREFIX a PREFIX b\r\nINFO stats\r\n' | cut -d'|' -f3)" \
+   "tracking_total_prefixes:2"
+eq "a flush empties it" "$(TS 'HELLO 3\r\nCLIENT TRACKING ON\r\nGET tk\r\nFLUSHALL\r\nINFO stats\r\n' | cut -d'|' -f1)" \
+   "tracking_total_keys:0"
+R set tk 1 >/dev/null
+eq "and so does the last tracker leaving, where Redis keeps them until written" "$(I | grep -a '^tracking_total_keys')" \
+   "tracking_total_keys:0"
+den0=$(I | grep -a '^acl_access_denied_auth' | cut -d: -f2)
+R auth nobody wrong >/dev/null
+den1=$(I | grep -a '^acl_access_denied_auth' | cut -d: -f2)
+eq "a failed AUTH is counted" "$((den1 - den0))" "1"
+eq "Redis's order around the subkey figures" \
+   "$(I | cut -d: -f1 | grep -aE '^(sync_partial_err|expired_subkeys|expired_subkeys_active|expired_keys|evicted_keys)$' | paste -sd'|')" \
+   "sync_partial_err|expired_subkeys|expired_subkeys_active|expired_keys|evicted_keys"
+
+echo "--- CONFIG SET refuses Redis's immutable and protected parameters, names before values ---"
+CS() { J redis-cli -p "$P" config set "$@"; }
+eq "immutable" "$(CS appendfilename x)" "ERR CONFIG SET failed (possibly related to argument 'appendfilename') - can't set immutable config"
+eq "its alias too" "$(CS bgsave_cpulist 1)" "ERR CONFIG SET failed (possibly related to argument 'bgsave_cpulist') - can't set immutable config"
+eq "protected" "$(CS dir /tmp)" "ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config"
+eq "the name before a bad value" "$(CS hz abc appendfilename x)" "ERR CONFIG SET failed (possibly related to argument 'appendfilename') - can't set immutable config"
+eq "an unknown name first" "$(CS foo 1 appendfilename x)" "ERR Unknown option or number of arguments for CONFIG SET - 'foo'"
+eq "nothing of it applied" "$(CS hz 11 dbfilename a)|$(J redis-cli -p "$P" config get hz)" "ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config|hz|10"
 
 echo ""
 echo "  $PASS/$TOTAL passed"

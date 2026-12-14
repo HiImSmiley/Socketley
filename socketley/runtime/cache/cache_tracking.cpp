@@ -417,6 +417,8 @@ void cache_instance::tracking_off(client_connection* conn)
     if (!conn->tracking) return;
     // Its entries in the key table carry its epoch, which no connection has any more, and are dropped as they come.
     m_trackers.erase(conn->fd);
+    // With nobody tracking, no entry can reach a reader, and the writes that would drop them no longer look.
+    if (m_trackers.empty()) m_tracked.clear();
     conn->tracking = conn->tr_bcast = conn->tr_optin = conn->tr_optout = conn->tr_noloop = false;
     conn->tr_caching = -1;
     conn->tr_redirect = -1;

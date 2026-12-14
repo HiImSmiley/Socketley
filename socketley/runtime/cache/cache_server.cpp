@@ -517,6 +517,39 @@ void cmd_config(ext_ctx& c)
     {
         if (c.n < 4 || (c.n - 2) % 2) return c.out.arity("config|set");
         const auto& defs = config_defaults();
+        // Redis 8.12.2's IMMUTABLE_CONFIG parameters, which only its startup sets.
+        static constexpr std::string_view immutable[] = {
+            "aclfile", "always-show-logo", "aof-rewrite-cpulist", "aof_rewrite_cpulist", "appenddirname",
+            "appendfilename", "backupdirname", "bgsave-cpulist", "bgsave_cpulist", "bio-cpulist", "bio_cpulist",
+            "cluster-config-file", "cluster-enabled", "cluster-port", "daemonize", "databases", "disable-thp",
+            "enable-debug-command", "enable-module-command", "enable-protected-configs", "io-threads",
+            "io-threads-client-types", "logfile", "pidfile", "preload-file", "rdbchecksum", "repl-compression",
+            "search-_simulate-in-flex", "search-bg-index-sleep-gap", "search-disk-drop-read-cache",
+            "search-disk-use-direct-reads", "search-ext-load", "search-friso-ini", "search-gc-scan-size",
+            "search-max-doctablesize", "search-multi-text-slop", "search-no-gc", "search-no-mem-pools",
+            "search-partial-indexed-docs", "search-raw-docid-encoding", "search-tiered-hnsw-buffer-limit",
+            "search-workers-priority-bias-threshold", "server-cpulist", "server_cpulist", "set-proc-title",
+            "socket-mark-id", "supervised", "syslog-enabled", "syslog-facility", "syslog-ident", "tcp-backlog",
+            "ts-libmr-protocol", "ts-topology-events", "unixsocket", "unixsocketperm"};
+        // Names first, in order, so an unknown, immutable or protected one is refused before any value is read.
+        for (int i = 2; i < c.n; i += 2)
+        {
+            const std::string raw = lower(c.a[i]);
+            const std::string name = config_canonical(raw);
+            if (std::find_if(defs.begin(), defs.end(), [&](const auto& d) { return d.first == name; }) == defs.end())
+                return c.out.err("ERR Unknown option or number of arguments for CONFIG SET - '" + std::string(c.a[i]) +
+                                 "'");
+            const auto among = [](std::string_view n) {
+                return std::find(std::begin(immutable), std::end(immutable), n) != std::end(immutable);
+            };
+            if (among(raw) || among(name))
+                return c.out.err("ERR CONFIG SET failed (possibly related to argument '" + std::string(c.a[i]) +
+                                 "') - can't set immutable config");
+            // dir and dbfilename are PROTECTED_CONFIG, and enable-protected-configs is no and cannot change.
+            if (name == "dir" || name == "dbfilename")
+                return c.out.err("ERR CONFIG SET failed (possibly related to argument '" + std::string(c.a[i]) +
+                                 "') - can't set protected config");
+        }
         // Every parameter checked before any is set, as Redis applies a CONFIG SET whole or not at all.
         for (int i = 2; i < c.n; i += 2)
         {

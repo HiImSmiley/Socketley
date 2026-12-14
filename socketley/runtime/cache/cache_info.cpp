@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <ctime>
 #include <random>
+#include <string_view>
+#include <unordered_set>
 
 #include <sys/resource.h>
 #include <sys/utsname.h>
@@ -298,17 +300,50 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvi(o, "instantaneous_ops_per_sec", static_cast<int64_t>(x.ops_per_sec));
         kv(o, "total_net_input_bytes", fig.bytes_in);
         kv(o, "total_net_output_bytes", fig.bytes_out);
+        // Replication here is a command stream, not Redis's SYNC, so its byte figures stay at nought.
+        kv(o, "total_net_repl_input_bytes", "0");
+        kv(o, "total_net_repl_output_bytes", "0");
         kvf(o, "instantaneous_input_kbps", x.in_kbps);
         kvf(o, "instantaneous_output_kbps", x.out_kbps);
-        kv(o, "expired_keys", expired);
+        kv(o, "instantaneous_input_repl_kbps", "0.00");
+        kv(o, "instantaneous_output_repl_kbps", "0.00");
+        kv(o, "sync_full", "0");
+        kv(o, "sync_partial_ok", "0");
+        kv(o, "sync_partial_err", "0");
         // This shard's own: the words the shards publish for INFO are all taken.
         kv(o, "expired_subkeys", i.m_stat_expired_subkeys);
+        kv(o, "expired_subkeys_active", i.m_stat_expired_subkeys_active);
+        kv(o, "expired_keys", expired);
         kv(o, "evicted_keys", evicted);
         kv(o, "blessed_keys", i.m_store.blessed_keys().size());
+        // Clients and scripts are never evicted here, so these count nothing.
+        kv(o, "evicted_clients", "0");
+        kv(o, "evicted_scripts", "0");
         kv(o, "keyspace_hits", hits);
         kv(o, "keyspace_misses", misses);
         kv(o, "pubsub_channels", i.m_store.channel_count());
         kv(o, "pubsub_patterns", i.m_store.patterns().size());
+        kv(o, "pubsubshard_channels", i.m_store.schannels().size());
+        // Nothing here forks and nothing defragments, so their figures are nought by construction.
+        kv(o, "latest_fork_usec", "0");
+        kv(o, "total_forks", "0");
+        kv(o, "active_defrag_hits", "0");
+        kv(o, "active_defrag_misses", "0");
+        kv(o, "total_active_defrag_time", "0");
+        kv(o, "current_active_defrag_time", "0");
+        // Keys in the tracking table, the client entries under them, and the distinct broadcast prefixes.
+        size_t tracked_items = 0;
+        for (const auto& [k, readers] : i.m_tracked) tracked_items += readers.size();
+        std::unordered_set<std::string_view> prefixes;
+        for (const int fd : i.m_trackers)
+            if (const auto it = i.m_clients.find(fd); it != i.m_clients.end() && it->second && it->second->tr_bcast)
+            {
+                if (it->second->tr_prefixes.empty()) prefixes.insert(std::string_view());
+                for (const auto& p : it->second->tr_prefixes) prefixes.insert(p);
+            }
+        kv(o, "tracking_total_keys", i.m_tracked.size());
+        kv(o, "tracking_total_items", tracked_items);
+        kv(o, "tracking_total_prefixes", prefixes.size());
         kv(o, "total_error_replies", errors);
         kv(o, "slowlog_commands_count", x.slow_logged);
         kv(o, "slow_command_off_cpu_events", x.off_cpu_events);
@@ -340,6 +375,13 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         std::sort(shapes.begin(), shapes.end());
         kv(o, "hash_templates", static_cast<size_t>(std::unique(shapes.begin(), shapes.end()) - shapes.begin()));
         kv(o, "hash_template_keys", template_keys);
+        uint64_t denied[4]{};
+        core_c_acl_denials(i, denied);
+        kv(o, "acl_access_denied_auth", denied[0]);
+        kv(o, "acl_access_denied_cmd", denied[1]);
+        kv(o, "acl_access_denied_key", denied[2]);
+        kv(o, "acl_access_denied_channel", denied[3]);
+        kv(o, "acl_access_denied_tls_cert", "0");
     }
     if (on("replication", false))
     {

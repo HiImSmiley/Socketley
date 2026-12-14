@@ -58,6 +58,8 @@ void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64
 bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc);
 void core_c_paused_due(cache_instance& ci, uint64_t seq);
 void core_c_requirepass(cache_instance& ci, std::string_view pass);
+// The ACL refusals counted so far: authentication, command, key and channel.
+void core_c_acl_denials(cache_instance& ci, uint64_t (&out)[4]);
 
 // A connection's library name and version (CLIENT SETINFO) and its ACL user, absent while none was given.
 struct client_meta
@@ -457,6 +459,8 @@ public:
     // with the INCR journal opened behind it; START inside a transaction, taken once the turn has run; the INCR
     // made durable and the manifest written; a failure, which removes the files; and CLEANUP.
     std::string backup_dir(std::string_view name) const;
+    // The file name BACKUP builds its three names on, appendfilename as Redis does.
+    std::string backup_stem();
     bool backup_begin(const std::string& dir, std::string& err);
     void backup_defer(const std::string& dir);
     bool backup_seal(std::string& err);
