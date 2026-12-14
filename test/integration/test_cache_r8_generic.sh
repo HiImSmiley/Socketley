@@ -303,6 +303,23 @@ eq "COPY under one tag" "$(RS copy '{t}l' '{t}c')" "1"
 eq "BLESS on a shard" "$(RS bless set '{t}l' no-evict)|$(RS bless get '{t}l')" "1|NO-EVICT"
 eq "FLUSHALL ASYNC empties every shard" "$(RS flushall async)|$(RS dbsize)" "OK|0"
 
+# ─── a deadline past 2262, which a nanosecond clock cannot hold ─────────────
+R set far v >/dev/null
+eq "EXPIREAT in the year 3021" "$(R expireat far 33177117420)|$(R expiretime far)" "1|33177117420"
+eq "PEXPIREAT near 2^63" "$(R pexpireat far 9223370399119966)|$(R pexpiretime far)" "1|9223370399119966"
+eq "its TTL counts from now" "$([ "$(R pttl far)" -gt 9221000000000000 ] && echo yes)" "yes"
+eq "EXPIRETIME rounds as Redis does" "$(R pexpireat far 1999999999600)|$(R expiretime far)|$(R pexpireat far 9223372036854775807)|$(R expiretime far)" \
+   "1|2000000000|1|9223372036854776"
+R pexpireat far 9223370399119966 >/dev/null
+eq "RENAME carries it" "$(R rename far far2)|$(R pexpiretime far2)" "OK|9223370399119966"
+eq "COPY carries it" "$(R copy far2 far3)|$(R pexpiretime far3)" "1|9223370399119966"
+eq "a second key keeps its own" "$(R set far4 v)|$(R expireat far4 33177117420)|$(R expiretime far4)|$(R pexpiretime far2)" \
+   "OK|1|33177117420|9223370399119966"
+eq "EXPIRE with an overflowing count is refused as Redis does" "$(R expire far4 9223372036854775807)" \
+   "ERR invalid expire time in 'expire' command"
+eq "a dump keeps it" "$(R save)|$(R debug reload)|$(R expiretime far4)|$(R pexpiretime far2)" "OK|OK|33177117420|9223370399119966"
+R del far2 far3 far4 >/dev/null
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

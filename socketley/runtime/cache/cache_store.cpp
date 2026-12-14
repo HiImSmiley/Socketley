@@ -1112,6 +1112,12 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
     // m_expiry holds a steady_clock point, which has no epoch a client could
     // use, so it is turned back into wall time through the offset between the
     // two clocks measured now.
+    // Seconds rounded as Redis rounds them, (ms + 500) / 1000, in unsigned arithmetic so 2^63 - 1 rounds up too.
+    const auto rounded = [](int64_t ms) {
+        return ms >= 0 ? static_cast<int64_t>((static_cast<uint64_t>(ms) + 500) / 1000) : (ms + 500) / 1000;
+    };
+    if (const int64_t u = far_unix_ms(e->second); u >= 0)
+        return millis ? u : rounded(u);
     const auto now_steady = std::chrono::steady_clock::now();
     const auto now_wall   = std::chrono::system_clock::now();
     // Narrowed to milliseconds BEFORE the two clocks are added: a saturated
@@ -1127,7 +1133,7 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
     int64_t ms = 0;
     if (__builtin_expect(__builtin_add_overflow(now_ms, delta_ms, &ms), 0))
         ms = std::numeric_limits<int64_t>::max();
-    return millis ? ms : ms / 1000;
+    return millis ? ms : rounded(ms);
 }
 
 // ─── Hashes ───
@@ -1280,6 +1286,76 @@ static std::chrono::steady_clock::time_point saturating_deadline(int64_t n, int6
     return clock::time_point(clock::duration(at));
 }
 
+// The far end in whole milliseconds, under which the tags count down one millisecond each.
+static constexpr int64_t far_end_ms = std::numeric_limits<int64_t>::max() / 1000000;
+
+std::chrono::steady_clock::time_point cache_store::far_deadline(int64_t unix_ms)
+{
+    using clock = std::chrono::steady_clock;
+    auto it = m_far_tag.find(unix_ms);
+    if (it == m_far_tag.end())
+    {
+        // Tags no key holds any more are dropped once they outnumber the keys that could hold one.
+        if (m_far_at.size() >= 1024 && m_far_at.size() > 2 * m_expiry.size())
+        {
+            std::unordered_set<int64_t> live;
+            for (const auto& [k, tp] : m_expiry)
+                if (const int64_t u = far_unix_ms(tp); u >= 0) live.insert(u);
+            for (auto t = m_far_tag.begin(); t != m_far_tag.end();)
+                if (live.count(t->first)) ++t;
+                else
+                {
+                    m_far_at.erase(t->second);
+                    t = m_far_tag.erase(t);
+                }
+        }
+        if (m_far_next >= (int64_t{1} << 32)) m_far_next = 1;
+        it = m_far_tag.emplace(unix_ms, m_far_next++).first;
+        m_far_at[it->second] = unix_ms;
+    }
+    return clock::time_point(std::chrono::duration_cast<clock::duration>(std::chrono::milliseconds(far_end_ms - it->second)));
+}
+
+int64_t cache_store::far_unix_ms(std::chrono::steady_clock::time_point tp) const
+{
+    if (__builtin_expect(m_far_at.empty(), 1)) return -1;
+    const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+    if (ms <= far_end_ms - (int64_t{1} << 32)) return -1;
+    auto it = m_far_at.find(far_end_ms - ms);
+    return it == m_far_at.end() ? -1 : it->second;
+}
+
+int64_t cache_store::left_ms(std::chrono::steady_clock::time_point tp, std::chrono::steady_clock::time_point now) const
+{
+    if (const int64_t u = far_unix_ms(tp); __builtin_expect(u >= 0, 0))
+        return u - std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tp - now).count();
+}
+
+// The unix millisecond `n` units from now, saturated at 2^63 - 1 as Redis's own arithmetic stops there.
+static int64_t unix_ms_after(int64_t n, int64_t ms_per_unit)
+{
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+    int64_t d = 0, at = 0;
+    if (__builtin_mul_overflow(n, ms_per_unit, &d) || __builtin_add_overflow(now, d, &at))
+        return std::numeric_limits<int64_t>::max();
+    return at;
+}
+
+std::chrono::steady_clock::time_point cache_store::deadline_loaded(std::chrono::steady_clock::time_point now,
+                                                                   int64_t left, int64_t unix_ms)
+{
+    constexpr int64_t per_ms =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(1)).count();
+    int64_t ticks = 0, at = 0;
+    if (__builtin_expect(!__builtin_mul_overflow(left, per_ms, &ticks) &&
+                             !__builtin_add_overflow(now.time_since_epoch().count(), ticks, &at), 1))
+        return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(at));
+    return far_deadline(unix_ms >= 0 ? unix_ms : unix_ms_after(left, 1));
+}
+
 // Ticks of this clock in one second, read off the clock rather than assumed.
 static_assert(std::chrono::steady_clock::duration::period::num == 1,
               "saturating_deadline computes ticks per second as the period's denominator");
@@ -1292,6 +1368,8 @@ bool cache_store::set_expiry(std::string_view key, int64_t seconds)
         return false;
 
     auto tp = saturating_deadline(seconds, ticks_per_second);
+    if (__builtin_expect(tp == std::chrono::steady_clock::time_point::max(), 0))
+        tp = far_deadline(unix_ms_after(seconds, 1000));
     auto it = m_expiry.find(key);
     if (it != m_expiry.end())
         it->second = tp;
@@ -1314,8 +1392,7 @@ int64_t cache_store::get_ttl(std::string_view key) const
     // Redis computes (ms + 500) / 1000, and a client treating TTL == 0 as
     // "expiring now" acted a whole second early against the old answer.
     // A deadline passed and not yet reaped is expiring now: below zero the answer would read as no expiry or no key.
-    const auto ms = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
-        it->second - std::chrono::steady_clock::now()).count());
+    const auto ms = std::max<int64_t>(0, left_ms(it->second, std::chrono::steady_clock::now()));
     return (ms + 500) / 1000;
 }
 
@@ -1639,6 +1716,8 @@ bool cache_store::set_expiry_ms(std::string_view key, int64_t ms)
         return false;
 
     auto tp = saturating_deadline(ms, ticks_per_milli);
+    if (__builtin_expect(tp == std::chrono::steady_clock::time_point::max(), 0))
+        tp = far_deadline(unix_ms_after(ms, 1));
     auto it = m_expiry.find(key);
     if (it != m_expiry.end())
         it->second = tp;
@@ -1681,8 +1760,7 @@ int64_t cache_store::get_pttl(std::string_view key) const
         return -1;
 
     // As get_ttl(): never below zero, where -1 and -2 mean something else.
-    return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
-        it->second - std::chrono::steady_clock::now()).count());
+    return std::max<int64_t>(0, left_ms(it->second, std::chrono::steady_clock::now()));
 }
 
 void cache_store::key_sizes(key_size_bins& out) const
@@ -1731,8 +1809,7 @@ int64_t cache_store::expire_then_pttl(std::string_view key)
             }
             if (!exists(key))
                 return -2;
-            return std::chrono::duration_cast<std::chrono::milliseconds>(
-                it->second - now).count();
+            return left_ms(it->second, now);
         }
     }
     return exists(key) ? -1 : -2;
@@ -3394,7 +3471,7 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
     {
         if (theirs(key))
             continue;
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(tp - now).count();
+        auto ms = left_ms(tp, now);
         if (ms > 0)
         {
             cmd.append("pexpire ");
@@ -3681,8 +3758,9 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
             // A wall-clock deadline, because a remaining time restored a week
             // later grants the whole of it again.
             emit_u8(expiry_absolute);
-            emit_i64(wall_now_ms + std::chrono::duration_cast<std::chrono::milliseconds>(
-                eit->second - now).count());
+            const int64_t far = far_unix_ms(eit->second);
+            emit_i64(far >= 0 ? far : wall_now_ms + std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        eit->second - now).count());
         }
     };
 
@@ -3895,6 +3973,8 @@ void cache_store::flush_all(bool sync)
     m_zsets.clear();
     m_streams.clear();
     m_ext.clear();
+    m_far_at.clear();
+    m_far_tag.clear();
     m_list_elems   = 0;
     m_set_elems    = 0;
     m_hash_fields  = 0;
@@ -3995,7 +4075,7 @@ bool cache_store::load_v2(const char* data, size_t size, uint32_t owner_index, u
         if (!read_i64(v)) return false;
         if (!keep) { expired = true; return true; }
         const int64_t left = expiry_left_ms(has, v, wall_now_ms);
-        if (left > 0) m_expiry[key] = now + std::chrono::milliseconds(left);
+        if (left > 0) m_expiry[key] = deadline_loaded(now, left, has == expiry_absolute ? v : -1);
         else          expired = true;
         return true;
     };
@@ -4191,7 +4271,7 @@ bool cache_store::load_v2_stream(std::ifstream& file)
         file.read(reinterpret_cast<char*>(&v), sizeof(v));
         if (!file) return false;
         const int64_t left = expiry_left_ms(has, v, wall_now_ms);
-        if (left > 0) m_expiry[key] = now + std::chrono::milliseconds(left);
+        if (left > 0) m_expiry[key] = deadline_loaded(now, left, has == expiry_absolute ? v : -1);
         else          expired = true;
         return true;
     };

@@ -11296,13 +11296,34 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         if (lt && cur != -1 && new_rel_ms >= cur) return 0;
         return 1;
     };
-    const auto ms_of = [](int64_t sec) {
-        return sec > INT64_MAX / 1000 ? INT64_MAX : sec < INT64_MIN / 1000 ? INT64_MIN : sec * 1000;
-    };
     const auto expire_gated = [&](int64_t new_rel_ms) {
         const int c = expire_condition(new_rel_ms);
         if (c == 0) resp::encode_integer_into(rb, 0);
         return c == 1;
+    };
+
+    // EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT's argument as the milliseconds left, refused as Redis refuses it: not a
+    // number, seconds that do not fit as milliseconds, or a relative time that runs past 2^63 from now.
+    const auto expire_left_ms = [&](bool seconds, bool relative, int64_t& left) {
+        int64_t when = 0;
+        if (!parse_int_sv(args[2], when))
+        {
+            resp::encode_error_into(rb, "value is not an integer or out of range");
+            return false;
+        }
+        const int64_t now = socketley::wall::now_ms();
+        const bool bad = (seconds && (when > INT64_MAX / 1000 || when < INT64_MIN / 1000)) ||
+                         (relative && (seconds ? when * 1000 : when) > INT64_MAX - now);
+        if (bad)
+        {
+            std::string name(args[0]);
+            for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            resp::encode_error_into(rb, "invalid expire time in '" + name + "' command");
+            return false;
+        }
+        if (seconds) when *= 1000;
+        left = relative ? when : (when < INT64_MIN + now ? INT64_MIN : when - now);
+        return true;
     };
 
     // One place turns the store's three answers into a reply, because four
@@ -12676,10 +12697,10 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // Zero and negative are not refused: Redis deletes the key and
             // says 1, and a caller whose TTL arithmetic came out at zero means
             // "gone now", not "this call was a mistake".
-            int64_t sec = 0;
-            if (!parse_int_sv(args[2], sec)) { resp::encode_error_into(rb, "invalid seconds"); return; }
-            if (!expire_gated(ms_of(sec))) break;
-            answered_expire(m_store.expire_in(args[1], sec, false));
+            int64_t ms = 0;
+            if (!expire_left_ms(true, true, ms)) return;
+            if (!expire_gated(ms)) break;
+            answered_expire(m_store.expire_in(args[1], ms, true));
             break;
         }
         case fnv1a("ttl"):
@@ -12773,7 +12794,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
-            if (!parse_int_sv(args[2], ms)) { resp::encode_error_into(rb, "invalid expire time"); return; }
+            if (!expire_left_ms(false, true, ms)) return;
             if (!expire_gated(ms)) break;
             answered_expire(m_store.expire_in(args[1], ms, true));
             break;
@@ -12788,28 +12809,20 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            int64_t unix_s = 0;
-            if (!parse_int_sv(args[2], unix_s)) { resp::encode_error_into(rb, "invalid timestamp"); return; }
-            {
-                const int64_t now_s = socketley::wall::now_sec();
-                const int64_t rel_s = saturating_until(unix_s, now_s);
-                if (!expire_gated(ms_of(rel_s))) break;
-                answered_expire(m_store.expire_in(args[1], rel_s, false));
-            }
+            int64_t ms = 0;
+            if (!expire_left_ms(true, false, ms)) return;
+            if (!expire_gated(ms)) break;
+            answered_expire(m_store.expire_in(args[1], ms, true));
             break;
         }
         case fnv1a("pexpireat"):
         {
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            int64_t unix_ms = 0;
-            if (!parse_int_sv(args[2], unix_ms)) { resp::encode_error_into(rb, "invalid timestamp"); return; }
-            {
-                const int64_t now_ms = socketley::wall::now_ms();
-                const int64_t rel_ms = saturating_until(unix_ms, now_ms);
-                if (!expire_gated(rel_ms)) break;
-                answered_expire(m_store.expire_in(args[1], rel_ms, true));
-            }
+            int64_t ms = 0;
+            if (!expire_left_ms(false, false, ms)) return;
+            if (!expire_gated(ms)) break;
+            answered_expire(m_store.expire_in(args[1], ms, true));
             break;
         }
         case fnv1a("scan"):

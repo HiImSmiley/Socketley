@@ -1194,6 +1194,20 @@ private:
     stream_map m_streams;
     ext_map m_ext;
     expiry_map m_expiry;
+    // Deadlines past this clock's far end (Redis takes any unix millisecond up to 2^63), which a nanosecond steady
+    // point cannot hold: such a key's point is a tag a whole number of milliseconds under the far end, so it survives
+    // RENAME's round trip through milliseconds, and the tag's unix milliseconds are kept here and in reverse.
+    std::unordered_map<int64_t, int64_t> m_far_at;
+    std::unordered_map<int64_t, int64_t> m_far_tag;
+    int64_t m_far_next{1};
+    std::chrono::steady_clock::time_point far_deadline(int64_t unix_ms);
+    // The unix milliseconds a far tag stands for, -1 for an ordinary deadline.
+    int64_t far_unix_ms(std::chrono::steady_clock::time_point tp) const;
+    // A loaded deadline `left` ms after `now`, a far tag past the clock's end (at `unix_ms` when the dump gave it).
+    std::chrono::steady_clock::time_point deadline_loaded(std::chrono::steady_clock::time_point now, int64_t left,
+                                                          int64_t unix_ms);
+    // What is left of `tp` in milliseconds, a far tag's counted from the wall clock.
+    int64_t left_ms(std::chrono::steady_clock::time_point tp, std::chrono::steady_clock::time_point now) const;
     // The hash fields' and set members' own deadlines, by key, and each key by its earliest for the active sweep (the
     // views name the table's own entries, which never move); how many keys hold one, and how many deadlines in all.
     mttl_map m_mttl;
