@@ -64,6 +64,8 @@ std::string runtime_dir(std::string_view name);
 
 // The first line of `/proc/self/cgroup` that names the unified hierarchy, as its path ("/user.slice/..."), or empty.
 std::string own_path(std::string_view proc_self_cgroup);
+// Whether `own` is the cgroup the daemon made for the runtime `name` (or one of its shards'), whose pressure is its own.
+bool is_runtime_cgroup(std::string_view own, std::string_view name);
 
 // The least memory.max from the cgroup `own` (a path as own_path gives it) up to the hierarchy's root at `mount`:
 // what bounds the process's memory, page cache included. 0 when none is set (every level says max, or none is read).

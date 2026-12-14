@@ -237,6 +237,17 @@ std::string own_path(std::string_view text)
     return {};
 }
 
+bool is_runtime_cgroup(std::string_view own, std::string_view name)
+{
+    const std::string dir = "/" + runtime_dir(name);
+    if (own.ends_with(dir))
+        return true;
+    const size_t slash = own.rfind('/');
+    if (slash == std::string_view::npos || !own.substr(slash + 1).starts_with("shard-"))
+        return false;
+    return own.substr(0, slash).ends_with(dir);
+}
+
 tree::~tree()
 {
     close();

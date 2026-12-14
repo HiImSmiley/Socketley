@@ -95,6 +95,13 @@ TEST_CASE("the cgroup a process is in, and a runtime's directory")
     CHECK(cg::own_path("1:name=systemd:/x\n").empty());
     CHECK(cg::runtime_dir("web1") == "rt-web1");
     CHECK(cg::runtime_dir("a b/../c") == "rt-a_b_.._c");
+    CHECK(cg::is_runtime_cgroup("/system.slice/socketley.service/rt-web1", "web1"));
+    CHECK(cg::is_runtime_cgroup("/system.slice/socketley.service/rt-web1/shard-3", "web1"));
+    CHECK_FALSE(cg::is_runtime_cgroup("/system.slice/socketley.service", "web1"));
+    CHECK_FALSE(cg::is_runtime_cgroup("/user.slice/user-1000.slice/session-2.scope", "web1"));
+    CHECK_FALSE(cg::is_runtime_cgroup("/system.slice/socketley.service/rt-web10", "web1"));
+    CHECK_FALSE(cg::is_runtime_cgroup("/system.slice/socketley.service/rt-xweb1/shard-0", "web1"));
+    CHECK_FALSE(cg::is_runtime_cgroup("", "web1"));
 }
 
 TEST_CASE("the least memory.max from a process's cgroup up to the root")

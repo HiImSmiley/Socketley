@@ -1428,7 +1428,8 @@ bool runtime_instance::admit_connection(int fd)
                 const ssize_t n = ::read(f, buf, sizeof buf - 1);
                 ::close(f);
                 const std::string own = n > 0 ? socketley::cgroup::own_path(std::string_view(buf, static_cast<size_t>(n))) : std::string();
-                if (!own.empty())
+                // A cgroup the daemon did not make for this runtime holds other processes, whose stalls are not its own.
+                if (socketley::cgroup::is_runtime_cgroup(own, get_name()))
                     m_pressure_fd = ::open(("/sys/fs/cgroup" + own + "/memory.pressure").c_str(), O_RDONLY | O_CLOEXEC);
             }
         }
