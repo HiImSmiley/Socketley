@@ -119,6 +119,11 @@ std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
 // The probabilistic types' CONFIG parameters (bf-*, cf-*): false when `name` is none of them, else `why` the refusal
 // of `value`, empty when taken, and `stored` the text kept for it.
 bool cache_prob_config(std::string_view name, std::string_view value, std::string& why, std::string& stored);
+// The array type's CONFIG parameters (array-slice-size, array-sparse-kmax, array-sparse-kmin): false when `name` is
+// none of them, else `why` the refusal, each checked against the ones before it in the same CONFIG SET (after
+// cache_array_config_begin), or with `apply` taken by this runtime.
+void cache_array_config_begin(ext_state& x);
+bool cache_array_config(ext_state& x, std::string_view name, std::string_view value, std::string& why, bool apply);
 
 namespace socketley::json { class jnode; }
 // The document a JSON key holds, for C++ to read (FT.* ON JSON): null when `o` is no JSON value.

@@ -517,6 +517,7 @@ void cmd_config(ext_ctx& c)
     {
         if (c.n < 4 || (c.n - 2) % 2) return c.out.arity("config|set");
         const auto& defs = config_defaults();
+        cache_array_config_begin(c.xs());
         // Every parameter checked before any is set, as Redis applies a CONFIG SET whole or not at all.
         for (int i = 2; i < c.n; i += 2)
         {
@@ -530,6 +531,11 @@ void cmd_config(ext_ctx& c)
                 c.out.err("ERR CONFIG SET failed (possibly related to argument '" + std::string(c.a[i]) + "') - " +
                           std::string(why));
             };
+            if (std::string why; cache_array_config(c.xs(), name, v, why, false))
+            {
+                if (!why.empty()) return fail(why);
+                continue;
+            }
             // The bf-* and cf-* parameters are checked by their family, with its own messages.
             if (std::string why, stored; cache_prob_config(name, v, why, stored))
             {
@@ -632,6 +638,8 @@ void cmd_config(ext_ctx& c)
             }
             else if (std::string why, stored; cache_prob_config(name, v, why, stored))
                 x.config[name] = stored;
+            else if (std::string why; cache_array_config(x, name, v, why, true))
+                x.config[name] = v;
             else
                 x.config[name] = v;
         }
