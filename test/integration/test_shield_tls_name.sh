@@ -9,6 +9,8 @@
 #     cache, storage, mqtt, sql and metrics (both through conn_server), stream, dns over TLS, storage over QUIC
 #   * a ban for a hello that named the runtime, or before the third that did not
 #   * a ban of the wrong address, or for another reason than tls_name, or told as from another runtime
+#   * a script's on_report not called, or called without the hello's JA4 fingerprint, or with one of the wrong shape;
+#     one client's fingerprint differing between runtimes, or a QUIC hello's not marked q
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -72,8 +74,16 @@ printf 'admin shieldtlskey0123456789abcdef admin\n' > "$T/keys"; chmod 600 "$T/k
 TLS=(--tls --cert "$T/c.pem" --key "$T/k.pem")
 dom() { echo "--domain $1.example.org"; }
 
+# The script writes down each report it hears and lets the ban follow its history.
+cat > "$T/rule.lua" <<EOF
+function on_report(address, reason, runtime, ja4)
+    local f = io.open("$T/reports", "a")
+    f:write(runtime .. " " .. reason .. " " .. address .. " " .. tostring(ja4) .. "\n")
+    f:close()
+end
+EOF
 daemon_start "$BIN"
-"$BIN" create shield sh -s >/dev/null 2>&1 || bad "a shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create shield sh --lua "$T/rule.lua" -s >/dev/null 2>&1 || bad "a shield is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 "$BIN" create server be -p "$P_BE" --bind 127.0.0.1 --http "$T/www" -s >/dev/null 2>&1
 mk() {
     local i=$1 name=$2 port=$3; shift 3
@@ -168,4 +178,18 @@ else
 fi
 
 has "the shield counts its tls_name bans" "$("$BIN" stats sh 2>&1)" "banned_tls_name:(9|10)"
+
+# What the script heard: the report that bans, one a runtime (the shield's own bar takes the first two), with the
+# fingerprint of the hello turned away.
+rep=$(cat "$T/reports" 2>/dev/null)
+for i in $(seq 0 8); do
+    set -- ${RTS[$i]}
+    check "$1: on_report heard the third, as tls_name from $1 with a fingerprint" \
+        "$(grep -cE "^$1 tls_name $(client_of "$i") t13[di][0-9]{4}[0-9a-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}\$" <<<"$rep")" 1
+done
+check "openssl's hello has one fingerprint at every runtime" \
+    "$(grep -E '^(px|sv|ca|st|mq|sq|sm|mt|dn) ' <<<"$rep" | awk '{print $4}' | sort -u | wc -l)" 1
+if python3 -c 'import aioquic' 2>/dev/null; then
+    has "a QUIC hello's fingerprint is marked q" "$(grep '^sh3 ' <<<"$rep")" "^sh3 tls_name $(client_of $H3) q13[di][0-9]{4}"
+fi
 drive_done
