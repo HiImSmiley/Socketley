@@ -906,7 +906,15 @@ def ask(cmd):
             return line[len(tag) + 1:].split(b" ")[0].decode(errors="replace")
 long_ref = ask(b'LIST "' + b"a" * 2048 + b'" "*"')
 many = ask(b'LIST "" (' + b" ".join(b"x%d" % i for i in range(100)) + b")")
-typ, data = M.list('""', "(INBOX Sent)")
+# Sent as written, since imaplib from Python 3.14 on quotes a list of patterns into one name.
+tag = M._new_tag()
+M.send(tag + b' LIST "" (INBOX Sent)\r\n')
+data, line = [], M.readline()
+while line and not line.startswith(tag + b" "):
+    if line.startswith(b"* LIST "):
+        data.append(line)
+    line = M.readline()
+typ = line[len(tag) + 1:].split(b" ")[0].decode(errors="replace")
 two = typ == "OK" and len(data) == 2 and b'"INBOX"' in b" ".join(data) and b'"Sent"' in b" ".join(data)
 # Thirty-seven lines of thirty thousand words, each carried on to the next by an empty LITERAL+.
 words = b" ".join([b"x"] * 30000)
