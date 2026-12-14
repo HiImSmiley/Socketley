@@ -6,6 +6,7 @@
 #
 # What each check would catch:
 #   * a trapped connection closed at once, which tells the scanner the port is a trap and frees it for the next
+#   * an address that is never banned (loopback) held all the same, a monitor stuck for ten minutes in a scanner's slot
 #   * a held connection whose buffer and window stay as wide as a served one's, which feeds the scanner
 #   * no limit to what is held, which spends the worker's descriptors on scanners until it cannot accept
 #   * the newest let go past the limit instead of the oldest, or the oldest closed with a FIN
@@ -61,6 +62,11 @@ out=$("$BIN" create shield sh -s 2>&1); check "a shield is made" "$out" ""
 st=""; for _ in $(seq 1 50); do st=$("$BIN" stats sh 2>&1); printf '%s' "$st" | grep -q '^traps:.*2323' && break; sleep 0.1; done
 has "the trap listens on 2323" "$st" "^traps:.*2323"
 num() { "$BIN" stats sh 2>&1 | sed -n "s/^$1://p"; }
+
+# Loopback is never banned, so its connection to the trap is let go at once and nothing is held for it.
+timeout 3 nc 127.0.0.1 2323 </dev/null >/dev/null 2>&1
+check "a never-banned address at the trap is let go at once" "$?" 0
+check "and is not tarpitted" "$(num tarpitted)" 0
 
 # The client: one connection from .2 that sends for a second, then 40 from .3, each answering on its stdin's command
 # with the state of every connection: open, reset, eof (closed with a FIN) or data.
@@ -134,7 +140,7 @@ sleep 0.3
 check "a stopped shield lets each go with a reset" "$(ask states | tr ' ' '\n' | sed -n '9,40p' | sort -u)" reset
 ask close >/dev/null
 sleep 0.3
-check "and leaves no TIME_WAIT on its side once the scanner closes too" "$(ss -tanH state time-wait 'sport = :2323' | wc -l)" 0
+check "and leaves no TIME_WAIT on its side once the scanner closes too" "$(ss -tanH state time-wait 'sport = :2323' 'dst 10.78.0.0/24' | wc -l)" 0
 
 exec 7>&- 8<&-
 [ "$FAIL" -gt 0 ] && tail -8 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'
