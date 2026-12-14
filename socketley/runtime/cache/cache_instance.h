@@ -42,6 +42,29 @@
 #include "../../shared/cluster/replica_role.h"
 #include "../../shared/util/test_access.h"
 
+class cache_instance;
+struct client_connection;
+// cache_core_c.cpp's doors: the gate before a command while it is up, a new connection, a command a script calls.
+void core_c_observe(cache_instance& ci, client_connection* conn, std::string_view* args, int argc);
+void core_c_connected(cache_instance& ci, client_connection* conn);
+bool core_c_script_refuses(cache_instance& ci, client_connection* conn, std::string_view* args, int argc,
+                           std::string& rb);
+// EVAL's shebang and EVAL_RO's promise before a script runs (false: refused, its error written), and after.
+bool core_c_script_begin(cache_instance& ci, client_connection* conn, std::string_view body, std::string& rb);
+void core_c_script_end(cache_instance& ci);
+// A command HOTKEYS counts, a command every shard takes (true: sent to them), a held command whose pause is due.
+void core_c_hot_keys(const std::string_view* args, int argc, std::vector<std::string>& keys, uint64_t& in_bytes);
+void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64_t net_bytes, uint64_t us);
+bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc);
+void core_c_paused_due(cache_instance& ci, uint64_t seq);
+
+// A connection's library name and version (CLIENT SETINFO) and its ACL user, absent while none was given.
+struct client_meta
+{
+    std::string lib_name, lib_ver;
+    std::string user{"default"};
+};
+
 struct client_connection
 {
     static constexpr size_t MAX_WRITE_BATCH = 16;
@@ -360,6 +383,24 @@ struct client_connection
     // The watched keys that held a value at WATCH, which EXEC looks for again (a TTL or the memory limit took it);
     // last in the struct, where it moves nothing a command reads.
     std::vector<std::string> watched_live;
+
+    // CLIENT LIST's counters (cache_core_c.cpp): bytes in and out, commands run, reads, when it came and last read.
+    uint64_t cl_in{0}, cl_out{0}, cl_cmds{0}, cl_reads{0}, cl_mark{0}, cl_pipe_sum{0}, cl_pipe_cnt{0};
+    uint64_t cl_since_ns{0}, cl_last_ns{0};
+    // Its last command and subcommand by hash, and CLIENT's switches (NO-EVICT, NO-TOUCH, REPLY OFF/SKIP).
+    uint32_t cl_cmd{0}, cl_sub{0};
+    uint8_t  cl_flags{0};
+    // What CLIENT SETINFO and AUTH gave it, made by the first of them.
+    std::unique_ptr<client_meta> cl_meta;
+
+    void cl_reset(uint64_t now_ns)
+    {
+        cl_in = cl_out = cl_cmds = cl_reads = cl_mark = cl_pipe_sum = cl_pipe_cnt = 0;
+        cl_since_ns = cl_last_ns = now_ns;
+        cl_cmd = cl_sub = 0;
+        cl_flags = 0;
+        cl_meta.reset();
+    }
 };
 
 // The port a cache listens on when none was configured.  Named once because
@@ -504,6 +545,20 @@ public:
     bool lua_owns(std::string_view key) const
     {
         return m_shard_n <= 1 || cache_shard_of(key, m_shard_n) == m_shard_i;
+    }
+
+    // A client's id, its descriptor and its shard, so two shards' clients never share one.
+    int64_t client_id(int fd) const
+    {
+        return static_cast<int64_t>(fd) * (m_shard_n > 1 ? m_shard_n : 1) + m_shard_i;
+    }
+
+    // The descriptor of a client this shard holds by its id, -1 for an id of no client of this shard's.
+    int client_fd(int64_t id) const
+    {
+        const int64_t n = m_shard_n > 1 ? m_shard_n : 1;
+        if (id < 0 || id % n != m_shard_i || id / n >= MAX_FDS) return -1;
+        return static_cast<int>(id / n);
     }
 
     // Virtual overrides for Lua API
@@ -855,6 +910,8 @@ private:
         const resp3::shape*  r3{nullptr};
         // A run's marks in its batch's run_marks.
         uint32_t             run_first{0}, run_n{0};
+        // Left out of the reply, for a client that said CLIENT REPLY OFF or SKIP.
+        bool                 quiet{false};
     };
 
     // A part whose shard failed answers with its error in its place, which the merge then reads like any other part.
@@ -1065,9 +1122,11 @@ private:
         if (m_run_slot != NO_RUN)
         {
             const uint32_t rs = m_run_slot;
+            const size_t keep = m_collect->slots[rs].parts[0].size();
             conn->response_buf.swap(m_collect->slots[rs].parts[0]);
             fn();
             conn->response_buf.swap(m_collect->slots[rs].parts[0]);
+            if (SOCKETLEY_UNLIKELY(m_reply_quiet)) m_collect->slots[rs].parts[0].resize(keep);
             return;
         }
         // Behind an older crossing the reply takes a slot even with nothing
@@ -1080,7 +1139,8 @@ private:
         std::string produced;
         produced.swap(conn->response_buf);
         conn->response_buf.swap(held);
-        m_collect->answered(slot_tag{cache_merge::single, false, m_r3_active, m_r3_shape}, std::move(produced));
+        m_collect->answered(slot_tag{cache_merge::single, false, m_r3_active, m_r3_shape, 0, 0, m_reply_quiet},
+                            std::move(produced));
     }
 
     // Batches waiting on a sibling, by the id their connection holds.
@@ -1111,6 +1171,8 @@ private:
     std::unique_ptr<shard_batch> m_collect;
     // While a HELLO 3 connection's command runs: that its reply is RESP3, and the shape it takes (resp3.h).
     bool                m_r3_active{false};
+    // The command running has its reply left out (CLIENT REPLY), set by cache_core_c.cpp's gate alone.
+    bool                m_reply_quiet{false};
     // send_value_now() wrote this command's reply past the buffer, so nothing in the buffer is a reply to convert.
     bool                m_rb_sent{false};
     const resp3::shape* m_r3_shape{nullptr};
@@ -1142,8 +1204,6 @@ private:
     void tracking_invalidate_all(client_connection* writer);
     // One invalidation of `key` (null: every key) to tracker `t`, if it still is one.
     void tracking_send(const tracker& t, const std::string* key, client_connection* writer);
-    // One line of CLIENT INFO and CLIENT LIST for `c`, as Redis words the fields this cache has.
-    void client_info_line(const client_connection* c, std::string& out) const;
     // A connection's tracking ended (TRACKING off, RESET, close).
     void tracking_off(client_connection* conn);
     // A line-protocol command run while someone tracks, its writes invalidated once it has answered.
@@ -1247,6 +1307,8 @@ private:
         // it waits on is ready, served when it answers; `timeout_reply` is its answer when the time runs out.
         std::vector<std::string> rerun;
         std::string              timeout_reply;
+        // A command held by CLIENT PAUSE, run again when the pause ends (cache_core_c.cpp).
+        bool                     paused{false};
 
         // What sweep_blocked() can end: a deadline, or a group its stream may lose.
         bool needs_tick() const
@@ -1292,6 +1354,8 @@ private:
     friend struct stream_commands;
     // ─── Redis 8's newer families (cache_ext.cpp and its families) ──────────
     friend struct ext_ctx;
+    // CLIENT, ACL, AUTH, HELLO, FUNCTION, HOTKEYS (cache_core_c.cpp).
+    friend struct core_c;
 public:
     // A command of the ext table, answered by protocol into the connection's buffer.
     static bool ext_owns(uint32_t h);

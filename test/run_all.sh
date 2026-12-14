@@ -321,6 +321,7 @@ fuzz_corpus_of() {
         fuzz_edit_merge)     corpus=editmerge ;;
         fuzz_ws_reassembly)  corpus=wsreassembly ;;
         fuzz_resp_dispatch)  corpus=respdispatch ;;
+        fuzz_cache_rules)    corpus=cacherules ;;
         fuzz_sieve_budget)   corpus=sievebudget ;;
         fuzz_link_mux)     corpus=tunnelmux ;;
         fuzz_noise)          corpus=noise ;;

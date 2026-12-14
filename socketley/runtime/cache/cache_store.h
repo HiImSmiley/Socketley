@@ -684,6 +684,10 @@ public:
     void adopt_owned(cache_store& other, uint32_t shard_index, uint32_t shard_count);
 
     bool save(std::string_view path, std::string_view prefix = {}) const;
+    // FUNCTION's libraries as FUNCTION DUMP writes them (cache_core_c.cpp keeps it), saved beside a dump as
+    // <path>.functions, read back by load(), and sent to a follower with the keys; `functions_gen` counts the loads.
+    std::string functions_blob;
+    uint64_t functions_gen{0};
     bool load(std::string_view path, size_t offset = 0);
     // What a key costs in memory, its name and its books included (MEMORY USAGE).
     size_t memory_usage(std::string_view key) const { return key_cost(key); }

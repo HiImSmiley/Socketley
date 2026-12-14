@@ -435,6 +435,8 @@ std::unique_ptr<client_connection> cache_instance::pool_acquire(int fd)
         conn = socketley::make_connection<client_connection>();
         conn->fd = fd;
     }
+    conn->cl_reset(socketley::turn_clock::now_ns());
+    if (SOCKETLEY_UNLIKELY(m_xs && m_xs->gate)) core_c_connected(*this, conn.get());
     return conn;
 }
 
@@ -2889,6 +2891,15 @@ void cache_instance::handle_read(struct io_uring_cqe* cqe, io_request* req)
     // diverges.
     stat_add(m_stat_bytes_in, static_cast<uint64_t>(cqe->res));
     conn->read_arrived = static_cast<uint32_t>(cqe->res);
+    // CLIENT LIST's tot-net-in, read-events and the pipeline the last read carried.
+    conn->cl_in += static_cast<uint64_t>(cqe->res);
+    ++conn->cl_reads;
+    if (conn->cl_cmds != conn->cl_mark)
+    {
+        conn->cl_pipe_sum += conn->cl_cmds - conn->cl_mark;
+        ++conn->cl_pipe_cnt;
+        conn->cl_mark = conn->cl_cmds;
+    }
     // A search offset names the partial it was taken over; changed since, it names nothing.
     if (conn->partial.size() != conn->text_searched)
         conn->text_searched = 0;
@@ -3071,6 +3082,7 @@ void cache_instance::handle_write(struct io_uring_cqe* cqe, io_request* req)
     // Wire bytes out counted per completed send, with a short write's
     // remainder counted when it completes again.
     stat_add(m_stat_bytes_out, static_cast<uint64_t>(cqe->res));
+    conn->cl_out += static_cast<uint64_t>(cqe->res);
 
     // Short write handling: resubmit remaining bytes
     if (conn->write_batch_count > 0)
@@ -3820,7 +3832,7 @@ uint32_t cache_instance::slot_open(client_connection* conn, bool resp,
     if (!m_collect)
         open_collect(conn, resp);
 
-    return m_collect->open(slot_tag{merge, false, m_r3_active, m_r3_shape}, parts);
+    return m_collect->open(slot_tag{merge, false, m_r3_active, m_r3_shape, 0, 0, m_reply_quiet}, parts);
 }
 
 void cache_instance::route_part(client_connection* conn, uint32_t owner,
@@ -5308,6 +5320,7 @@ void cache_instance::run_render(const shard_batch& b, const slot_tag& tag,
 void cache_instance::batch_render(const shard_batch& b, std::string& out) const
 {
     b.render(out, [&](const slot_tag& tag, const socketley::ipc::first_inline<std::string>& parts) {
+        if (SOCKETLEY_UNLIKELY(tag.quiet)) return;
         if (tag.merge == cache_merge::run)
         {
             run_render(b, tag, parts, out);
@@ -9085,6 +9098,7 @@ bool cache_instance::flush_responses(client_connection* conn)
                 SKL_TRACE_ADD(conn, writes, 1);
                 SKL_TRACE_ADD(conn, bytes_written, sent);
                 stat_add(m_stat_bytes_out, sent);
+                conn->cl_out += sent;
                 if (sent == conn->response_buf.size())
                 {
                     conn->response_buf.clear();
@@ -9190,6 +9204,7 @@ bool cache_instance::send_value_now(client_connection* conn, std::string_view va
         SKL_TRACE_ADD(conn, writes, 1);
         SKL_TRACE_ADD(conn, bytes_written, sent);
         stat_add(m_stat_bytes_out, sent);
+        conn->cl_out += sent;
     }
     if (sent < rb.size())
     {
@@ -10640,6 +10655,9 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
     // Redis 8's newer commands go where their keys are, by Redis's key specs; keyless ones run here.
     if (SOCKETLEY_UNLIKELY(ext_owns(h)) && !conn->in_multi)
     {
+        // Users, libraries, scripts and a pause are every shard's too (cache_core_c.cpp).
+        if (core_c_route(*this, conn, h, args, argc))
+            return;
         // The runtime's settings are every shard's: a CONFIG SET reaches them all and is OK when all took it.
         if (h == fnv1a("config") && argc >= 2 && (fnv1a_lower(args[1]) == fnv1a("set") || fnv1a_lower(args[1]) == fnv1a("resetstat")) &&
             can_cross(conn) && !conn->cluster_port)
@@ -10796,7 +10814,8 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
                     // only appends it and nothing in between can reach here again.
                     // The client's own bytes when they are this command's, which they are unless a script asked.
                     // Into the run of this read's crossings, where the sibling reads the arguments as parsed here.
-                    if (!m_r3_active && run_route_args(conn, owner, h, args, argc))
+                    // A reply CLIENT REPLY leaves out takes a slot of its own, which is left out whole.
+                    if (!m_r3_active && !m_reply_quiet && run_route_args(conn, owner, h, args, argc))
                         return;
                     const std::string_view own = client_bytes(conn->partial, args, argc);
                     if (own.empty())
@@ -10894,37 +10913,8 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
     run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
 }
 
-// A client name as Redis takes one: printable ASCII without a space (33 to 126), or empty to clear it.
-static bool client_name_ok(std::string_view n)
-{
-    for (const char c : n)
-        if (static_cast<unsigned char>(c) < 33 || static_cast<unsigned char>(c) > 126) return false;
-    return true;
-}
-
-static void client_name_refused(std::string& rb)
-{
-    resp::encode_error_code_into(rb, "ERR Client names cannot contain spaces, newlines or special characters.");
-}
-
 // The Redis whose answers this cache gives, which HELLO and INFO name as their version.
 static constexpr std::string_view resp_dialect_version = cache_dialect_version;
-
-// The arity error Redis gives a CLIENT subcommand, which names it.
-static void client_arity(std::string& rb, std::string_view sub)
-{
-    rb.append("-ERR wrong number of arguments for 'client|");
-    rb.append(sub);
-    rb.append("' command\r\n");
-}
-
-// AUTH user password with no password set: the default user takes any, as Redis's nopass default does, and any other
-// user is not there.
-static void auth_reply(std::string_view user, std::string& rb)
-{
-    if (fnv1a_lower(user) == fnv1a("default")) resp::encode_ok_into(rb);
-    else resp::encode_error_code_into(rb, "WRONGPASS invalid username-password pair or user is disabled.");
-}
 
 #ifndef SOCKETLEY_NO_LUA
 // What a script may not run, because each starts or ends a session the script
@@ -10941,6 +10931,8 @@ static bool refused_in_script(uint32_t h)
         case fnv1a("psubscribe"): case fnv1a("punsubscribe"):
         case fnv1a("quit"):  case fnv1a("reset"):   case fnv1a("hello"):
         case fnv1a("auth"):  case fnv1a("client"):
+        case fnv1a("fcall"): case fnv1a("fcall_ro"): case fnv1a("eval_ro"): case fnv1a("evalsha_ro"):
+        case fnv1a("function"):
             return true;
         default:
             return false;
@@ -10959,6 +10951,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     m_store.settle_tables();
     if (SOCKETLEY_UNLIKELY(argc == 0))
         return;
+    // CLIENT LIST's tot-cmds and cmd=: two stores on a line the command reads anyway.
+    ++conn->cl_cmds;
+    conn->cl_cmd = verb;
     // A sibling's crossing of a RESP3 client's command: the verb carries the mark, and the families answer RESP3.
     if (SOCKETLEY_UNLIKELY(args[0].size() > 1 && args[0][0] == '\x03'))
     {
@@ -11883,8 +11878,10 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (SOCKETLEY_LIKELY(argc <= 1))
                 rb.append(resp::RESP_PONG, 7);
-            else
+            else if (argc == 2)
                 resp::encode_bulk_into(rb, args[1]);
+            else
+                resp::encode_error_code_into(rb, "ERR wrong number of arguments for 'ping' command");
             break;
         }
         // The map a cluster client bootstraps from, answered in the local
@@ -12963,79 +12960,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             resp::encode_integer_into(rb, count);
             break;
         }
-        // ─── The handshake set: no key, and this process answers ───
-        //
-        // HELLO refuses RESP3 with -NOPROTO the way a Redis before 6 does, so
-        // a client that asks falls back to RESP2 instead of failing.
-        // HELLO [2|3 [AUTH user password] [SETNAME name]], as Redis 8: the version is read as a number ("02" is 2),
-        // every option is checked before any takes effect, and the answer is a map under RESP3.
-        case fnv1a("hello"):
-        {
-            int64_t ver = conn->resp_proto;
-            if (argc >= 2)
-            {
-                if (!parse_int_sv(args[1], ver))
-                {
-                    resp::encode_error_code_into(rb, "ERR Protocol version is not an integer or out of range");
-                    break;
-                }
-                if (ver != 2 && ver != 3)
-                {
-                    resp::encode_error_code_into(rb, "NOPROTO unsupported protocol version");
-                    break;
-                }
-            }
-            // The password is not read: the default user has none, so any is taken (Redis's nopass).
-            std::string_view user, name;
-            bool has_auth = false, has_name = false, bad = false;
-            for (int i = 2; i < argc && !bad; ++i)
-            {
-                const int more = argc - i - 1;
-                const uint32_t opt = fnv1a_lower(args[i]);
-                if (opt == fnv1a("auth") && more >= 2)
-                {
-                    has_auth = true;
-                    user = args[i + 1];
-                    i += 2;
-                }
-                else if (opt == fnv1a("setname") && more >= 1)
-                {
-                    has_name = true;
-                    name = args[i + 1];
-                    i += 1;
-                }
-                else
-                {
-                    rb.append("-ERR Syntax error in HELLO option '");
-                    resp::append_one_line(rb, args[i]);
-                    rb.append("'\r\n");
-                    bad = true;
-                }
-            }
-            if (bad) break;
-            if (has_auth && fnv1a_lower(user) != fnv1a("default"))
-            {
-                auth_reply(user, rb);
-                break;
-            }
-            if (has_name && !client_name_ok(name)) { client_name_refused(rb); break; }
-            if (has_name) conn->client_name.assign(name);
-            conn->resp_proto = static_cast<uint8_t>(ver);
-            if (ver == 3) rb.append("%7\r\n", 4);
-            else          resp::encode_array_header_into(rb, 14);
-            resp::encode_bulk_into(rb, "server");   resp::encode_bulk_into(rb, "socketley");
-            // The dialect spoken, as INFO's redis_version says: clients gate RESP3 pub/sub and more on it (Rueidis
-            // takes a version below 6 for a server without them); socketley's own version is INFO's socketley_version.
-            resp::encode_bulk_into(rb, "version");  resp::encode_bulk_into(rb, resp_dialect_version);
-            resp::encode_bulk_into(rb, "proto");    resp::encode_integer_into(rb, ver);
-            resp::encode_bulk_into(rb, "id");       resp::encode_integer_into(rb, conn->fd);
-            resp::encode_bulk_into(rb, "mode");
-            resp::encode_bulk_into(rb, m_shard_n > 1 && m_cluster_on ? "cluster" : "standalone");
-            resp::encode_bulk_into(rb, "role");
-            resp::encode_bulk_into(rb, m_mode == cache_mode_readonly ? "replica" : "master");
-            resp::encode_bulk_into(rb, "modules");  resp::encode_array_header_into(rb, 0);
-            break;
-        }
+        // ─── The handshake set: HELLO, AUTH and CLIENT are cache_core_c.cpp's ───
         case fnv1a("echo"):
         {
             if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
@@ -13062,76 +12987,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("asking"):
             resp::encode_ok_into(rb);
             break;
-        // A cache with no password answers AUTH as a Redis 8 whose default user has none: any password of the
-        // default user is taken, any other user refused, and a password alone is an error naming why.
-        case fnv1a("auth"):
-        {
-            if (argc == 2)
-                resp::encode_error_code_into(rb,
-                    "ERR AUTH <password> called without any password configured for the default user. "
-                    "Are you sure your configuration is correct?");
-            else if (argc == 3)
-                auth_reply(args[1], rb);
-            else
-                resp::encode_error_code_into(rb, "ERR syntax error");
-            break;
-        }
-        case fnv1a("client"):
-        {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
-            switch (fnv1a_lower(args[1]))
-            {
-                case fnv1a("id"):      resp::encode_integer_into(rb, conn->fd); break;
-                case fnv1a("getname"):
-                    if (conn->client_name.empty()) resp::encode_null_into(rb);
-                    else                           resp::encode_bulk_into(rb, conn->client_name);
-                    break;
-                case fnv1a("tracking"):
-                    if (argc < 3) { client_arity(rb, "tracking"); break; }
-                    client_tracking(conn, args, argc, rb);
-                    break;
-                case fnv1a("caching"):
-                    if (argc < 3) { client_arity(rb, "caching"); break; }
-                    client_caching(conn, args, argc, rb);
-                    break;
-                // What Redis lists of a client, the fields this cache has: its descriptor is its id.
-                case fnv1a("info"):
-                {
-                    std::string line;
-                    client_info_line(conn, line);
-                    resp::encode_bulk_into(rb, line);
-                    break;
-                }
-                case fnv1a("list"):
-                {
-                    std::string all;
-                    for (int fd = 0; fd < MAX_FDS; ++fd)
-                        if (client_connection* c = m_conn_idx[fd]; c && c->resp_mode && !c->closing)
-                            client_info_line(c, all);
-                    resp::encode_bulk_into(rb, all);
-                    break;
-                }
-                case fnv1a("trackinginfo"): client_trackinginfo(conn, rb);         break;
-                case fnv1a("getredir"):
-                    resp::encode_integer_into(rb, !conn->tracking         ? -1
-                                                  : conn->tr_redirect >= 0 ? conn->tr_redirect
-                                                                           : 0);
-                    break;
-                case fnv1a("setname"):
-                    if (argc != 3) { client_arity(rb, "setname"); break; }
-                    if (!client_name_ok(args[2])) { client_name_refused(rb); break; }
-                    conn->client_name.assign(args[2]);
-                    resp::encode_ok_into(rb);
-                    break;
-                // What a client library sends on connect; accepting them is
-                // what lets the connection finish being made.
-                case fnv1a("setinfo"):
-                case fnv1a("no-evict"):
-                case fnv1a("reply"):   resp::encode_ok_into(rb);                break;
-                default: resp::encode_error_into(rb, "unknown CLIENT subcommand"); break;
-            }
-            break;
-        }
         case fnv1a("info"):
         {
             std::string info;
@@ -13538,6 +13393,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             const std::span<const std::string_view> keys(args + 3, static_cast<size_t>(nkeys));
             const std::span<const std::string_view> argv(args + 3 + nkeys, static_cast<size_t>(argc - 3 - nkeys));
 
+            // A shebang's flags, EVAL_RO's promise and the ACL's eye on what the script calls (cache_core_c.cpp).
+            const bool checked = SOCKETLEY_UNLIKELY(m_xs && m_xs->core_c) ||
+                                 SOCKETLEY_UNLIKELY(body.size() > 1 && body[0] == '#' && body[1] == '!');
+            if (checked && !core_c_script_begin(*this, conn, body, rb)) break;
+
             // Straight into rb, since eval appends its reply only once the script has succeeded.
             std::string err;
             const bool was_exec = conn->in_exec;
@@ -13550,6 +13410,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 rb, err);
             --m_script_depth;
             conn->in_exec = was_exec;
+            if (checked) core_c_script_end(*this);
             if (!okrun)
             {
                 // A redis.call that failed carries the cache's own error out
@@ -13565,35 +13426,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                     if (err.compare(0, c.size(), c) == 0) { coded = true; break; }
                 resp::encode_error_code_into(rb, coded ? err : "ERR " + err);
                 break;
-            }
-            break;
-        }
-        case fnv1a("script"):
-        {
-            if (argc < 2) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
-            switch (fnv1a_lower(args[1]))
-            {
-                case fnv1a("load"):
-                    if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
-                {
-                    std::string why;
-                    const std::string sha = m_scripts.load(args[2], why);
-                    if (sha.empty()) resp::encode_error_code_into(rb, "ERR " + why);
-                    else resp::encode_bulk_into(rb, sha);
-                    break;
-                }
-                case fnv1a("exists"):
-                    resp::encode_array_header_into(rb, argc - 2);
-                    for (int i = 2; i < argc; ++i)
-                        resp::encode_integer_into(rb, m_scripts.known(args[i]) ? 1 : 0);
-                    break;
-                case fnv1a("flush"):
-                    m_scripts.flush();
-                    resp::encode_ok_into(rb);
-                    break;
-                default:
-                    resp::encode_error_into(rb, "unknown SCRIPT subcommand");
-                    break;
             }
             break;
         }
@@ -13814,10 +13646,13 @@ void cache_instance::script_command(client_connection* conn, std::span<std::stri
     conn->response_buf.swap(reply);
     const size_t limit = static_cast<size_t>(read_bulk_limit());
     const auto too_large = [limit](std::string_view a) { return a.size() > limit; };
-    if (args.size() > static_cast<size_t>(resp::RESP_MAX_ARRAY_SIZE))
+    if (args.size() > static_cast<size_t>(resp::RESP_MAX_ARRAY_HARD))
         resp::encode_error_into(conn->response_buf, "too many arguments in one command");
     else if (std::any_of(args.begin(), args.end(), too_large))
         resp::encode_error_into(conn->response_buf, "value is larger than this cache accepts");
+    else if (SOCKETLEY_UNLIKELY(m_xs && m_xs->script_check) &&
+             core_c_script_refuses(*this, conn, args.data(), static_cast<int>(args.size()), conn->response_buf))
+        ;
     else
         process_resp_command_local(conn, args.data(), static_cast<int>(args.size()));
     reply.swap(conn->response_buf);
@@ -14214,6 +14049,12 @@ void cache_instance::sweep_blocked()
     {
         auto bi = m_blocked.find(seq);
         if (bi == m_blocked.end()) continue;
+        // A command CLIENT PAUSE holds runs when the pause is over (cache_core_c.cpp).
+        if (SOCKETLEY_UNLIKELY(bi->second.paused))
+        {
+            core_c_paused_due(*this, seq);
+            continue;
+        }
         const blocked_pop done = bi->second;
         forget_waiter(seq);
 
@@ -15629,6 +15470,7 @@ void cache_instance::try_handoff(client_connection* conn, int fd)
         return;
     if (conn->in_multi || conn->in_exec || !conn->watched.empty() || conn->sub_count != 0 || conn->blocked ||
         conn->is_follower || conn->ssl != nullptr || conn->cluster_port || conn->unix_peer || conn->closing ||
+        conn->cl_meta || conn->cl_flags != 0 ||
         conn->peer_gone || conn->quit_after_flush || conn->wr_shutdown || conn->ho_target >= m_shard_n ||
         conn->ho_target == m_shard_i)
     {

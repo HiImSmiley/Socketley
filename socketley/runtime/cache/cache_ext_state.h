@@ -77,6 +77,10 @@ struct ext_state
     int64_t last_save_s{0};
     // Family settings and their state, owned by each family's file.
     std::shared_ptr<void> functions;
+    // CLIENT, ACL, FUNCTION's state (cache_core_c.cpp); `gate` runs its check before every command, `script_check`
+    // before every command a script calls, `in_gate` while the gate itself runs one.
+    std::shared_ptr<void> core_c;
+    bool gate{false}, in_gate{false}, script_check{false};
     std::shared_ptr<void> json_cfg, ts_cfg, bf_cfg, vset_cfg;
 };
 

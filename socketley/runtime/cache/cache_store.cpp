@@ -3066,6 +3066,15 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         emit();
     }
 
+    // FUNCTION's libraries, as the RESTORE of their DUMP, once (by the first shard's copy).
+    if (!functions_blob.empty() && shard_i == 0)
+    {
+        const std::string_view a[] = { "FUNCTION", "RESTORE", functions_blob, "FLUSH" };
+        cmd.append("rapply - ");
+        stream_args_encode(cmd, a, 4);
+        emit();
+    }
+
     // ─── TTLs, in milliseconds ──────────────────────────────────────────────
     // pexpire rather than expire, because the cast truncated a key with 500 ms
     // left to `expire key 0`, which the `> 0` test then dropped and the key
@@ -3178,7 +3187,39 @@ void cache_store::adopt_owned(cache_store& other, uint32_t shard_index,
 
 bool cache_store::save(std::string_view path, std::string_view prefix) const
 {
-    return save_v2(path, prefix);
+    if (!save_v2(path, prefix))
+        return false;
+    // The libraries ride in a file of their own, written as the dump is: a temporary name, then a rename.
+    const std::string side = std::string(path) + ".functions";
+    if (functions_blob.empty())
+    {
+        unlink(side.c_str());
+        return true;
+    }
+    const std::string tmp = side + ".tmp";
+    unlink(tmp.c_str());
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < functions_blob.size())
+    {
+        const ssize_t n = write(fd, functions_blob.data() + done, functions_blob.size() - done);
+        if (n <= 0) { close(fd); unlink(tmp.c_str()); return false; }
+        done += static_cast<size_t>(n);
+    }
+    const bool ok = fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(tmp.c_str(), side.c_str()) != 0) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+// The libraries saved beside the dump at `path`, none when there is no such file.
+static void load_functions_beside(std::string_view path, std::string& blob, uint64_t& gen)
+{
+    blob.clear();
+    ++gen;
+    std::ifstream f(std::string(path) + ".functions", std::ios::binary);
+    if (f) blob.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
 bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
@@ -3405,6 +3446,7 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
 
 bool cache_store::load(std::string_view path, size_t offset)
 {
+    load_functions_beside(path, functions_blob, functions_gen);
     // mmap path: zero-copy read from page cache
     int fd_raw = open(std::string(path).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_raw < 0)
@@ -3523,6 +3565,7 @@ void cache_store::flush_all()
 
 bool cache_store::load_owned(std::string_view path, size_t offset, uint32_t shard_index, uint32_t shard_count)
 {
+    load_functions_beside(path, functions_blob, functions_gen);
     const int fd = open(std::string(path).c_str(), O_RDONLY | O_CLOEXEC);
     struct stat st{};
     void* map = MAP_FAILED;

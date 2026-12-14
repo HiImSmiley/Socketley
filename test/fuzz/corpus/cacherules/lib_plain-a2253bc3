@@ -1,0 +1,2 @@
+#!lua name=lib1
+redis.register_function('f', function() return 1 end)

@@ -6,7 +6,11 @@
 #include "../../shared/lua/lua_context.h"
 
 #include <openssl/evp.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 namespace socketley {
 
@@ -32,6 +36,127 @@ std::string cache_script_engine::sha1_hex(std::string_view in)
     return out;
 }
 
+namespace {
+
+// ─── Lua text ───────────────────────────────────────────────────────────────
+
+// Past the long bracket "[=*[ ... ]=*]" at i, i + 1 when none opens there, npos when it is never closed.
+size_t lua_long_end(std::string_view t, size_t i)
+{
+    // t[i] is '[': "[[" or "[=*[" opens, its matching "]=*]" closes.
+    size_t j = i + 1, eq = 0;
+    while (j < t.size() && t[j] == '=') { ++eq; ++j; }
+    if (j >= t.size() || t[j] != '[') return i + 1;
+    const std::string close = "]" + std::string(eq, '=') + "]";
+    const size_t e = t.find(close, j + 1);
+    return e == std::string_view::npos ? std::string_view::npos : e + close.size();
+}
+
+// Where whitespace and comments from i end, npos when a long comment is never closed.
+size_t lua_skip_blank(std::string_view t, size_t i)
+{
+    while (i < t.size())
+    {
+        if (std::isspace(static_cast<unsigned char>(t[i]))) ++i;
+        else if (t.compare(i, 2, "--") == 0)
+        {
+            i += 2;
+            if (i < t.size() && t[i] == '[')
+            {
+                const size_t e = lua_long_end(t, i);
+                if (e == std::string_view::npos) return e;
+                if (e != i + 1) { i = e; continue; }
+            }
+            const size_t nl = t.find('\n', i);
+            i = nl == std::string_view::npos ? t.size() : nl + 1;
+        }
+        else break;
+    }
+    return i;
+}
+
+// Past one token that is not blank: a string, a long string, a name or a single character; npos when unclosed.
+size_t lua_skip_token(std::string_view t, size_t i)
+{
+    const char c = t[i];
+    if (c == '"' || c == '\'')
+    {
+        for (size_t j = i + 1; j < t.size(); ++j)
+        {
+            if (t[j] == '\\') ++j;
+            else if (t[j] == c) return j + 1;
+            else if (t[j] == '\n') return std::string_view::npos;
+        }
+        return std::string_view::npos;
+    }
+    if (c == '[') return lua_long_end(t, i);
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+    {
+        while (i < t.size() && (std::isalnum(static_cast<unsigned char>(t[i])) || t[i] == '_')) ++i;
+        return i;
+    }
+    return i + 1;
+}
+
+bool lua_name_at(std::string_view t, size_t i, std::string_view name)
+{
+    return t.compare(i, name.size(), name) == 0 &&
+           (i + name.size() == t.size() ||
+            !(std::isalnum(static_cast<unsigned char>(t[i + name.size()])) || t[i + name.size()] == '_'));
+}
+
+// "return redis.call(...)" made "return (redis.call(...))", which returns the same one value: LuaJIT drops the frame of
+// a tail call, where Redis's Lua keeps it, and an error raised there must name the script's line as Redis's does.
+void keep_call_frames(std::string& text)
+{
+    const std::string_view t(text);
+    std::vector<std::pair<size_t, char>> ins;
+    size_t i = 0;
+    while (i < t.size())
+    {
+        i = lua_skip_blank(t, i);
+        if (i >= t.size()) break;
+        if (!lua_name_at(t, i, "return"))
+        {
+            i = lua_skip_token(t, i);
+            continue;
+        }
+        i += 6;
+        size_t j = lua_skip_blank(t, i);
+        if (j >= t.size() || !lua_name_at(t, j, "redis")) continue;
+        const size_t from = j;
+        j = lua_skip_blank(t, j + 5);
+        if (j >= t.size() || t[j] != '.') continue;
+        j = lua_skip_blank(t, j + 1);
+        if (j >= t.size()) break;
+        if (lua_name_at(t, j, "call")) j += 4;
+        else if (lua_name_at(t, j, "pcall")) j += 5;
+        else continue;
+        j = lua_skip_blank(t, j);
+        if (j >= t.size() || t[j] != '(') continue;
+        // The parenthesis that closes the call, past the strings and comments inside it.
+        size_t k = j + 1;
+        int depth = 1;
+        while (k < t.size() && depth > 0)
+        {
+            k = lua_skip_blank(t, k);
+            if (k >= t.size()) break;
+            if (t[k] == '(') ++depth;
+            else if (t[k] == ')') --depth;
+            k = lua_skip_token(t, k);
+        }
+        if (depth == 0)
+        {
+            ins.emplace_back(from, '(');
+            ins.emplace_back(k, ')');
+        }
+        i = j + 1;
+    }
+    std::sort(ins.begin(), ins.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [at, ch] : ins) text.insert(at, 1, ch);
+}
+
+}  // namespace
 
 bool cache_script_engine::compile(std::string_view body, std::string& err)
 {
@@ -42,7 +167,11 @@ bool cache_script_engine::compile(std::string_view body, std::string& err)
     // does, rather than at the script's own first line quoted back.
     // Text only, because LuaJIT runs bytecode unverified and a crafted
     // chunk from any client that can reach the port is native code.
-    sol::load_result lr = m_box.lua().load(std::string(body), "@user_script", sol::load_mode::text);
+    // A shebang line (#!lua flags=...) is read as a comment, as Redis strips it, so the line numbers stay.
+    std::string text(body);
+    if (text.size() >= 2 && text[0] == '#' && text[1] == '!') text[0] = text[1] = '-';
+    keep_call_frames(text);
+    sol::load_result lr = m_box.lua().load(text, "@user_script", sol::load_mode::text);
     if (!lr.valid())
     {
         sol::error e = lr;
@@ -359,6 +488,12 @@ int cache_script_engine::run_call(lua_State* L, bool raising)
     // difference between them.
     if (raising && !p.empty() && p.front() == '-')
     {
+        // Where the script called from, as luaL_error would name it ("user_script:2: ").
+        luaL_where(L, 1);
+        const char* w = lua_tostring(L, -1);
+        const char* colon = w ? std::strchr(w, ':') : nullptr;
+        m_err_line = colon ? std::atoi(colon + 1) : 0;
+        lua_pop(L, 1);
         const size_t nl = p.find("\r\n");
         const std::string_view msg = p.substr(1, nl == std::string_view::npos ? p.size() - 1 : nl - 1);
         lua_pushlstring(L, msg.data(), msg.size());
@@ -508,6 +643,7 @@ bool cache_script_engine::eval(std::string_view body,
         ~call_guard() { *slot = prev; }
     } cg{ &m_call, m_call };
     m_call = &call;
+    m_err_line = 0;
 
     // Looked up by the body itself.  The SHA it used to be keyed by cost an
     // OpenSSL context allocation and a forty-character string build on every
@@ -563,6 +699,8 @@ bool cache_script_engine::eval(std::string_view body,
             if (err.find("not enough memory") != std::string::npos)
                 err = "OOM the script asked for more than the " + std::to_string(script_heap_max >> 20)
                     + " MiB a script may hold";
+            else
+                err = where(std::move(err), sha1_hex(body), "@user_script", m_err_line);
             ran = false;
         }
         else if (r.return_count() > 0)
@@ -581,6 +719,379 @@ bool cache_script_engine::eval(std::string_view body,
     // A script that grew the state by much leaves it collected, so its garbage is not the next one's head start.
     if (m_box.used() - used_before > int64_t{16} << 20) lua_gc(L, LUA_GCCOLLECT, 0);
     return ran;
+}
+
+// A script's error as Redis ends it: the script's name and the line it stopped at, read from a Lua error's own
+// "user_script:N:" or taken where redis.call raised.
+std::string cache_script_engine::where(std::string err, std::string_view name, std::string_view chunk, int line)
+{
+    const std::string_view bare = chunk.substr(1);
+    if (err.size() > bare.size() && err.compare(0, bare.size(), bare) == 0 && err[bare.size()] == ':')
+        line = std::atoi(err.c_str() + bare.size() + 1);
+    err += " script: ";
+    err.append(name);
+    err += ", on ";
+    err.append(chunk);
+    err += ':';
+    err += std::to_string(line);
+    err += '.';
+    return err;
+}
+
+// ─── FUNCTION ───────────────────────────────────────────────────────────────
+
+namespace {
+
+// Redis's word for a write to a table a library may only read.
+constexpr const char* readonly_text = "Attempt to modify a readonly table";
+
+int raise_missing(lua_State* L, int key)
+{
+    const char* k = lua_type(L, key) == LUA_TSTRING ? lua_tostring(L, key) : "?";
+    return luaL_error(L, "Script attempted to access nonexistent global variable '%s'", k);
+}
+
+// A name Redis takes for a library or a function: letters, digits and underscores, at least one.
+bool fn_name_ok(std::string_view n)
+{
+    if (n.empty()) return false;
+    for (const char c : n)
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') return false;
+    return true;
+}
+
+// redis.register_function's refusals, as Redis raises them: the code first and no position.
+int fn_raise(lua_State* L, const char* msg)
+{
+    lua_pushfstring(L, "ERR %s", msg);
+    return lua_error(L);
+}
+
+}  // namespace
+
+int cache_script_engine::fn_readonly(lua_State* L)
+{
+    return luaL_error(L, "%s", readonly_text);
+}
+
+// The load's globals: `redis` (the registration API) and nothing else.
+int cache_script_engine::fn_load_index(lua_State* L)
+{
+    lua_pushvalue(L, 2);
+    lua_rawget(L, lua_upvalueindex(1));
+    if (!lua_isnil(L, -1)) return 1;
+    return raise_missing(L, 2);
+}
+
+// A callback's globals: the scripts' own, an unknown name an error as Redis makes it.
+int cache_script_engine::fn_run_index(lua_State* L)
+{
+    lua_pushvalue(L, 2);
+    lua_gettable(L, LUA_GLOBALSINDEX);
+    if (!lua_isnil(L, -1)) return 1;
+    return raise_missing(L, 2);
+}
+
+int cache_script_engine::fn_register(lua_State* L)
+{
+    auto* self = static_cast<cache_script_engine*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (!self->m_fn_loading || !self->m_fn_out)
+        return fn_raise(L, "redis.register_function can only be called on FUNCTION LOAD command");
+    function_reg r;
+    const int argc = lua_gettop(L);
+    int cb = 0;
+    if (argc == 1)
+    {
+        if (!lua_istable(L, 1))
+            return fn_raise(L, "calling redis.register_function with a single argument is only applicable to Lua "
+                                 "table (representing named arguments).");
+        bool has_name = false;
+        lua_pushnil(L);
+        while (lua_next(L, 1) != 0)
+        {
+            const char* k = lua_type(L, -2) == LUA_TSTRING ? lua_tostring(L, -2) : "";
+            const std::string_view key(k);
+            if (key == "function_name")
+            {
+                if (lua_type(L, -1) != LUA_TSTRING)
+                    return fn_raise(L, "function_name argument given to redis.register_function must be a string");
+                size_t len = 0;
+                const char* s = lua_tolstring(L, -1, &len);
+                r.name.assign(s, len);
+                has_name = true;
+            }
+            else if (key == "description")
+            {
+                if (lua_type(L, -1) != LUA_TSTRING)
+                    return fn_raise(L, "description argument given to redis.register_function must be a string");
+                size_t len = 0;
+                const char* s = lua_tolstring(L, -1, &len);
+                r.desc.assign(s, len);
+            }
+            else if (key == "callback")
+            {
+                if (lua_type(L, -1) != LUA_TFUNCTION)
+                    return fn_raise(L, "callback argument given to redis.register_function must be a function");
+                cb = 1;
+            }
+            else if (key == "flags")
+            {
+                if (lua_type(L, -1) != LUA_TTABLE)
+                    return fn_raise(L, "flags argument to redis.register_function must be a table representing "
+                                         "function flags");
+                const int t = lua_gettop(L);
+                lua_pushnil(L);
+                while (lua_next(L, t) != 0)
+                {
+                    const std::string_view f = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
+                    if (f == "no-writes") r.flags |= fn_no_writes;
+                    else if (f == "allow-oom") r.flags |= fn_allow_oom;
+                    else if (f == "allow-stale") r.flags |= fn_allow_stale;
+                    else if (f == "no-cluster") r.flags |= fn_no_cluster;
+                    else if (f == "allow-cross-slot-keys") r.flags |= fn_allow_cross_slot;
+                    else return fn_raise(L, "unknown flag given");
+                    lua_pop(L, 1);
+                }
+            }
+            else
+                return fn_raise(L, "unknown argument given to redis.register_function");
+            lua_pop(L, 1);
+        }
+        if (!has_name) return fn_raise(L, "redis.register_function must get a function name argument");
+        if (cb == 0) return fn_raise(L, "redis.register_function must get a callback argument");
+        // The table's callback, found again, now that the walk is over.
+        lua_getfield(L, 1, "callback");
+    }
+    else if (argc == 2)
+    {
+        if (lua_type(L, 1) != LUA_TSTRING)
+            return fn_raise(L, "first argument to redis.register_function must be a string");
+        if (lua_type(L, 2) != LUA_TFUNCTION)
+            return fn_raise(L, "second argument to redis.register_function must be a function");
+        size_t len = 0;
+        const char* s = lua_tolstring(L, 1, &len);
+        r.name.assign(s, len);
+        lua_pushvalue(L, 2);
+    }
+    else
+        return fn_raise(L, "wrong number of arguments to redis.register_function");
+    if (!fn_name_ok(r.name))
+    {
+        lua_pop(L, 1);
+        return fn_raise(L, "Library names can only contain letters, numbers, or underscores(_) and must be at least "
+                             "one character long");
+    }
+    r.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    // The last registration of a name (its case aside) is the one the library keeps.
+    std::vector<function_reg>& out = *self->m_fn_out;
+    const auto same = [&](const function_reg& o) {
+        if (o.name.size() != r.name.size()) return false;
+        for (size_t i = 0; i < o.name.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(o.name[i])) != std::tolower(static_cast<unsigned char>(r.name[i])))
+                return false;
+        return true;
+    };
+    for (auto it = out.begin(); it != out.end(); ++it)
+        if (same(*it))
+        {
+            luaL_unref(L, LUA_REGISTRYINDEX, it->ref);
+            out.erase(it);
+            break;
+        }
+    out.push_back(std::move(r));
+    return 0;
+}
+
+void cache_script_engine::ensure_functions()
+{
+    ensure_state();
+    if (m_fn_env >= 0) return;
+    lua_State* L = m_box.state();
+    // The load's `redis`: register_function, the log and the version, read-only, an unknown name an error.
+    lua_newtable(L);                                    // backing
+    lua_pushlightuserdata(L, this);
+    lua_pushcclosure(L, &cache_script_engine::fn_register, 1);
+    lua_setfield(L, -2, "register_function");
+    lua_getglobal(L, "redis");
+    lua_getfield(L, -1, "log");
+    lua_setfield(L, -3, "log");
+    lua_pop(L, 1);
+    static constexpr std::pair<const char*, int> levels[] = {
+        {"LOG_DEBUG", 0}, {"LOG_VERBOSE", 1}, {"LOG_NOTICE", 2}, {"LOG_WARNING", 3}};
+    for (const auto& [n, v] : levels)
+    {
+        lua_pushinteger(L, v);
+        lua_setfield(L, -2, n);
+    }
+    lua_pushliteral(L, "8.0.0");
+    lua_setfield(L, -2, "REDIS_VERSION");
+    lua_pushinteger(L, 0x080000);
+    lua_setfield(L, -2, "REDIS_VERSION_NUM");
+    const int backing = lua_gettop(L);
+    lua_newtable(L);                                    // the load's redis, a proxy
+    lua_newtable(L);                                    // its metatable
+    lua_pushvalue(L, backing);
+    lua_pushcclosure(L, &cache_script_engine::fn_load_index, 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, &cache_script_engine::fn_readonly);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    const int load_redis = lua_gettop(L);
+    // The load's globals: only that `redis`.
+    lua_newtable(L);
+    lua_pushvalue(L, load_redis);
+    lua_setfield(L, -2, "redis");
+    const int load_globals = lua_gettop(L);
+    lua_newtable(L);                                    // the metatable while loading
+    lua_pushvalue(L, load_globals);
+    lua_pushcclosure(L, &cache_script_engine::fn_load_index, 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, &cache_script_engine::fn_readonly);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    m_fn_load_mt = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_newtable(L);                                    // the metatable while a callback runs
+    lua_pushcfunction(L, &cache_script_engine::fn_run_index);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, &cache_script_engine::fn_readonly);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "__metatable");
+    m_fn_run_mt = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_newtable(L);                                    // the environment itself
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_run_mt);
+    lua_setmetatable(L, -2);
+    m_fn_env = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_settop(L, backing - 1);
+}
+
+bool cache_script_engine::load_library(std::string_view code, std::vector<function_reg>& out, std::string& err)
+{
+    ensure_functions();
+    lua_State* L = m_box.state();
+    const int top = lua_gettop(L);
+    std::string text(code);
+    if (text.size() >= 2 && text[0] == '#' && text[1] == '!') text[0] = text[1] = '-';
+    keep_call_frames(text);
+    if (luaL_loadbuffer(L, text.data(), text.size(), "@user_function") != 0)
+    {
+        err = "Error compiling function: " + lua_sandbox::one_line(lua_tostring(L, -1));
+        lua_settop(L, top);
+        return false;
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_env);
+    lua_setfenv(L, -2);
+    // The environment answers with the load's API for this run alone.
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_env);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_load_mt);
+    lua_setmetatable(L, -2);
+    lua_pop(L, 1);
+    std::vector<function_reg> got;
+    m_fn_out = &got;
+    m_fn_loading = true;
+    int rc = 0;
+    {
+        lua_deadline::scope deadline(L, "FUNCTION LOAD", 500, "cache function load");
+        lua_sandbox::heap_scope heap(m_box);
+        rc = lua_pcall(L, 0, 0, 0);
+    }
+    m_fn_loading = false;
+    m_fn_out = nullptr;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_env);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, m_fn_run_mt);
+    lua_setmetatable(L, -2);
+    lua_pop(L, 1);
+    const auto drop_all = [&] {
+        for (const function_reg& r : got) luaL_unref(L, LUA_REGISTRYINDEX, r.ref);
+    };
+    if (rc != 0)
+    {
+        const char* m = lua_tostring(L, -1);
+        const std::string what = lua_sandbox::one_line(m ? m : "unknown error");
+        if (what.find("exceeded the") != std::string::npos && what.find("deadline") != std::string::npos)
+            err = "FUNCTION LOAD timeout";
+        else
+            err = "Error registering functions: " + (what.compare(0, 4, "ERR ") == 0 ? what : "ERR " + what);
+        lua_settop(L, top);
+        drop_all();
+        return false;
+    }
+    lua_settop(L, top);
+    if (got.empty())
+    {
+        err = "No functions registered";
+        return false;
+    }
+    out = std::move(got);
+    return true;
+}
+
+bool cache_script_engine::call_function(int ref, std::string_view name, std::span<const std::string_view> keys,
+                                        std::span<const std::string_view> argv, const command_fn& call,
+                                        std::string& resp_out, std::string& err)
+{
+    ensure_functions();
+    m_err_line = 0;
+    lua_State* L = m_box.state();
+    const int top = lua_gettop(L);
+    struct call_guard
+    {
+        const command_fn** slot; const command_fn* prev;
+        ~call_guard() { *slot = prev; }
+    } cg{ &m_call, m_call };
+    m_call = &call;
+    ++m_depth;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    const auto table_of = [L](std::span<const std::string_view> v) {
+        lua_createtable(L, static_cast<int>(v.size()), 0);
+        for (size_t i = 0; i < v.size(); ++i)
+        {
+            lua_pushlstring(L, v[i].data(), v[i].size());
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+    };
+    table_of(keys);
+    table_of(argv);
+    bool ran = true;
+    {
+        lua_deadline::scope deadline(L, "a function", lua_deadline::default_ms(), "cache fcall");
+        lua_sandbox::heap_scope heap(m_box);
+        const int rc = lua_pcall(L, 2, 1, 0);
+        heap.close();
+        if (rc != 0)
+        {
+            const char* m = lua_tostring(L, -1);
+            err = lua_sandbox::one_line(m ? m : "unknown error");
+            if (err.find("not enough memory") != std::string::npos)
+                err = "OOM the script asked for more than the " + std::to_string(script_heap_max >> 20)
+                    + " MiB a script may hold";
+            else
+                err = where(std::move(err), name, "@user_function", m_err_line);
+            ran = false;
+        }
+        else
+        {
+            const size_t at = resp_out.size();
+            if (!lua_to_resp(L, -1, resp_out, at + script_reply_max))
+            {
+                resp_out.resize(at);
+                err = "the script's reply is longer than the " + std::to_string(script_reply_max >> 20)
+                    + " MiB a script may return";
+                ran = false;
+            }
+        }
+    }
+    lua_settop(L, top);
+    --m_depth;
+    return ran;
+}
+
+void cache_script_engine::drop_function(int ref)
+{
+    if (ref >= 0 && m_ready) luaL_unref(m_box.state(), LUA_REGISTRYINDEX, ref);
 }
 
 }  // namespace socketley

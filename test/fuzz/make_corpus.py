@@ -3427,6 +3427,66 @@ def jsonpath_seeds():
     return seeds
 
 
+# fuzz_cache_rules: byte 0 modulo 4 picks ACL SETUSER rules (one per line), a library, a script, or a FUNCTION RESTORE
+# payload.
+
+def cacherules_seeds():
+    acl = {
+        "full": "on\n>pw1\n~k*\n%R~r*\n&ch*\n+get\n+@hash\n-hdel\n+config|get\n+select|0\n(~s* +set)",
+        "allkeys": "on\nallkeys\nallchannels\nallcommands\nnopass",
+        "reset": "~a\n+@all\n-@dangerous\nreset\n#" + "ab" * 32,
+        "passwords": ">a\n>b\n<a\nresetpass\n>c d\nskip-sanitize-payload",
+        "selectors": "(~a* %W~b* &x +@read)\n(+ping)\nclearselectors\n(resetkeys ~c)",
+        "refused": "~a\nallkeys\n~b",
+        "bad_hash": "#xyz",
+        "unknown": "+nosuchcommand",
+    }
+    seeds = {"acl_" + k: b"\x00" + v.encode() for k, v in acl.items()}
+    libs = {
+        "plain": "#!lua name=lib1\nredis.register_function('f', function() return 1 end)",
+        "no_name": "#!lua\nreturn 1",
+        "twice": "#!lua name=a name=b\n",
+        "engine": "#!js name=a\n",
+        "bad_name": "#!lua name=a-b\n",
+        "quoted": "#!lua name=\"x y\" \n",
+        "no_header": "return 1",
+    }
+    seeds.update({"lib_" + k: b"\x01" + v.encode() for k, v in libs.items()})
+    scripts = {
+        "flags": "#!lua flags=no-writes,allow-oom,allow-stale,no-cluster,allow-cross-slot-keys\nreturn 1",
+        "no_flags": "#!lua\nreturn 1",
+        "trailing": "#!lua flags=no-writes,\nreturn 1",
+        "unknown": "#!lua flags=bogus\nreturn 1",
+        "option": "#!lua name=x\nreturn 1",
+        "engine": "#!python\nreturn 1",
+        "open_quote": "#!lua \"flags=no-writes\nreturn 1",
+        "none": "return 1",
+    }
+    seeds.update({"script_" + k: b"\x02" + v.encode() for k, v in scripts.items()})
+
+    def crc64nvme(b):
+        c = 0xFFFFFFFFFFFFFFFF
+        for x in b:
+            c ^= x
+            for _ in range(8):
+                c = (c >> 1) ^ (0x9A6C9329AC4BC9B5 if c & 1 else 0)
+        return c ^ 0xFFFFFFFFFFFFFFFF
+
+    def dump(codes):
+        out = b"".join(b"\xf5" + struct.pack("<I", len(c)) + c for c in codes) + struct.pack("<H", 1)
+        return out + struct.pack("<Q", crc64nvme(out))
+
+    one = dump([libs["plain"].encode()])
+    two = dump([libs["plain"].encode(), b"#!lua name=lib2\nredis.register_function('g', function() return 2 end)"])
+    seeds["dump_one"] = b"\x03" + one
+    seeds["dump_two"] = b"\x03" + two
+    seeds["dump_empty"] = b"\x03" + dump([])
+    seeds["dump_bad_crc"] = b"\x03" + one[:-1] + bytes([one[-1] ^ 1])
+    seeds["dump_short"] = b"\x03" + one[:7]
+    seeds["dump_split"] = b"\x03" + b"a\x00b\x00\x00c"
+    return seeds
+
+
 # fuzz_search_filter: a Meilisearch filter, parsed and evaluated against a small index.
 
 def searchfilter_seeds():
@@ -5387,7 +5447,8 @@ def main(argv):
                         ("searchfilter", searchfilter_seeds()),
                         ("searchquery", searchquery_seeds()),
                         ("searchsegment", searchsegment_seeds()),
-                        ("jsonpath", jsonpath_seeds())):
+                        ("jsonpath", jsonpath_seeds()),
+                        ("cacherules", cacherules_seeds())):
         d, count, written, stale = write_set(root, name, seeds)
         total += count
         print("%-8s %3d seeds -> %s (%d new/changed)" % (name, count, d, written))

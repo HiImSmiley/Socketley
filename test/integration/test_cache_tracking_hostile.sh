@@ -170,7 +170,9 @@ same "REDIRECT 2^63 + 2^31 is refused" "$(line 'redirect far before the table')"
 same "and the cache answers after it" "$(line 'after it far before the table')" "PONG"
 same "REDIRECT 2^63 + 8192 is refused" "$(line 'redirect just past the table')" "$range"
 same "and the cache answers after it" "$(line 'after it just past the table')" "PONG"
-same "REDIRECT 8192, the first id past the table, is refused" "$(line 'redirect eight thousand')" "$range"
+# An integer naming no client, as Redis 8.12 answers it.
+same "REDIRECT 8192, the first id past the table, is refused" "$(line 'redirect eight thousand')" \
+     "ERR ERR The client ID you want redirect to does not exist"
 same "REDIRECT -1 is refused" "$(line 'redirect minus one')" "$range"
 same "a redirect to a client that exists is taken" "$(line 'redirect to a stranger')" "OK"
 same "a RESP2 target that never subscribed reads its own reply and nothing else" "$(line "the stranger's GET")" "1 nothing"

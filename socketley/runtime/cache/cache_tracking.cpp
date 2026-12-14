@@ -95,18 +95,19 @@ void cache_instance::client_tracking(client_connection* conn, std::string_view* 
                 resp::encode_error_code_into(rb, "ERR A client can only redirect to a single other client");
                 return;
             }
-            int id = -1;
-            if (!socketley::parse_whole(args[j], id) || id < 0 || id >= MAX_FDS)
+            int64_t id = -1;
+            if (!socketley::parse_whole(args[j], id) || id < 0)
             {
                 resp::encode_error_code_into(rb, "ERR value is not an integer or out of range");
                 return;
             }
-            if (!m_conn_idx[id])
+            const int to = client_fd(id);
+            if (to < 0 || !m_conn_idx[to])
             {
                 resp::encode_error_code_into(rb, "ERR The client ID you want redirect to does not exist");
                 return;
             }
-            redir = id;
+            redir = to;
         }
         else if (o == fnv1a("bcast"))  bcast = true;
         else if (o == fnv1a("optin"))  optin = true;
@@ -261,7 +262,7 @@ void cache_instance::client_trackinginfo(const client_connection* conn, std::str
     resp::encode_array_header_into(rb, static_cast<int>(flags.size()));
     for (const std::string_view f : flags) resp::encode_bulk_into(rb, f);
     resp::encode_bulk_into(rb, "redirect");
-    resp::encode_integer_into(rb, !conn->tracking ? -1 : conn->tr_redirect >= 0 ? conn->tr_redirect : 0);
+    resp::encode_integer_into(rb, !conn->tracking ? -1 : conn->tr_redirect >= 0 ? client_id(conn->tr_redirect) : 0);
     resp::encode_bulk_into(rb, "prefixes");
     // BCAST without a prefix tracks every key, which Redis lists as the empty prefix.
     if (conn->tracking && conn->tr_bcast && conn->tr_prefixes.empty())
@@ -485,19 +486,3 @@ std::string cache_peer_addr(int fd, bool local)
     return std::string(ip) + ':' + std::to_string(port);
 }
 
-void cache_instance::client_info_line(const client_connection* c, std::string& out) const
-{
-    out += "id=" + std::to_string(c->fd);
-    out += " addr=" + cache_peer_addr(c->fd, false);
-    out += " laddr=" + cache_peer_addr(c->fd, true);
-    out += " fd=" + std::to_string(c->fd);
-    out += " name=" + c->client_name;
-    out += " age=0 idle=0 flags=";
-    out += c->sub_count ? "P" : c->in_multi ? "x" : "N";
-    out += " db=0 sub=" + std::to_string(c->sub_count) + " psub=0 ssub=0";
-    out += " multi=" + std::to_string(c->in_multi ? static_cast<int64_t>(c->multi_queue.size()) : -1);
-    out += " watch=" + std::to_string(c->watched.size());
-    out += " user=default redir=" + std::to_string(c->tracking ? c->tr_redirect : -1);
-    out += " resp=" + std::to_string(c->resp_proto);
-    out += " lib-name= lib-ver=\n";
-}
