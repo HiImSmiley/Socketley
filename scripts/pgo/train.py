@@ -836,7 +836,7 @@ def s3(c, method, path, body=None, headers=None, fam='object'):
 
 def train_storage():
     os.makedirs(os.path.join(T, 'objects'), exist_ok=True)
-    create('storage', 'obj', PB + 600, '--dir', os.path.join(T, 'objects'), '--anonymous')
+    create('storage', 'obj', PB + 600, '--dir', os.path.join(T, 'objects'), '--anonymous', '--shards', '2')
     c = http.client.HTTPConnection('127.0.0.1', PB + 600, timeout=30)
     for b in ('media', 'backup', 'kept'):
         s3(c, 'PUT', '/' + b, fam='bucket')
@@ -918,7 +918,7 @@ def train_search():
         f.write('admin trainingSearchKey0123 admin\n')
     os.chmod(os.path.join(T, 'skeys'), 0o600)
     os.makedirs(os.path.join(T, 'search'), exist_ok=True)
-    create('search', 'se', PB + 800, '--keys', os.path.join(T, 'skeys'), '--dir', os.path.join(T, 'search'))
+    create('search', 'se', PB + 800, '--keys', os.path.join(T, 'skeys'), '--dir', os.path.join(T, 'search'), '--shards', '2')
     H = {'Authorization': 'Bearer trainingSearchKey0123', 'Content-Type': 'application/json'}
     words = ('socket runtime kernel cache proxy queue stream index search shard replica page block disk network packet '
              'latency throughput server client token session').split()
@@ -966,7 +966,7 @@ def train_mail():
         f.write('info@example.test alice@example.test\n')
     create('mail', 'm', PB + 900, '--mail-domain', 'example.test', '--idp', 'auth', '--storage', 'mailst/mail',
            '--aliases', os.path.join(T, 'aliases'), '--tls', '--cert', CERT, '--key', KEY, '--submission', str(PB + 950),
-           '--imap', str(PB + 960), '--pop3', str(PB + 970))
+           '--imap', str(PB + 960), '--pop3', str(PB + 970), '--shards', '2')
     for p in (950, 960, 970):
         wait_port(PB + p)
 
