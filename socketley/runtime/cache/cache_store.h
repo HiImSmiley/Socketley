@@ -750,6 +750,8 @@ public:
     // The value in Redis's RDB object format (cache_rdb.cpp): strings, lists, sets, sorted sets and hashes, false for
     // any other type, which keeps this cache's own payload.
     bool dump_rdb(std::string_view key, std::string& out) const;
+    // The same value's type byte and body alone, as an RDB file holds it after the key.
+    bool rdb_value(std::string_view key, std::string& out, bool compress) const;
     // The type name, encoding and element count OBJECT and MEMORY read.
     std::string_view encoding(std::string_view key) const;
     // The elements Redis's lazyfree counts for this key's value (LAZYFREE_THRESHOLD is 64).
@@ -933,7 +935,7 @@ public:
     // when a follower connects.
     void dump_commands(std::string& buf) const;
     // The keyspace as a Redis RDB a Redis replica loads (strings, lists, sets, hashes and sorted sets with their
-    // deadlines); the count of keys of other types, which the format has no plain encoding for and are left out.
+    // deadlines, member and field deadlines included); the count of keys of other types, which are left out.
     size_t rdb_snapshot(std::string& out) const;
     // Only the keys shard `shard_i` of `shard_n` owns, for one shard of a sharded follower.
     void dump_commands(std::string& buf, uint32_t shard_i, uint32_t shard_n) const;

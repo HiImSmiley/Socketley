@@ -45,12 +45,15 @@ int64_t earliest(const std::vector<timed>& t)
 
 bool cache_store::dump_rdb(std::string_view key, std::string& out) const
 {
-    const bool z = m_dump.compress;
+    if (!rdb_value(key, out, m_dump.compress)) return false;
+    rdb::seal_payload(out, rdb::payload_version, true);
+    return true;
+}
+
+bool cache_store::rdb_value(std::string_view key, std::string& out, bool z) const
+{
     const auto type = [&](rdb::object_type t) { out.push_back(static_cast<char>(t)); };
-    const auto finish = [&] {
-        rdb::seal_payload(out, rdb::payload_version, true);
-        return true;
-    };
+    const auto finish = [] { return true; };
 
     if (auto it = m_data.find(key); it != m_data.end())
     {

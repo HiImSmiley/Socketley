@@ -383,6 +383,11 @@ if command -v redis-server >/dev/null 2>&1; then
     redis-cli -p "$P" sadd st1 x y >/dev/null
     redis-cli -p "$P" hset h1 f1 v1 f2 v2 >/dev/null
     redis-cli -p "$P" zadd z1 1.5 a -2 b >/dev/null
+    # A field and a member with a deadline of their own, which only Redis's own forms for them carry.
+    redis-cli -p "$P" hset hf a 1 b 2 >/dev/null
+    redis-cli -p "$P" hexpire hf 1000 fields 1 b >/dev/null
+    redis-cli -p "$P" sadd sm a b >/dev/null
+    redis-cli -p "$P" sexpire sm 1000 members 1 b >/dev/null
     mkdir -p "$WORK/r"
     redis-server --port "$RP" --dir "$WORK/r" --save '' --appendonly no --daemonize yes --logfile "$WORK/r/log" \
         --replicaof 127.0.0.1 "$P" >/dev/null 2>&1
@@ -393,7 +398,7 @@ if command -v redis-server >/dev/null 2>&1; then
                                       "master_link_status:up"
     eq "INFO counts the replica"      "$(redis-cli -p "$P" info replication | tr -d '\r' | grep connected_slaves)" \
                                       "connected_slaves:1"
-    eq "it loaded every key"          "$(redis-cli -p "$RP" dbsize)" "8"
+    eq "it loaded every key"          "$(redis-cli -p "$RP" dbsize)" "10"
     eq "a string"                     "$(redis-cli -p "$RP" get s1)" "hello"
     eq "an integer"                   "$(redis-cli -p "$RP" get n1)" "12345"
     eq "a 20000-byte value"           "$(redis-cli -p "$RP" strlen big)" "20000"
@@ -402,6 +407,12 @@ if command -v redis-server >/dev/null 2>&1; then
     eq "a set"                        "$(redis-cli -p "$RP" smembers st1 | sort | paste -sd,)" "x,y"
     eq "a hash"                       "$(redis-cli -p "$RP" hgetall h1 | paste -sd,)" "f1,v1,f2,v2"
     eq "a sorted set"                 "$(redis-cli -p "$RP" zrange z1 0 -1 withscores | paste -sd,)" "b,-2,a,1.5"
+    t=$(redis-cli -p "$RP" httl hf fields 2 a b | paste -sd,)
+    case "$t" in -1,99[0-9]|-1,1000) ok "a hash field's deadline" ;; *) bad "httl" "expected -1,~1000" "got $t" ;; esac
+    t=$(redis-cli -p "$RP" sttl sm members 2 a b | paste -sd,)
+    case "$t" in -1,99[0-9]|-1,1000) ok "a set member's deadline" ;; *) bad "sttl" "expected -1,~1000" "got $t" ;; esac
+    eq "beside the others"            "$(redis-cli -p "$RP" hmget hf a b | paste -sd,)|$(redis-cli -p "$RP" smembers sm | sort | paste -sd,)" \
+                                      "1,2|a,b"
     redis-cli -p "$P" set w1 after >/dev/null
     redis-cli -p "$P" del s1 >/dev/null
     redis-cli -p "$P" expire n1 500 >/dev/null

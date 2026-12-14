@@ -2,6 +2,7 @@
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/ipc_framing.h"
 #include "../../shared/util/logging.h"
+#include "../../shared/util/rdb_object.h"
 #include "../../shared/util/rdb_writer.h"
 #include <fstream>
 #include <cstring>
@@ -3305,8 +3306,17 @@ bool cache_store::exists(std::string_view key) const
 size_t cache_store::rdb_snapshot(std::string& out) const
 {
     namespace rdb = socketley::rdb;
-    // Version 9 names nothing newer than the plain types and ZSET_2 written here, so Redis 5 and later all load it.
-    rdb::header(out, 9);
+    // A hash or set that can hold field or member deadlines goes in Redis's own form for them, which a Redis from
+    // 7.4 (hashes, RDB 12) or 8.12 (sets, RDB 17) loads; with none, version 9 lets Redis 5 and later load the file.
+    int version = 9;
+    if (!m_mttl.empty())
+    {
+        for (const auto& [k, h] : m_hashes)
+            if (member_ttls(k)) { version = 12; break; }
+        for (const auto& [k, s] : m_sets)
+            if (member_ttls(k)) { version = 17; break; }
+    }
+    rdb::header(out, version);
     rdb::aux(out, "redis-ver", "8.12.2");
     rdb::aux(out, "redis-bits", "64");
     rdb::select_db(out, 0);
@@ -3328,14 +3338,31 @@ size_t cache_store::rdb_snapshot(std::string& out) const
         rdb::put_len(out, l.size());
         for (const auto& v : l) rdb::put_string(out, v);
     }
+    // The value in the form DUMP gives it, its type byte put before the key as a file record has it.
+    std::string v;
+    const auto timed = [&](std::string_view k) {
+        if (version == 9 || !member_ttls(k)) return false;
+        v.clear();
+        // A template hash has no deadlines to carry and stays in the plain form below.
+        if (!rdb_value(k, v, true) || v[0] == rdb::t_hash_tmpl_lp || v[0] == rdb::t_hash_tmpl_array)
+            return false;
+        const int64_t at = expire_time(k, true);
+        if (at >= 0) rdb::expire_ms(out, at);
+        out.push_back(v[0]);
+        rdb::put_string(out, k);
+        out.append(v, 1);
+        return true;
+    };
     for (const auto& [k, m] : m_sets)
     {
+        if (timed(k)) continue;
         key(rdb::type_set, k);
         rdb::put_len(out, m.size());
         for (const auto& v : m) rdb::put_string(out, v);
     }
     for (const auto& [k, h] : m_hashes)
     {
+        if (timed(k)) continue;
         key(rdb::type_hash, k);
         rdb::put_len(out, h.size());
         for (const auto& [f, v] : h)
