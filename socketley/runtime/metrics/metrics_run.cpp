@@ -98,13 +98,6 @@ bool api_params::add_form(std::string_view form)
     return ok;
 }
 
-metrics_run::metrics_run(metrics_instance& owner, event_loop& loop)
-    : m_owner(owner), m_loop(loop), m_io(loop, this), m_http(loop, this, owner, *this, max_conns), m_engine(m_store),
-      m_local(m_store), m_scrape(loop, m_io, m_resolver, m_store, std::string(owner.get_name())),
-      m_archive(loop, m_io, m_resolver, std::string(owner.get_name()))
-{
-}
-
 // recvmmsg's headers point at the same buffers for good; a receive rewrites only the lengths and flags of those it
 // filled, which are put back before the next.
 struct metrics_run::statsd_batch
@@ -130,6 +123,13 @@ struct metrics_run::statsd_batch
         }
     }
 };
+
+metrics_run::metrics_run(metrics_instance& owner, event_loop& loop)
+    : m_owner(owner), m_loop(loop), m_io(loop, this), m_http(loop, this, owner, *this, max_conns), m_engine(m_store),
+      m_local(m_store), m_scrape(loop, m_io, m_resolver, m_store, std::string(owner.get_name())),
+      m_archive(loop, m_io, m_resolver, std::string(owner.get_name()))
+{
+}
 
 metrics_run::~metrics_run()
 {

@@ -5,6 +5,10 @@
 # They had drifted: four targets no longer linked under libFuzzer (fuzz_db named a file since gone, fuzz_dns_resolver,
 # fuzz_decoders and fuzz_metrics_remote lacked sources they had come to need) and three had no libFuzzer build at all,
 # which nothing noticed, since only a machine with clang tries, and a target that does not build is one nobody fuzzes.
+# On 2026-12-14 three more did not link (fuzz_idp_upstream without scrypt.cpp, fuzz_sqldb_copy_ops without db_range.cpp,
+# db_geo.cpp and pg_format.cpp, fuzz_mail with a stray word among its sources) while this said "agree": it checked
+# that the listed sources exist, not that they are enough. It now also reads the GCC objects a build leaves: a symbol
+# the target's sources leave undefined and one core source defines is a source missing from the libFuzzer build.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)

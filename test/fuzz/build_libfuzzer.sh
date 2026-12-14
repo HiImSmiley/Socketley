@@ -105,7 +105,9 @@ want fuzz_sqldb_copy_ops && build fuzz_sqldb_copy_ops "$ROOT/test/fuzz/fuzz_sqld
     "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" "$ROOT/socketley/runtime/sql/db_types.cpp" "$ROOT/socketley/runtime/sql/db_vector.cpp" \
     "$ROOT/socketley/runtime/sql/db_json.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
     "$ROOT/socketley/runtime/sql/db_keys.cpp" "$ROOT/socketley/shared/util/unicode.cpp" \
-    "$ROOT/socketley/runtime/sql/db_collation.cpp" "$ROOT/socketley/runtime/sql/db_uca900.cpp" "${ICU[@]}"
+    "$ROOT/socketley/runtime/sql/db_collation.cpp" "$ROOT/socketley/runtime/sql/db_uca900.cpp" \
+    "$ROOT/socketley/runtime/sql/db_range.cpp" "$ROOT/socketley/runtime/sql/db_geo.cpp" \
+    "$ROOT/socketley/shared/sql/pg_format.cpp" "${ICU[@]}"
 want fuzz_link_mux && build fuzz_link_mux "$ROOT/test/fuzz/fuzz_link_mux.cpp" "$ROOT/socketley/shared/net/link_mux.cpp"
 want fuzz_noise && build fuzz_noise "$ROOT/test/fuzz/fuzz_noise.cpp" "$ROOT/socketley/shared/crypto/noise_primitives.cpp" \
     "$ROOT/socketley/shared/crypto/noise_handshake.cpp" "$ROOT/socketley/shared/crypto/noise_transport.cpp" -lcrypto
@@ -411,7 +413,7 @@ want fuzz_mail && build fuzz_mail "$ROOT/test/fuzz/fuzz_mail.cpp" "$ROOT/socketl
     "$ROOT/socketley/runtime/mail/managesieve_session.cpp" "$ROOT/socketley/runtime/mail/imap_order.cpp" \
     "$ROOT/socketley/runtime/mail/pop3_session.cpp" "$ROOT/socketley/runtime/mail/mail_mbox.cpp" \
     "$ROOT/socketley/runtime/mail/mail_arc.cpp" "$ROOT/socketley/runtime/mail/mail_srs.cpp" \
-    "$ROOT/socketley/runtime/mail/mail_tls_policy.cpp" "$ROOT/socketley/shared/util/base64.cpp" fuzz_mail -lssl \
+    "$ROOT/socketley/runtime/mail/mail_tls_policy.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lssl \
     -lcrypto
 want fuzz_db && build fuzz_db "$ROOT/test/fuzz/fuzz_db.cpp" "$ROOT/socketley/runtime/db/db_doc.cpp" \
     "$ROOT/socketley/runtime/db/db_schema.cpp" "$ROOT/socketley/runtime/db/db_store.cpp" \
