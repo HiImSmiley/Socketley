@@ -653,11 +653,26 @@ const std::vector<ext_entry>& ext_table()
     return t;
 }
 
+// Every routed command asks this, the core's own included, so it is one probe of an open table rather than a search.
 const ext_cmd* ext_lookup(uint32_t h)
 {
-    const auto& t = ext_table();
-    auto it = std::lower_bound(t.begin(), t.end(), h, [](const ext_entry& e, uint32_t v) { return e.h < v; });
-    return it != t.end() && it->h == h ? it->c : nullptr;
+    static constexpr uint32_t mask = 4095;
+    static const auto index = [] {
+        std::array<ext_entry, mask + 1> a{};
+        for (const ext_entry& e : ext_table())
+        {
+            uint32_t i = e.h & mask;
+            while (a[i].c && a[i].h != e.h) i = (i + 1) & mask;
+            // The first of equal hashes is the one the sorted table's search found.
+            if (!a[i].c) a[i] = e;
+        }
+        return a;
+    }();
+    for (uint32_t i = h & mask;; i = (i + 1) & mask)
+    {
+        if (!index[i].c) return nullptr;
+        if (index[i].h == h) return index[i].c;
+    }
 }
 }   // namespace
 
