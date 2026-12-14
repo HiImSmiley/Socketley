@@ -1317,13 +1317,18 @@ void finisher::search(std::string& rb)
         order[i] = i;
     const auto& hits = res.part.hits;
     const std::string yield = knn_yield();
+    const size_t from = std::min<size_t>(n, static_cast<size_t>(r.off));
+    const size_t to = std::min<size_t>(n, from + static_cast<size_t>(r.num));
+    // Every order here ends on the id and then on the place a hit came in, as a stable sort would keep it, so only the
+    // page's end has to be put in place.
+    const auto page_end = order.begin() + static_cast<std::ptrdiff_t>(to);
     std::vector<value> sv;
     if (r.has_sort)
     {
         sv.resize(n);
         for (size_t i = 0; i < n; ++i)
             sv[i] = sort_value(i, r.sortby);
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        std::partial_sort(order.begin(), page_end, order.end(), [&](size_t a, size_t b) {
             const bool an = sv[a].k == value::kind::null, bn = sv[b].k == value::kind::null;
             if (an != bn)
                 return bn;
@@ -1334,20 +1339,21 @@ void finisher::search(std::string& rb)
                     return r.sort_asc ? d < 0 : d > 0;
             }
             // Equal values keep the order of their ids in the sort's direction.
-            return r.sort_asc ? hits[a].id < hits[b].id : hits[a].id > hits[b].id;
+            if (hits[a].id != hits[b].id)
+                return r.sort_asc ? hits[a].id < hits[b].id : hits[a].id > hits[b].id;
+            return a < b;
         });
     }
     else if (dialect_of(r) == 4 && have_q && q.k == rq::qnode::kind::wildcard)
         // Dialect 4 answers `*` in the order of the documents, scored but not ranked.
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return hits[a].id < hits[b].id; });
+        std::partial_sort(order.begin(), page_end, order.end(),
+                          [&](size_t a, size_t b) { return hits[a].id != hits[b].id ? hits[a].id < hits[b].id : a < b; });
     else
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        std::partial_sort(order.begin(), page_end, order.end(), [&](size_t a, size_t b) {
             if (scores[a] != scores[b])
                 return scores[a] > scores[b];
-            return hits[a].id < hits[b].id;
+            return hits[a].id != hits[b].id ? hits[a].id < hits[b].id : a < b;
         });
-    const size_t from = std::min<size_t>(n, static_cast<size_t>(r.off));
-    const size_t to = std::min<size_t>(n, from + static_cast<size_t>(r.num));
     const bool content = !r.nocontent && !(r.has_return && r.returns.empty());
     std::set<std::string> words, stems;
     if (have_q && (r.highlight || r.summarize))

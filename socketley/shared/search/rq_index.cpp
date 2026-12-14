@@ -105,6 +105,25 @@ struct index::impl
         const doc* d = find(id);
         return d && !d->dead;
     }
+    // The document of an id, searched forward from `at`, where the last one was: the ids a query walks mostly ascend,
+    // so a gallop finds each in a step or two where a search of all the documents takes ten.
+    const doc* find_from(uint64_t id, size_t& at) const
+    {
+        const size_t n = docs.size();
+        if (at >= n || docs[at].id > id)
+            at = 0;
+        size_t lo = at, step = 1;
+        while (lo + step < n && docs[lo + step].id < id)
+        {
+            lo += step;
+            step *= 2;
+        }
+        const auto hi = docs.begin() + static_cast<std::ptrdiff_t>(std::min(n, lo + step + 1));
+        const auto it = std::lower_bound(docs.begin() + static_cast<std::ptrdiff_t>(lo), hi, id,
+                                         [](const doc& d, uint64_t v) { return d.id < v; });
+        at = static_cast<size_t>(it - docs.begin());
+        return it != docs.end() && it->id == id ? &*it : nullptr;
+    }
 };
 
 index::index(schema s) : m_s(std::move(s)), m(std::make_unique<impl>())
@@ -581,11 +600,17 @@ struct runner
         mk = restrict(mk);
         const tlist& l = it->second;
         const uint32_t ti = out.term_of(t, l.p.size());
+        r.ids.reserve(l.p.size());
+        r.roots.reserve(l.p.size());
+        out.nodes.reserve(out.nodes.size() + l.p.size());
+        offs.reserve(offs.size() + l.p.size());
+        size_t at = 0;
         for (const posting& p : l.p)
         {
             if (!mk.all() && (p.mask & mk).empty())
                 continue;
-            if (!m.alive(p.doc))
+            const doc* d = m.find_from(p.doc, at);
+            if (!d || d->dead)
                 continue;
             rnode n;
             n.k = rnode::kind::term;
@@ -1166,9 +1191,11 @@ bool index::run(const qnode& q, const run_options& o, partial& out, std::string&
         return false;
     std::set<std::string> keys(o.inkeys.begin(), o.inkeys.end());
     out.hits.reserve(h.ids.size());
+    size_t at = 0;
+    std::vector<uint32_t> ts;
     for (size_t i = 0; i < h.ids.size(); ++i)
     {
-        const doc* d = m->find(h.ids[i]);
+        const doc* d = m->find_from(h.ids[i], at);
         if (!d || d->dead)
             continue;
         if (!o.inkeys.empty() && !keys.count(d->key))
@@ -1184,7 +1211,7 @@ bool index::run(const qnode& q, const run_options& o, partial& out, std::string&
         x.sortv = d->sortv;
         x.has_dist = find_metric(out, x.root, x.dist);
         // The slop: the distances between the term records that follow each other, summed.
-        std::vector<uint32_t> ts;
+        ts.clear();
         collect_terms(out, x.root, ts);
         uint32_t sl = 0;
         for (size_t k = 1; k < ts.size(); ++k)

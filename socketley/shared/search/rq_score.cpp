@@ -79,8 +79,11 @@ struct ctx
     double n;
     double avg;
     bool explain;
+    const std::vector<double>* idf_std{nullptr};   // each term's, worked out once for every hit
     double idf_bm25std(uint32_t term) const
     {
+        if (idf_std)
+            return (*idf_std)[term];
         const double df = static_cast<double>(p.df[term]);
         const double total = std::max(n, df);
         return std::log(1.0 + (total - df + 0.5) / (df + 0.5));
@@ -268,10 +271,18 @@ void score_all(const partial& p, scorer k, double tanh_factor, std::string_view 
     const double avg = p.num_docs ? p.total_len / n : 0;
     double top = 0;
     std::vector<value> inner(explain ? p.hits.size() : 0);
+    std::vector<double> idf;
+    if (!p.hits.empty() && (k == scorer::bm25std || k == scorer::bm25std_norm || k == scorer::bm25std_tanh))
+    {
+        const ctx c{p, p.hits[0], n, avg, explain};
+        idf.resize(p.df.size());
+        for (size_t t = 0; t < idf.size(); ++t)
+            idf[t] = c.idf_bm25std(static_cast<uint32_t>(t));
+    }
     for (size_t i = 0; i < p.hits.size(); ++i)
     {
         const hit& h = p.hits[i];
-        const ctx c{p, h, n, avg, explain};
+        const ctx c{p, h, n, avg, explain, idf.empty() ? nullptr : &idf};
         value root;
         value* ex = explain ? &root : nullptr;
         double s = 0;
