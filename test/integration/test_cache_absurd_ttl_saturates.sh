@@ -77,11 +77,13 @@ for key, setter in ((b"a", (b"PEXPIRE", b"a", MAX)),
     print("%s_value=%s" % (key.decode(), cmd(b"GET", key).split("\r\n")[-1]))
 
 # The two write-with-deadline spellings, which reach the same store by a
-# different door.
-print("psetex_set="   + cmd(b"PSETEX", b"d", MAX, b"v"))
+# different door; Redis refuses a deadline whose unix ms passes int64 there, so
+# they ask for the farthest one it takes, still centuries past the clock's range.
+FAR = str(9223372036854775807 - int(time.time() * 1000) - 10**6).encode()
+print("psetex_set="   + cmd(b"PSETEX", b"d", FAR, b"v"))
 print("psetex_ttl="   + far(cmd(b"PTTL", b"d"), YEAR_MS))
 print("psetex_value=" + cmd(b"GET", b"d").split("\r\n")[-1])
-print("setpx_set="    + cmd(b"SET", b"e", b"v", b"PX", MAX))
+print("setpx_set="    + cmd(b"SET", b"e", b"v", b"PX", FAR))
 print("setpx_ttl="    + far(cmd(b"PTTL", b"e"), YEAR_MS))
 print("setpx_value="  + cmd(b"GET", b"e").split("\r\n")[-1])
 

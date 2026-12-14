@@ -268,7 +268,8 @@ public:
     // Empties the store and its counters.  FLUSHALL and FLUSHDB are the same
     // thing here because there is one keyspace: this cache has no SELECT-able
     // databases, so there is no second one to leave behind.
-    void flush_all();
+    // `sync` frees the old tables before it returns (FLUSHALL SYNC); otherwise a big store is freed off the loop.
+    void flush_all(bool sync = false);
 
     // --- Hashes ---
     // `created` is told whether the field is new, which is what HSET counts.
@@ -708,6 +709,16 @@ public:
     // that keeps something a key outside the store; a count ahead of the log says names were left out.
     static constexpr size_t evict_log_max = 65536;
     void log_evictions(std::vector<std::string>* log) { m_evict_log = log; }
+    // BLESS ... NO-EVICT: keys eviction never takes, the mark leaving with the key (and moving with RENAME).
+    bool blessed(std::string_view key) const { return !m_blessed.empty() && m_blessed.find(key) != m_blessed.end(); }
+    void bless(std::string_view key, bool on)
+    {
+        if (on) m_blessed.emplace(key);
+        else if (auto it = m_blessed.find(key); it != m_blessed.end()) m_blessed.erase(it);
+    }
+    const std::unordered_set<std::string, string_hash, string_equal>& blessed_keys() const { return m_blessed; }
+    // Told of each key a module type's value is made at, while keyspace notifications ask for "new".
+    void on_new(void (*fn)(void*, std::string_view), void* ctx) { m_on_new = fn; m_on_new_ctx = ctx; }
     // Inline fast-path: most configs have no memory limit
     bool check_memory(size_t needed)
     {
@@ -1107,5 +1118,8 @@ private:
     void*            m_chan_observer_ctx{nullptr};
     // Where log_evictions() has try_evict() write its victims' names; last, so it moves no member a command reads.
     std::vector<std::string>* m_evict_log{nullptr};
+    std::unordered_set<std::string, string_hash, string_equal> m_blessed;
+    void (*m_on_new)(void*, std::string_view){nullptr};
+    void* m_on_new_ctx{nullptr};
     size_t m_external_memory{0};
 };

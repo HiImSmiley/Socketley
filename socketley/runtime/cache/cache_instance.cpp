@@ -11,6 +11,7 @@
 #include "../../shared/loop/blocking_write.h"
 #include "../../shared/ipc/exit_bound.h"
 #include "resp_command_table.h"
+#include "cache_ext_state.h"
 #include <random>
 #include "../../shared/net/dial_address.h"
 #include "../../shared/ipc/ipc_framing.h"
@@ -1428,6 +1429,8 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
         m_store.settle_tables();
         m_has_ttl_keys = m_store.has_expiry_keys();
         m_stat_keys_expired += expired_keys.size();
+        if (SOCKETLEY_UNLIKELY(m_ks_notify))
+            for (const auto& key : expired_keys) keyspace_notify(nk_expired, "expired", key);
         if (SOCKETLEY_UNLIKELY(!m_trackers.empty()))
             for (const auto& key : expired_keys) tracking_invalidate(key, nullptr);
 #ifndef SOCKETLEY_NO_LUA
@@ -1980,7 +1983,8 @@ void cache_instance::on_loop_turn()
     if (SOCKETLEY_UNLIKELY(!m_stream_ready.empty()))
         serve_stream_ready();
     // Keys a write gave to parked commands of Redis 8's families (BZPOPMIN, BLMPOP ...), served the same way.
-    if (SOCKETLEY_UNLIKELY(!m_ext_ready.empty()))
+    // A woken command's own push readies keys in turn, so the list is drained until it stays empty.
+    while (SOCKETLEY_UNLIKELY(!m_ext_ready.empty()))
     {
         std::vector<std::string> ready;
         ready.swap(m_ext_ready);
@@ -6914,7 +6918,9 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             if (!m_store.set(key, value))
             {
                 m_store.check_expiry(key);
-                if (!m_store.set(key, value))
+                // A leader's record (or the journal's) replaces another type as Redis's SET does; the dialect's
+                // own clients keep hearing of the conflict.
+                if (!(m_applying_replicated ? set_any(key, value) : m_store.set(key, value)))
                 {
                     // set() refuses for two unrelated reasons; the key's own
                     // type says which, so the client stops being told a memory
@@ -7930,7 +7936,9 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             if (!m_store.set(key, val))
             {
                 m_store.check_expiry(key);
-                if (!m_store.set(key, val))
+                // A leader's record (or the journal's) replaces another type as Redis's SET does; the dialect's
+                // own clients keep hearing of the conflict.
+                if (!(m_applying_replicated ? set_any(key, val) : m_store.set(key, val)))
                 {
                     const auto t = m_store.type(key);
                     if (t == "none" || t == "string")
@@ -7968,7 +7976,9 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
             if (!m_store.set(key, val))
             {
                 m_store.check_expiry(key);
-                if (!m_store.set(key, val))
+                // A leader's record (or the journal's) replaces another type as Redis's SET does; the dialect's
+                // own clients keep hearing of the conflict.
+                if (!(m_applying_replicated ? set_any(key, val) : m_store.set(key, val)))
                 {
                     const auto t = m_store.type(key);
                     if (t == "none" || t == "string")
@@ -11246,6 +11256,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             std::string body;
             size_t at = 0;
             conn->in_exec = true;
+            ++m_hold_wakes;
             for (size_t i = 0; i < queued.size(); ++i)
             {
                 std::string held;
@@ -11265,6 +11276,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 if (!three) body.append(rb);
                 rb.swap(held);
             }
+            --m_hold_wakes;
             conn->in_exec = false;
             resp::encode_array_header_into(rb, static_cast<int>(queued.size()));
             rb.append(body);
@@ -11276,6 +11288,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // unnamed hash reads `unknown` and is served where it was asked -- right
     // for a command that does not exist and wrong for a real one.
     const uint32_t cmd_hash = mh;
+    // Keyspace notifications for what the core's commands did (cache_core_a.cpp); one flag test while they are off.
+    ks_scope ks_watch(*this, conn, args, argc, cmd_hash);
 
     // The Redis Query Engine (FT.*), its indexes over this cache's hashes; one shard's keys alone are not the whole
     // keyspace a search means, so it is served unsharded.
@@ -11355,19 +11369,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // This is the overwhelmingly common case in benchmarks
             if (SOCKETLEY_LIKELY(argc == 3))
             {
-                if (SOCKETLEY_UNLIKELY(!m_store.set(args[1], args[2])))
+                // A key of another type is replaced, as Redis's SET replaces whatever the key held.
+                if (SOCKETLEY_UNLIKELY(!m_store.set(args[1], args[2])) && !set_any(args[1], args[2]))
                 {
-                    m_store.check_expiry(args[1]);
-                    if (!m_store.set(args[1], args[2]))
-                    {
-                        auto t = m_store.type(args[1]);
-                        if (t == "none" || t == "string")
-                            resp::encode_error_code_into(rb,
-                                "OOM command not allowed when used memory > 'maxmemory'");
-                        else
-                            resp::encode_error_code_into(rb, wrongtype_msg);
-                        break;
-                    }
+                    resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
+                    break;
                 }
                 rb.append(resp::RESP_OK, 5);
                 repl(args, argc);
@@ -11383,108 +11389,10 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 break;
             }
 
-            // Slow path: SET with NX/XX/EX/PX/KEEPTTL/GET options
-            bool nx = false, xx = false, keepttl = false, want_old = false;
+            // SET with options: cache_core_a.cpp.
             int64_t ex_sec = 0;
-            int64_t px_ms = 0;
-            // Judged where it is read and before anything is written, because
-            // `EX 0` stored the key with no deadline at all and said +OK.
-            // The argument gets its own word: a number that will not parse is
-            // not a syntax error about the word after it.
-            const auto expire_arg = [&](int i, int64_t& out) {
-                if (i + 1 >= argc)
-                { resp::encode_error_into(rb, "syntax error"); return false; }
-                if (!parse_int_sv(args[i+1], out))
-                { resp::encode_error_into(rb, "value is not an integer or out of range"); return false; }
-                if (out <= 0)
-                { resp::encode_error_into(rb, "invalid expire time in 'set' command"); return false; }
-                return true;
-            };
-            for (int i = 3; i < argc; i++)
-            {
-                switch (fnv1a_lower(args[i]))
-                {
-                    case fnv1a("ex"):
-                        if (!expire_arg(i, ex_sec)) return;
-                        i++;
-                        break;
-                    case fnv1a("px"):
-                        if (!expire_arg(i, px_ms)) return;
-                        i++;
-                        break;
-                    case fnv1a("nx"): nx = true; break;
-                    case fnv1a("xx"): xx = true; break;
-                    // A write clears the deadline unless this says otherwise,
-                    // which is the flag a session refresh needs: the value
-                    // changes and the hour it has left does not.
-                    case fnv1a("keepttl"): keepttl = true; break;
-                    // Answers the value SET replaced rather than +OK, so a
-                    // caller reads and writes in one round trip.
-                    case fnv1a("get"): want_old = true; break;
-                    default:
-                        // Refused rather than ignored, because `SET k v FOO`
-                        // matched no case, fell through and reported success
-                        // -- so EXX instead of EX gave a key with no expiry
-                        // and an "+OK".
-                        resp::encode_error_into(rb, "syntax error");
-                        return;
-                }
-            }
-            // KEEPTTL means "leave the deadline alone", and EX/PX mean "set
-            // this one" -- asking for both is a contradiction Redis refuses
-            // rather than resolving in one of the two directions.
-            if (keepttl && (ex_sec > 0 || px_ms > 0))
-            { resp::encode_error_into(rb, "syntax error"); return; }
-
-            if (m_has_ttl_keys) m_store.check_expiry(args[1]);
-
-            // Read before the write, because SET is what destroys it.  GET
-            // reports the type conflict itself: a caller asking for the old
-            // value of a list wants to hear that, not a null.
-            std::string old_val;
-            bool had_old = false;
-            if (want_old)
-            {
-                if (m_store.type(args[1]) != "string" && m_store.exists(args[1]))
-                { resp::encode_error_code_into(rb, wrongtype_msg); break; }
-                had_old = m_store.get(args[1], old_val);
-            }
-
-            bool key_exists = m_store.exists(args[1]);
-            if (nx && key_exists)
-            {
-                if (want_old && had_old) resp::encode_bulk_into(rb, old_val);
-                else                     resp::encode_null_into(rb);
+            if (!core_a_set(conn, args, argc, ex_sec))
                 break;
-            }
-            if (xx && !key_exists)
-            {
-                resp::encode_null_into(rb);
-                break;
-            }
-
-            // The deadline as it stands, captured before set() drops it.
-            const int64_t kept = keepttl ? m_store.get_pttl(args[1]) : -1;
-
-            if (!m_store.set(args[1], args[2]))
-            {
-                encode_refusal(rb, m_store.type(args[1]), "string");
-                break;
-            }
-            if (ex_sec > 0) { m_store.set_expiry(args[1], ex_sec); mark_ttl_keys(); }
-            else if (px_ms > 0) { m_store.set_expiry_ms(args[1], px_ms); mark_ttl_keys(); }
-            else if (keepttl && kept > 0) { m_store.set_expiry_ms(args[1], kept); mark_ttl_keys(); }
-
-            if (want_old)
-            {
-                if (had_old) resp::encode_bulk_into(rb, old_val);
-                else         resp::encode_null_into(rb);
-            }
-            else
-                resp::encode_ok_into(rb);
-            // KEEPTTL replicates the deadline it kept, because the follower's set drops one.
-            repl_set_effect(args[1], args[2], ex_sec,
-                            (keepttl && kept > 0) ? kept : px_ms);
 #ifndef SOCKETLEY_NO_LUA
             if (lua() && lua()->has_on_write())
             {
@@ -11720,9 +11628,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 if ((i - 1) / 2 % cache_store::PREFETCH_BATCH == 0)
                     m_store.prefetch_keys(args + i, static_cast<size_t>(argc - i), 2);
                 if (m_has_ttl_keys) m_store.check_expiry(args[i]);
-                if (!m_store.set(args[i], args[i+1]))
+                if (!m_store.set(args[i], args[i+1]) && !set_any(args[i], args[i+1]))
                 {
-                    encode_refusal(rb, m_store.type(args[i]), "string");
+                    encode_refusal(rb, "none", "string");
                     applied = i;
                     break;
                 }
@@ -12306,10 +12214,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         case fnv1a("flushdb"):
         {
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            // ASYNC and SYNC are accepted and both mean the same here: the
-            // store is freed inline, and a client that asks for ASYNC gets the
-            // answer it expects rather than an argument error.
-            m_store.flush_all();
+            // SYNC frees the old values before answering, ASYNC (and no word) leaves a big store to the reaper thread.
+            const bool flush_sync = argc == 2 && fnv1a_lower(args[1]) == fnv1a("sync");
+            if (argc > 2 || (argc == 2 && !flush_sync && fnv1a_lower(args[1]) != fnv1a("async")))
+            { resp::encode_error_into(rb, "syntax error"); return; }
+            m_store.flush_all(flush_sync);
             m_has_ttl_keys = false;
             repl(args, argc);
             resp::encode_ok_into(rb);
@@ -12338,21 +12247,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 3) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            bool replace = false;
-            for (int i = 3; i < argc; ++i)
-                if (fnv1a_lower(args[i]) == fnv1a("replace")) replace = true;
-            if (m_has_ttl_keys) { m_store.check_expiry(args[1]); m_store.check_expiry(args[2]); }
-            const int r = m_store.copy_key(args[1], args[2], replace);
-            // A missing source is 0 here and not an error: COPY answers whether
-            // it copied, which is the shape a client tests.  Want of room is
-            // the error Redis gives a denyoom command.
-            if (r == -3)
-            {
-                resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
-                break;
-            }
-            if (r > 0) repl(args, argc);
-            resp::encode_integer_into(rb, r > 0 ? 1 : 0);
+            // COPY ... [DB n] [REPLACE]: cache_core_a.cpp.
+            core_a_copy(conn, args, argc);
             break;
         }
         case fnv1a("randomkey"):
@@ -12585,14 +12481,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         {
             if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
-            int sec = 0;
-            if (!parse_int_sv(args[2], sec) || sec <= 0) { resp::encode_error_into(rb, "invalid expire time in SETEX"); return; }
-            if (!m_store.set(args[1], args[3]))
-            {
-                m_store.check_expiry(args[1]);
-                if (!m_store.set(args[1], args[3]))
-                { encode_refusal(rb, m_store.type(args[1]), "string"); return; }
-            }
+            int64_t sec = 0;
+            if (!parse_int_sv(args[2], sec)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
+            // Redis's bound: the deadline in unix ms must fit an int64.
+            if (sec <= 0 || sec > (INT64_MAX - socketley::wall::now_ms()) / 1000)
+            { resp::encode_error_into(rb, "invalid expire time in 'setex' command"); return; }
+            if (!m_store.set(args[1], args[3]) && !set_any(args[1], args[3]))
+            { encode_refusal(rb, "none", "string"); return; }
             m_store.set_expiry(args[1], sec);
             mark_ttl_keys();
             resp::encode_ok_into(rb);
@@ -12613,13 +12508,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 4) { resp::encode_error_into(rb, "wrong number of arguments"); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
-            if (!parse_int_sv(args[2], ms) || ms <= 0) { resp::encode_error_into(rb, "invalid expire time in PSETEX"); return; }
-            if (!m_store.set(args[1], args[3]))
-            {
-                m_store.check_expiry(args[1]);
-                if (!m_store.set(args[1], args[3]))
-                { encode_refusal(rb, m_store.type(args[1]), "string"); return; }
-            }
+            if (!parse_int_sv(args[2], ms)) { resp::encode_error_into(rb, "value is not an integer or out of range"); return; }
+            if (ms <= 0 || ms > INT64_MAX - socketley::wall::now_ms())
+            { resp::encode_error_into(rb, "invalid expire time in 'psetex' command"); return; }
+            if (!m_store.set(args[1], args[3]) && !set_any(args[1], args[3]))
+            { encode_refusal(rb, "none", "string"); return; }
             m_store.set_expiry_ms(args[1], ms);
             mark_ttl_keys();
             resp::encode_ok_into(rb);
@@ -13424,11 +13317,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             const bool was_exec = conn->in_exec;
             conn->in_exec = true;
             ++m_script_depth;
+            ++m_hold_wakes;
             const bool okrun = m_scripts.eval(
                 body, keys, argv,
                 [this, conn](std::span<std::string_view> a, std::string& reply)
                 { script_command(conn, a, reply); },
                 rb, err);
+            --m_hold_wakes;
             --m_script_depth;
             conn->in_exec = was_exec;
             if (!okrun)
@@ -14001,6 +13896,12 @@ bool cache_instance::wake_one_waiter(std::string_view key)
     auto ki = m_wait_key.find(key);
     if (ki == m_wait_key.end() || ki->second.empty())
         return false;
+    // A transaction or a script is one step to the waiters, so what it pushed is served once it is done.
+    if (SOCKETLEY_UNLIKELY(m_hold_wakes > 0))
+    {
+        m_ext_ready.emplace_back(key);
+        return false;
+    }
 
     const uint64_t seq = ki->second.front();
     auto bi = m_blocked.find(seq);
@@ -14025,7 +13926,16 @@ bool cache_instance::wake_one_waiter(std::string_view key)
         return true;
     }
     if (SOCKETLEY_UNLIKELY(!w.rerun.empty()))
+    {
+        // A command run again is never run inside another's rerun (BRPOPLPUSH a b and b a would recurse for ever),
+        // so the key waits for the turn's ready list.
+        if (m_ext_waking)
+        {
+            m_ext_ready.emplace_back(key);
+            return false;
+        }
         return wake_rerun(seq, c);
+    }
 
     // Taken BEFORE the waiter is removed from the list.  The other order lost
     // a waiter every time: the caller loops while this returns true, the
@@ -14037,6 +13947,11 @@ bool cache_instance::wake_one_waiter(std::string_view key)
     if (!got)
         return false;
     forget_waiter(seq);
+    if (SOCKETLEY_UNLIKELY(m_ks_notify))
+    {
+        keyspace_notify(nk_list, w.from_head ? "lpop" : "rpop", key);
+        if (!m_store.exists(key)) keyspace_notify(nk_generic, "del", key);
+    }
 
     deliver_pop(c, key, &val);
     c->blocked = false;
@@ -14199,11 +14114,13 @@ void cache_instance::build_info_reply(std::string& out, bool whole) const
     out += "tcp_port:" + std::to_string(get_port()) + "\r\n";
     out += "\r\n# Clients\r\n";
     out += "connected_clients:" + std::to_string(whole ? tbl.sum_active() : m_clients.size()) + "\r\n";
+    out += "blocked_clients:" + std::to_string(m_blocked.size()) + "\r\n";
     out += "\r\n# Memory\r\n";
     out += "used_memory:" + std::to_string(used) + "\r\n";
     out += "maxmemory:" + std::to_string(whole ? get_max_memory() : m_store.get_max_memory()) + "\r\n";
     out += "\r\n# Stats\r\n";
     out += "total_commands_processed:" + std::to_string(m_stat_commands) + "\r\n";
+    out += "blessed_keys:" + std::to_string(m_store.blessed_keys().size()) + "\r\n";
     out += "\r\n# Replication\r\n";
     // The replication role, and not whether the cache is read-only: derived
     // from m_mode, a follower reported "master" unless it also happened to be
