@@ -87,6 +87,9 @@ out=$(bcli create shield sh -p "$P" --nodes "$T/nodes-b" -s 2>&1); check "shield
 bcli create web site -p "$SP" --bind "$B" --root "$T/site" --shield sh -s >/dev/null 2>&1
 up=""; for _ in $(seq 1 100); do up=$("$BIN" stats sh 2>&1 | grep '^node b:'); [ "$up" = "node b:up" ] && break; sleep 0.1; done
 check "a links to b" "$up" "node b:up"
+# The link's first full exchange (each second's tick sends every ban once a link is up) done, so what follows must
+# travel as a ban of its own.
+sleep 2
 
 get() { local o rc; o=$(inc curl -s -m 3 --interface "$1" "http://$2:$SP/index.html"); rc=$?; case $rc in 0) echo "$o" ;; 52|56) echo closed ;; *) echo "rc=$rc" ;; esac; }
 until_is() { local r; for _ in $(seq 1 50); do r=$(get "$2" "$3"); [ "$r" = "$1" ] && break; sleep 0.1; done; echo "$r"; }
