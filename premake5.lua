@@ -5283,6 +5283,23 @@ project "fuzz_json_path"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: VSIM's FILTER expressions and the JSON attributes they read ───
+
+project "fuzz_vset_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_vset_filter.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: the probabilistic types' SCANDUMP headers and chunks and their serial forms ───
 
 project "fuzz_prob"
