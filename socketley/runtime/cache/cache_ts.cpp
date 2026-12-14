@@ -2441,11 +2441,6 @@ void multi_cmd(ext_ctx& c)
 
 // ─── the family ────────────────────────────────────────────────────────────
 
-void cmd_cluster_internal(ext_ctx& c)
-{
-    c.out.err("ERR this cache spreads its series over its own shards and takes no cluster topology");
-}
-
 const ext_cmd cmds[] = {
     {"ts.create", cmd_create, xf_write},
     {"ts.alter", cmd_alter, xf_write},
@@ -2468,8 +2463,6 @@ const ext_cmd cmds[] = {
     {"ts.mrevrange", multi_cmd, xf_gather},
     {"ts.queryindex", multi_cmd, xf_gather},
     {"ts.querylabels", multi_cmd, xf_gather},
-    {"timeseries.clusterset", cmd_cluster_internal, xf_admin},
-    {"timeseries.refreshcluster", cmd_cluster_internal, xf_admin},
 };
 
 }   // namespace
