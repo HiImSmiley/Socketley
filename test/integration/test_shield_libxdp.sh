@@ -21,7 +21,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 stage() {
     . "$HERE/lib_daemon.sh"
-    . "$HERE/lib_ports.sh"
     exec 2>&1
     PASS=0; FAIL=0
     check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "  FAIL [$1]: got '$2', want '$3'"; fi; }
@@ -29,7 +28,9 @@ stage() {
     daemon_isolate shieldlx
     unset SOCKETLEY_CONFIG
     T=$SOCKETLEY_TMPD
-    H=10.83.0.1; P=$((SL_PORT_BASE + 1980))
+    # The namespace is this test's alone, so a fixed port collides with nobody; lib_ports' locks are other users'
+    # files in /tmp, which root may not open for writing there (fs.protected_regular).
+    H=10.83.0.1; P=18980
     unshare -n sh -c 'echo $$ > "$1"; exec sleep 100000' sh "$T/nsb.pid" 2>/dev/null &
     disown $!
     for _ in $(seq 1 50); do [ -s "$T/nsb.pid" ] && break; sleep 0.1; done
@@ -56,15 +57,18 @@ stage() {
     for a in 10.83.0.2 10.83.0.3; do inb ip addr add "$a/16" dev lx1; done
     inb ip link set lx1 up
 
-    # The other program: counts each packet it sees and passes it.
+    # The other program: counts each IPv4 packet it sees by the last byte of its source, and passes it.
     cat > "$T/other.c" <<'EOF'
 #include <linux/bpf.h>
 #define SEC(n) __attribute__((section(n), used))
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
-struct { int (*type)[BPF_MAP_TYPE_ARRAY]; int (*max_entries)[1]; __u32 *key; __u64 *value; } other_seen SEC(".maps");
+struct { int (*type)[BPF_MAP_TYPE_ARRAY]; int (*max_entries)[256]; __u32 *key; __u64 *value; } other_seen SEC(".maps");
 SEC("xdp") int other_pass(struct xdp_md *ctx)
 {
-    __u32 k = 0;
+    unsigned char *p = (unsigned char *)(long)ctx->data, *end = (unsigned char *)(long)ctx->data_end;
+    if (p + 34 > end || p[12] != 0x08 || p[13] != 0x00)
+        return XDP_PASS;
+    __u32 k = p[29];
     __u64 *v = bpf_map_lookup_elem(&other_seen, &k);
     if (v)
         __sync_fetch_and_add(v, 1);
@@ -89,7 +93,8 @@ EOF
     check "another program holds lx0 through libxdp" "$out" ""
     note_dispatcher
     bt=$(ls /usr/lib/linux-tools-*/bpftool 2>/dev/null | tail -1)
-    seen() { "$bt" map dump name other_seen 2>/dev/null | sed -n 's/.*"value": *\([0-9]*\).*/\1/p' | head -1; }
+    # What the other program saw from 10.83.0.$1.
+    seen() { "$bt" -j map lookup name other_seen key "$1" 0 0 0 2>/dev/null | python3 -I -c 'import json,sys; v = json.load(sys.stdin)["value"]; print(v if isinstance(v, int) else int.from_bytes(bytes(int(b, 16) for b in v), "little"))'; }
     # Whether a component of worker $1 is loaded; another test's shields on the box have pids of their own.
     comp() { "$bt" prog show 2>/dev/null | grep -qE "name skl_sh_$1( |$)" && echo yes || echo no; }
 
@@ -108,12 +113,13 @@ EOF
     get() { local o rc; o=$(inb curl -s -m 2 --interface "$1" "http://$H:$P/index.html"); rc=$?; [ $rc -eq 0 ] && echo "$o" || echo "rc=$rc"; }
     check "before a ban the client is served" "$(get 10.83.0.2)" hello
     "$BIN" sh ban 10.83.0.2 1h >/dev/null 2>&1
-    s0=$(seen)
+    s0=$(seen 2)
     check "a banned address is dropped" "$(get 10.83.0.2)" "rc=28"
-    s1=$(seen)
+    s1=$(seen 2)
     check "before the other program sees it" "$s1" "$s0"
+    o0=$(seen 3)
     check "another address is served" "$(get 10.83.0.3)" hello
-    has "and the other program still sees what the shield passes" "$([ "$(seen)" -gt "${s1:-0}" ] && echo seen || echo "other_seen $(seen)")" seen
+    has "and the other program still sees what the shield passes" "$([ "$(seen 3)" -gt "${o0:-0}" ] && echo seen || echo "other_seen ${o0:-?} to $(seen 3)")" seen
 
     # Stopped: only the other stays, and the ban no longer holds in the driver.
     runtime_stop_reaped "$BIN" sh >/dev/null
@@ -135,11 +141,11 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("10.83.0.2", 0))
 for _ in range(50): s.sendto(b"x", ("10.83.0.1", 9))'; sleep 0.3; }
     kill -9 "$SOCKETLEY_DPID" "$w2"
     wait "$SOCKETLEY_DPID" 2>/dev/null
-    s2=$(seen); udp
-    check "a killed shield's component still drops inside its lease" "$(seen)" "$s2"
+    s2=$(seen 2); udp
+    check "a killed shield's component still drops inside its lease" "$(seen 2)" "$s2"
     sleep 6
-    s3=$(seen); udp
-    has "and passes every packet past it" "$([ "$(seen)" -ge $(( ${s3:-0} + 50 )) ] && echo passed || echo "other_seen ${s3:-?} to $(seen)")" passed
+    s3=$(seen 2); udp
+    has "and passes every packet past it" "$([ "$(seen 2)" -ge $(( ${s3:-0} + 50 )) ] && echo passed || echo "other_seen ${s3:-?} to $(seen 2)")" passed
     check "its component is still loaded, pinned by libxdp" "$(comp "$w2")" yes
     daemon_sweep "$SOCKETLEY_SOCKET"
     daemon_start "$BIN"
@@ -147,8 +153,8 @@ for _ in range(50): s.sendto(b"x", ("10.83.0.1", 9))'; sleep 0.3; }
     note_dispatcher
     check "the next shield takes the dead one's component off" "$(comp "$w2")" no
     check "and joins with its own" "$(comp "$w3")" yes
-    s4=$(seen); udp
-    check "whose ban, kept over the restart, drops again ahead of the other" "$(seen)" "$s4"
+    s4=$(seen 2); udp
+    check "whose ban, kept over the restart, drops again ahead of the other" "$(seen 2)" "$s4"
 
     runtime_stop_reaped "$BIN" sh >/dev/null
     [ "$FAIL" -gt 0 ] && tail -10 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'
