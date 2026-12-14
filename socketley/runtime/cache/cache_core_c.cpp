@@ -1,6 +1,6 @@
 // The connection and the server's guard as Redis 8.12.2 answers them: CLIENT with every subcommand, AUTH and HELLO
 // against ACL users, ACL with its rule language enforced on every command, CLIENT PAUSE and CLIENT REPLY; FUNCTION,
-// FCALL, FCALL_RO, EVAL_RO, EVALSHA_RO and SCRIPT's subcommands on the cache's own Lua; HOTKEYS; BACKUP; CLUSTER's
+// FCALL, FCALL_RO, EVAL_RO, EVALSHA_RO and SCRIPT's subcommands on the cache's own Lua; HOTKEYS; CLUSTER's
 // remaining subcommands.  What is not used costs the hot path nothing: the gate is one flag in the hooks the
 // per-command path already tests.
 #include "cache_instance.h"
@@ -821,11 +821,6 @@ struct core_state
     uint64_t hot_all_us{0}, hot_all_net{0};
     int64_t ru_user0{0}, ru_sys0{0}, ru_user1{0}, ru_sys1{0};
 
-    // BACKUP: idle, incrementing (the base written) or sealed, when it began and ended, and the files it holds.
-    std::string backup_state{"idle"};
-    int64_t backup_start{0}, backup_end{0};
-    std::vector<std::string> backup_files;
-
 #ifndef SOCKETLEY_NO_LUA
     // The libraries by name, their functions by lower-case name; `gen` the store's load they reflect.
     std::map<std::string, fn_lib> libs;
@@ -1357,12 +1352,23 @@ struct core_c
             if (auto b = ci.m_blocked.find(seq); b != ci.m_blocked.end()) b->second.deadline = deadline;
     }
 
+    // The pause ends: what it held is due at once, and runs from the block timer, outside the command that ended it.
     static void unpause(cache_instance& ci)
     {
         core_state& s = cs(ci);
         s.pause_until = 0;
         s.pause_all = false;
         regate(ci);
+        const auto now = std::chrono::steady_clock::now();
+        for (uint64_t seq : s.paused)
+            if (auto b = ci.m_blocked.find(seq); b != ci.m_blocked.end()) b->second.deadline = now;
+        if (!s.paused.empty()) ci.arm_block_timer();
+    }
+
+    // Every command the pause held, in the order they came, run where nothing else is being answered.
+    static void resume_all(cache_instance& ci)
+    {
+        core_state& s = cs(ci);
         const std::set<uint64_t> held = std::move(s.paused);
         s.paused.clear();
         for (uint64_t seq : held)
@@ -1383,6 +1389,8 @@ struct core_c
         t->blocked = false;
         std::vector<std::string_view> v(rerun.begin(), rerun.end());
         ci.process_resp_command(t, v.data(), static_cast<int>(v.size()));
+        // What it sent a sibling shard goes now, as the end of a read sends it.
+        ci.route_flush(t);
         if (t->blocked) return;
         ci.pump(t);
         if (!ci.flush_responses(t)) t->closing = true;
@@ -1449,7 +1457,10 @@ struct core_c
         core_state& s = cs(ci);
         if (s.pause_until == 0 || wall_ms() >= s.pause_until)
         {
-            unpause(ci);
+            s.pause_until = 0;
+            s.pause_all = false;
+            regate(ci);
+            resume_all(ci);
             return;
         }
         if (!s.paused.count(seq)) return;
@@ -1772,7 +1783,6 @@ struct core_c
     static void hotkeys(ext_ctx& c);
     static void hot(cache_instance& ci, const std::vector<std::string>& keys, uint64_t net, uint64_t us);
     static void cluster(ext_ctx& c);
-    static void backup(ext_ctx& c);
     static bool route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* a, int n);
 };
 
@@ -2601,10 +2611,11 @@ void core_c::fcall(ext_ctx& c, bool ro)
     std::string& rb = c.out.b;
     std::string err;
     const bool was_exec = conn->in_exec;
-    const bool was_running = s.running, was_ro = s.run_ro;
+    const bool was_running = s.running, was_ro = s.run_ro, was_oom = c.st.oom_allowed;
     s.running = true;
     s.run_ro = ro || (f.flags & sf_no_writes);
     ci.xs().script_check = s.acl_on || s.run_ro;
+    if (f.flags & sf_allow_oom) c.st.oom_allowed = true;
     conn->in_exec = true;
     ++ci.m_script_depth;
     const int ref = f.ref;
@@ -2615,6 +2626,7 @@ void core_c::fcall(ext_ctx& c, bool ro)
         err);
     --ci.m_script_depth;
     conn->in_exec = was_exec;
+    c.st.oom_allowed = was_oom;
     s.running = was_running;
     s.run_ro = was_ro;
     ci.xs().script_check = s.acl_on || s.run_ro;
@@ -2669,6 +2681,7 @@ bool core_c::script_begin(cache_instance& ci, client_connection*, std::string_vi
     s.run_ro = ro || (flags & sf_no_writes);
 #endif
     ci.xs().script_check = s.acl_on || ro || (flags & sf_no_writes);
+    ci.m_store.oom_allowed = (flags & sf_allow_oom) != 0;
     return true;
 }
 
@@ -2680,6 +2693,7 @@ void core_c::script_end(cache_instance& ci)
     s.run_ro = false;
 #endif
     ci.xs().script_check = s.acl_on;
+    ci.m_store.oom_allowed = false;
 }
 
 // A command a script calls while its checks are armed: a write from a read-only script, or one the ACL denies.
@@ -3127,98 +3141,6 @@ void core_c::cluster(ext_ctx& c)
     ci.emit_cluster(c.conn, sub, c.n >= 3 ? c.a[2] : std::string_view{}, true);
 }
 
-// ─── BACKUP, on the dump ───────────────────────────────────────────────────
-
-void core_c::backup(ext_ctx& c)
-{
-    cache_instance& ci = c.ci;
-    core_state& s = cs(ci);
-    const std::string_view sub = c.a[1];
-    if (sub_arity(c, "backup")) return;
-    if (ieq(sub, "help")) return help(c, "backup");
-    if (ieq(sub, "status"))
-    {
-        c.out.map(4);
-        c.out.bulk("state");
-        c.out.bulk(s.backup_state);
-        c.out.bulk("error");
-        c.out.bulk("");
-        c.out.bulk("start_time");
-        c.out.integer(s.backup_start);
-        c.out.bulk("end_time");
-        c.out.integer(s.backup_end);
-        return;
-    }
-    if (ieq(sub, "list"))
-    {
-        c.out.arr(s.backup_files.size());
-        for (const auto& f : s.backup_files) c.out.bulk(f.substr(f.rfind('/') + 1));
-        return;
-    }
-    const auto remove_files = [&] {
-        for (const auto& f : s.backup_files) ::unlink(f.c_str());
-        s.backup_files.clear();
-    };
-    if (ieq(sub, "start"))
-    {
-        if (s.backup_state != "idle") return c.out.err("ERR Backup is in progress");
-        // The base is the dump this cache writes, beside its --persistent file in a directory of its own.
-        const std::string& path = ci.m_persistent_path;
-        if (path.empty())
-            return c.out.err("ERR BACKUP needs a cache with a --persistent path, the backup is written beside it");
-        const size_t slash = path.rfind('/');
-        const std::string dir = (slash == std::string::npos ? std::string(".") : path.substr(0, slash)) + "/backupdir";
-        ::mkdir(dir.c_str(), 0700);
-        const int64_t now = wall_ms() / 1000;
-        const std::string base = dir + "/backup-" + std::to_string(now) + "-" + std::to_string(ci.m_shard_i) + ".base";
-        if (!ci.m_store.save(base)) return c.out.err("ERR Backup failed: the base could not be written");
-        s.backup_files = {base};
-        if (!ci.m_store.functions_blob.empty()) s.backup_files.push_back(base + ".functions");
-        s.backup_state = "incrementing";
-        s.backup_start = now;
-        s.backup_end = 0;
-        return c.out.ok();
-    }
-    if (ieq(sub, "seal"))
-    {
-        if (s.backup_state != "incrementing")
-            return c.out.err("ERR No backup ready to seal (must be in the incrementing state)");
-        // The increment since the base is the keyspace now: written as the base was, and the manifest names both.
-        const std::string& base = s.backup_files.front();
-        const std::string incr = base.substr(0, base.size() - 5) + ".incr";
-        if (!ci.m_store.save(incr)) return c.out.err("ERR Backup failed: the increment could not be written");
-        s.backup_files.push_back(incr);
-        if (!ci.m_store.functions_blob.empty()) s.backup_files.push_back(incr + ".functions");
-        const std::string manifest = base.substr(0, base.size() - 5) + ".manifest";
-        if (FILE* f = std::fopen(manifest.c_str(), "w"))
-        {
-            for (const auto& p : s.backup_files) std::fprintf(f, "%s\n", p.substr(p.rfind('/') + 1).c_str());
-            std::fclose(f);
-        }
-        s.backup_files.push_back(manifest);
-        s.backup_state = "sealed";
-        s.backup_end = wall_ms() / 1000;
-        return c.out.ok();
-    }
-    if (ieq(sub, "abort"))
-    {
-        if (s.backup_state == "sealed") return c.out.err("ERR Backup is sealed, use BACKUP CLEANUP");
-        remove_files();
-        s.backup_state = "idle";
-        s.backup_start = s.backup_end = 0;
-        return c.out.ok();
-    }
-    if (ieq(sub, "cleanup"))
-    {
-        if (s.backup_state == "incrementing") return c.out.err("ERR Backup is in progress");
-        remove_files();
-        s.backup_state = "idle";
-        s.backup_start = s.backup_end = 0;
-        return c.out.ok();
-    }
-    unknown_sub(c, "backup");
-}
-
 // ─── the shards ────────────────────────────────────────────────────────────
 
 // What every shard of a --shards cache must take: users, libraries, scripts, a pause.  Each runs it, shard 0 answers.
@@ -3296,7 +3218,6 @@ void cmd_eval_ro(ext_ctx& c) { core_c::eval_ro(c); }
 void cmd_script(ext_ctx& c) { core_c::script(c); }
 void cmd_hotkeys(ext_ctx& c) { core_c::hotkeys(c); }
 void cmd_cluster(ext_ctx& c) { core_c::cluster(c); }
-void cmd_backup(ext_ctx& c) { core_c::backup(c); }
 
 // Redis's arity refusal before any of these runs, by the command table.
 template <void (*F)(ext_ctx&)>
@@ -3320,7 +3241,6 @@ constexpr ext_cmd core4_cmds[] = {
     {"script", checked<cmd_script>, xf_admin},
     {"hotkeys", checked<cmd_hotkeys>, xf_admin},
     {"cluster", checked<cmd_cluster>, xf_admin},
-    {"backup", checked<cmd_backup>, xf_admin},
 };
 
 }   // namespace

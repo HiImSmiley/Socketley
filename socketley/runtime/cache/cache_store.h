@@ -722,10 +722,14 @@ public:
     // that keeps something a key outside the store; a count ahead of the log says names were left out.
     static constexpr size_t evict_log_max = 65536;
     void log_evictions(std::vector<std::string>* log) { m_evict_log = log; }
+    // While a script flagged allow-oom runs, its writes are admitted past maxmemory, as Redis admits them.
+    bool oom_allowed{false};
     // Inline fast-path: most configs have no memory limit
     bool check_memory(size_t needed)
     {
         if (__builtin_expect(m_max_memory == 0, 1))
+            return true;
+        if (oom_allowed)
             return true;
         if (__builtin_expect(get_memory_used() + needed <= m_max_memory, 1))
             return true;
@@ -739,6 +743,8 @@ public:
     bool check_memory(size_t needed, std::string_view key)
     {
         if (__builtin_expect(m_max_memory == 0, 1))
+            return true;
+        if (oom_allowed)
             return true;
         if (__builtin_expect(get_memory_used() + needed <= m_max_memory, 1))
             return true;

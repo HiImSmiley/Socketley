@@ -546,8 +546,15 @@ void cache_script_engine::ensure_state()
     redis.set_function("log", [](sol::variadic_args) {});
     redis["LOG_DEBUG"] = 0; redis["LOG_VERBOSE"] = 1;
     redis["LOG_NOTICE"] = 2; redis["LOG_WARNING"] = 3;
+    // The version the cache answers INFO with, as the load's API gives it too.
+    redis["REDIS_VERSION"] = "8.0.0";
+    redis["REDIS_VERSION_NUM"] = 0x080000;
     lua["redis"]  = redis;
     lua["server"] = redis;      // Redis 7's second name for the same table
+    // LuaJIT's own bit library, which Redis's Lua carries as `bit`.
+    lua_pushcfunction(L, luaopen_bit);
+    lua_pushliteral(L, "bit");
+    lua_call(L, 1, 0);
 
     // KEYS and ARGV are bound HERE, before the globals are sealed below, and
     // refilled per call thereafter.  Binding them lazily would mean the first
