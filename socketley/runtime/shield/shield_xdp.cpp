@@ -31,8 +31,8 @@ constexpr int32_t xdp_drop = 1;
 constexpr int32_t xdp_pass = 2;
 
 // The keys and a fresh bucket are written to a per-CPU scratch value, never to the stack: the verifier fences every
-// first store to a stack slot of a loader without CAP_PERFMON (Spectre v4), and three fences doubled what a dropped
-// packet cost (S1: 158-204 ns against 101-128 ns for the same lookups unfenced).
+// first store to a stack slot of a loader without CAP_PERFMON (Spectre v4), and three fences on a dropped packet's path
+// cost it 139 ns at 8 cores where the same lookups unfenced cost 97 (S1).
 constexpr int16_t K4 = 0;       // the IPv4 trie's key: prefix length, address
 constexpr int16_t K6 = 8;       // the IPv6 trie's key: prefix length, 16 bytes of address
 constexpr int16_t KR = 32;      // a source's bucket key: the IPv4 address, or the first 64 bits of the IPv6 one
