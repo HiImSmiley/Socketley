@@ -116,7 +116,7 @@ show("deep explain", one("FT.EXPLAIN", "i", "(" * 100000 + "apple"))
 show("20 deep is a query", one("FT.SEARCH", "i", "(" * 20 + "apple" + ")" * 20, "NOCONTENT"))
 show("counts that fit", one("FT.SEARCH", "i", "apple", "RETURN", "1", "n", "SORTBY", "n", "LIMIT", "0", "1"))
 show("aggregate that fits", one("FT.AGGREGATE", "i", "*", "GROUPBY", "1", "@g", "REDUCE", "SUM", "1", "@n", "AS", "s", "SORTBY", "2", "@s", "DESC"))
-show("alter refused", one("FT.ALTER", "i", "SCHEMA", "ADD", "f", "GEO"))
+show("alter refused", one("FT.ALTER", "i", "SCHEMA", "ADD", "f", "BOGUS"))
 show("index kept", one("FT.SEARCH", "i", "apple", "NOCONTENT"))
 show("alter", one("FT.ALTER", "i", "SCHEMA", "ADD", "u", "TEXT"))
 show("ping", one("PING"))
@@ -157,7 +157,7 @@ refused "FT.EXPLAIN of 100 000 open parentheses is refused" "deep explain"
 same "a query nested 20 deep is answered" "$(line '20 deep is a query')" "[2, 'd:1', 'd:2']"
 same "counts that fit are taken" "$(line 'counts that fit')" "[2, 'd:1', ['n', '5']]"
 same "an aggregate whose counts fit is answered" "$(line 'aggregate that fits')" "[2, ['g', 'b', 's', '7'], ['g', 'a', 's', '5']]"
-refused "FT.ALTER with a type not served is refused" "alter refused"
+refused "FT.ALTER with a type there is none of is refused" "alter refused"
 same "and the index is still there" "$(line 'index kept')" "[2, 'd:1', 'd:2']"
 same "FT.ALTER with a served type is taken" "$(line 'alter')" "OK"
 same "a second connection is answered after all of it" "$(line 'ping')" "PONG"
@@ -175,7 +175,8 @@ else:
     names = one("FT._LIST")
     print("names |", sorted(names) == sorted(["i", evil]) if isinstance(names, list) else names)
     info = one("FT.INFO", evil)
-    print("prefix |", info[3][3] if isinstance(info, list) else info)
+    d = info[info.index("index_definition") + 1] if isinstance(info, list) else None
+    print("prefix |", d[d.index("prefixes") + 1] if d else info)
     print("dict |", one("FT.DICTDUMP", "d\x1fx"))
 PY
 same "an index and a dictionary whose names hold 0x1f and a newline are made" \

@@ -1,0 +1,1 @@
+ADDSCORES LOAD * APPLY format("%s-%d",@title,@price) AS f FILTER @price>3 LIMIT 0 2

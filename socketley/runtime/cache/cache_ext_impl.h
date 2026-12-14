@@ -110,6 +110,7 @@ ext_family ext_family_prob();
 ext_family ext_family_ts();
 ext_family ext_family_vset();
 ext_family ext_family_array();
+ext_family ext_family_search();
 
 // Each family's deserializer, for the kinds it owns.
 std::unique_ptr<ext_object> ext_load_json(std::string_view blob);
@@ -117,6 +118,7 @@ std::unique_ptr<ext_object> ext_load_ts(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_prob(ext_kind k, std::string_view blob);
 std::unique_ptr<ext_object> ext_load_vset(std::string_view blob);
 std::unique_ptr<ext_object> ext_load_array(std::string_view blob);
+std::unique_ptr<ext_object> ext_load_sug(std::string_view blob);
 
 // The probabilistic types' CONFIG parameters (bf-*, cf-*): false when `name` is none of them, else `why` the refusal
 // of `value`, empty when taken, and `stored` the text kept for it.

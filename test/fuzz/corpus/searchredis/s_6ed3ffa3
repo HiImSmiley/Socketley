@@ -1,0 +1,2 @@
+
+SEARCH apple VSIM @v $q PARAMS 2 q AAAAAAAAgD8= COMBINE RRF 2 K 60 LOAD 2 @title @__score

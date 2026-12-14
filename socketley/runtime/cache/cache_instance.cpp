@@ -1393,8 +1393,11 @@ void cache_instance::teardown(event_loop& /*loop*/)
 
 cache_ft& cache_instance::ft()
 {
+    // Each shard keeps its own definitions file beside its own dump, and reads the one they all once shared.
     if (!m_ft)
-        m_ft = std::make_unique<cache_ft>(m_store, m_persistent_path.empty() ? std::string() : m_persistent_path + ".ft");
+        m_ft = std::make_unique<cache_ft>(
+            m_store, m_persistent_path.empty() ? std::string() : shard_dump_path(m_shard_i) + ".ft",
+            m_persistent_path.empty() || m_shard_n <= 1 ? std::string() : m_persistent_path + ".ft");
     return *m_ft;
 }
 
@@ -11545,17 +11548,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // Keyspace notifications for what the core's commands did (cache_core_a.cpp); one flag test while they are off.
     ks_scope ks_watch(*this, conn, args, argc, cmd_hash);
 
-    // The Redis Query Engine (FT.*), its indexes over this cache's hashes; one shard's keys alone are not the whole
-    // keyspace a search means, so it is served unsharded.
-    if (args[0].size() > 3 && (args[0][0] | 0x20) == 'f' && (args[0][1] | 0x20) == 't' && args[0][2] == '.')
+    // The Redis Query Engine (FT.*), its indexes over this cache's hashes and JSON documents (cache_ft.cpp); under
+    // --shards a command every shard answers arrives here with the gather mark, and FT.SUG* are a type's commands.
+    if (args[0].size() > 3 && (args[0][0] | 0x20) == 'f' && (args[0][1] | 0x20) == 't' && args[0][2] == '.' &&
+        !(args[0].size() > 6 && (args[0][3] | 0x20) == 's' && (args[0][4] | 0x20) == 'u' && (args[0][5] | 0x20) == 'g'))
     {
-        if (m_shard_n > 1)
-        {
-            resp::encode_error_into(rb, "FT.* is served by a cache of one shard; this one has several");
-            return;
-        }
         // A read-only cache keeps its definitions and its keys, as it keeps them from every other writing verb.
-        if (m_mode == cache_mode_readonly && cache_ft::writes(args[0]))
+        if (m_mode == cache_mode_readonly && cache_ft::writes(args[0]) &&
+            !(fnv1a_lower(args[0]) == fnv1a("ft.config") && argc > 1 && fnv1a_lower(args[1]) != fnv1a("set")))
         {
             resp::encode_error_into(rb, "readonly mode");
             return;
@@ -11567,27 +11567,40 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             return;
         }
         std::vector<std::string> doomed;
+        std::vector<std::vector<std::string>> then;
         const size_t mark = rb.size();
-        ft().command(args, argc, rb, doomed);
+        ft().command(args, argc, rb, doomed, conn && conn->resp_proto == 3, &then);
         if (m_ft->busy())
             arm_ft_timer();
         // A definition or a dictionary changed: to the followers as every write goes, the command as it came (DD
-        // left off, its DELs below going on their own).
-        if (cache_ft::writes(args[0]) && !(rb.size() > mark && rb[mark] == '-'))
+        // left off, its DELs below going on their own, the gather mark taken off).
+        const int plain = argc > 1 && args[argc - 1].size() > 1 && args[argc - 1][0] == '\x01' ? argc - 1 : argc;
+        const uint32_t verb = fnv1a_lower(args[0]);
+        const bool legacy = verb == fnv1a("ft.add") || verb == fnv1a("ft.safeadd") || verb == fnv1a("ft.del");
+        if (cache_ft::writes(args[0]) && !legacy && !(verb == fnv1a("ft.config") && plain > 1 && fnv1a_lower(args[1]) != fnv1a("set")) &&
+            !(rb.size() > mark && rb[mark] == '-'))
         {
-            const bool drop = fnv1a_lower(args[0]) == fnv1a("ft.dropindex");
+            const bool drop = verb == fnv1a("ft.dropindex") || verb == fnv1a("ft.drop");
             std::string line = "ftapply ";
-            socketley::stream_args_encode(line, args, static_cast<size_t>(drop ? std::min(argc, 2) : argc));
+            socketley::stream_args_encode(line, args, static_cast<size_t>(drop ? std::min(plain, 2) : plain));
             replicate_command(line);
         }
         // FT.DROPINDEX DD's hashes go as a DEL of each goes -- the journal, the followers, WATCH, the trackers and
-        // on_delete -- its own answer set aside as EXEC sets a queued command's.
+        // on_delete -- and FT.ADD's writes as the HSET they are, each answer set aside as EXEC sets a queued one's.
         for (const std::string& k : doomed)
         {
             std::string held;
             held.swap(rb);
             std::string_view del[2] = {"DEL", k};
             process_resp_command_local(conn, del, 2);
+            rb.swap(held);
+        }
+        for (const std::vector<std::string>& c : then)
+        {
+            std::string held;
+            held.swap(rb);
+            std::vector<std::string_view> v(c.begin(), c.end());
+            process_resp_command_local(conn, v.data(), static_cast<int>(v.size()));
             rb.swap(held);
         }
         return;
@@ -13853,8 +13866,17 @@ void cache_instance::ft_note_write(uint32_t h, std::string_view* args, int argc)
     // script's and a transaction's commands each as they run.
     switch (h)
     {
-        case fnv1a("flushall"): case fnv1a("flushdb"): case fnv1a("flush"): case fnv1a("load"): case fnv1a("swapdb"):
+        case fnv1a("flushall"): case fnv1a("flushdb"): case fnv1a("flush"):
+            m_ft->reset();   // a flush drops the indexes, aliases and dictionaries, as Redis 8 does
+            return;
+        case fnv1a("load"): case fnv1a("swapdb"):
             m_ft->touched_all();
+            return;
+        // A key's time to live is no part of its document, which Redis keeps unless the key goes.
+        case fnv1a("expire"): case fnv1a("pexpire"): case fnv1a("expireat"): case fnv1a("pexpireat"):
+        case fnv1a("persist"):
+            if (argc > 1)
+                m_ft->ttl_touched(args[1]);
             return;
         default:
             break;
@@ -13920,9 +13942,14 @@ void cache_instance::note_text_write(uint32_t h, std::string_view args)
         return;                             // a usage error changes nothing
     if (m_ft && m_ft->any())
     {
-        if (one)
+        if (one && (h == fnv1a("expire") || h == fnv1a("pexpire") || h == fnv1a("expireat") ||
+                    h == fnv1a("pexpireat") || h == fnv1a("persist")))
+            m_ft->ttl_touched(key);
+        else if (one)
             m_ft->touched(key);
-        else if (h == fnv1a("flushall") || h == fnv1a("flushdb") || h == fnv1a("flush") || h == fnv1a("load"))
+        else if (h == fnv1a("flushall") || h == fnv1a("flushdb") || h == fnv1a("flush"))
+            m_ft->reset();
+        else if (h == fnv1a("load"))
             m_ft->touched_all();
         else
             // A line of several keys has them among its words, and a word that is no key costs one lookup.

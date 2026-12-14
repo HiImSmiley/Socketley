@@ -33,13 +33,14 @@ std::string_view ext_type_name(ext_kind k)
         case ext_kind::tdigest:    return "TDIS-TYPE";
         case ext_kind::vectorset:  return "vectorset";
         case ext_kind::array:      return "array";
+        case ext_kind::sugtrie:    return "trietype0";
     }
     return "none";
 }
 
 uint8_t ext_kind_of_name(std::string_view name)
 {
-    for (uint8_t k = 1; k <= 9; ++k)
+    for (uint8_t k = 1; k <= 10; ++k)
     {
         const std::string_view n = ext_type_name(static_cast<ext_kind>(k));
         if (n.size() == name.size() && std::equal(n.begin(), n.end(), name.begin(), [](char a, char b) {
@@ -56,6 +57,7 @@ __attribute__((weak)) std::unique_ptr<ext_object> ext_load_ts(std::string_view) 
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_prob(ext_kind, std::string_view) { return nullptr; }
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_vset(std::string_view) { return nullptr; }
 __attribute__((weak)) std::unique_ptr<ext_object> ext_load_array(std::string_view) { return nullptr; }
+__attribute__((weak)) std::unique_ptr<ext_object> ext_load_sug(std::string_view) { return nullptr; }
 __attribute__((weak)) bool ext_gather_ts(const std::string_view*, size_t, std::string&) { return false; }
 __attribute__((weak)) bool ext_config_ts(std::string_view, std::string_view, std::string&, std::string& stored)
 {
@@ -74,6 +76,7 @@ __attribute__((weak)) ext_family ext_family_prob() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_ts() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_vset() { return {nullptr, 0}; }
 __attribute__((weak)) ext_family ext_family_array() { return {nullptr, 0}; }
+__attribute__((weak)) ext_family ext_family_search() { return {nullptr, 0}; }
 
 std::unique_ptr<ext_object> ext_deserialize(ext_kind k, std::string_view blob)
 {
@@ -85,6 +88,7 @@ std::unique_ptr<ext_object> ext_deserialize(ext_kind k, std::string_view blob)
             return ext_load_prob(k, blob);
         case ext_kind::vectorset:  return ext_load_vset(blob);
         case ext_kind::array:      return ext_load_array(blob);
+        case ext_kind::sugtrie:    return ext_load_sug(blob);
     }
     return nullptr;
 }
@@ -489,7 +493,8 @@ const std::vector<ext_entry>& ext_table()
         std::vector<ext_entry> v;
         for (const ext_family f : { ext_family_bits(), ext_family_geo(), ext_family_core(), ext_family_server(),
                                     ext_family_json(), ext_family_prob(), ext_family_ts(), ext_family_vset(),
-                                    ext_family_array(), ext_family_core2(), ext_family_core3(), ext_family_core4() })
+                                    ext_family_array(), ext_family_core2(), ext_family_core3(), ext_family_core4(),
+                                    ext_family_search() })
             for (size_t i = 0; i < f.n; ++i) v.push_back({ fnv1a(f.cmds[i].name), &f.cmds[i] });
         std::sort(v.begin(), v.end(), [](const ext_entry& a, const ext_entry& b) { return a.h < b.h; });
         return v;
@@ -1235,6 +1240,7 @@ bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out)
             return false;
         blobs.push_back(p.substr(eol + 2, len));
     }
+    if (n > 0 && blobs[0].starts_with("ft\n")) return ext_gather_ft(blobs.data(), blobs.size(), out);
     return n > 0 && blobs[0].starts_with("ts\n") && ext_gather_ts(blobs.data(), blobs.size(), out);
 }
 

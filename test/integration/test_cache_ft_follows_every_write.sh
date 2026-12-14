@@ -174,7 +174,8 @@ elif sys.argv[3] == "seed":
     for i in range(3): c.cmd("HSET", "r:%d" % i, "t", "kept word")
     print("seed |", c.cmd("FT.CREATE", "r", "ON", "HASH", "PREFIX", "1", "r:", "SCHEMA", "t", "TEXT"), c.cmd("DBSIZE"))
 else:
-    print("readonly |", c.cmd("FT.SEARCH", "r", "kept", "NOCONTENT"), "|", c.cmd("FT.DROPINDEX", "r", "DD"), "|", c.cmd("FT.CREATE", "n", "SCHEMA", "t", "TEXT"), "|",
+    found = c.cmd("FT.SEARCH", "r", "kept", "NOCONTENT")
+    print("readonly |", found[:1] + sorted(found[1:]) if isinstance(found, list) else found, "|", c.cmd("FT.DROPINDEX", "r", "DD"), "|", c.cmd("FT.CREATE", "n", "SCHEMA", "t", "TEXT"), "|",
           c.cmd("FT.ALTER", "r", "SCHEMA", "ADD", "u", "TEXT"), "|", c.cmd("FT.SYNUPDATE", "r", "g", "a", "b"), "|", c.cmd("FT.DICTADD", "d", "a"), "|", c.cmd("DBSIZE"), c.cmd("FT._LIST"))
 PY
 same "FT.DROPINDEX DD takes the index's hashes and no other key" "$(python3 "$SOCKETLEY_TMPD/dd.py" "$P" "$SOCKETLEY_TMPD" drop)" "drop | OK OK 1"
@@ -193,7 +194,7 @@ cp "$SOCKETLEY_TMPD/c.rdb" "$SOCKETLEY_TMPD/ro.rdb"; cp "$SOCKETLEY_TMPD/c.rdb.f
 wait_port "$PR"
 ro="ERR ERR readonly mode"
 same "a read-only cache searches, and refuses every FT.* verb that writes" "$(python3 "$SOCKETLEY_TMPD/dd.py" "$PR" "$SOCKETLEY_TMPD" readonly)" \
-    "readonly | [3, 'r:0', 'r:1', 'r:2'] | $ro | $ro | $ro | $ro | $ro | 3 ['i', 'r']"
+    "readonly | [3, 'r:0', 'r:1', 'r:2'] | $ro | $ro | $ro | $ro | $ro | 3 ['r']"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 18 ] || { echo "$out" | tail -8; exit 1; }

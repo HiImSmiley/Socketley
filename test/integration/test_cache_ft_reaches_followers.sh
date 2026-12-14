@@ -77,7 +77,7 @@ if step == "follow":
     print("search |", fol.until([1, "doc:1"], "FT.SEARCH", "i", "apple", "NOCONTENT"))
     lead.cmd("HSET", "doc:3", "t", "yellow apple", "n", "9")
     print("a later hash |", fol.until([2, "doc:1", "doc:3"], "FT.SEARCH", "i", "apple", "NOCONTENT"))
-    print("alter |", lead.cmd("FT.ALTER", "i", "SCHEMA", "ADD", "n", "NUMERIC"), fol.until([2, "doc:2", "doc:3"], "FT.SEARCH", "i", "@n:[6 +inf]", "NOCONTENT"))
+    print("alter |", lead.cmd("FT.ALTER", "i", "SCHEMA", "ADD", "n", "NUMERIC"), fol.until([2, "doc:2", "doc:3"], "FT.SEARCH", "i", "@n:[6 +inf]", "SORTBY", "n", "NOCONTENT"))
     print("synonym |", lead.cmd("FT.SYNUPDATE", "i", "g", "pear", "birne"), fol.until([1, "doc:2"], "FT.SEARCH", "i", "birne", "NOCONTENT"))
     print("dictionary |", lead.cmd("FT.DICTADD", "d", "one", "two", "three"), lead.cmd("FT.DICTDEL", "d", "two"), fol.until(["one", "three"], "FT.DICTDUMP", "d"))
     lead.cmd("FT.CREATE", "gone", "SCHEMA", "t", "TEXT")
@@ -88,7 +88,7 @@ if step == "follow":
 else:
     late = Conn(int(sys.argv[3]))
     print("late list |", late.until(["i"], "FT._LIST"))
-    print("late search |", late.until([2, "doc:1", "doc:3"], "FT.SEARCH", "i", "apple", "NOCONTENT"), late.until([1, "doc:2"], "FT.SEARCH", "i", "birne", "NOCONTENT"))
+    print("late search |", late.until([2, "doc:1", "doc:3"], "FT.SEARCH", "i", "apple", "SORTBY", "n", "NOCONTENT"), late.until([1, "doc:2"], "FT.SEARCH", "i", "birne", "NOCONTENT"))
     print("late dictionary |", late.until(["one", "three"], "FT.DICTDUMP", "d"))
 PY
 out=$(python3 "$SOCKETLEY_TMPD/r.py" "$LP" "$FP" "$F2" follow 2>&1)

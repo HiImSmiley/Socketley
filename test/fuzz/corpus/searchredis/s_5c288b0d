@@ -1,0 +1,1 @@
+apple SORTBY price DESC LIMIT 0 2 RETURN 3 title AS t price HIGHLIGHT FIELDS 1 title TAGS < >

@@ -449,6 +449,8 @@ std::string config_value(ext_ctx& c, const std::string& alias, const std::string
         for (const auto& [k, v] : config_defaults())
             if (k == name) fallback = v;
     if (name == "maxmemory") return std::to_string(c.ci.get_max_memory());
+    // The search-* parameters are FT.CONFIG's, one setting under both names (cache_ft.cpp).
+    if (std::string v; name.starts_with("search-") && cache_ft_config_get(name, v)) return v;
     // Both bounds are --read-buffer, and the largest single value is half of it, as the parser holds them.
     if (name == "client-query-buffer-limit") return std::to_string(c.ci.read_buffer_bytes());
     if (name == "proto-max-bulk-len") return std::to_string(c.ci.read_bulk_limit());
@@ -569,6 +571,14 @@ void cmd_config(ext_ctx& c)
                 if (!why.empty()) return fail(why);
                 continue;
             }
+            // The search-* settings are FT.CONFIG's, checked by it.
+            if (name.starts_with("search-"))
+            {
+                std::string why;
+                bool known = false;
+                if (!cache_ft_config_set(name, v, why, known, false)) return fail(why);
+                if (known) continue;
+            }
             // The time series' settings are checked by their family (cache_ts.cpp).
             if (name.starts_with("ts-"))
             {
@@ -611,8 +621,11 @@ void cmd_config(ext_ctx& c)
             const std::string v(c.a[i + 1]);
             int64_t n = 0;
             std::string why, stored;
+            bool ft_known = false;
             if (name.starts_with("ts-") && ext_config_ts(name, v, why, stored))
                 x.config[name] = stored;
+            else if (name.starts_with("search-") && cache_ft_config_set(name, v, why, ft_known, true) && ft_known)
+                continue;
             else if (name == "notify-keyspace-events")
             {
                 uint32_t f = 0;

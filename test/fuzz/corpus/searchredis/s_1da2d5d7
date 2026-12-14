@@ -1,0 +1,1 @@
+case(@price > 4, "dear", "cheap")

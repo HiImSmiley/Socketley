@@ -1,0 +1,1 @@
+	LOAD 2 @title @price APPLY upper(@title) AS u GROUPBY 1 @tags REDUCE COUNT 0 AS n REDUCE TOLIST 1 @u AS l SORTBY 2 @n DESC
