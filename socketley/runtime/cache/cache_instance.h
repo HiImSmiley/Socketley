@@ -26,6 +26,7 @@
 #include "../../shared/ipc/request_channel.h"
 
 #include <deque>
+#include <map>
 #include "../../shared/ipc/cache_shard_map.h"
 #include "../../shared/ipc/request_call.h"
 #include "cache_store.h"
@@ -656,6 +657,10 @@ public:
     uint64_t m_stat_get_hits{0};
     uint64_t m_stat_get_misses{0};
     uint64_t m_stat_keys_expired{0};
+    // Error replies, all of them and by their first word, as INFO's total_error_replies and errorstats count them.
+    uint64_t m_stat_error_replies{0};
+    std::map<std::string, uint64_t, std::less<>> m_error_codes;
+    void note_error_reply(std::string_view reply);
     // A read's commands to their replies handed on, per flush, in loop turns.
     socketley::latency_histogram m_lat_batch;
 

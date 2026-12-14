@@ -420,6 +420,12 @@ std::string config_value(ext_ctx& c, const std::string& alias, const std::string
     if (name == "slowlog-log-slower-than") return std::to_string(x.slower_than_us);
     if (name == "slowlog-max-len") return std::to_string(x.slow_max);
     if (name == "off-cpu-tracking") return x.off_cpu ? "yes" : "no";
+    // Off until set: timing every command takes the GET and SET fast lane away, which Redis has no lane to lose.
+    if (name == "latency-tracking")
+    {
+        auto it = x.config.find(name);
+        return it != x.config.end() ? it->second : std::string("no");
+    }
     if (name == "hz") return std::to_string(c.ci.ttl_sweep_hz());
     if (name == "latency-monitor-threshold") return std::to_string(x.latency_threshold_ms);
     if (name == "databases") return "1";
@@ -574,8 +580,12 @@ void cmd_config(ext_ctx& c)
     if (ieq(sub, "resetstat"))
     {
         c.ci.m_stat_commands = 0;
+        c.ci.m_stat_error_replies = 0;
+        c.ci.m_error_codes.clear();
         auto& x = c.xs();
         x.cmd_stats.clear();
+        x.slow_logged = 0;
+        x.off_cpu_events = 0;
         return c.out.ok();
     }
     if (ieq(sub, "rewrite")) return c.out.err("ERR The server is running without a config file");
@@ -591,15 +601,13 @@ void cmd_module(ext_ctx& c)
     if (ieq(sub, "help")) return help_of(c, "module");
     if (ieq(sub, "list"))
     {
-        struct m { const char* name; int64_t ver; };
-        static constexpr m mods[] = { {"timeseries", 81200}, {"search", 81201}, {"ReJSON", 81200},
-                                      {"vectorset", 1}, {"bf", 81200} };
-        c.out.arr(std::size(mods));
-        for (const m& x : mods)
+        const auto& mods = cache_module_list();
+        c.out.arr(mods.size());
+        for (const auto& [name, ver] : mods)
         {
             c.out.map(4);
-            c.out.bulk("name"); c.out.bulk(x.name);
-            c.out.bulk("ver"); c.out.integer(x.ver);
+            c.out.bulk("name"); c.out.bulk(name);
+            c.out.bulk("ver"); c.out.integer(ver);
             c.out.bulk("path"); c.out.bulk("");
             c.out.bulk("args"); c.out.arr(0);
         }
@@ -1076,6 +1084,21 @@ void cmd_latency(ext_ctx& c)
 
 // ─── small ones ────────────────────────────────────────────────────────────
 
+void cmd_info(ext_ctx& c)
+{
+    std::vector<std::string> want;
+    bool all = false, every = false;
+    for (int i = 1; i < c.n; ++i)
+    {
+        std::string w = lower(c.a[i]);
+        if (w == "all") all = true;
+        else if (w == "everything") every = true;
+        else if (std::find(want.begin(), want.end(), w) == want.end()) want.push_back(std::move(w));
+    }
+    const std::string text = c.info(want, all, every);
+    c.out.verbatim(text);
+}
+
 void cmd_time(ext_ctx& c)
 {
     if (c.n != 1) return c.out.arity("time");
@@ -1245,6 +1268,7 @@ constexpr ext_cmd cmds[] = {
     {"debug", cmd_debug, xf_admin},
     {"memory", cmd_memory, 0},
     {"slowlog", cmd_slowlog, xf_admin},
+    {"info", cmd_info, 0},
     {"latency", cmd_latency, xf_admin},
     {"time", cmd_time, 0},
     {"lastsave", cmd_lastsave, 0},

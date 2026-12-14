@@ -1411,6 +1411,21 @@ int64_t cache_store::get_pttl(std::string_view key) const
         it->second - std::chrono::steady_clock::now()).count());
 }
 
+int64_t cache_store::ttl_sample_ms(size_t n, size_t& seen) const
+{
+    seen = 0;
+    int64_t sum = 0;
+    const auto now = std::chrono::steady_clock::now();
+    const size_t cap = m_expiry.bucket_count();
+    for (size_t b = 0; b < cap && seen < n; ++b)
+        for (auto it = m_expiry.begin(b); it != m_expiry.end(b) && seen < n; ++it)
+        {
+            sum += std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(it->second - now).count());
+            ++seen;
+        }
+    return sum;
+}
+
 // TTL asked check_expiry() and then get_ttl(), which probed the expiry map
 // twice and the keyspace once and read the clock twice, on the one command a
 // client polls.

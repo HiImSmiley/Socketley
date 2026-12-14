@@ -72,6 +72,8 @@ struct ext_ctx
     bool block(const std::vector<std::string_view>& keys, double secs);
     void block_timeout_reply(std::string_view r);
     bool waking() const;
+    // INFO's text for the sections asked for: `want` holds lower-case names, `all` and `everything` widen it.
+    std::string info(const std::vector<std::string>& want, bool all, bool everything);
 };
 
 struct ext_cmd

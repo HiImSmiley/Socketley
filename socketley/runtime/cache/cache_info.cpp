@@ -1,0 +1,411 @@
+// INFO as Redis 8.12 lays it out: its sections and their fields, filled from what this cache counts.  A field is
+// written when the cache has the figure; a section Redis has for a feature this cache does without (fork, AOF rewrite)
+// gives that feature's idle values, which are true here.
+#include "cache_instance.h"
+#include "cache_ext.h"
+#include "cache_ext_impl.h"
+#include "cache_ext_state.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <ctime>
+#include <random>
+
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include "../../shared/ipc/shard_stats.h"
+#include "../../shared/util/version.h"
+
+
+namespace
+{
+// Redis's way of writing a byte count for people: B under a KiB, then K, M, G, T, P with two decimals.
+std::string human(uint64_t n)
+{
+    char b[48];
+    const double d = static_cast<double>(n);
+    if (n < 1024) std::snprintf(b, sizeof b, "%" PRIu64 "B", n);
+    else if (n < (uint64_t{1} << 20)) std::snprintf(b, sizeof b, "%.2fK", d / 1024);
+    else if (n < (uint64_t{1} << 30)) std::snprintf(b, sizeof b, "%.2fM", d / (1 << 20));
+    else if (n < (uint64_t{1} << 40)) std::snprintf(b, sizeof b, "%.2fG", d / (1 << 30));
+    else if (n < (uint64_t{1} << 50)) std::snprintf(b, sizeof b, "%.2fT", d / static_cast<double>(uint64_t{1} << 40));
+    else std::snprintf(b, sizeof b, "%.2fP", d / static_cast<double>(uint64_t{1} << 50));
+    return b;
+}
+
+std::string hex40()
+{
+    std::random_device rd;
+    std::string s(40, '0');
+    for (char& ch : s) ch = "0123456789abcdef"[rd() & 15];
+    return s;
+}
+
+uint64_t rss_bytes()
+{
+    FILE* f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long size = 0, res = 0;
+    const int got = std::fscanf(f, "%llu %llu", &size, &res);
+    std::fclose(f);
+    return got == 2 ? res * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) : 0;
+}
+
+void kv(std::string& o, std::string_view k, std::string_view v)
+{
+    o.append(k);
+    o.push_back(':');
+    o.append(v);
+    o.append("\r\n");
+}
+void kv(std::string& o, std::string_view k, uint64_t v) { kv(o, k, std::to_string(v)); }
+void kvi(std::string& o, std::string_view k, int64_t v) { kv(o, k, std::to_string(v)); }
+void kvf(std::string& o, std::string_view k, double v, const char* fmt = "%.2f")
+{
+    char b[48];
+    std::snprintf(b, sizeof b, fmt, v);
+    kv(o, k, b);
+}
+
+double secs(const timeval& t) { return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) / 1e6; }
+}   // namespace
+
+void cache_instance::note_error_reply(std::string_view reply)
+{
+    ++m_stat_error_replies;
+    // The code is the first word, as Redis keys errorstats; past 128 of them the rest go uncounted by name, as there.
+    std::string_view code = reply.substr(1);
+    if (!reply.empty() && reply[0] == '!')
+    {
+        // A RESP3 blob error: its length line, then the text.
+        const size_t nl = reply.find("\r\n");
+        code = nl == std::string_view::npos ? std::string_view() : reply.substr(nl + 2);
+    }
+    const size_t end = code.find_first_of(" \r\n");
+    code = code.substr(0, end);
+    if (code.empty()) return;
+    auto it = m_error_codes.find(code);
+    if (it != m_error_codes.end()) ++it->second;
+    else if (m_error_codes.size() < 128) m_error_codes.emplace(std::string(code), 1);
+}
+
+std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool everything)
+{
+    cache_instance& i = ci;
+    ext_state& x = xs();
+    if (x.run_id.empty()) x.run_id = hex40();
+    if (x.replid.empty()) x.replid = hex40();
+    const auto has = [&](std::string_view s) {
+        return std::find(want.begin(), want.end(), s) != want.end();
+    };
+    // Redis's default sections; `all` adds the per-command ones, `everything` the modules' own on top.
+    const auto dflt = [&](std::string_view s) { return all || everything || has(s) || has("default"); };
+    const auto extra = [&](std::string_view s) { return all || everything || has(s); };
+    const bool none = want.empty();
+    const auto on = [&](std::string_view s, bool per_command) {
+        return per_command ? extra(s) : (none || dflt(s));
+    };
+
+    // The runtime's figures on its shared port, every shard's summed; this shard's alone on its own port.
+    const bool whole = !conn->cluster_port && i.m_shard_n > 1;
+    const auto& tbl = i.shard_stats_table();
+    const bool summed = whole && tbl.mapped() && tbl.count() == i.m_shard_n;
+    uint64_t used = i.m_store.get_memory_used(), keys = i.m_store.size();
+    if (summed)
+        for (uint32_t sh = 0; sh < i.m_shard_n; ++sh)
+            if (sh != i.m_shard_i)
+            {
+                keys += tbl.word_at(sh, 0);
+                used += tbl.word_at(sh, 1);
+            }
+    const auto fig = i.worker_figures();
+    const auto now_wall = std::chrono::system_clock::now();
+    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(now_wall.time_since_epoch()).count();
+    if (used > x.mem_peak)
+    {
+        x.mem_peak = used;
+        x.mem_peak_s = now_us / 1000000;
+    }
+    // instantaneous_*: the rate since the sample before, taken again when that one is a tenth of a second old.
+    if (now_us - x.rate_at_us >= 100000)
+    {
+        const double dt = static_cast<double>(now_us - x.rate_at_us) / 1e6;
+        if (x.rate_at_us != 0 && dt > 0)
+        {
+            x.ops_per_sec = static_cast<double>(i.m_stat_commands - x.rate_cmds) / dt;
+            x.in_kbps = static_cast<double>(fig.bytes_in - x.rate_in) / dt / 1024;
+            x.out_kbps = static_cast<double>(fig.bytes_out - x.rate_out) / dt / 1024;
+        }
+        x.rate_at_us = now_us;
+        x.rate_cmds = i.m_stat_commands;
+        x.rate_in = fig.bytes_in;
+        x.rate_out = fig.bytes_out;
+    }
+
+    std::string o;
+    o.reserve(4096);
+    const auto section = [&](std::string_view title) {
+        if (!o.empty()) o.append("\r\n");
+        o.append("# ");
+        o.append(title);
+        o.append("\r\n");
+    };
+
+    if (on("server", false))
+    {
+        section("Server");
+        kv(o, "redis_version", cache_dialect_version);
+        kv(o, "socketley_version", SOCKETLEY_VERSION);
+        kv(o, "redis_git_sha1", "00000000");
+        kv(o, "redis_git_dirty", "0");
+        kv(o, "redis_mode", i.m_cluster_on ? "cluster" : "standalone");
+        utsname u{};
+        if (uname(&u) == 0) kv(o, "os", std::string(u.sysname) + " " + u.release + " " + u.machine);
+        kv(o, "arch_bits", sizeof(void*) == 8 ? "64" : "32");
+        kv(o, "monotonic_clock", "POSIX clock_gettime");
+        kv(o, "multiplexing_api", "io_uring");
+        kv(o, "atomicvar_api", "c11-builtin");
+#if defined(__GNUC__)
+        kv(o, "gcc_version", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +
+                                 std::to_string(__GNUC_PATCHLEVEL__));
+#endif
+        kv(o, "process_id", static_cast<uint64_t>(getpid()));
+        kv(o, "process_supervised", "no");
+        kv(o, "run_id", x.run_id);
+        kv(o, "tcp_port", static_cast<uint64_t>(i.get_port()));
+        kvi(o, "server_time_usec", now_us);
+        const int64_t up = std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::seconds>(now_wall - i.get_start_time()).count());
+        kvi(o, "uptime_in_seconds", up);
+        kvi(o, "uptime_in_days", up / 86400);
+        kv(o, "hz", static_cast<uint64_t>(i.ttl_sweep_hz()));
+        kv(o, "configured_hz", static_cast<uint64_t>(i.ttl_sweep_hz()));
+        kvi(o, "lru_clock", (now_us / 1000000) & ((1 << 24) - 1));
+        char exe[512];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        kv(o, "executable", n > 0 ? std::string(exe, static_cast<size_t>(n)) : std::string());
+        kv(o, "config_file", "");
+        kv(o, "io_threads_active", "0");
+        kv(o, "listener0", "name=tcp,bind=*,port=" + std::to_string(i.get_port()));
+    }
+    if (on("clients", false))
+    {
+        section("Clients");
+        size_t pubsub = 0, watching = 0, in_max = 0, out_max = 0;
+        std::vector<std::string_view> watched;
+        for (const auto& [fd, cc] : i.m_clients)
+        {
+            if (!cc) continue;
+            pubsub += cc->sub_count != 0;
+            watching += !cc->watched.empty();
+            for (const auto& k : cc->watched) watched.push_back(k);
+            in_max = std::max(in_max, cc->partial.size());
+            out_max = std::max(out_max, cc->response_buf.size());
+        }
+        std::sort(watched.begin(), watched.end());
+        const size_t distinct = static_cast<size_t>(std::unique(watched.begin(), watched.end()) - watched.begin());
+        size_t timed = 0;
+        for (const auto& [seq, w] : i.m_blocked) timed += w.needs_tick();
+        kv(o, "connected_clients", summed ? tbl.sum_active() : i.m_clients.size());
+        kv(o, "cluster_connections", "0");
+        // No --max-connections is the descriptor table's size, which is the bound then.
+        kv(o, "maxclients", static_cast<uint64_t>(i.get_max_connections() ? i.get_max_connections() : cache_instance::MAX_FDS));
+        kv(o, "client_recent_max_input_buffer", in_max);
+        kv(o, "client_recent_max_output_buffer", out_max);
+        kv(o, "blocked_clients", i.m_blocked.size());
+        kv(o, "tracking_clients", i.m_trackers.size());
+        kv(o, "pubsub_clients", pubsub);
+        kv(o, "watching_clients", watching);
+        kv(o, "clients_in_timeout_table", timed);
+        kv(o, "total_watched_keys", distinct);
+        kv(o, "total_blocking_keys", i.m_wait_key.size() + i.m_stream_wait_key.size());
+        kv(o, "total_blocking_keys_on_nokey", "0");
+    }
+    if (on("memory", false))
+    {
+        section("Memory");
+        const uint64_t rss = rss_bytes();
+        const uint64_t sys = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        const uint64_t maxm = whole ? i.get_max_memory() : i.m_store.get_max_memory();
+        kv(o, "used_memory", used);
+        kv(o, "used_memory_human", human(used));
+        kv(o, "used_memory_rss", rss);
+        kv(o, "used_memory_rss_human", human(rss));
+        kv(o, "used_memory_peak", x.mem_peak);
+        kv(o, "used_memory_peak_human", human(x.mem_peak));
+        kvi(o, "used_memory_peak_time", x.mem_peak_s);
+        kvf(o, "used_memory_peak_perc", x.mem_peak ? 100.0 * static_cast<double>(used) / static_cast<double>(x.mem_peak) : 100.0, "%.2f%%");
+        kv(o, "used_memory_dataset", used);
+        kv(o, "total_system_memory", sys);
+        kv(o, "total_system_memory_human", human(sys));
+        kv(o, "maxmemory", maxm);
+        kv(o, "maxmemory_human", human(maxm));
+        auto pol = x.config.find("maxmemory-policy");
+        const auto ev = i.m_store.get_eviction();
+        kv(o, "maxmemory_policy", pol != x.config.end() ? pol->second
+                                  : ev == evict_none          ? "noeviction"
+                                  : ev == evict_allkeys_random ? "allkeys-random"
+                                                               : "allkeys-lru");
+        kvf(o, "mem_fragmentation_ratio", used ? static_cast<double>(rss) / static_cast<double>(used) : 0.0);
+        kvi(o, "mem_fragmentation_bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
+        kv(o, "mem_allocator", "libc");
+        kv(o, "lazyfree_pending_objects", "0");
+    }
+    if (on("persistence", false))
+    {
+        section("Persistence");
+        kv(o, "loading", "0");
+        kv(o, "async_loading", "0");
+        kv(o, "rdb_bgsave_in_progress", "0");
+        kvi(o, "rdb_last_save_time",
+            x.last_save_s ? x.last_save_s
+                          : std::chrono::duration_cast<std::chrono::seconds>(i.get_start_time().time_since_epoch()).count());
+        kv(o, "rdb_last_bgsave_status", "ok");
+        kv(o, "aof_enabled", i.m_journal.is_open() ? "1" : "0");
+        kv(o, "aof_rewrite_in_progress", "0");
+        kv(o, "aof_rewrite_scheduled", "0");
+        kv(o, "aof_last_bgrewrite_status", "ok");
+        kv(o, "aof_last_write_status", "ok");
+    }
+    if (on("stats", false))
+    {
+        section("Stats");
+        kv(o, "total_connections_received", fig.total_connections);
+        kv(o, "total_commands_processed", i.m_stat_commands);
+        kvi(o, "instantaneous_ops_per_sec", static_cast<int64_t>(x.ops_per_sec));
+        kv(o, "total_net_input_bytes", fig.bytes_in);
+        kv(o, "total_net_output_bytes", fig.bytes_out);
+        kvf(o, "instantaneous_input_kbps", x.in_kbps);
+        kvf(o, "instantaneous_output_kbps", x.out_kbps);
+        kv(o, "expired_keys", i.m_stat_keys_expired);
+        kv(o, "evicted_keys", i.m_store.evicted());
+        kv(o, "keyspace_hits", i.m_stat_get_hits);
+        kv(o, "keyspace_misses", i.m_stat_get_misses);
+        kv(o, "pubsub_channels", i.m_store.channel_count());
+        kv(o, "pubsub_patterns", i.m_store.patterns().size());
+        kv(o, "total_error_replies", i.m_stat_error_replies);
+        kv(o, "slowlog_commands_count", x.slow_logged);
+        kv(o, "slow_command_off_cpu_events", x.off_cpu_events);
+    }
+    if (on("replication", false))
+    {
+        section("Replication");
+        const auto f = server();
+        if (f.role == 2)
+        {
+            kv(o, "role", "slave");
+            const auto colon = f.leader.rfind(':');
+            kv(o, "master_host", colon == std::string_view::npos ? f.leader : f.leader.substr(0, colon));
+            kv(o, "master_port", colon == std::string_view::npos ? std::string_view("0") : f.leader.substr(colon + 1));
+            const bool up = i.m_master && i.m_master->synced;
+            kv(o, "master_link_status", up ? "up" : "down");
+            kv(o, "master_sync_in_progress", i.m_master && !i.m_master->synced ? "1" : "0");
+        }
+        else
+        {
+            kv(o, "role", "master");
+            size_t live = 0;
+            for (const auto& fl : i.m_followers) live += fl && !fl->dead && fl->fd >= 0;
+            kv(o, "connected_slaves", live);
+        }
+        kv(o, "master_failover_state", "no-failover");
+        kv(o, "master_replid", x.replid);
+        kv(o, "master_replid2", std::string(40, '0'));
+        kv(o, "master_repl_offset", "0");
+        kv(o, "second_repl_offset", "-1");
+        kv(o, "repl_backlog_active", "0");
+    }
+    if (on("cpu", false))
+    {
+        section("CPU");
+        rusage self{}, kids{}, th{};
+        getrusage(RUSAGE_SELF, &self);
+        getrusage(RUSAGE_CHILDREN, &kids);
+        getrusage(RUSAGE_THREAD, &th);
+        kvf(o, "used_cpu_sys", secs(self.ru_stime), "%.6f");
+        kvf(o, "used_cpu_user", secs(self.ru_utime), "%.6f");
+        kvf(o, "used_cpu_sys_children", secs(kids.ru_stime), "%.6f");
+        kvf(o, "used_cpu_user_children", secs(kids.ru_utime), "%.6f");
+        kvf(o, "used_cpu_sys_main_thread", secs(th.ru_stime), "%.6f");
+        kvf(o, "used_cpu_user_main_thread", secs(th.ru_utime), "%.6f");
+    }
+    if (on("modules", false) || has("module_list"))
+    {
+        section("Modules");
+        for (const auto& m : cache_module_list())
+            kv(o, "module", "name=" + std::string(m.first) + ",ver=" + std::to_string(m.second) +
+                                ",api=1,filters=0,usedby=[],using=[],options=[]");
+    }
+    if (on("commandstats", true))
+    {
+        section("Commandstats");
+        for (const auto& [name, st] : x.cmd_stats)
+        {
+            char b[160];
+            std::snprintf(b, sizeof b, "calls=%" PRIu64 ",usec=%" PRIu64 ",usec_per_call=%.2f,rejected_calls=%" PRIu64
+                          ",failed_calls=%" PRIu64,
+                          st.calls, st.usec, st.calls ? static_cast<double>(st.usec) / static_cast<double>(st.calls) : 0.0,
+                          st.rejected, st.failed);
+            kv(o, "cmdstat_" + name, b);
+        }
+    }
+    if (on("errorstats", false))
+    {
+        section("Errorstats");
+        for (const auto& [code, n] : i.m_error_codes) kv(o, "errorstat_" + code, "count=" + std::to_string(n));
+    }
+    if (on("latencystats", true))
+    {
+        section("Latencystats");
+        // The upper edge of the power-of-two bucket each percentile falls in, in microseconds.
+        static constexpr double pcts[] = {50, 99, 99.9};
+        for (const auto& [name, st] : x.cmd_stats)
+        {
+            if (!st.calls) continue;
+            std::string v;
+            for (double p : pcts)
+            {
+                const double need = p / 100.0 * static_cast<double>(st.calls);
+                uint64_t cum = 0;
+                size_t b = 0;
+                for (; b < std::size(st.hist); ++b)
+                {
+                    cum += st.hist[b];
+                    if (static_cast<double>(cum) >= need) break;
+                }
+                char t[64];
+                std::snprintf(t, sizeof t, "%sp%g=%.3f", v.empty() ? "" : ",", p,
+                              static_cast<double>(uint64_t{1} << std::min<size_t>(b, 39)));
+                v += t;
+            }
+            kv(o, "latency_percentiles_usec_" + name, v);
+        }
+    }
+    if (on("cluster", false))
+    {
+        section("Cluster");
+        kv(o, "cluster_enabled", i.m_cluster_on ? "1" : "0");
+    }
+    if (on("keyspace", false))
+    {
+        section("Keyspace");
+        if (keys > 0)
+        {
+            std::string line = "keys=" + std::to_string(keys);
+            // Deadlines are this shard's to count; on the shared port of several the keys alone are summed.
+            if (!whole)
+            {
+                size_t seen = 0;
+                const int64_t sum = i.m_store.ttl_sample_ms(64, seen);
+                line += ",expires=" + std::to_string(i.m_store.expires_count()) +
+                        ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=0";
+            }
+            kv(o, "db0", line);
+        }
+    }
+    return o;
+}

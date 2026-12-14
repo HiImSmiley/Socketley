@@ -34,6 +34,8 @@ struct ext_state
     bool off_cpu{true};
     // Logged commands that spent at least 10 ms of their time off the CPU (INFO slow_command_off_cpu_events).
     uint64_t off_cpu_events{0};
+    // Commands the slow log took since the last CONFIG RESETSTAT (INFO slowlog_commands_count).
+    uint64_t slow_logged{0};
 
     // LATENCY: per event, (unix seconds, ms) samples, the latest 160.
     int64_t latency_threshold_ms{0};
@@ -43,7 +45,7 @@ struct ext_state
     // Per command, its calls and time and a histogram of its microseconds by powers of two (LATENCY HISTOGRAM).
     struct cmd_stat
     {
-        uint64_t calls{0}, usec{0}, failed{0};
+        uint64_t calls{0}, usec{0}, failed{0}, rejected{0};
         uint64_t hist[40]{};
     };
     std::map<std::string, cmd_stat> cmd_stats;
@@ -62,6 +64,14 @@ struct ext_state
     int64_t hot_started_ms{0};
     uint64_t hot_k{10};
     bool hot_cpu_on{true}, hot_net_on{false};
+
+    // INFO: this runtime's run_id and replication id, and the last sample instantaneous_ops_per_sec is taken against.
+    std::string run_id, replid;
+    int64_t rate_at_us{0};
+    uint64_t rate_cmds{0}, rate_in{0}, rate_out{0};
+    double ops_per_sec{0}, in_kbps{0}, out_kbps{0};
+    uint64_t mem_peak{0};
+    int64_t mem_peak_s{0};
 
     // Unix ms of the last dump this runtime wrote (LASTSAVE).
     int64_t last_save_s{0};

@@ -10364,7 +10364,14 @@ bool cache_instance::process_resp(client_connection* conn)
             // One shard over RESP2 with nobody tracking is what process_resp_command and its routing pass straight
             // through, so it is called past them; the routed path forwards these bytes as they came.
             if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks))
+            {
+                m_rb_sent = false;
                 process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
+                // An error reply counted for INFO, as process_resp_command counts it.
+                if (SOCKETLEY_UNLIKELY(conn->response_buf.size() > rb_before && conn->response_buf[rb_before] == '-') &&
+                    !m_rb_sent)
+                    note_error_reply(std::string_view(conn->response_buf).substr(rb_before));
+            }
             else
                 process_resp_command(conn, cargs, argc);
             if (conn->response_buf.size() != rb_before)
@@ -10517,7 +10524,18 @@ void cache_instance::process_resp_command(client_connection* conn,
     }
     if (SOCKETLEY_LIKELY((conn->resp_proto != 3 && m_trackers.empty()) || argc <= 0 || m_r3_active))
     {
+        // Inside a RESP3 command's own run its caller counts the reply.
+        if (SOCKETLEY_UNLIKELY(m_r3_active))
+        {
+            process_resp_command_routed(conn, args, argc);
+            return;
+        }
+        const size_t at = conn->response_buf.size();
+        m_rb_sent = false;
         process_resp_command_routed(conn, args, argc);
+        // An error reply counted for INFO: one compare a command, the rest only on an error.
+        if (SOCKETLEY_UNLIKELY(conn->response_buf.size() > at && conn->response_buf[at] == '-') && !m_rb_sent)
+            note_error_reply(std::string_view(conn->response_buf).substr(at));
         return;
     }
     // A HELLO 3 connection: the command answers RESP2 as every command here does, and its reply is made RESP3 by
@@ -10546,6 +10564,8 @@ void cache_instance::process_resp_command(client_connection* conn,
             conn->response_buf.append(three_reply);
         }
     }
+    if (conn->response_buf.size() > mark && (conn->response_buf[mark] == '-' || conn->response_buf[mark] == '!'))
+        note_error_reply(std::string_view(conn->response_buf).substr(mark));
     if (!m_trackers.empty() || !m_tr_pending.empty() || m_tr_pending_all)
         tracking_after(conn, h, args, argc, mark);
     m_r3_active = false;
@@ -10836,7 +10856,7 @@ static void client_name_refused(std::string& rb)
 }
 
 // The Redis whose answers this cache gives, which HELLO and INFO name as their version.
-static constexpr std::string_view resp_dialect_version = "8.0.0";
+static constexpr std::string_view resp_dialect_version = cache_dialect_version;
 
 // The arity error Redis gives a CLIENT subcommand, which names it.
 static void client_arity(std::string& rb, std::string_view sub)
@@ -11298,6 +11318,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 std::string_view* qa = parsed.data() + at;
                 if (SOCKETLEY_UNLIKELY(m_ext_hooks)) ext_run_observed(conn, qa, counts[i], true);
                 else process_resp_command_local(conn, qa, counts[i]);
+                if (!rb.empty() && rb[0] == '-') note_error_reply(rb);
                 at += static_cast<size_t>(counts[i]);
                 // Under RESP3 each reply takes its own command's shape, as Redis 8's EXEC answers.
                 const uint32_t qh = fnv1a_lower(qa[0]);

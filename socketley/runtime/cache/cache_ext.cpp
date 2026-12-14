@@ -865,6 +865,7 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     }
     const bool was = m_in_hook;
     m_in_hook = true;
+    const size_t at = conn->response_buf.size();
     const int64_t cpu0 = x.timing ? thread_cpu_ns() : 0;
     const auto t0 = std::chrono::steady_clock::now();
     if (local) process_resp_command_local(conn, args, argc);
@@ -884,7 +885,15 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         }
     if (!x.timing || !known) return;
     auto& st = x.cmd_stats[name];
+    // A wrong count is refused before it runs in Redis, so it is a rejected call and not a call.
+    if (!fits)
+    {
+        ++st.rejected;
+        return;
+    }
     ++st.calls;
+    if (conn->response_buf.size() > at && (conn->response_buf[at] == '-' || conn->response_buf[at] == '!'))
+        ++st.failed;
     st.usec += static_cast<uint64_t>(us);
     int b = 0;
     while (b < 39 && (int64_t{1} << b) < us) ++b;
@@ -907,6 +916,7 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
             if (us - e.cpu_us >= 10000) ++x.off_cpu_events;
         }
         x.slowlog.push_front(std::move(e));
+        ++x.slow_logged;
         while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
     }
     ext_latency_add(info && has_flag(info->flags, "fast") ? "fast-command" : "command", us / 1000);

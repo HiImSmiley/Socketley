@@ -704,6 +704,9 @@ public:
     eviction_policy get_eviction() const { return m_eviction; }
     // How many keys the memory limit has evicted since the store was made.
     uint64_t evicted() const { return m_evicted; }
+    // How many keys carry a deadline, and a sample of up to `n` of their remaining milliseconds summed.
+    size_t expires_count() const { return m_expiry.size(); }
+    int64_t ttl_sample_ms(size_t n, size_t& seen) const;
     // Each evicted key's name appended to `log` while one is given and it holds fewer than evict_log_max, for an owner
     // that keeps something a key outside the store; a count ahead of the log says names were left out.
     static constexpr size_t evict_log_max = 65536;

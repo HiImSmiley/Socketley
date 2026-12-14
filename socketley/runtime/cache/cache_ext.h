@@ -13,6 +13,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "resp_parser.h"
 
@@ -208,4 +210,14 @@ struct resp_key_spec;
 // The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
                      std::vector<const resp_key_spec*>* specs = nullptr);
+// The Redis version this cache answers as, in HELLO and INFO.
+inline constexpr std::string_view cache_dialect_version = "8.0.0";
+// The modules Redis 8 ships, which this cache answers for itself: their names and versions, as MODULE LIST and INFO
+// give them.
+inline const std::vector<std::pair<std::string_view, int64_t>>& cache_module_list()
+{
+    static const std::vector<std::pair<std::string_view, int64_t>> m = {
+        {"timeseries", 81200}, {"search", 81201}, {"ReJSON", 81200}, {"vectorset", 1}, {"bf", 81200}};
+    return m;
+}
 std::string cache_peer_addr(int fd, bool local);
