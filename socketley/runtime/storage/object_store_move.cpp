@@ -482,14 +482,20 @@ void object_store::move_drop_old(std::shared_ptr<move_state> mv)
         lane_leave(mv->bname, mv->from);
     }
     const object_meta moved = mv->meta;
+    if (mv->record)
+        if (bucket* b = find_bucket(mv->bname))
+            b->seg_unmark_with_end.insert(mv->from);
     remove_local(mv->bname, mv->from, [this, mv](st s, bool)
     {
         if (!*mv->alive)
             return;
+        // The mark is ended by the tombstone's batch, or here when the removal wrote none.
+        bucket* b = find_bucket(mv->bname);
+        const bool owed = mv->record && b && b->seg_unmark_with_end.erase(mv->from);
         if (s == st::ok)
         {
             kill_in_move("removed", mv->from);
-            if (mv->record)
+            if (owed)
                 seg_unmark(mv->bname, mv->from);
         }
         // The rename is made once `to` is committed; a removal that failed leaves `from` a second name of it,

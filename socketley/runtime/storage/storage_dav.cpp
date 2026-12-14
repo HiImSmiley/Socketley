@@ -49,6 +49,8 @@ static_assert(app_dav == storage_run::app_dav_kind && app_nextcloud == storage_r
 constexpr uint64_t app_body_limit = 256 * 1024;
 // A folder's copy reads each of its objects whole, so one past this is refused rather than held.
 constexpr uint64_t tree_object_max = 256ull << 20;
+// A folder's renames and removals at once, each a chain of syncs on two shards that the many in flight share.
+constexpr size_t dav_light_inflight = 512;
 constexpr size_t   listing_max     = 100000;
 
 std::string_view last_name(std::string_view key)
@@ -2481,8 +2483,8 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
             }
         });
     };
-    // 32 at a time, which their syncs share; copies hold their objects whole, so they are as many as fit in one
-    // object's bound, and at least one.
+    // 32 copies at a time, which their syncs share, and as many as fit in one object's bound since they hold their
+    // objects whole; renames and removals hold no bytes here and run dav_light_inflight at once.
     w->next = [this, raw]()
     {
         if (raw->pumping)
@@ -2494,7 +2496,8 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
         do
         {
             raw->again = false;
-            while (raw->inflight < 32 && raw->at < raw->keys.size())
+            const size_t most = raw->removing || raw->renames ? dav_light_inflight : 32;
+            while (raw->inflight < most && raw->at < raw->keys.size())
             {
                 // Only a copy read whole holds its bytes here (one stored sealed, packed or in a tier).
                 const object_meta& km = raw->keys[raw->at].meta;

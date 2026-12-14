@@ -1602,6 +1602,8 @@ private:
         std::vector<std::pair<std::string, std::string>> seg_moves;
         // Records whose rename is under way: a second rename of one is busy, as a file's whose slot is written.
         std::unordered_set<std::string, string_hash, string_equal> seg_renaming;
+        // Old keys of renamed records whose tombstone, once written, ends their mark too, so no batch of its own does.
+        std::unordered_set<std::string, string_hash, string_equal> seg_unmark_with_end;
     };
 
     bucket* find_bucket(std::string_view name);
@@ -1705,8 +1707,9 @@ private:
     void seg_sync_dirs(bucket& b, std::vector<std::string> dirs, std::function<void(bool)> done = {});
     // Appends `key`'s record (`image`, or a tombstone when null) and runs `then(offset)` once it is durable, -1 when
     // the log failed.
+    // `also_end`, when given, is a second key whose tombstone goes in the same batch.
     void seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                    std::function<void(const seg_loc& at)> then, bool dead = false);
+                    std::function<void(const seg_loc& at)> then, bool dead = false, std::string_view also_end = {});
     // The log key of the mark a rename of the record `from` leaves until its old key is gone: no valid key starts so.
     static std::string seg_move_key(std::string_view from) { return "\xff" + std::string(from); }
     // The rename mark of `from` ended, not waited for: a start that still finds it only asks again.

@@ -2899,6 +2899,10 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
         // A record is ended by its tombstone, durable before the journal says the key is gone.
         if (bp->seg_at.contains(rm->key))
         {
+            // A renamed record's tombstone carries the end of its rename's mark, one write and one sync for both.
+            std::string unmark;
+            if (rm->cause == change_cause::renamed && bp->seg_unmark_with_end.erase(rm->key))
+                unmark = seg_move_key(rm->key);
             seg_append(*bp, rm->key, nullptr, when, [this, rm, done, journal_it](const seg_loc& at)
             {
                 if (!*rm->alive)
@@ -2909,7 +2913,7 @@ void object_store::remove_version_local(std::string_view bucket_name, std::strin
                     return;
                 }
                 journal_it(rm);
-            });
+            }, false, unmark);
             return;
         }
         std::string rel = object_rel_path(rm->key);

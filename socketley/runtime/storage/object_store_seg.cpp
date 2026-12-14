@@ -416,7 +416,7 @@ void object_store::encode_latest(std::string& out, const bucket& b, const std::s
 }
 
 void object_store::seg_append(bucket& b, const std::string& key, const std::string* image, int64_t mtime_ms,
-                              std::function<void(const seg_loc& at)> then, bool dead)
+                              std::function<void(const seg_loc& at)> then, bool dead, std::string_view also_end)
 {
     seglog::log* lg = seg_log(b);
     if (!lg)
@@ -428,6 +428,8 @@ void object_store::seg_append(bucket& b, const std::string& key, const std::stri
         ++m_seg_skipped;
     seglog::batch_builder bb(mtime_ms);
     bb.add(mtime_ms, key, false, image ? std::string_view(*image) : std::string_view{}, image == nullptr);
+    if (!also_end.empty())
+        bb.add(mtime_ms, also_end, false, {}, true);
     std::string batch = bb.finish();
     const uint64_t n = batch.size();
     // A full segment is sealed here, and the new one's directory entry synced before anything in it is answered.
