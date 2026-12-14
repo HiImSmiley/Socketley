@@ -760,6 +760,11 @@ void cmd_config(ext_ctx& c)
         // DUMP's compression, read by the store that writes the payload (rdbchecksum is fixed at start, as Redis's).
         const auto rc = x.config.find("rdbcompression");
         c.st.dump_options().compress = rc == x.config.end() || !ieq(rc->second, "no");
+        // The blocks a stream opens next, in Redis's sizes.
+        int64_t ne = 100, nb = 4096;
+        if (const auto e = x.config.find("stream-node-max-entries"); e != x.config.end()) pi64(e->second, ne);
+        if (const auto b = x.config.find("stream-node-max-bytes"); b != x.config.end()) parse_memory(b->second, nb);
+        c.st.stream_node_limits() = {static_cast<uint64_t>(std::max<int64_t>(ne, 0)), static_cast<size_t>(std::max<int64_t>(nb, 0))};
         return c.out.ok();
     }
     if (ieq(sub, "resetstat"))

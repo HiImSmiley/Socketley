@@ -1250,6 +1250,11 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         ++x.rrepl_depth;
         fed.assign(args, args + argc);
         if (argc > 1 && fnv1a_lower(args[0]) == fnv1a("increx")) ttl0 = m_store.expire_time(args[1], true);
+        if (argc > 4 && fnv1a_lower(args[0]) == fnv1a("hgetex"))
+        {
+            m_rrepl_pre.clear();
+            for (int i = 2; i < argc; ++i) m_rrepl_pre.push_back(m_store.member_ttl(args[1], args[i]));
+        }
     }
     const int64_t cpu0 = x.timing || hot ? thread_cpu_ns() : 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1269,8 +1274,12 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
                                fh == fnv1a("fcall_ro");
         const std::string_view reply = std::string_view(conn->response_buf).substr(std::min(at, conn->response_buf.size()));
         // PUBLISH changes nothing and is propagated all the same, as Redis does outside a cluster.
-        const bool forced = fh == fnv1a("publish") && !reply.empty() && reply[0] == ':';
-        if (!container && (m_write_seq != writes0 || forced)) rrepl_effects(fed, reply, ttl0, x.rrepl_pending);
+        // An XADD that answers an ID wrote, or found its IDMP id already there, which Redis propagates as well.
+        const bool forced = (fh == fnv1a("publish") && !reply.empty() && reply[0] == ':') ||
+                            (fh == fnv1a("xadd") && !reply.empty() && reply[0] == '$' && !reply.starts_with("$-1"));
+        m_rrepl_wrote = m_write_seq != writes0;
+        if (!container && (m_rrepl_wrote || forced)) rrepl_effects(fed, reply, ttl0, x.rrepl_pending);
+        m_rrepl_wrote = true;
         if (x.rrepl_depth == 0) rrepl_flush();
     }
     // HOTKEYS: the command's CPU and bytes to the keys it names (cache_core_c.cpp).

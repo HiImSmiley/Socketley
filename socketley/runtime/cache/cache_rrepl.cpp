@@ -49,7 +49,12 @@ bool read_reply(std::string_view b, size_t& i, rnode& n, int depth = 0)
     case '=':
     case '!':
         if (std::from_chars(line.data(), line.data() + line.size(), len).ec != std::errc()) return false;
-        if (len < 0) return true;
+        // A null bulk reads as RESP3's null, so an empty string stays apart from it.
+        if (len < 0)
+        {
+            n.t = '_';
+            return true;
+        }
         if (i + static_cast<size_t>(len) + 2 > b.size()) return false;
         n.s.assign(b.substr(i, static_cast<size_t>(len)));
         i += static_cast<size_t>(len) + 2;
@@ -93,6 +98,55 @@ bool has_opt(const std::vector<std::string>& a, size_t from, std::string_view lo
     for (size_t i = from; i < a.size(); ++i)
         if (ieq(a[i], lower_name)) return true;
     return false;
+}
+
+// The index of the count after a FIELDS or MEMBERS token at or past `from`, 0 when there is none.
+size_t names_at(const std::vector<std::string>& a, size_t from)
+{
+    for (size_t i = from; i + 1 < a.size(); ++i)
+        if (ieq(a[i], "fields") || ieq(a[i], "members")) return i + 1;
+    return 0;
+}
+
+bool time_opt(std::string_view o)
+{
+    return ieq(o, "ex") || ieq(o, "px") || ieq(o, "exat") || ieq(o, "pxat");
+}
+
+// Where an XADD or XTRIM keeps its trim's '~' (0 when the trim is exact or absent), its threshold and XADD's ID.
+struct xtrim_at
+{
+    size_t approx = 0, arg = 0, id = 0;
+    bool minid = false, idmp = false;
+};
+
+xtrim_at xtrim_args(const std::vector<std::string>& a, bool add)
+{
+    xtrim_at p;
+    for (size_t i = 2; i < a.size(); ++i)
+    {
+        const std::string& o = a[i];
+        if (ieq(o, "maxlen") || ieq(o, "minid"))
+        {
+            p.minid = ieq(o, "minid");
+            if (i + 1 < a.size() && (a[i + 1] == "~" || a[i + 1] == "="))
+            {
+                if (a[i + 1] == "~") p.approx = i + 1;
+                ++i;
+            }
+            p.arg = ++i;
+        }
+        else if (ieq(o, "limit")) ++i;
+        else if (add && ieq(o, "idmpauto")) { p.idmp = true; ++i; }
+        else if (add && ieq(o, "idmp")) { p.idmp = true; i += 2; }
+        else if (ieq(o, "nomkstream") || ieq(o, "keepref") || ieq(o, "delref") || ieq(o, "acked")) continue;
+        else if (add)
+        {
+            p.id = i;
+            break;
+        }
+    }
+    return p;
 }
 
 bool config_yes(const ext_state& x, const char* name)
@@ -205,6 +259,135 @@ void cache_instance::rrepl_effects(const std::vector<std::string>& a, std::strin
             v[2] = at_ms();
             v.push_back("ABSTTL");
         }
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hexpire") || h == fnv1a("hpexpire") || h == fnv1a("hexpireat") || h == fnv1a("hpexpireat") ||
+        h == fnv1a("sexpire") || h == fnv1a("spexpire") || h == fnv1a("sexpireat") || h == fnv1a("spexpireat"))
+    {
+        // The fields a deadline already past took out go as one deletion each, and the command as HPEXPIREAT
+        // (SPEXPIREAT) naming only the fields it set.
+        const bool hash = a[0][0] == 'h' || a[0][0] == 'H';
+        const size_t c = names_at(a, 3);
+        if (!parsed || !c) return;
+        std::vector<std::string> v(a.begin(), a.begin() + static_cast<long>(c) + 1);
+        for (size_t i = 0; i < r.k.size() && c + 1 + i < a.size(); ++i)
+        {
+            const std::string& f = a[c + 1 + i];
+            if (r.k[i].s == "2") out.push_back({hash ? "HDEL" : "SREM", key, f});
+            else if (r.k[i].s == "1") v.push_back(f);
+        }
+        if (v.size() == c + 1) return;
+        v[c] = std::to_string(v.size() - c - 1);
+        if (h != fnv1a("hpexpireat") && h != fnv1a("spexpireat"))
+        {
+            v[0] = hash ? "HPEXPIREAT" : "SPEXPIREAT";
+            v[2] = std::to_string(m_store.member_ttl(key, v[c + 1]));
+        }
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hpersist") || h == fnv1a("spersist"))
+    {
+        const size_t c = names_at(a, 2);
+        if (!parsed || !c) return;
+        std::vector<std::string> v(a.begin(), a.begin() + static_cast<long>(c) + 1);
+        for (size_t i = 0; i < r.k.size() && c + 1 + i < a.size(); ++i)
+            if (r.k[i].s == "1") v.push_back(a[c + 1 + i]);
+        if (v.size() == c + 1) return;
+        v[c] = std::to_string(v.size() - c - 1);
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hsetex") || h == fnv1a("saddex"))
+    {
+        const bool hash = h == fnv1a("hsetex");
+        const size_t c = names_at(a, 2);
+        if (!c || c + 1 >= a.size()) return out.push_back(a);
+        size_t t = 0;
+        for (size_t i = 2; i + 1 < c; ++i)
+            if (time_opt(a[i])) t = i;
+        if (!t) return out.push_back(a);
+        // A deadline already past took them out again, told as one deletion each.
+        const std::string& f1 = a[c + 1];
+        if (hash ? !m_store.hexists(key, f1) : !m_store.sismember(key, f1))
+        {
+            for (size_t i = c + 1; i < a.size(); i += hash ? 2 : 1) out.push_back({hash ? "HDEL" : "SREM", key, a[i]});
+            return;
+        }
+        std::vector<std::string> v(a);
+        v[t] = "PXAT";
+        v[t + 1] = std::to_string(m_store.member_ttl(key, f1));
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hgetex"))
+    {
+        // HPEXPIREAT or HPERSIST naming the fields it changed, or one HDEL each for a deadline already past.
+        const size_t c = names_at(a, 2);
+        if (!parsed || !c) return;
+        bool persist = false;
+        size_t t = 0;
+        for (size_t i = 2; i + 1 < c; ++i)
+            if (ieq(a[i], "persist")) persist = true;
+            else if (time_opt(a[i])) t = i;
+        std::vector<std::string> names;
+        for (size_t i = 0; i < r.k.size() && c + 1 + i < a.size(); ++i)
+        {
+            if (r.k[i].t == '_') continue;
+            const std::string& f = a[c + 1 + i];
+            const size_t was = c + 1 + i - 2;
+            if (persist)
+            {
+                if (was < m_rrepl_pre.size() && m_rrepl_pre[was] >= 0) names.push_back(f);
+            }
+            else if (t)
+            {
+                if (m_store.hexists(key, f)) names.push_back(f);
+                else out.push_back({"HDEL", key, f});
+            }
+        }
+        if (names.empty()) return;
+        std::vector<std::string> v{persist ? "HPERSIST" : "HPEXPIREAT", key};
+        if (!persist) v.push_back(std::to_string(m_store.member_ttl(key, names[0])));
+        v.push_back("FIELDS");
+        v.push_back(std::to_string(names.size()));
+        v.insert(v.end(), names.begin(), names.end());
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hgetdel"))
+    {
+        const size_t c = names_at(a, 2);
+        if (!c) return;
+        std::vector<std::string> v{"HDEL", key};
+        v.insert(v.end(), a.begin() + static_cast<long>(c) + 1, a.end());
+        return out.push_back(std::move(v));
+    }
+    if (h == fnv1a("hincrbyfloat"))
+    {
+        // The result, so a replica's float formatting cannot make it differ.
+        if (parsed && r.t == '$' && a.size() > 2) return out.push_back({"HSETEX", key, "KEEPTTL", "FIELDS", "1", a[2], r.s});
+        return out.push_back(a);
+    }
+    if (h == fnv1a("xadd") || h == fnv1a("xtrim"))
+    {
+        // The ID the cache chose, and an approximate trim as the exact one it came to.
+        const bool add = h == fnv1a("xadd");
+        if (add && (!parsed || r.t != '$')) return;
+        const xtrim_at p = xtrim_args(a, add);
+        const stream_log* s = m_store.stream_get(key);
+        std::vector<std::string> v(a);
+        // An IDMP repeat added nothing, and goes as it came.
+        if (add && p.idmp && !m_rrepl_wrote) return out.push_back(std::move(v));
+        if (p.approx && s)
+        {
+            v[p.approx] = "=";
+            if (!p.minid) v[p.arg] = std::to_string(s->size());
+            else
+            {
+                stream_id m = s->trimmed_top();
+                if (m.is_zero()) m = s->first_id();
+                else m.incr();
+                v[p.arg] = m.str();
+            }
+        }
+        if (add && p.id && (a[p.id] == "*" || a[p.id].ends_with("-*"))) v[p.id] = r.s;
         return out.push_back(std::move(v));
     }
     if (h == fnv1a("spop"))

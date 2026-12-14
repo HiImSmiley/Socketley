@@ -745,6 +745,8 @@ public:
         bool compress{true}, skip_check{false};
     };
     dump_opts& dump_options() { return m_dump; }
+    // stream-node-max-entries and stream-node-max-bytes, which every stream's next block follows.
+    stream_log::node_limits& stream_node_limits() { return m_stream_node; }
     restore_result restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     static void dump_value(const ext_value& v, std::string& out);
     // The value in Redis's RDB object format (cache_rdb.cpp): strings, lists, sets, sorted sets and hashes, false for
@@ -1316,6 +1318,7 @@ private:
     std::string_view encoding_read(std::string_view key) const;
     mutable bool m_enc_track{false};
     dump_opts m_dump;
+    stream_log::node_limits m_stream_node;
     // RESTORE of a payload in this cache's own format, and of one in Redis's.
     restore_result restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     restore_result restore_rdb(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);

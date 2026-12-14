@@ -178,7 +178,7 @@ uint64_t run_trim(stream_inner& st, const trim_args& t)
 // Redis's streamParseAddOrTrimArgsOrReply, answering the id's position or -1
 // with the error already written.
 // `obey` is a record's XADD, whose IDMP comes with the id its primary gave it.
-int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb, bool obey = false)
+int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb, uint64_t node_entries, bool obey = false)
 {
     using by = stream_log::trim_by;
     bool limit_given = false;
@@ -284,7 +284,11 @@ int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb, bool o
         }
     }
     else
-        t.spec.limit = t.spec.approx ? 100 * static_cast<int64_t>(stream_log::node_max_entries) : 0;
+    {
+        // A hundred blocks' worth, kept between 10000 and a million as Redis keeps it.
+        const uint64_t lim = node_entries == 0 ? 10000 : node_entries > 10000 ? 1000000 : 100 * node_entries;
+        t.spec.limit = t.spec.approx ? static_cast<int64_t>(lim) : 0;
+    }
     return i;
 }
 
@@ -383,7 +387,8 @@ struct stream_commands
         if (argc < 5) { err_arity(rb, "xadd"); return; }
         if (readonly()) return;
         trim_args t;
-        const int idpos = parse_trim(a, argc, true, t, rb, ci.m_stream_internal);
+        const int idpos = parse_trim(a, argc, true, t, rb, ci.m_store.stream_node_limits().entries,
+                                     ci.m_stream_internal);
         if (idpos < 0) return;
         const int fpos = idpos + 1;
         if (argc - fpos < 2 || (argc - fpos) % 2) { err_arity(rb, "xadd"); return; }
@@ -446,8 +451,9 @@ struct stream_commands
         }
 
         const size_t pairs = static_cast<size_t>(argc - fpos) / 2;
-        const size_t growth = s ? s->append_growth(id, a + fpos, pairs)
-                                : stream_inner{}.append_growth(id, a + fpos, pairs);
+        const stream_log::node_limits lim = ci.m_store.stream_node_limits();
+        const size_t growth = s ? s->append_growth(id, a + fpos, pairs, lim)
+                                : stream_inner{}.append_growth(id, a + fpos, pairs, lim);
         const bool made = !s;
         if (!s)                                        s = ci.m_store.stream_make(key, growth);
         else if (ci.m_store.stream_admit(key, growth)) s = ci.m_store.stream_find(key);
@@ -457,7 +463,7 @@ struct stream_commands
         uint64_t trimmed = 0;
         ci.m_store.stream_change(key, *s, [&](stream_inner& st) {
             if (made) st.idmp_defaults(idmp_setting("stream-idmp-duration"), idmp_setting("stream-idmp-maxsize"));
-            st.append(id, a + fpos, pairs);
+            st.append(id, a + fpos, pairs, lim);
             if (!t.idmp_pid.empty()) st.idmp_insert(t.idmp_pid, iid, id);
             if (t.spec.by != stream_log::trim_by::none) trimmed = run_trim(st, t);
         });
@@ -884,7 +890,7 @@ struct stream_commands
         if (argc < 4) { err_arity(rb, "xtrim"); return; }
         if (readonly()) return;
         trim_args t;
-        if (parse_trim(a, argc, false, t, rb) < 0) return;
+        if (parse_trim(a, argc, false, t, rb, ci.m_store.stream_node_limits().entries) < 0) return;
         bool bad = false;
         stream_inner* s = lookup(a[1], bad);
         if (bad) return;

@@ -1526,6 +1526,10 @@ public:
     // A LATENCY sample for `event` when it reached latency-monitor-threshold.
     void ext_latency_add(const std::string& event, int64_t ms);
 private:
+    // The deadlines HGETEX's fields had before it ran, which decide what its PERSIST propagates.
+    std::vector<int64_t> m_rrepl_pre;
+    // Whether the command whose effects are being told wrote anything, false for one propagated regardless.
+    bool m_rrepl_wrote{true};
     bool ext_route(client_connection* conn, std::string_view* args, int argc);
     // Every stream command, answered in RESP into `rb` whichever protocol asked.
     void stream_command(client_connection* conn, uint32_t h, std::string_view* args, int argc,

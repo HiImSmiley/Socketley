@@ -231,6 +231,80 @@ bg bzpopmin z 0
 zadd z 1 m
 bg blmpop 0 1 l2 RIGHT COUNT 2
 rpush l2 a b c
+---
+pre flushall
+xadd s1 * f v
+xadd s1 5-* f v
+xadd s1 9-1 f v
+xadd s2 NOMKSTREAM * f v
+xadd s1 MAXLEN ~ 1 9000000000000-* f v
+xadd s1 MAXLEN = 2 9000000000000-* f v
+xadd s1 MINID ~ 0-1 9000000000001-* f v
+xadd s1 MAXLEN ~ 2 LIMIT 10 9000000000001-* f v
+xtrim s1 MAXLEN 1
+xtrim s1 MAXLEN 5
+xadd s4 IDMP p1 i1 * f v
+xadd s4 IDMP p1 i1 * f v
+xadd s5 IDMPAUTO p2 * f v
+xadd s5 IDMPAUTO p2 * f v
+---
+pre flushall
+pre config set stream-node-max-entries 5
+xadd s3 1-1 f v
+xadd s3 2-1 f v
+xadd s3 3-1 f v
+xadd s3 4-1 f v
+xadd s3 5-1 f v
+xadd s3 6-1 f v
+xadd s3 7-1 f v
+xadd s3 8-1 f v
+xadd s3 9-1 f v
+xadd s3 10-1 f v
+xadd s3 11-1 f v
+xadd s3 12-1 f v
+xtrim s3 MAXLEN ~ 6
+xtrim s3 MAXLEN ~ 6
+xtrim s3 MINID ~ 11-0
+xadd s3 MINID ~ 12-0 13-* f v
+xadd s3 MAXLEN ~ 1 ACKED 13-* f v
+xadd s3 MAXLEN ~ 1 13-* f v
+---
+pre flushall
+pre config set stream-node-max-entries 100
+pre hset h a 1 b 2 c 3
+hexpire h 100 fields 2 a nosuch
+hpexpire h 100000 fields 1 b
+hexpireat h 4000000000 fields 1 c
+hpexpireat h 4000000000123 NX fields 1 c
+hpersist h fields 1 a
+hsetex h EX 100 fields 1 d 4
+hsetex h PX 100000 fields 2 e 5 f 6
+hsetex h EXAT 4000000000 fields 1 g 7
+hsetex h KEEPTTL fields 1 d 44
+hsetex h fields 1 i 9
+hgetex h EX 100 fields 1 b
+hgetex h PXAT 4000000000123 fields 1 b
+hgetex h PERSIST fields 1 b
+hgetex h fields 1 b
+hgetdel h fields 1 e
+hexpire h 0 fields 1 c
+hpexpire h 100000 fields 1 nosuch
+hincrbyfloat h n 1.5
+hincrbyfloat h n 0.25
+hsetex h PXAT 1 fields 1 old 1
+---
+pre flushall
+pre sadd s a b c
+sexpire s 100 members 2 a nosuch
+spexpire s 100000 members 1 b
+sexpireat s 4000000000 members 1 c
+spersist s members 1 a
+saddex s EX 100 members 1 d
+saddex s PX 100000 members 2 e f
+saddex s EXAT 4000000000 members 1 g
+saddex s KEEPTTL members 1 d
+saddex s members 1 h
+sexpire s 0 members 1 c
 IN
 cat > "$WORK/gold" <<'GOLD'
 RDB checksum holds
@@ -313,6 +387,71 @@ zadd z 1 m
 ZPOPMIN z
 rpush l2 a b c
 RPOP l2 2
+---
+RDB checksum holds
+SELECT 0
+xadd s1 <ms>-0 f v
+xadd s1 MAXLEN = 2 9000000000000-0 f v
+xadd s1 MAXLEN = 2 9000000000000-1 f v
+xadd s1 MINID = 9000000000000-0 9000000000001-0 f v
+xadd s1 MAXLEN = 4 LIMIT 10 9000000000001-1 f v
+xtrim s1 MAXLEN 1
+xadd s4 IDMP p1 i1 <ms>-0 f v
+xadd s4 IDMP p1 i1 * f v
+xadd s5 IDMPAUTO p2 <ms>-0 f v
+xadd s5 IDMPAUTO p2 * f v
+---
+RDB checksum holds
+SELECT 0
+xadd s3 1-1 f v
+xadd s3 2-1 f v
+xadd s3 3-1 f v
+xadd s3 4-1 f v
+xadd s3 5-1 f v
+xadd s3 6-1 f v
+xadd s3 7-1 f v
+xadd s3 8-1 f v
+xadd s3 9-1 f v
+xadd s3 10-1 f v
+xadd s3 11-1 f v
+xadd s3 12-1 f v
+xtrim s3 MAXLEN = 7
+xtrim s3 MINID = 10-2
+xadd s3 MINID = 11-1 13-0 f v
+xadd s3 MAXLEN = 1 ACKED 13-1 f v
+xadd s3 MAXLEN = 2 13-2 f v
+---
+RDB checksum holds
+SELECT 0
+HPEXPIREAT h <ms> fields 1 a
+HPEXPIREAT h <ms> fields 1 b
+HPEXPIREAT h 4000000000000 fields 1 c
+hpersist h fields 1 a
+hsetex h PXAT <ms> fields 1 d 4
+hsetex h PXAT <ms> fields 2 e 5 f 6
+hsetex h PXAT 4000000000000 fields 1 g 7
+hsetex h KEEPTTL fields 1 d 44
+hsetex h fields 1 i 9
+HPEXPIREAT h <ms> FIELDS 1 b
+HPEXPIREAT h 4000000000123 FIELDS 1 b
+HPERSIST h FIELDS 1 b
+HDEL h e
+HDEL h c
+HSETEX h KEEPTTL FIELDS 1 n 1.5
+HSETEX h KEEPTTL FIELDS 1 n 1.75
+HDEL h old
+---
+RDB checksum holds
+SELECT 0
+SPEXPIREAT s <ms> members 1 a
+SPEXPIREAT s <ms> members 1 b
+SPEXPIREAT s 4000000000000 members 1 c
+spersist s members 1 a
+saddex s PXAT <ms> members 1 d
+saddex s PXAT <ms> members 2 e f
+saddex s PXAT 4000000000000 members 1 g
+saddex s members 1 h
+SREM s c
 ---
 GOLD
 python3 "$WORK/replstream.py" "$P" < "$WORK/cases" > "$WORK/got" 2>&1

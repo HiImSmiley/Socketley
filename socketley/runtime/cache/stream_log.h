@@ -167,6 +167,14 @@ public:
     static constexpr uint32_t node_max_entries = 100;
     static constexpr size_t   node_max_bytes   = 4096;
 
+    // When an append opens a new block: stream-node-max-entries and stream-node-max-bytes, 0 for no limit, the bytes
+    // never past 1 GiB as Redis's listpacks are not.
+    struct node_limits
+    {
+        uint64_t entries{node_max_entries};
+        size_t   bytes{node_max_bytes};
+    };
+
     struct consumer
     {
         std::string_view    name;          // the key of the map it lives in
@@ -368,6 +376,8 @@ public:
     bool      empty()         const { return m_length == 0; }
     stream_id last_id()       const { return m_last; }
     stream_id max_deleted()   const { return m_max_deleted; }
+    // The highest id the last trim took out, zero when it took none: what a replica is told to trim below.
+    stream_id trimmed_top()   const { return m_trimmed_top; }
     uint64_t  entries_added() const { return m_entries_added; }
     size_t    block_count()   const { return m_blocks.size() - m_head; }
     // Every byte of heap the stream holds, its blocks, index and groups.
@@ -412,16 +422,21 @@ public:
     // the decision append() makes.
     size_t append_growth(stream_id id, const std::string_view* fv, size_t pairs) const
     {
-        const plan p = plan_append(id, fv, pairs);
+        return append_growth(id, fv, pairs, node_limits{});
+    }
+    size_t append_growth(stream_id id, const std::string_view* fv, size_t pairs, const node_limits& lim) const
+    {
+        const plan p = plan_append(id, fv, pairs, lim);
         size_t g = heap(p.new_cap) - heap(p.old_cap);
         if (p.new_block) g += index_growth();
         return g;
     }
 
     // One entry at `id`, which the caller has checked is above last_id().
-    void append(stream_id id, const std::string_view* fv, size_t pairs)
+    void append(stream_id id, const std::string_view* fv, size_t pairs) { append(id, fv, pairs, node_limits{}); }
+    void append(stream_id id, const std::string_view* fv, size_t pairs, const node_limits& lim)
     {
-        const plan p = plan_append(id, fv, pairs);
+        const plan p = plan_append(id, fv, pairs, lim);
         if (p.new_block)
             open_block(id, fv, pairs, p.new_cap);
         block& b = m_blocks.back();
@@ -530,6 +545,7 @@ public:
     // entries from the front of the next.
     uint64_t trim(const trim_spec& t)
     {
+        m_trimmed_top = {};
         if (t.by == trim_by::none) return 0;
         uint64_t deleted = 0;
         while (m_head < m_blocks.size())
@@ -542,6 +558,7 @@ public:
                                                        : bk.last < t.minid;
             if (whole)
             {
+                m_trimmed_top = bk.last;
                 m_length -= entries;
                 deleted += entries;
                 drop_block(m_head);
@@ -557,6 +574,7 @@ public:
                 entry en;
                 const char* q = decode(bk, p, en);
                 if (t.by == trim_by::minid && en.id >= t.minid) break;
+                m_trimmed_top = en.id;
                 p = q;
                 ++n;
             }
@@ -597,6 +615,7 @@ public:
     // What goes is not a tombstone, so max_deleted() stays.
     uint64_t trim_refs(const trim_spec& t, bool acked)
     {
+        m_trimmed_top = {};
         if (t.by == trim_by::none) return 0;
         uint64_t deleted = 0;
         const stream_id keep = m_max_deleted;
@@ -633,6 +652,7 @@ public:
                 --len;
             }
             for (const stream_id& id : gone) erase(id);
+            if (!gone.empty()) m_trimmed_top = gone.back();
             deleted += gone.size();
             if (stop) break;
         }
@@ -1380,13 +1400,15 @@ private:
 
     // Whether an append opens a block and what it writes, the one decision
     // append() and append_growth() both follow.
-    plan plan_append(stream_id id, const std::string_view* fv, size_t pairs) const
+    plan plan_append(stream_id id, const std::string_view* fv, size_t pairs, const node_limits& lim) const
     {
+        constexpr size_t most = size_t{1} << 30;
+        const size_t max_bytes = lim.bytes == 0 || lim.bytes > most ? most : lim.bytes;
         size_t raw = 0;
         for (size_t i = 0; i < 2 * pairs; ++i) raw += fv[i].size();
         const block* t = m_head < m_blocks.size() ? &m_blocks.back() : nullptr;
         plan p{};
-        p.new_block = !t || t->used + raw >= node_max_bytes || t->live + t->dead >= node_max_entries;
+        p.new_block = !t || t->used + raw >= max_bytes || (lim.entries && t->live + t->dead >= lim.entries);
         p.same = p.new_block || same_fields(*t, fv, pairs);
         const stream_id base = p.new_block ? id : t->base;
         size_t e = 1 + var_len(id.ms - base.ms) + var_len(id.seq);
@@ -1667,6 +1689,7 @@ private:
     uint64_t                   m_entries_added{0};
     stream_id                  m_last;
     stream_id                  m_last_live;
+    stream_id                  m_trimmed_top;
     stream_id                  m_max_deleted;
     std::unique_ptr<group_map> m_groups;
     std::unique_ptr<idmp_state> m_idmp;           // none until a producer or a setting needs one
