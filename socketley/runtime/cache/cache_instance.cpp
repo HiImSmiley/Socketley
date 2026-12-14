@@ -3996,6 +3996,13 @@ bool cache_instance::slot_render(const slot_tag& tag, const socketley::ipc::firs
             return resp && core_b_merge(tag.merge, v.data(), v.size(), out);
         }
 
+        case cache_merge::gather:
+        {
+            std::vector<std::string_view> v;
+            for (const auto& p : parts) v.emplace_back(p);
+            return resp && ext_gather_merge(v.data(), v.size(), out);
+        }
+
         case cache_merge::key_list:
         {
             if (resp)

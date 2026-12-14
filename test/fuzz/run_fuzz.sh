@@ -257,6 +257,7 @@ declare -A CORPUS=(
     [fuzz_state_json]=statejson
     [fuzz_json_path]=jsonpath
     [fuzz_prob]=prob
+    [fuzz_ts_label_filter]=tslabelfilter
     [fuzz_cache_rules]=cacherules
     [fuzz_edit_merge]=editmerge
     [fuzz_ws_reassembly]=wsreassembly

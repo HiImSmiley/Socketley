@@ -569,6 +569,13 @@ void cmd_config(ext_ctx& c)
                 if (!why.empty()) return fail(why);
                 continue;
             }
+            // The time series' settings are checked by their family (cache_ts.cpp).
+            if (name.starts_with("ts-"))
+            {
+                std::string why, stored;
+                if (!ext_config_ts(name, v, why, stored)) return fail(why);
+                continue;
+            }
             // The type each parameter has, read off its default: a yes/no, a number, or free text.
             const std::string& d = def->second;
             if ((d == "yes" || d == "no") && !ieq(v, "yes") && !ieq(v, "no"))
@@ -603,7 +610,10 @@ void cmd_config(ext_ctx& c)
             const std::string name = config_canonical(lower(c.a[i]));
             const std::string v(c.a[i + 1]);
             int64_t n = 0;
-            if (name == "notify-keyspace-events")
+            std::string why, stored;
+            if (name.starts_with("ts-") && ext_config_ts(name, v, why, stored))
+                x.config[name] = stored;
+            else if (name == "notify-keyspace-events")
             {
                 uint32_t f = 0;
                 for (char ch : v) f |= notify_bit(ch);
@@ -663,7 +673,7 @@ void cmd_config(ext_ctx& c)
                 x.config[name] = v;
                 core_c_requirepass(c.ci, v);
             }
-            else if (std::string why, stored; cache_prob_config(name, v, why, stored))
+            else if (cache_prob_config(name, v, why, stored))
                 x.config[name] = stored;
             else
                 x.config[name] = v;

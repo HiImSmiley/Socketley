@@ -1151,6 +1151,42 @@ project "test_lru_index"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: shard_slots ───
+--
+-- Header-only: the slots the shards of a runtime take turns on, across forked processes.
+
+project "test_shard_slots"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files { "test/unit/test_shard_slots.cpp" }
+    links { "pthread" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Test: a shield's ban table, without a daemon ───
 
 project "test_shield_bans"
@@ -1222,42 +1258,6 @@ project "test_shield_challenge"
         defines { "NDEBUG" }
         optimize "Full"
     filter {}
-    filter "configurations:Sanitize"
-        defines { "DEBUG" }
-        symbols "On"
-        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
-        linkoptions { "-fsanitize=address,undefined" }
-    filter {}
-
--- ─── Test: shard_slots ───
---
--- Header-only: the slots the shards of a runtime take turns on, across forked processes.
-
-project "test_shard_slots"
-    kind "ConsoleApp"
-    language "C++"
-    cppdialect "C++latest"
-    targetdir ("bin/%{cfg.buildcfg}")
-    location("%{wks.location}")
-
-    includedirs {
-        "thirdparty/doctest",
-        "socketley"
-    }
-
-    files { "test/unit/test_shard_slots.cpp" }
-    links { "pthread" }
-
-    filter "configurations:Debug"
-        defines { "DEBUG" }
-        symbols "On"
-    filter {}
-
-    filter "configurations:Release"
-        defines { "NDEBUG" }
-        optimize "Full"
-    filter {}
-
     filter "configurations:Sanitize"
         defines { "DEBUG" }
         symbols "On"
@@ -5294,6 +5294,23 @@ project "fuzz_prob"
 
     files {
         "test/fuzz/fuzz_prob.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
+-- ─── Fuzz: the time series' label filters (TS.MGET, TS.MRANGE, TS.QUERYINDEX) ───
+
+project "fuzz_ts_label_filter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_ts_label_filter.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h"
     }

@@ -259,7 +259,8 @@ enum class cache_merge : uint8_t
     run,        // a fast lane's run: its local replies, each sibling's spliced in where its commands stood
     names,      // pubsub channels: the shards' names, each once
     names_count,// pubsub numpat: how many names the shards hold between them
-    pairs_sum   // pubsub numsub: name and count pairs, the counts added up
+    pairs_sum,  // pubsub numsub: name and count pairs, the counts added up
+    gather      // a module's filter command (TS.MGET...): each shard's findings, put together by its family
 };
 
 // What a command's parts are merged with, `single` for everything that has one

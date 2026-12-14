@@ -56,6 +56,8 @@ void core_c_script_end(cache_instance& ci);
 void core_c_hot_keys(const std::string_view* args, int argc, std::vector<std::string>& keys, uint64_t& in_bytes);
 void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64_t net_bytes, uint64_t us);
 bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc);
+// The parts of a gathering ext command (xf_gather) as its one reply, false when they do not read as such (cache_ext.cpp).
+bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out);
 void core_c_paused_due(cache_instance& ci, uint64_t seq);
 void core_c_requirepass(cache_instance& ci, std::string_view pass);
 // The ACL refusals counted so far: authentication, command, key and channel.
