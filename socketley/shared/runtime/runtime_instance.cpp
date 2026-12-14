@@ -1429,6 +1429,19 @@ socketley::shield::link* runtime_instance::shield_link() const
     return m_shield_link.get();
 }
 
+void runtime_instance::report_unnamed(int fd) const
+{
+    if (!m_shield.empty())
+        shield_link()->report_peer(socketley::shield::reason::tls_name, fd);
+}
+
+void runtime_instance::report_unnamed(const sockaddr_storage& peer) const
+{
+    socketley::ip_block who{};
+    if (!m_shield.empty() && socketley::shield::prefix_of(peer, who))
+        shield_link()->report_to(socketley::shield::reason::tls_name, who);
+}
+
 bool runtime_instance::admit_connection(int fd)
 {
     // A banned address is closed before anything else is spent on it; the ban file is looked at once in 100 ms.

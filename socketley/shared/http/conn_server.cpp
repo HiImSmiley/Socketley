@@ -897,6 +897,8 @@ bool conn_server::tls_in(const std::shared_ptr<server_conn>& c, const char* p, s
         const int r = tls_context::do_handshake(c->ssl);
         if (r < 0)
         {
+            if (tls_context::turned_away(c->ssl))
+                m_rt.report_unnamed(c->fd);
             tls_context::send_refusal(c->ssl, c->fd);
             return false;
         }

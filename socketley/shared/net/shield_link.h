@@ -105,6 +105,8 @@ public:
     // Told to the shield, dropped when it does not run.
     void report_to(reason r, const ip_block& who);
     void report_to(reason r, std::string_view address_text);
+    // The same of the peer of `fd`, nothing for a socket with none.
+    void report_peer(reason r, int fd);
 
     // Whether the ban file was there at the last look: the shield runs, or ran and left its last word.
     bool attached() const { return m_attached; }

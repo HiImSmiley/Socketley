@@ -617,6 +617,8 @@ void mqtt_run::tls_in(conn& c, const char* p, size_t n)
         if (r < 0)
         {
             ++m_tls_failures;
+            if (tls_context::turned_away(c.ssl))
+                m_owner.report_unnamed(c.fd);
             close_conn(c);
             return;
         }

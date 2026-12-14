@@ -12406,6 +12406,8 @@ void proxy_instance::tls_feed(Conn* conn, const char* data, size_t len)
         const int r = tls_context::do_handshake(conn->ssl);
         if (SOCKETLEY_UNLIKELY(r < 0))
         {
+            if (tls_context::turned_away(conn->ssl))
+                report_unnamed(conn->fd);
             // Closing but not silently, because the alert is the only
             // diagnosis the other end gets -- and on the backend leg this is
             // also where a certificate is rejected, answered 502 rather than

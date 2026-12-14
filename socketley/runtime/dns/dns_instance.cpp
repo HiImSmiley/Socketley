@@ -1554,7 +1554,10 @@ bool dns_run::tls_in(const std::shared_ptr<tcp_conn>& c, std::string_view raw, s
         {
             // A hello turned away for its name is counted as that, and told so by its alert.
             if (tls_context::turned_away(c->ssl))
+            {
+                m_owner.report_unnamed(c->fd);
                 tls_context::send_refusal(c->ssl, c->fd);
+            }
             else
                 ++m_c.dot_handshake_failed;
             return false;

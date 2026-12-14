@@ -421,6 +421,15 @@ bool link::banned_fd(int fd)
     return banned(peer);
 }
 
+void link::report_peer(reason r, int fd)
+{
+    sockaddr_storage peer{};
+    socklen_t len = sizeof peer;
+    ip_block who{};
+    if (fd >= 0 && ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0 && prefix_of(peer, who))
+        report_to(r, who);
+}
+
 void link::report_to(reason r, const ip_block& who)
 {
     if (m_shield.empty() || (who.family != AF_INET && who.family != AF_INET6))

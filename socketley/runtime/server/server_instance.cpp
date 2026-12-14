@@ -3908,6 +3908,8 @@ void server_instance::tls_feed(server_connection* conn, const char* data, size_t
         const int r = tls_context::do_handshake(conn->ssl);
         if (SOCKETLEY_UNLIKELY(r < 0))
         {
+            if (tls_context::turned_away(conn->ssl))
+                report_unnamed(conn->fd);
             // Closing but not silently, because the alert is the only
             // diagnosis the other end gets and tls_flush puts it on the wire
             // before the teardown.

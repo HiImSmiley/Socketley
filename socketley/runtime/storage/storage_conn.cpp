@@ -1586,6 +1586,8 @@ void storage_run::tls_in(const std::shared_ptr<conn>& c, const char* data, size_
             // The alert is the only diagnosis the peer gets, and a plaintext
             // client arrives here too and is refused rather than downgraded.
             ++m_c.tls_failures;
+            if (tls_context::turned_away(c->ssl))
+                m_owner.report_unnamed(c->fd);
             if (!c->wr_pending && tls_encrypt(c) && c->fd >= 0 && c->wbuf.size() > c->woff)
             {
                 // One try, without waiting: the connection is going either way.
