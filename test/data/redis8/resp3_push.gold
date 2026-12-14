@@ -1,0 +1,94 @@
+tracking ('str', 'OK')
+subscribe [['Push', ('str', 'psubscribe'), ('str', '__keyspace@0__:*'), ('int', 1)], ['Push', ('str', 'psubscribe'), ('str', '__keyevent@0__:*'), ('int', 2)]]
+read JSON.GET j $.a -> ok
+write JSON.NUMINCRBY j $.a 1 -> ('str', '[2]')
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'j')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:j'), ('str', 'json.numincrby')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:json.numincrby'), ('str', 'j')]
+read JSON.TYPE j $.b -> ok
+write JSON.ARRAPPEND j $.b 3 -> ['list', ('int', 3)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'j')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:j'), ('str', 'json.arrappend')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:json.arrappend'), ('str', 'j')]
+read JSON.GET j -> ok
+write JSON.DEL j $.a -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'j')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:j'), ('str', 'json.del')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:json.del'), ('str', 'j')]
+read TS.GET t -> ok
+write TS.ADD t 1 1.5 -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 't')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:t'), ('str', 'ts.add')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:ts.add'), ('str', 't')]
+read TS.RANGE t - + -> ok
+write TS.DEL t 0 10 -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 't')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:t'), ('str', 'ts.del')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:ts.del'), ('str', 't')]
+read BF.EXISTS bf x -> ok
+write BF.ADD bf x -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'bf')]]
+read CF.EXISTS cf x -> ok
+write CF.ADD cf x -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'cf')]]
+read CF.COUNT cf x -> ok
+write CF.DEL cf x -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'cf')]]
+read CMS.QUERY cm a -> ok
+write CMS.INCRBY cm a 1 -> ['list', ('int', 1)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'cm')]]
+read TOPK.LIST tk -> ok
+write TOPK.ADD tk a -> ['list', ('NoneType', None)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'tk')]]
+read TDIGEST.MIN td -> ok
+write TDIGEST.ADD td 1 -> ('str', 'OK')
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'td')]]
+read TDIGEST.MAX td -> ok
+write TDIGEST.RESET td -> ('str', 'OK')
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'td')]]
+read VCARD v -> ok
+write VADD v VALUES 2 3 4 f -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'v')]]
+read VEMB v e -> ok
+write VREM v e -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'v')]]
+read VGETATTR v f -> ok
+write VSETATTR v f {"x":1} -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'v')]]
+read HGET h f -> ok
+write HEXPIRE h 100 FIELDS 1 f -> ['list', ('int', 1)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'h')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:h'), ('str', 'hexpire')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:hexpire'), ('str', 'h')]
+read HTTL h FIELDS 1 f -> ok
+write HPERSIST h FIELDS 1 f -> ['list', ('int', 1)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'h')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:h'), ('str', 'hpersist')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:hpersist'), ('str', 'h')]
+read HGETALL h -> ok
+write HSETEX h EX 100 FIELDS 1 g 3 -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'h')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:h'), ('str', 'hset')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:hset'), ('str', 'h')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:h'), ('str', 'hexpire')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:hexpire'), ('str', 'h')]
+read HLEN h -> ok
+write HGETDEL h FIELDS 1 g -> ['list', ('str', '3')]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'h')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:h'), ('str', 'hdel')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:hdel'), ('str', 'h')]
+read ARGET a 0 -> ok
+write ARSET a 1 y -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'a')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:a'), ('str', 'arset')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:arset'), ('str', 'a')]
+read ARLEN a -> ok
+write ARDEL a 0 -> ('int', 1)
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 'a')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:a'), ('str', 'ardel')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:ardel'), ('str', 'a')]
+read SISMEMBER s m -> ok
+write SEXPIRE s 100 MEMBERS 1 m -> ['list', ('int', 1)]
+  tracking ['Push', ('str', 'invalidate'), ['list', ('str', 's')]]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyspace@0__:*'), ('str', '__keyspace@0__:s'), ('str', 'sexpire')]
+  keyspace ['Push', ('str', 'pmessage'), ('str', '__keyevent@0__:*'), ('str', '__keyevent@0__:sexpire'), ('str', 's')]

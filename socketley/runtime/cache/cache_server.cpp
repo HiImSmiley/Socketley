@@ -651,8 +651,13 @@ void cmd_config(ext_ctx& c)
                 (!parse_memory(v, n) || n < 1024 * 1024))
                 return fail("argument must be between 1048576 and 9223372036854775807 inclusive");
             if ((name == "slowlog-log-slower-than" || name == "slowlog-max-len" || name == "latency-monitor-threshold" ||
-                 name == "hll-sparse-max-bytes") && !pi64(v, n))
+                 name == "hll-sparse-max-bytes" || name == "slowlog-entry-max-argc" ||
+                 name == "slowlog-entry-max-string-len") && !pi64(v, n))
                 return fail("argument couldn't be parsed into an integer");
+            if (name == "slowlog-entry-max-argc" && (n < 2 || n > 2147483647))
+                return fail("argument must be between 2 and 2147483647 inclusive");
+            if (name == "slowlog-entry-max-string-len" && n < 1)
+                return fail("argument must be between 1 and 9223372036854775807 inclusive");
             if (name == "maxmemory-policy" &&
                 !(ieq(v, "noeviction") || ieq(v, "allkeys-lru") || ieq(v, "allkeys-random") || ieq(v, "allkeys-lfu") ||
                   ieq(v, "volatile-lru") || ieq(v, "volatile-lfu") || ieq(v, "volatile-random") ||
@@ -699,6 +704,11 @@ void cmd_config(ext_ctx& c)
                 x.slower_than_us = n;
                 x.timing = true;
                 c.ci.ext_hooks_update();
+            }
+            else if ((name == "slowlog-entry-max-argc" || name == "slowlog-entry-max-string-len") && pi64(v, n))
+            {
+                (name == "slowlog-entry-max-argc" ? x.slow_argc_max : x.slow_str_max) = n;
+                x.config[name] = std::to_string(n);
             }
             else if (name == "slowlog-max-len" && pi64(v, n))
             {
@@ -757,6 +767,11 @@ void cmd_config(ext_ctx& c)
         // DEL reads this switch on every call, so it is kept as a flag beside the table.
         const auto lud = x.config.find("lazyfree-lazy-user-del");
         c.ci.m_lazy_user_del = lud != x.config.end() && ieq(lud->second, "yes");
+        const auto luf = x.config.find("lazyfree-lazy-user-flush");
+        c.ci.m_lazy_user_flush = luf != x.config.end() && ieq(luf->second, "yes");
+        // The deletes the server makes itself are counted by the store, which makes them.
+        const auto yes = [&](const char* n) { const auto e = x.config.find(n); return e != x.config.end() && ieq(e->second, "yes"); };
+        c.st.lazy_free() = {yes("lazyfree-lazy-server-del"), yes("lazyfree-lazy-expire"), yes("lazyfree-lazy-eviction")};
         // DUMP's compression, read by the store that writes the payload (rdbchecksum is fixed at start, as Redis's).
         const auto rc = x.config.find("rdbcompression");
         c.st.dump_options().compress = rc == x.config.end() || !ieq(rc->second, "no");
@@ -770,6 +785,7 @@ void cmd_config(ext_ctx& c)
     if (ieq(sub, "resetstat"))
     {
         c.ci.m_stat_lazyfreed = 0;
+        c.st.lazyfreed() = 0;
         c.ci.m_stat_commands = 0;
         c.ci.m_stat_error_replies = 0;
         c.ci.m_stat_get_hits = 0;
@@ -780,7 +796,10 @@ void cmd_config(ext_ctx& c)
         auto& x = c.xs();
         x.cmd_stats.clear();
         x.slow_logged = 0;
+        x.slow_us_sum = 0;
+        x.slow_us_max = 0;
         x.off_cpu_events = 0;
+        x.loop_off_cpu_events = 0;
         return c.out.ok();
     }
     if (ieq(sub, "rewrite")) return c.out.err("ERR The server is running without a config file");
@@ -869,10 +888,12 @@ void cmd_restore(ext_ctx& c)
 {
     if (c.n < 4) return c.out.arity(lower(c.a[0]));
     int64_t ttl = 0;
-    bool replace = false, abs = false;
+    bool replace = false, abs = false, whole = false;
     for (int i = 4; i < c.n; ++i)
     {
         if (ieq(c.a[i], "replace")) replace = true;
+        // Only the cache's own copy may say so, never a client: it comes with no connection of its own.
+        else if (c.a[i] == cache_restore_whole && (!c.conn || c.conn->fd < 0)) whole = true;
         else if (ieq(c.a[i], "absttl")) abs = true;
         else if ((ieq(c.a[i], "idletime") || ieq(c.a[i], "freq")) && i + 1 < c.n)
         {
@@ -906,7 +927,7 @@ void cmd_restore(ext_ctx& c)
             return c.out.ok();
         }
     }
-    switch (c.st.restore_key(c.a[1], c.a[3], ttl, replace))
+    switch (c.st.restore_key(c.a[1], c.a[3], ttl, replace, whole))
     {
         case cache_store::restore_result::busy: return c.out.err("BUSYKEY Target key name already exists.");
         case cache_store::restore_result::bad_payload: return c.out.err("ERR DUMP payload version or checksum are wrong");

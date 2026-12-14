@@ -184,7 +184,8 @@ assert_eq "$(send_to "$PLAIN_PORT" 'replicate')" "ok" "an edited plain cache sti
 # ─── THE FULL SYNC CARRIES MILLISECONDS ──────────────────────────────────────
 # Asserted on the emitted text rather than on the follower's TTL, because a
 # follower applies the dump a moment after it was built and a comparison cannot
-# tell truncation from transmission delay.
+# tell truncation from transmission delay.  The deadline goes as a unix
+# millisecond (PEXPIREAT), so the time the copy spends in transit is not added.
 send_to "$LEADER_PORT" 'set dumpkey dumpvalue' >/dev/null
 send_to "$LEADER_PORT" 'pexpire dumpkey 30500' >/dev/null
 sleep 0.3
@@ -193,29 +194,31 @@ sleep 0.3
 # assertions and exit 0.
 DUMP=$(printf 'replicate\n' | timeout 3 nc 127.0.0.1 "$LEADER_PORT" 2>/dev/null | tr -d '\r' || true)
 
+NOW_MS=$(date +%s%3N)
 TOTAL=$((TOTAL+1))
-if grep -qE '^pexpire dumpkey [0-9]+$' <<<"$DUMP"; then PASS=$((PASS+1))
+if grep -qE '^pexpireat dumpkey [0-9]+$' <<<"$DUMP"; then PASS=$((PASS+1))
 else
     FAIL=$((FAIL+1))
-    echo "  FAIL [the full sync emits a millisecond TTL]"
-    echo "        TTL lines in the dump: $(grep -E '^(p?expire) dumpkey' <<<"$DUMP" | tr '\n' ' ')"
+    echo "  FAIL [the full sync emits a millisecond deadline]"
+    echo "        TTL lines in the dump: $(grep -E '^(p?expire(at)?) dumpkey' <<<"$DUMP" | tr '\n' ' ')"
 fi
 
-# And the seconds form is gone, or both could be present and the assertion above
-# would pass on a dump that still truncates.
+# And the seconds forms are gone, or both could be present and the assertion
+# above would pass on a dump that still truncates.
 TOTAL=$((TOTAL+1))
-if grep -qE '^expire dumpkey ' <<<"$DUMP"; then
+if grep -qE '^expire(at)? dumpkey ' <<<"$DUMP"; then
     FAIL=$((FAIL+1))
-    echo "  FAIL [the seconds form is no longer emitted]: $(grep -E '^expire dumpkey ' <<<"$DUMP")"
+    echo "  FAIL [the seconds form is no longer emitted]: $(grep -E '^expire(at)? dumpkey ' <<<"$DUMP")"
 else PASS=$((PASS+1)); fi
 
-# The remainder really survived: 30500 ms cannot be a whole number of seconds.
-DUMP_MS=$(grep -oE '^pexpire dumpkey [0-9]+$' <<<"$DUMP" | awk '{print $3}' || true)
+# The deadline is the one PEXPIRE set: 30500 ms after it ran, which was at most a
+# few seconds before the copy was read.
+DUMP_AT=$(grep -oE '^pexpireat dumpkey [0-9]+$' <<<"$DUMP" | awk '{print $3}' || true)
 TOTAL=$((TOTAL+1))
-if [ -n "$DUMP_MS" ] && [ $((DUMP_MS % 1000)) -ne 0 ]; then PASS=$((PASS+1))
+if [ -n "$DUMP_AT" ] && [ $((DUMP_AT - NOW_MS)) -gt 20000 ] && [ $((DUMP_AT - NOW_MS)) -le 30500 ]; then PASS=$((PASS+1))
 else
     FAIL=$((FAIL+1))
-    echo "  FAIL [the sub-second remainder survived]: got '${DUMP_MS:-<none>}' ms"
+    echo "  FAIL [the deadline is PEXPIRE's own]: got '${DUMP_AT:-<none>}' at $NOW_MS"
 fi
 
 # An unknown option matched no case and fell through `default: break` reporting

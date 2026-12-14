@@ -373,6 +373,34 @@ R debug set-active-expire 1 >/dev/null
 eq "while a live watched key still aborts" \
    "$(R set lx 1 >/dev/null; printf 'WATCH lx\r\nFLUSHALL\r\nMULTI\r\nPING\r\nEXEC\r\n' | redis-cli -p "$P" | paste -sd'|')" "OK|OK|OK|QUEUED|"
 
+echo "--- lazyfreed_objects for a flush, the server's own deletes and a stream, as Redis 8.12.2 counts them ---"
+# The count one shell line leaves behind, from a zeroed counter.
+lz() { R config resetstat >/dev/null; eval "$1" >/dev/null 2>&1; sleep 0.1; lazyfreed; }
+two() { R set lza 1 >/dev/null; R set lzb 2 >/dev/null; }
+bigset() { R del "$1" >/dev/null; R sadd "$1" $(seq -f m%g 1 200) >/dev/null; }
+eq "FLUSHALL, FLUSHDB SYNC and FLUSHALL ASYNC count every key, an empty one none" \
+   "$(lz 'two; R flushall')|$(lz 'two; R flushdb sync')|$(lz 'two; R flushall async')|$(lz 'R flushall')" "2|2|2|0"
+eq "in MULTI and in a script only ASYNC does" \
+   "$(lz "two; printf 'MULTI\r\nFLUSHALL\r\nEXEC\r\n' | redis-cli -p $P")|$(lz "two; printf 'MULTI\r\nFLUSHALL ASYNC\r\nEXEC\r\n' | redis-cli -p $P")|$(lz "two; R eval 'redis.call(\"flushall\")' 0")" "0|2|0"
+R config set lazyfree-lazy-user-flush yes >/dev/null
+eq "and under lazyfree-lazy-user-flush no word as well, while SYNC still does not" \
+   "$(lz "two; printf 'MULTI\r\nFLUSHALL\r\nEXEC\r\n' | redis-cli -p $P")|$(lz "two; printf 'MULTI\r\nFLUSHALL SYNC\r\nEXEC\r\n' | redis-cli -p $P")" "2|0"
+R config set lazyfree-lazy-user-flush no >/dev/null
+eq "a 200-member set overwritten by SET counts nothing by default" "$(lz 'bigset lzs; R set lzs x')" "0"
+R config set lazyfree-lazy-server-del yes >/dev/null
+eq "and under lazyfree-lazy-server-del SET, MSET, RENAME, COPY REPLACE and SORT STORE over it count one each" \
+   "$(lz 'bigset lzs; R set lzs x')|$(lz 'bigset lzs; R mset lzs x')|$(lz 'bigset lzs; R set lzt 1; R rename lzt lzs')|$(lz 'bigset lzs; R set lzt 1; R copy lzt lzs replace')|$(lz 'bigset lzs; R rpush lzl 3 1; R sort lzl store lzs')" \
+   "1|1|1|1|1"
+R config set lazyfree-lazy-server-del no >/dev/null
+R config set lazyfree-lazy-expire yes >/dev/null
+eq "under lazyfree-lazy-expire a set past its deadline counts one, swept or looked up" \
+   "$(lz 'bigset lzs; R pexpire lzs 50; sleep 0.6')|$(lz 'R debug set-active-expire 0; bigset lzs; R pexpire lzs 10; sleep 0.05; R scard lzs; R debug set-active-expire 1')" "1|1"
+R config set lazyfree-lazy-expire no >/dev/null
+R config set stream-node-max-entries 5 >/dev/null
+eq "a stream of 200 blocks counts one when UNLINKed, one entry with a destroyed group none" \
+   "$(lz 'R del lzx; for j in $(seq 0 999); do echo "XADD lzx $j-1 f $j"; done | redis-cli -p $P; R xgroup create lzx g 0; R xreadgroup group g a count 2 streams lzx ">"; R unlink lzx')|$(lz 'R del lzy; R xadd lzy "*" a b; R xgroup create lzy g "\$"; R xgroup destroy lzy g; R unlink lzy')" "1|0"
+R config set stream-node-max-entries 100 >/dev/null
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

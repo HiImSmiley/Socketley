@@ -10818,6 +10818,16 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
     // Redis 8's newer commands go where their keys are, by Redis's key specs; keyless ones run here.
     if (SOCKETLEY_UNLIKELY(ext_owns(h)) && !conn->in_multi)
     {
+        // A subcommand's count is refused here too, before its owner is asked something it would not read alike.
+        if (argc >= 2)
+        {
+            std::string refusal;
+            if (cache_arity_refused(refusal, args, argc))
+            {
+                run_in_reply_order(conn, [&] { conn->response_buf.append(refusal); });
+                return;
+            }
+        }
         // Users, libraries, scripts and a pause are every shard's too (cache_core_c.cpp).
         if (core_c_route(*this, conn, h, args, argc))
             return;
@@ -11608,7 +11618,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 // Under RESP3 each reply takes its own command's shape, as Redis 8's EXEC answers.
                 const uint32_t qh = fnv1a_lower(qa[0]);
                 // A tracker's reads inside the transaction count as outside it, CACHING's word lasting through it.
-                if (SOCKETLEY_UNLIKELY(conn->tracking) && !conn->tr_bcast && cache_is_read_only(qh) &&
+                if (SOCKETLEY_UNLIKELY(conn->tracking) && !conn->tr_bcast && cache_flagged_readonly(qa, counts[i]) &&
                     (rb.empty() || rb[0] != '-') &&
                     (conn->tr_optin ? conn->tr_caching == 1 : conn->tr_optout ? conn->tr_caching != 0 : true))
                     tracking_note_read(conn, qh, qa, counts[i]);
@@ -12028,7 +12038,14 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         }
         case fnv1a("ping"):
         {
-            if (SOCKETLEY_LIKELY(argc <= 1))
+            // A RESP2 client in Pub/Sub mode is answered as a message would be: "pong" and the argument or nothing.
+            if (SOCKETLEY_UNLIKELY(conn->sub_count + conn->ssub_count != 0) && conn->resp_proto != 3 && argc <= 2)
+            {
+                resp::encode_array_header_into(rb, 2);
+                resp::encode_bulk_into(rb, "pong");
+                resp::encode_bulk_into(rb, argc == 2 ? args[1] : std::string_view{});
+            }
+            else if (SOCKETLEY_LIKELY(argc <= 1))
                 rb.append(resp::RESP_PONG, 7);
             else if (argc == 2)
                 resp::encode_bulk_into(rb, args[1]);
@@ -12590,6 +12607,11 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             const bool flush_sync = argc == 2 && fnv1a_lower(args[1]) == fnv1a("sync");
             if (argc > 2 || (argc == 2 && !flush_sync && fnv1a_lower(args[1]) != fnv1a("async")))
             { resp::encode_error_into(rb, "syntax error"); return; }
+            // Redis frees a flushed keyspace in the background and counts its keys, except for a client that cannot
+            // block (in MULTI or a script), where only ASYNC, or no word under lazyfree-lazy-user-flush, does.
+            const bool can_block = conn && !conn->in_exec && m_script_depth == 0;
+            const bool lazy = can_block || (argc == 2 && !flush_sync) || (argc == 1 && m_lazy_user_flush);
+            m_stat_lazyfreed += lazy ? m_store.size() : 0;
             m_store.flush_all(flush_sync);
             m_has_ttl_keys = false;
             repl(args, argc);
@@ -14175,6 +14197,7 @@ void cache_instance::forget_waiter(uint64_t seq)
     if (it == m_blocked.end())
         return;
     const blocked_pop& w = it->second;
+    if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->slow_held.empty())) slow_release(w.fd);
     auto& queues = w.stream ? m_stream_wait_key : m_wait_key;
     for (size_t i = 0; i < w.keys.size() && i < w.slots.size(); ++i)
     {

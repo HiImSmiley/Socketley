@@ -207,6 +207,8 @@ struct ks_state
     size_t xlen{0};
     // Whether each key's stream had the consumer a command names (XREADGROUP, XCLAIM, XAUTOCLAIM, DELCONSUMER).
     std::vector<bool> had_consumer;
+    // HDEL's fields that were there, for the subkey channels' list of what it removed.
+    std::vector<std::string_view> had_fields;
 };
 
 namespace
@@ -265,7 +267,7 @@ bool spec_readonly(const resp_command_info* info)
 
 void ks_scope::begin(cache_instance& ci, client_connection* conn, std::string_view* a, int n, uint32_t h)
 {
-    s = new ks_state{ &ci, conn, a, n, h, conn->response_buf.size(), 0, {}, {}, {}, false, 0, {} };
+    s = new ks_state{ &ci, conn, a, n, h, conn->response_buf.size(), 0, {}, {}, {}, false, 0, {}, {} };
     ++ci.m_ks_depth;
     cache_store& st = ci.m_store;
     cache_spec_keys(a, n, s->keys, false);
@@ -306,6 +308,15 @@ void ks_scope::begin(cache_instance& ci, client_connection* conn, std::string_vi
     {
         case fnv1a("smove"):
             if (n >= 4) s->had_member = st.sismember(a[2], a[3]);
+            break;
+        case fnv1a("hdel"):
+            if (const hash_inner* hp = st.hash_ptr(a[1]))
+                for (int i = 2; i < n; ++i)
+                {
+                    std::string_view v;
+                    const bool twice = std::find(s->had_fields.begin(), s->had_fields.end(), a[i]) != s->had_fields.end();
+                    if (!twice && hp->get(a[i], v)) s->had_fields.push_back(a[i]);
+                }
             break;
         case fnv1a("zadd"):
         {
@@ -350,7 +361,7 @@ void ks_scope::end()
     cache_store& st = ci.m_store;
     std::vector<cache_instance::ks_event> ev;
     // Evictions happen before Redis runs a command, so they are told first.
-    for (auto& k : ci.m_ks_evicted) ev.push_back({ nk_evicted, "evicted", std::move(k) });
+    for (auto& k : ci.m_ks_evicted) ev.push_back({ nk_evicted, "evicted", std::move(k), {} });
     ci.m_ks_evicted.clear();
 
     const std::string& rb = x.conn->response_buf;
@@ -371,8 +382,14 @@ void ks_scope::end()
             if (x.keys[i] == k) return x.pre[i];
         return "none";
     };
-    const auto e = [&](uint32_t cls, std::string_view event, std::string_view key) {
-        ev.push_back({ cls, std::string(event), std::string(key) });
+    const auto e = [&](uint32_t cls, std::string_view event, std::string_view key, std::vector<std::string> subs = {}) {
+        ev.push_back({ cls, std::string(event), std::string(key), std::move(subs) });
+    };
+    // Every other argument from `from` on: HSET's fields.
+    const auto every_other = [&](int from) {
+        std::vector<std::string> out;
+        for (int i = from; i < x.n; i += 2) out.emplace_back(x.a[i]);
+        return out;
     };
     const auto gone = [&](std::string_view k) { return pre(k) != "none" && !st.exists(k); };
     const auto made = [&](std::string_view k) {
@@ -385,8 +402,8 @@ void ks_scope::end()
         e(nk_overwrite, "overwritten", k);
         if (was != now) e(nk_typechange, "type_changed", k);
     };
-    const auto popped = [&](std::string_view k, std::string_view event, uint32_t cls) {
-        e(cls, event, k);
+    const auto popped = [&](std::string_view k, std::string_view event, uint32_t cls, std::vector<std::string> subs = {}) {
+        e(cls, event, k, std::move(subs));
         if (gone(k)) e(nk_generic, "del", k);
     };
     const std::string_view* a = x.a;
@@ -547,21 +564,21 @@ void ks_scope::end()
                 break;
             case fnv1a("hset"): case fnv1a("hmset"):
                 made(a[1]);
-                e(nk_hash, "hset", a[1]);
+                e(nk_hash, "hset", a[1], every_other(2));
                 break;
             case fnv1a("hsetnx"):
-                if (num() == 1) { made(a[1]); e(nk_hash, "hset", a[1]); }
+                if (num() == 1) { made(a[1]); e(nk_hash, "hset", a[1], {std::string(a[2])}); }
                 break;
             case fnv1a("hdel"):
-                if (num() > 0) popped(a[1], "hdel", nk_hash);
+                if (num() > 0) popped(a[1], "hdel", nk_hash, std::vector<std::string>(x.had_fields.begin(), x.had_fields.end()));
                 break;
             case fnv1a("hincrby"):
                 made(a[1]);
-                e(nk_hash, "hincrby", a[1]);
+                e(nk_hash, "hincrby", a[1], {std::string(a[2])});
                 break;
             case fnv1a("hincrbyfloat"):
                 made(a[1]);
-                e(nk_hash, "hincrbyfloat", a[1]);
+                e(nk_hash, "hincrbyfloat", a[1], {std::string(a[2])});
                 break;
             case fnv1a("zadd"):
             {
@@ -662,7 +679,12 @@ void cache_instance::ks_flush()
 {
     std::vector<ks_event> q;
     q.swap(m_ks_queue);
-    for (const auto& e : q) ks_publish(e.cls, e.event, e.key);
+    for (const auto& e : q)
+    {
+        if (e.subs.empty()) { ks_publish(e.cls, e.event, e.key); continue; }
+        const std::vector<std::string_view> subs(e.subs.begin(), e.subs.end());
+        ks_publish(e.cls, e.event, e.key, &subs);
+    }
 }
 
 // ─── SET with options, COPY ────────────────────────────────────────────────
@@ -676,7 +698,7 @@ bool cache_instance::set_any(std::string_view key, std::string_view value)
     if (t == "none" || t == "string") return false;
     // Another type is replaced whole; a blessing stays with the key, as Redis keeps it across an overwrite.
     const bool holy = m_store.blessed(key);
-    m_store.del(key);
+    m_store.del_replaced(key);
     if (!m_store.set(key, value)) return false;
     if (holy) m_store.bless(key, true);
     return true;
@@ -1732,7 +1754,7 @@ void sort_cmd(ext_ctx& c, bool ro)
     if (!res.empty())
     {
         const bool holy = c.st.blessed(store);
-        c.st.del(store);
+        c.st.del_replaced(store);
         for (const auto& v : res)
             if (c.st.push_len(store, v, false) == 0) break;
         if (holy) c.st.bless(store, true);
@@ -1746,7 +1768,7 @@ void sort_cmd(ext_ctx& c, bool ro)
     }
     else if (was != "none")
     {
-        c.st.del(store);
+        c.st.del_replaced(store);
         c.notify('g', "del", store);
         c.repl_as(store, { "del", store });
     }

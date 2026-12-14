@@ -785,8 +785,8 @@ series* create_series(ext_ctx& c, std::string_view key, const create_opts& o, bo
         dk += agg_upper[pr.agg];
         dk += '_';
         dk += std::to_string(pr.bucket);
-        // Under --shards a destination another shard owns is not made here, where nothing could reach it.
-        if (const auto f = c.server(); f.shards > 1 && cache_shard_of(dk, f.shards) != f.shard) continue;
+        // Under --shards a destination in another slot is not made, as Redis Cluster makes none: a rule joins one slot.
+        if (const auto f = c.server(); f.shards > 1 && cache_slot_of(dk) != cache_slot_of(key)) continue;
         bool wrong = false;
         if (c.st.ext_find(dk, ext_kind::timeseries, wrong) || wrong) continue;
         auto d = std::make_unique<series>();

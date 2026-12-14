@@ -5,7 +5,8 @@
 #
 #   Every core command fires the events Redis fires, in Redis's order and with its event names and classes (new,
 #   overwritten, type_changed, keymiss, expired and each command's own), the Redis 8 commands included; nothing is
-#   published while notify-keyspace-events is empty; and on --shards 4 a subscriber on any shard hears them all.
+#   published while notify-keyspace-events is empty; on --shards 4 a subscriber on any shard hears them all; and
+#   Redis 8.12's subkey channels name the fields and members each hash and member-deadline command touched.
 #
 #   The golden answers were taken from redis-server 8.12.2 with redis-cli, line by line, so a reply that drifts from
 #   Redis's (an error's words included) fails here by name.
@@ -14,6 +15,7 @@ set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
+DATA="$HERE/../data/redis8"
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_ports.sh"
 daemon_isolate r8notify
@@ -231,6 +233,60 @@ kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null
 eq "eight SETs from four shards" "$(grep -c ':set"' "$WORK/sh")" "8"
 eq "GETEX's expire" "$(grep -c ':expire","a"' "$WORK/sh")" "1"
 eq "LMPOP's lpop and del" "$(grep -E ':(lpop|del)","\{t\}l"' "$WORK/sh" | cut -d, -f3 | paste -sd' ')" '"__keyevent@0__:lpop" "__keyevent@0__:del"'
+
+echo "--- 5. Redis 8.12's subkey channels (S T I V): every field and member a command touched, in four forms ---"
+# run_sub <port>: the subkey events of a fixed sequence, one "channel message" per line.
+run_sub() {
+    local P="$1" OUT SUB
+    R() { redis-cli -p "$P" "$@" >/dev/null 2>&1; }
+    OUT=$(mktemp -p "$WORK")
+    redis-cli -p "$P" --csv psubscribe '__subkey*' > "$OUT" 2>/dev/null &
+    SUB=$!
+    sleep 0.3
+    R hset h f1 v1 f2 v2
+    R hset h f1 v1 f3 v3
+    R hset h f4 a f4 b
+    R hsetnx h f5 1
+    R hsetnx h f5 2
+    R hincrby h n 2
+    R hincrbyfloat h n 1.5
+    R hdel h f1 nope f1
+    R hdel h nope
+    R hexpire h 100 fields 2 f2 nope
+    R hexpire h 100 nx fields 2 f2 f3
+    R hexpire h 0 fields 1 f3
+    R hpersist h fields 2 f2 f4
+    R hgetdel h fields 2 f2 nope
+    R hsetex h fnx ex 100 fields 1 f9 x
+    R hgetex h persist fields 1 f9
+    R hgetex h px 100000 fields 2 f9 nope
+    R debug set-active-expire 0
+    R hpexpire h 1 fields 1 f9
+    sleep 0.05
+    R hget h f9
+    R sadd s m1 m2 m3
+    R spexpire s 100000 members 3 m1 m2 nope
+    R spexpire s 0 members 1 m2
+    R spersist s members 2 m1 m3
+    R spexpire s 1 members 1 m3
+    sleep 0.05
+    R sismember s m3
+    R debug set-active-expire 1
+    R srem s m1
+    R saddex s px 100000 members 2 a b
+    R saddex s members 1 c
+    R saddex s pxat 1 members 1 b
+    R hgetdel h fields 3 f4 f5 n
+    sleep 0.3
+    kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null
+    grep -v '^"psubscribe"' "$OUT" | cut -d, -f3- | tr -d '"'
+}
+redis-cli -p "$P" flushall >/dev/null
+redis-cli -p "$P" config set notify-keyspace-events STIVhs >/dev/null
+run_sub "$P" > "$WORK/sub"
+redis-cli -p "$P" config set notify-keyspace-events "" >/dev/null
+if diff "$DATA/notify_subkey.gold" "$WORK/sub" > "$WORK/subd"; then ok
+else bad "the subkey events" "differ from redis-server 8.12.2's ($DATA/notify_subkey.gold)" "$(head -20 "$WORK/subd")"; fi
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

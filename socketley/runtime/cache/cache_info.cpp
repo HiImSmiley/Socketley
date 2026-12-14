@@ -147,6 +147,10 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             }
     const uint64_t commands = cnt[0], hits = cnt[1], misses = cnt[2], expired = cnt[3], evicted = cnt[4],
                    errors = cnt[5], expires = cnt[6];
+    uint64_t subexpiry = i.m_store.member_ttl_keys();
+    if (summed)
+        for (uint32_t sh = 0; sh < i.m_shard_n; ++sh)
+            if (sh != i.m_shard_i) subexpiry += tbl.common_at(cache_instance::subexpiry_word(sh));
     const auto now_wall = std::chrono::system_clock::now();
     const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(now_wall.time_since_epoch()).count();
     if (used > x.mem_peak)
@@ -278,7 +282,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvi(o, "mem_fragmentation_bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
         kv(o, "mem_allocator", "libc");
         kv(o, "lazyfree_pending_objects", "0");
-        kv(o, "lazyfreed_objects", i.m_stat_lazyfreed);
+        kv(o, "lazyfreed_objects", i.m_stat_lazyfreed + i.m_store.lazyfreed());
     }
     if (on("persistence", false))
     {
@@ -353,7 +357,10 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "tracking_total_prefixes", prefixes.size());
         kv(o, "total_error_replies", errors);
         kv(o, "slowlog_commands_count", x.slow_logged);
+        kvf(o, "slowlog_commands_time_ms_max", static_cast<double>(x.slow_us_max) / 1000.0);
+        kvf(o, "slowlog_commands_time_ms_sum", static_cast<double>(x.slow_us_sum) / 1000.0);
         kv(o, "slow_command_off_cpu_events", x.off_cpu_events);
+        kv(o, "eventloop_off_cpu_events", x.loop_off_cpu_events);
         // Redis keeps one template per distinct field set, held by template hashes and prepared fieldsets alike.
         std::vector<std::string> shapes;
         size_t template_keys = 0;
@@ -450,11 +457,16 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         section("Commandstats");
         for (const auto& [name, st] : x.cmd_stats)
         {
-            char b[160];
-            std::snprintf(b, sizeof b, "calls=%" PRIu64 ",usec=%" PRIu64 ",usec_per_call=%.2f,rejected_calls=%" PRIu64
-                          ",failed_calls=%" PRIu64,
-                          st.calls, st.usec, st.calls ? static_cast<double>(st.usec) / static_cast<double>(st.calls) : 0.0,
-                          st.rejected, st.failed);
+            char b[256];
+            int w = std::snprintf(b, sizeof b, "calls=%" PRIu64 ",usec=%" PRIu64 ",usec_per_call=%.2f,rejected_calls=%" PRIu64
+                                  ",failed_calls=%" PRIu64,
+                                  st.calls, st.usec, st.calls ? static_cast<double>(st.usec) / static_cast<double>(st.calls) : 0.0,
+                                  st.rejected, st.failed);
+            // The slow log's share, named only for a command it took, as Redis 8.12 names it.
+            if (st.slow_count && w > 0 && static_cast<size_t>(w) < sizeof b)
+                std::snprintf(b + w, sizeof b - static_cast<size_t>(w),
+                              ",slowlog_count=%" PRIu64 ",slowlog_time_ms_sum=%.2f,slowlog_time_ms_max=%.2f", st.slow_count,
+                              static_cast<double>(st.slow_us_sum) / 1000.0, static_cast<double>(st.slow_us_max) / 1000.0);
             kv(o, "cmdstat_" + name, b);
         }
     }
@@ -505,7 +517,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             size_t seen = 0;
             const int64_t sum = i.m_store.ttl_sample_ms(64, seen);
             line += ",expires=" + std::to_string(expires) +
-                    ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=" + std::to_string(i.m_store.member_ttl_keys());
+                    ",avg_ttl=" + std::to_string(seen ? sum / static_cast<int64_t>(seen) : 0) + ",subexpiry=" + std::to_string(subexpiry);
             kv(o, "db0", line);
         }
     }
@@ -548,6 +560,12 @@ void cache_instance::info_figures(std::array<uint64_t, info_words>& out) const
 
 void cache_instance::publish_info_words()
 {
+    if (const uint64_t sub = m_store.member_ttl_keys(); sub != m_pub_subexpiry)
+    {
+        m_pub_subexpiry = sub;
+        if (auto* w = shard_stats_table().common_word(subexpiry_word(m_shard_i)))
+            w->store(sub, std::memory_order_relaxed);
+    }
     std::array<uint64_t, info_words> now;
     info_figures(now);
     if (now == m_pub_info)

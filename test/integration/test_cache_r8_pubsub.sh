@@ -112,6 +112,36 @@ eq "SPUBLISH reaches subscribers on every shard" "$(RS spublish '{d}x' hi)" "6"
 eq "SSUBSCRIBE over two slots is refused" "$(timeout 2 redis-cli -p "$PS" ssubscribe '{a}x' '{b}y' 2>&1 | head -1 | cut -c1-9)" "CROSSSLOT"
 kill $T1 $T2 $T3 $T4 $T5 $T6 $T7 $T8 2>/dev/null; wait $T1 $T2 $T3 $T4 $T5 $T6 $T7 $T8 2>/dev/null
 
+# A subscribed RESP2 client's PING is answered as Redis 8.12.2 answers it, an array of "pong" and the argument or an
+# empty string; RESP3 and an unsubscribed client get the plain reply.  Bytes as they came, so the shape is what is seen.
+subping() {
+    python3 - "$1" "$2" <<'PY'
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+hello = b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n" if sys.argv[2] == "3" else b""
+s.sendall(hello + b"*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nsp\r\n*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nPING\r\n$3\r\nfoo\r\n"
+          b"*2\r\n$11\r\nUNSUBSCRIBE\r\n$2\r\nsp\r\n*1\r\n$4\r\nPING\r\n")
+buf, end = b"", time.time() + 2
+while time.time() < end:
+    s.settimeout(0.3)
+    try:
+        d = s.recv(65536)
+    except socket.timeout:
+        if buf: break
+        continue
+    if not d: break
+    buf += d
+tail = buf.split(b"sp\r\n:1\r\n", 1)[-1]
+print(repr(tail)[2:-1])
+PY
+}
+for port in "$P" "$PS"; do
+    eq "a subscribed RESP2 PING (port $port)" "$(subping "$port" 2)" \
+       '*2\r\n$4\r\npong\r\n$0\r\n\r\n*2\r\n$4\r\npong\r\n$3\r\nfoo\r\n*3\r\n$11\r\nunsubscribe\r\n$2\r\nsp\r\n:0\r\n+PONG\r\n'
+    eq "a subscribed RESP3 PING (port $port)" "$(subping "$port" 3)" \
+       '+PONG\r\n$3\r\nfoo\r\n>3\r\n$11\r\nunsubscribe\r\n$2\r\nsp\r\n:0\r\n+PONG\r\n'
+done
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

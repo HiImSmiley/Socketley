@@ -368,6 +368,14 @@ void tdigest_value::serialize(std::string& out) const
     d.encode(out);
 }
 
+void tdigest_value::serialize_saved(std::string& out) const
+{
+    if (d.unmerged == 0) return serialize(out);
+    tdigest_value merged(*this);
+    merged.d.compress();
+    merged.serialize(out);
+}
+
 std::unique_ptr<ext_object> load_tdigest(std::string_view blob)
 {
     auto v = std::make_unique<tdigest_value>();

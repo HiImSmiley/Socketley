@@ -228,10 +228,14 @@ BEFORE_S=$(state keep)
 "$BIN" start rtd_c >/dev/null 2>&1; "$BIN" start rtd_s >/dev/null 2>&1
 wait_up "$P" || bad "the cache comes back" "nothing on $P"
 wait_up "$PS" || bad "the sharded cache comes back" "nothing on $PS"
+# Redis keeps a t-digest merged in its RDB, so a restart reads back the merged form, as redis-server 8.12.2 does after
+# DEBUG RELOAD: the same observations, 19 merged nodes, a second compression.
+RELOADED='Compression 30 Capacity 190 Merged nodes 19 Unmerged nodes 0 Merged weight 360 Unmerged weight 0 Observations 360 Total compressions 2 Memory usage 31201.19.9'
+eq "the values held unmerged nodes before" "$(grep -o 'Unmerged nodes [0-9]*' <<<"$BEFORE_S")" "Unmerged nodes 171"
 CUR=$P
-eq "a value survives a restart" "$(state keep)" "$BEFORE"
+eq "a value survives a restart, merged as Redis's RDB keeps it" "$(state keep)" "$RELOADED"
 CUR=$PS
-eq "and on four shards" "$(state keep)" "$BEFORE_S"
+eq "and on four shards" "$(state keep)" "$RELOADED"
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

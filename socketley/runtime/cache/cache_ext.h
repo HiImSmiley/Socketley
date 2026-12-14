@@ -43,6 +43,8 @@ public:
     virtual size_t heap_bytes() const = 0;
     // Its whole state, read back by ext_deserialize; the format is the family's own and only ever grows at its end.
     virtual void serialize(std::string& out) const = 0;
+    // The state as Redis saves it, for a DUMP and a follower's first copy: a t-digest's buffer merged, else as it is.
+    virtual void serialize_saved(std::string& out) const { serialize(out); }
     // Its elements, as OBJECT and the store's counts read it.
     virtual size_t size() const { return 1; }
 };
@@ -218,6 +220,11 @@ struct resp_key_spec;
 // The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
                      std::vector<const resp_key_spec*>* specs = nullptr);
+// RESTORE's last argument in a follower's and a journal's copy of a module type: keep what ties it to other keys.
+inline constexpr std::string_view cache_restore_whole = "\x01whole";
+// Whether Redis's table flags a command readonly (a container's subcommand by its own entry), which is what makes
+// Redis remember the keys it names for a tracking client; a command the table lacks is asked of cache_is_read_only.
+bool cache_flagged_readonly(const std::string_view* args, int argc);
 // The Redis version this cache answers as, in HELLO and INFO.
 inline constexpr std::string_view cache_dialect_version = "8.12.2";
 // The modules Redis 8 ships, which this cache answers for itself: their names and versions, as MODULE LIST and INFO

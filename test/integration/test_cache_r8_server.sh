@@ -199,6 +199,47 @@ R config set slowlog-log-slower-than 0 >/dev/null
 R slowlog reset >/dev/null
 R get slowkey >/dev/null
 eq "SLOWLOG RESET is logged after it ran" "$(redis-cli -p "$P" slowlog get | grep -E '^(get|slowlog)$' | paste -sd' ')" "get slowlog"
+# The logged arguments of each entry, newest first, an entry's words joined by ' ' and the entries by '|'.
+SLARGS() { redis-cli -p "$P" --json slowlog get "${1:-20}" \
+           | python3 -c 'import json,sys; print("|".join(" ".join(e[3]) + " #" + str(e[6]) for e in json.load(sys.stdin)))'; }
+eq "slowlog-entry-max-argc refuses 1" "$(R config set slowlog-entry-max-argc 1)" \
+   "ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-argc') - argument must be between 2 and 2147483647 inclusive"
+eq "slowlog-entry-max-string-len refuses 0" "$(R config set slowlog-entry-max-string-len 0)" \
+   "ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-string-len') - argument must be between 1 and 9223372036854775807 inclusive"
+# Each run below logs everything until the threshold is raised again, which reads it after it ran and so logs nothing.
+R config set slowlog-entry-max-argc 3 >/dev/null
+R config set slowlog-entry-max-string-len 5 >/dev/null
+R config resetstat >/dev/null
+R slowlog reset >/dev/null
+R del slx >/dev/null
+R sadd slx a b c d e >/dev/null
+R set slk abcdefghij >/dev/null
+R config set masterauth hunter2 >/dev/null
+R auth nouser wrongpass >/dev/null
+R config set slowlog-log-slower-than 10000 >/dev/null
+eq "an entry is cut to its argument count and length, a secret redacted before the cut" "$(SLARGS 5)" \
+   "auth (reda... (5 more bytes) (reda... (5 more bytes) #3|confi... (1 more bytes) set ... (2 more arguments) #4|set slk abcde... (5 more bytes) #3|sadd slx ... (5 more arguments) #7|del slx #2"
+R config set masterauth "" >/dev/null
+R config set slowlog-entry-max-argc 32 >/dev/null
+R config set slowlog-entry-max-string-len 128 >/dev/null
+eq "COMMANDSTATS counts a slow command's entries" \
+   "$(redis-cli -p "$P" info commandstats | tr -d '\r' | grep '^cmdstat_sadd:' | grep -o 'slowlog_count=[0-9]*')" "slowlog_count=1"
+eq "INFO stats has the slow log's time" \
+   "$(redis-cli -p "$P" info stats | tr -d '\r' | grep -cE '^(slowlog_commands_time_ms_max|slowlog_commands_time_ms_sum|eventloop_off_cpu_events):')" "3"
+R config set slowlog-log-slower-than 0 >/dev/null
+R slowlog reset >/dev/null
+R blpop slq 0.3 >/dev/null
+(sleep 0.2; redis-cli -p "$P" rpush slq2 v >/dev/null) &
+R blpop slq2 2 >/dev/null
+wait $!
+R config set slowlog-log-slower-than 10000 >/dev/null
+R del slq2 >/dev/null
+eq "a blocked command is logged when it is served, after what served it" "$(SLARGS 3)" \
+   "blpop slq2 2 #3|rpush slq2 v #3|blpop slq 0.3 #3"
+R config set slowlog-log-slower-than 100000 >/dev/null
+R slowlog reset >/dev/null
+R blpop slq 0.3 >/dev/null
+eq "the time a command waited blocked is not its duration" "$(SLARGS 4)" ""
 R config set slowlog-log-slower-than 10000 >/dev/null
 timeout 3 redis-cli -p "$P" monitor > "$WORK/mon.txt" 2>&1 &
 mon=$!

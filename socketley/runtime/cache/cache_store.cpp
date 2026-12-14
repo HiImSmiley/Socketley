@@ -490,6 +490,7 @@ const std::string* cache_store::check_expiry_and_get_ptr(std::string_view key)
                 // Expired — remove
                 m_expiry.erase(eit);
                 if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
+                note_lazy(key, m_lazy.expire);
                 drop_lru(key);
                 drop_value(key);
                 return nullptr;
@@ -974,7 +975,7 @@ int cache_store::rename_key(std::string_view src, std::string_view dst, bool nx)
 
     // The destination goes first whatever it held: RENAME replaces it outright
     // and does not answer WRONGTYPE for a destination of another type.
-    del(dst);
+    del_replaced(dst);
 
     int64_t deadline_ms = -1;
     if (auto e = m_expiry.find(src); e != m_expiry.end())
@@ -1043,7 +1044,7 @@ int cache_store::copy_key(std::string_view src, std::string_view dst, bool repla
             return -3;
     }
     if (taken)
-        del(dst);
+        del_replaced(dst);
     if (blessed(src)) bless(dst, true);
     if (stream_copy)
     {
@@ -1108,6 +1109,34 @@ std::string_view cache_store::random_key() const
     return out;
 }
 
+// A steady_clock deadline as Unix milliseconds, against the two clocks read once by the caller.
+static int64_t unix_deadline_ms(std::chrono::steady_clock::time_point deadline,
+                                std::chrono::steady_clock::time_point now_steady,
+                                std::chrono::system_clock::time_point now_wall)
+{
+    // Narrowed to milliseconds BEFORE the two clocks are added: a saturated
+    // deadline is most of int64 in NANOseconds, and adding the wall clock's
+    // own nanoseconds to it left int64 and answered a date in 1734.  The
+    // narrowing is what fixes that; the guard behind it is about the clock's
+    // period, which this file reads rather than assumes -- on a coarser
+    // steady_clock the milliseconds would be most of int64 again.
+    // Added in nanoseconds and only then cut to milliseconds: cutting each clock first lost the sub-millisecond
+    // part twice, and PEXPIRETIME (and a snapshot reloaded) could answer one less than the PEXPIREAT that set it.
+    const int64_t delta_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now_steady).count();
+    const int64_t wall_ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now_wall.time_since_epoch()).count();
+    int64_t ns = 0;
+    if (__builtin_expect(!__builtin_add_overflow(wall_ns, delta_ns, &ns), 1))
+        return ns >= 0 ? ns / 1000000 : -((-ns + 999999) / 1000000);
+    const auto delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - now_steady).count();
+    const auto now_ms   = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              now_wall.time_since_epoch()).count();
+    int64_t ms = 0;
+    if (__builtin_expect(__builtin_add_overflow(now_ms, delta_ms, &ms), 0))
+        ms = std::numeric_limits<int64_t>::max();
+    return ms;
+}
+
 int64_t cache_store::expire_time(std::string_view key, bool millis) const
 {
     if (!exists(key))
@@ -1124,31 +1153,8 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
     };
     if (const int64_t u = far_unix_ms(e->second); u >= 0)
         return millis ? u : rounded(u);
-    const auto now_steady = std::chrono::steady_clock::now();
-    const auto now_wall   = std::chrono::system_clock::now();
-    // Narrowed to milliseconds BEFORE the two clocks are added: a saturated
-    // deadline is most of int64 in NANOseconds, and adding the wall clock's
-    // own nanoseconds to it left int64 and answered a date in 1734.  The
-    // narrowing is what fixes that; the guard behind it is about the clock's
-    // period, which this file reads rather than assumes -- on a coarser
-    // steady_clock the milliseconds would be most of int64 again.
-    // Added in nanoseconds and only then cut to milliseconds: cutting each clock first lost the sub-millisecond
-    // part twice, and PEXPIRETIME could answer one less than the PEXPIREAT that set it.
-    const int64_t delta_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(e->second - now_steady).count();
-    const int64_t wall_ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now_wall.time_since_epoch()).count();
-    int64_t ns = 0;
-    if (__builtin_expect(!__builtin_add_overflow(wall_ns, delta_ns, &ns), 1))
-    {
-        const int64_t ms = ns >= 0 ? ns / 1000000 : -((-ns + 999999) / 1000000);
-        return millis ? ms : rounded(ms);
-    }
-    const auto delta_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              e->second - now_steady).count();
-    const auto now_ms   = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              now_wall.time_since_epoch()).count();
-    int64_t ms = 0;
-    if (__builtin_expect(__builtin_add_overflow(now_ms, delta_ms, &ms), 0))
-        ms = std::numeric_limits<int64_t>::max();
+    const int64_t ms = unix_deadline_ms(e->second, std::chrono::steady_clock::now(),
+                                        std::chrono::system_clock::now());
     return millis ? ms : rounded(ms);
 }
 
@@ -1444,6 +1450,7 @@ void cache_store::check_expiry(std::string_view key)
     // Expired — remove from all containers
     m_expiry.erase(it);
     if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
+    note_lazy(key, m_lazy.expire);
     drop_lru(key);
     drop_value(key);
 }
@@ -1504,7 +1511,10 @@ std::vector<std::string> cache_store::sweep_some_expired(bool& more)
     m_sweep_at = b;
     more = b < cap;
     for (const auto& key : expired)
+    {
+        note_lazy(key, m_lazy.expire);
         del(key);
+    }
     return expired;
 }
 
@@ -1856,6 +1866,7 @@ int64_t cache_store::expire_then_pttl(std::string_view key)
             {
                 m_expiry.erase(it);
                 if (m_on_kexp) m_on_kexp(m_on_kexp_ctx, key);
+                note_lazy(key, m_lazy.expire);
                 drop_lru(key);
                 drop_value(key);
                 return -2;
@@ -3561,18 +3572,18 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         }
     }
 
-    // The module types, each as the RESTORE of its DUMP payload, which a follower runs as a client's.
+    // The module types, each as the RESTORE of its DUMP payload, marked whole so a series keeps its rules and source.
     for (const auto& [key, v] : m_ext)
     {
         if (theirs(key))
             continue;
         std::string payload;
-        dump_value(v, payload);
-        const std::string_view a[] = { "RESTORE", key, "0", payload, "REPLACE" };
+        dump_value(v, payload, true);
+        const std::string_view a[] = { "RESTORE", key, "0", payload, "REPLACE", cache_restore_whole };
         cmd.append("rapply ");
         cmd.append(key);
         cmd.push_back(' ');
-        stream_args_encode(cmd, a, 5);
+        stream_args_encode(cmd, a, 6);
         emit();
     }
 
@@ -3617,22 +3628,23 @@ void cache_store::dump_commands(std::string& buf, uint32_t shard_i, uint32_t sha
         });
     }
 
-    // ─── TTLs, in milliseconds ──────────────────────────────────────────────
-    // pexpire rather than expire, because the cast truncated a key with 500 ms
-    // left to `expire key 0`, which the `> 0` test then dropped and the key
-    // came back immortal.
+    // ─── TTLs, as Unix milliseconds ─────────────────────────────────────────
+    // pexpireat rather than a remaining time, because a remaining time arrived
+    // late by the whole transit and a millisecond of truncation, and the
+    // follower's PEXPIRETIME then answered other than the leader's.
     auto now = std::chrono::steady_clock::now();
+    const auto wall_now = std::chrono::system_clock::now();
     for (const auto& [key, tp] : m_expiry)
     {
         if (theirs(key))
             continue;
-        auto ms = left_ms(tp, now);
-        if (ms > 0)
+        if (left_ms(tp, now) > 0)
         {
-            cmd.append("pexpire ");
+            const int64_t far = far_unix_ms(tp);
+            cmd.append("pexpireat ");
             cmd.append(key);
             cmd.push_back(' ');
-            cmd.append(std::to_string(ms));
+            cmd.append(std::to_string(far >= 0 ? far : unix_deadline_ms(tp, now, wall_now)));
             emit();
         }
         else
@@ -3836,7 +3848,8 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
     for (const auto& [key, v] : m_ext)
     {
         ext_blobs.emplace_back(1, static_cast<char>(v.p->kind()));
-        v.p->serialize(ext_blobs.back());
+        // The form Redis's RDB keeps, which for a t-digest is merged.
+        v.p->serialize_saved(ext_blobs.back());
         total_size += entry_overhead(key) + 8 + ext_blobs.back().size();
     }
     // A blessed key's mark follows every value, as its key alone.
@@ -3885,7 +3898,7 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
 
     char* p = static_cast<char*>(map);
     auto now = std::chrono::steady_clock::now();
-    const int64_t wall_now_ms = socketley::wall::now_ms();
+    const auto wall_now = std::chrono::system_clock::now();
 
     auto emit = [&](const void* src, size_t n) { std::memcpy(p, src, n); p += n; };
     auto emit_u8  = [&](uint8_t v)  { *p++ = static_cast<char>(v); };
@@ -3914,8 +3927,7 @@ bool cache_store::save_v2(std::string_view path, std::string_view prefix) const
             // later grants the whole of it again.
             emit_u8(expiry_absolute);
             const int64_t far = far_unix_ms(eit->second);
-            emit_i64(far >= 0 ? far : wall_now_ms + std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                        eit->second - now).count());
+            emit_i64(far >= 0 ? far : unix_deadline_ms(eit->second, now, wall_now));
         }
     };
 
@@ -4832,6 +4844,7 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         // drop_lru() is the one place that knows what leaving the LRU costs,
         // so an eviction path that skipped it would leak those bytes into the
         // reported figure.
+        note_lazy(victim, m_lazy.eviction);
         drop_lru(victim);
         m_expiry.erase(victim);
         ++m_evicted;

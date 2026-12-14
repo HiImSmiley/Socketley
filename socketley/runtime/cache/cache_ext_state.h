@@ -26,6 +26,8 @@ struct ext_state
         int argc;
         // An upper bound on the time it spent on the CPU, 0 when not measured (under 10 ms, or off-cpu-tracking no).
         int64_t cpu_us;
+        // The command's name as INFO COMMANDSTATS keys it.
+        std::string cmd;
     };
     std::deque<slow_entry> slowlog;
     uint64_t slow_next{0};
@@ -36,6 +38,16 @@ struct ext_state
     uint64_t off_cpu_events{0};
     // Commands the slow log took since the last CONFIG RESETSTAT (INFO slowlog_commands_count).
     uint64_t slow_logged{0};
+    // slowlog-entry-max-argc and slowlog-entry-max-string-len: how much of a command an entry keeps.
+    int64_t slow_argc_max{32}, slow_str_max{128};
+    // The time the logged commands took since CONFIG RESETSTAT, summed and the longest (INFO slowlog_commands_time_ms_*).
+    uint64_t slow_us_sum{0}, slow_us_max{0};
+    // Event-loop turns 10 ms or more off the CPU, counted where a command in them was (INFO eventloop_off_cpu_events).
+    uint64_t loop_off_cpu_events{0};
+    // A blocked command's entry by its connection, logged when the client leaves the wait, as Redis logs it.
+    std::unordered_map<int, slow_entry> slow_held;
+    // Held entries whose clients another command served, logged once that command has been.
+    std::vector<slow_entry> slow_after;
 
     // LATENCY: per event, (unix seconds, ms) samples, the latest 160.
     int64_t latency_threshold_ms{0};
@@ -46,6 +58,8 @@ struct ext_state
     struct cmd_stat
     {
         uint64_t calls{0}, usec{0}, failed{0}, rejected{0};
+        // The calls the slow log took, their time summed and the longest (INFO COMMANDSTATS slowlog_*).
+        uint64_t slow_count{0}, slow_us_sum{0}, slow_us_max{0};
         uint64_t hist[40]{};
     };
     std::map<std::string, cmd_stat> cmd_stats;
@@ -125,7 +139,10 @@ enum : uint32_t
     nk_subspevent = 1u << 22,  // V
     nk_array      = 1u << 23,  // a
     nk_all        = nk_generic | nk_string | nk_list | nk_set | nk_hash | nk_zset | nk_expired | nk_evicted |
-                    nk_stream | nk_module | nk_bitmap | nk_array
+                    nk_stream | nk_module | nk_bitmap | nk_array,
+    // The four forms a subkey event takes, and every channel family an event can be told on.
+    nk_sub        = nk_subspace | nk_subevent | nk_subitem | nk_subspevent,
+    nk_told_on    = nk_keyspace | nk_keyevent | nk_sub
 };
 
 inline uint32_t notify_bit(char c)

@@ -68,6 +68,7 @@ public:
     std::unique_ptr<ext_object> clone() const override { return std::make_unique<tdigest_value>(*this); }
     size_t heap_bytes() const override { return sizeof(*this) + d.heap_bytes(); }
     void serialize(std::string& out) const override;
+    void serialize_saved(std::string& out) const override;
 };
 
 // The value of kind `K` at `key`: null when there is none, `wrong` set when the key holds another type.

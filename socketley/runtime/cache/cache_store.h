@@ -749,8 +749,12 @@ public:
     dump_opts& dump_options() { return m_dump; }
     // stream-node-max-entries and stream-node-max-bytes, which every stream's next block follows.
     stream_log::node_limits& stream_node_limits() { return m_stream_node; }
-    restore_result restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
-    static void dump_value(const ext_value& v, std::string& out);
+    // `whole` is a follower's or a journal's copy, which keeps what ties a value to others (a series' rules and source);
+    // a client's RESTORE leaves those behind, as Redis does.
+    restore_result restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace,
+                               bool whole = false);
+    // DUMP's payload of a module value, or with `saved` the form a snapshot brings back, as Redis's RDB does.
+    static void dump_value(const ext_value& v, std::string& out, bool saved = false);
     // The value in Redis's RDB object format (cache_rdb.cpp): strings, lists, sets, sorted sets and hashes, false for
     // any other type, which keeps this cache's own payload.
     bool dump_rdb(std::string_view key, std::string& out) const;
@@ -760,6 +764,12 @@ public:
     std::string_view encoding(std::string_view key) const;
     // The elements Redis's lazyfree counts for this key's value (LAZYFREE_THRESHOLD is 64).
     size_t free_effort(std::string_view key) const;
+    // Redis's lazyfree switches for the deletes the server makes itself, and the values over its threshold they freed.
+    struct lazy_switches { bool server_del{false}, expire{false}, eviction{false}; };
+    lazy_switches& lazy_free() { return m_lazy; }
+    uint64_t& lazyfreed() { return m_lazyfreed; }
+    // del() of a value the server replaces (SET over another type, SORT STORE), counted under lazyfree-lazy-server-del.
+    bool del_replaced(std::string_view key) { note_lazy(key, m_lazy.server_del); return del(key); }
     // OBJECT ENCODING's limits as CONFIG SET names them, Redis 8.12's defaults until it does.
     struct enc_limits
     {
@@ -1322,7 +1332,7 @@ private:
     dump_opts m_dump;
     stream_log::node_limits m_stream_node;
     // RESTORE of a payload in this cache's own format, and of one in Redis's.
-    restore_result restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
+    restore_result restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace, bool whole);
     restore_result restore_rdb(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     key_expiry_observer m_on_kexp{nullptr};
     void* m_on_kexp_ctx{nullptr};
@@ -1357,6 +1367,13 @@ private:
     size_t m_zset_members = 0;
     eviction_policy m_eviction = evict_none;
     uint64_t m_evicted{0};
+    lazy_switches m_lazy;
+    uint64_t m_lazyfreed{0};
+    // A value about to go under a lazyfree switch that is on, counted when Redis would have freed it in the background.
+    void note_lazy(std::string_view key, bool on)
+    {
+        if (__builtin_expect(on, 0) && free_effort(key) > 64) ++m_lazyfreed;
+    }
     // The eviction order, its links in the map's nodes; the value is unused.
     socketley::util::lru_index<char> m_lru;
     // The key a pin_source holds, which try_evict() skips as it skips `protect`.

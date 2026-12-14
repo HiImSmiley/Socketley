@@ -40,7 +40,8 @@ struct ext_ctx
     void repl_as(std::string_view key, std::initializer_list<std::string_view> args);
     void repl_as(std::string_view key, const std::vector<std::string_view>& args);
     // A keyspace notification of class `cls` (Redis's letters: g $ l s h z x e t m n d and the module ones).
-    void notify(char cls, std::string_view event, std::string_view key);
+    // `subs` are the fields or members the event touched, for Redis 8.12's subkey channels.
+    void notify(char cls, std::string_view event, std::string_view key, const std::vector<std::string_view>* subs = nullptr);
     // A list or sorted set at `key` got elements, for the clients blocked on it.
     void ready(std::string_view key);
     // A key written that the command table does not name (FT, WATCH and tracking learn of it).

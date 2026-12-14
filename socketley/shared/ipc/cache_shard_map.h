@@ -313,6 +313,7 @@ constexpr cache_cmd_class cache_classify(uint32_t h)
         case fnv1a("expireat"):   case fnv1a("pexpireat"):
         case fnv1a("ttl"):        case fnv1a("pttl"):
         case fnv1a("persist"):
+        case fnv1a("expiretime"): case fnv1a("pexpiretime"):
         // ── lists ──
         case fnv1a("lpush"):      case fnv1a("rpush"):
         case fnv1a("lpop"):       case fnv1a("rpop"):

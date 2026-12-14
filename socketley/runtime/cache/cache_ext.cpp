@@ -207,11 +207,12 @@ void put_member_ttls(std::string& out, const member_deadlines& d)
 }
 }   // namespace
 
-void cache_store::dump_value(const ext_value& v, std::string& out)
+void cache_store::dump_value(const ext_value& v, std::string& out, bool saved)
 {
     out.push_back(static_cast<char>(dump_ext));
     out.push_back(static_cast<char>(v.p->kind()));
-    v.p->serialize(out);
+    if (saved) v.p->serialize_saved(out);
+    else v.p->serialize(out);
     seal(out);
 }
 
@@ -274,7 +275,7 @@ bool cache_store::dump_key(std::string_view key, std::string& out)
 }
 
 cache_store::restore_result cache_store::restore_key(std::string_view key, std::string_view payload, int64_t ttl_ms,
-                                                     bool replace)
+                                                     bool replace, bool whole)
 {
     // This cache's own payload ends in its version 1 and a CRC-64/NVMe, which a Redis payload's CRC-64/Jones never
     // matches; anything else is read as Redis's.
@@ -285,13 +286,13 @@ cache_store::restore_result cache_store::restore_key(std::string_view key, std::
         uint64_t crc = 0;
         std::memcpy(&crc, payload.data() + payload.size() - 8, 8);
         if (ver == dump_version && socketley::crc::crc64nvme(payload.data(), payload.size() - 8) == crc)
-            return restore_own(key, payload, ttl_ms, replace);
+            return restore_own(key, payload, ttl_ms, replace, whole);
     }
     return restore_rdb(key, payload, ttl_ms, replace);
 }
 
 cache_store::restore_result cache_store::restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms,
-                                                     bool replace)
+                                                     bool replace, bool whole)
 {
     check_expiry(key);
     if (exists(key) && !replace)
@@ -419,6 +420,9 @@ cache_store::restore_result cache_store::restore_own(std::string_view key, std::
             if (body.empty()) return restore_result::bad_payload;
             auto v = ext_deserialize(static_cast<ext_kind>(body[0]), body.substr(1));
             if (!v) return restore_result::bad_payload;
+            // A client's series comes back standing alone, as RedisTimeSeries restores one: its rules and source stay
+            // behind.
+            if (!whole && v->kind() == ext_kind::timeseries) v = v->clone();
             del(key);
             adopt_loaded_ext(std::move(k), ext_value(std::move(v)));
             return done();
@@ -470,6 +474,14 @@ size_t cache_store::free_effort(std::string_view key) const
     else if (const auto st = m_sets.find(key); st != m_sets.end()) n = st->second.size();
     else if (const auto ht = m_hashes.find(key); ht != m_hashes.end()) n = ht->second.size();
     else if (const auto zt = m_zsets.find(key); zt != m_zsets.end()) n = zt->second.order.size();
+    // A stream's blocks, and each group with its pending entries, stand for Redis's radix tree nodes and allocations.
+    else if (const auto xt = m_streams.find(key); xt != m_streams.end())
+    {
+        size_t e = xt->second.block_count();
+        if (const auto* g = xt->second.groups())
+            for (const auto& [name, grp] : *g) e += 1 + grp.pel.size();
+        return std::max<size_t>(e, 1);
+    }
     // Under 65 elements no form weighs more than the threshold, and the form is not worth working out.
     if (n <= 64) return 1;
     const std::string_view e = encoding_read(key);
@@ -741,9 +753,9 @@ void ext_ctx::repl_as(std::string_view key, std::initializer_list<std::string_vi
     repl_as(key, std::vector<std::string_view>(args));
 }
 
-void ext_ctx::notify(char cls, std::string_view event, std::string_view key)
+void ext_ctx::notify(char cls, std::string_view event, std::string_view key, const std::vector<std::string_view>* subs)
 {
-    ci.keyspace_notify(notify_bit(cls), event, key);
+    ci.keyspace_notify(notify_bit(cls), event, key, subs);
 }
 
 void ext_ctx::ready(std::string_view key)
@@ -771,20 +783,23 @@ ext_state& ext_ctx::xs() { return ci.xs(); }
 
 // ─── keyspace notifications ─────────────────────────────────────────────────
 
-void cache_instance::keyspace_notify(uint32_t cls, std::string_view event, std::string_view key)
+void cache_instance::keyspace_notify(uint32_t cls, std::string_view event, std::string_view key,
+                                     const std::vector<std::string_view>* subs)
 {
-    if (SOCKETLEY_LIKELY(!m_xs) || !(m_xs->notify & cls) || !(m_xs->notify & (nk_keyspace | nk_keyevent)))
+    if (SOCKETLEY_LIKELY(!m_xs) || !(m_xs->notify & cls) || !(m_xs->notify & nk_told_on))
         return;
     // Inside a watched core command the events wait for the ones its outcome adds before them (cache_core_a.cpp).
     if (m_ks_depth > 0)
     {
-        m_ks_queue.push_back({ cls, std::string(event), std::string(key) });
+        m_ks_queue.push_back({ cls, std::string(event), std::string(key), {} });
+        if (subs) m_ks_queue.back().subs.assign(subs->begin(), subs->end());
         return;
     }
-    ks_publish(cls, event, key);
+    ks_publish(cls, event, key, subs);
 }
 
-void cache_instance::ks_publish(uint32_t cls, std::string_view event, std::string_view key)
+void cache_instance::ks_publish(uint32_t cls, std::string_view event, std::string_view key,
+                                const std::vector<std::string_view>* subs)
 {
     if (!m_xs || !(m_xs->notify & cls)) return;
     const auto send = [&](std::string_view ch, std::string_view msg) {
@@ -803,6 +818,53 @@ void cache_instance::ks_publish(uint32_t cls, std::string_view event, std::strin
         std::string ch = "__keyevent@0__:";
         ch.append(event);
         send(ch, key);
+    }
+    if (!subs || subs->empty() || !(m_xs->notify & nk_sub)) return;
+    // Redis 8.12's subkey channels name each field or member as its length, a colon and its bytes, comma-joined.
+    const auto counted = [](std::string& out, std::string_view s) {
+        out.append(std::to_string(s.size()));
+        out.push_back(':');
+        out.append(s);
+    };
+    std::string list;
+    for (const std::string_view s : *subs)
+    {
+        if (!list.empty()) list.push_back(',');
+        counted(list, s);
+    }
+    if (m_xs->notify & nk_subspace)
+    {
+        std::string ch = "__subkeyspace@0__:", msg(event);
+        ch.append(key);
+        msg.push_back('|');
+        msg.append(list);
+        send(ch, msg);
+    }
+    if (m_xs->notify & nk_subevent)
+    {
+        std::string ch = "__subkeyevent@0__:", msg;
+        ch.append(event);
+        counted(msg, key);
+        msg.push_back('|');
+        msg.append(list);
+        send(ch, msg);
+    }
+    if (m_xs->notify & nk_subitem)
+        for (const std::string_view s : *subs)
+        {
+            std::string ch = "__subkeyspaceitem@0__:";
+            ch.append(key);
+            ch.push_back('\n');
+            ch.append(s);
+            send(ch, event);
+        }
+    if (m_xs->notify & nk_subspevent)
+    {
+        std::string ch = "__subkeyspaceevent@0__:";
+        ch.append(event);
+        ch.push_back('|');
+        ch.append(key);
+        send(ch, list);
     }
 }
 
@@ -925,6 +987,26 @@ bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc
     return true;
 }
 
+bool cache_flagged_readonly(const std::string_view* args, int argc)
+{
+    const resp_command_info* c = argc >= 1 ? cache_command_info(args[0]) : nullptr;
+    if (!c) return argc >= 1 && cache_is_read_only(fnv1a_lower(args[0]));
+    if (!c->help3.empty() && argc >= 2)
+    {
+        std::string sub = lower(args[0]);
+        sub += '|';
+        sub += lower(args[1]);
+        if (const resp_command_info* s = cache_command_info(sub)) c = s;
+    }
+    for (std::string_view s = c->flags; !s.empty();)
+    {
+        const size_t sp = s.find(' ');
+        if (s.substr(0, sp) == "readonly") return true;
+        s = sp == std::string_view::npos ? std::string_view{} : s.substr(sp + 1);
+    }
+    return false;
+}
+
 // The keys `args` names by its command's key specs (a container's subcommand by its own), appended to `out`; with
 // `writes_only` only those a spec says may be written.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
@@ -964,8 +1046,18 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
         }
         return;
     }
+    // A spec that runs past the arguments names no key of its own, as Redis's getKeysUsingKeySpecs finds none: the
+    // command then refuses itself, where a CROSSSLOT for those keys would answer first.  The keys earlier specs named
+    // stay, so CMS.MERGE's destination still finds the shard that answers for it, as a standalone server would.
+    size_t out0 = out.size(), specs0 = specs ? specs->size() : 0;
+    const auto invalid = [&] {
+        out.resize(out0);
+        if (specs) specs->resize(specs0);
+    };
     for (uint8_t si = 0; si < c->nspecs; ++si)
     {
+        out0 = out.size();
+        specs0 = specs ? specs->size() : 0;
         const resp_key_spec& s = c->specs[si];
         if (writes_only && !s.write) continue;
         int begin = -1;
@@ -992,7 +1084,8 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
             else if (s.p3 > 0) last = begin + ((argc - begin) / s.p3) - 1;   // limit: a share of what is left
             else last = argc + last;
             const int step = s.p2 > 0 ? s.p2 : 1;
-            for (int i = begin; i <= last && i < argc; i += step)
+            if (last >= argc) return invalid();
+            for (int i = begin; i <= last; i += step)
             {
                 out.push_back(args[i]);
                 if (specs) specs->push_back(&s);
@@ -1001,16 +1094,15 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
         else if (s.fk == 2)
         {
             const int numidx = begin + s.p1;
-            if (numidx >= argc) continue;
+            if (numidx >= argc) return invalid();
             int64_t num = 0;
-            if (!pi64(args[numidx], num) || num < 0) continue;
+            if (!pi64(args[numidx], num) || num < 0) return invalid();
             const int first = begin + s.p2;
             const int step = s.p3 > 0 ? s.p3 : 1;
+            if (num > 0 && first + (num - 1) * step >= argc) return invalid();
             for (int64_t i = 0; i < num; ++i)
             {
-                const int at = first + static_cast<int>(i) * step;
-                if (at >= argc) break;
-                out.push_back(args[at]);
+                out.push_back(args[first + static_cast<int>(i) * step]);
                 if (specs) specs->push_back(&s);
             }
         }
@@ -1044,7 +1136,7 @@ void cache_instance::ext_hooks_update()
 {
     m_ext_hooks = m_xs && (!m_xs->monitors.empty() || !m_xs->rreplicas.empty() || m_xs->timing || m_xs->gate || m_xs->hot_on);
     m_ext_nofast = m_ext_hooks || (m_xs && m_xs->notify != 0);
-    m_ks_notify = m_xs && (m_xs->notify & (nk_keyspace | nk_keyevent)) && (m_xs->notify & ~(nk_keyspace | nk_keyevent));
+    m_ks_notify = m_xs && (m_xs->notify & nk_told_on) && (m_xs->notify & ~nk_told_on);
     m_store.log_evictions(m_ks_notify && (m_xs->notify & nk_evicted) ? &m_ks_evicted : nullptr);
     // A module type's new key says "new" where it is made, before the command's own event.
     if (m_ks_notify && (m_xs->notify & nk_new))
@@ -1146,6 +1238,76 @@ void cache_instance::ext_latency_add(const std::string& event, int64_t ms)
     x.latency_max[event] = std::max(x.latency_max[event], ms);
 }
 
+namespace
+{
+
+// The arguments Redis shows as "(redacted)" in the slow log: AUTH's, HELLO's and MIGRATE's credentials, an ACL user's
+// name and rules, and the value of a CONFIG SET parameter it keeps secret.
+std::vector<bool> slow_redacted(const std::string_view* a, int argc)
+{
+    std::vector<bool> hide(static_cast<size_t>(argc), false);
+    const auto from = [&](int lo, int hi) { for (int i = lo; i < hi && i < argc; ++i) hide[static_cast<size_t>(i)] = true; };
+    const uint32_t h = fnv1a_lower(a[0]);
+    const uint32_t sub = argc > 1 ? fnv1a_lower(a[1]) : 0;
+    if (h == fnv1a("auth")) from(1, argc);
+    else if (h == fnv1a("hello"))
+    {
+        for (int i = 2; i + 2 < argc; ++i)
+            if (fnv1a_lower(a[i]) == fnv1a("auth")) { from(i + 1, i + 3); break; }
+    }
+    else if (h == fnv1a("migrate"))
+    {
+        for (int i = 6; i < argc; ++i)
+        {
+            const uint32_t w = fnv1a_lower(a[i]);
+            if (w == fnv1a("keys")) break;
+            if (w == fnv1a("auth")) { from(i + 1, i + 2); ++i; }
+            else if (w == fnv1a("auth2")) { from(i + 1, i + 3); i += 2; }
+        }
+    }
+    else if (h == fnv1a("acl") && (sub == fnv1a("setuser") || sub == fnv1a("getuser") || sub == fnv1a("deluser")))
+        from(2, argc);
+    else if (h == fnv1a("config") && sub == fnv1a("set"))
+        for (int i = 2; i + 1 < argc; i += 2)
+        {
+            const uint32_t p = fnv1a_lower(a[i]);
+            if (p == fnv1a("masteruser") || p == fnv1a("masterauth") || p == fnv1a("requirepass") ||
+                p == fnv1a("tls-key-file-pass") || p == fnv1a("tls-client-key-file-pass"))
+                from(i + 1, i + 2);
+        }
+    return hide;
+}
+
+// An entry into the slow log and its totals, the oldest dropped past slowlog-max-len.
+void slow_push(ext_state& x, ext_state::slow_entry&& e)
+{
+    e.id = x.slow_next++;
+    ++x.slow_logged;
+    const uint64_t us = static_cast<uint64_t>(std::max<int64_t>(e.micros, 0));
+    x.slow_us_sum += us;
+    x.slow_us_max = std::max(x.slow_us_max, us);
+    auto& st = x.cmd_stats[e.cmd];
+    ++st.slow_count;
+    st.slow_us_sum += us;
+    st.slow_us_max = std::max(st.slow_us_max, us);
+    x.slowlog.push_front(std::move(e));
+    while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
+}
+
+}   // namespace
+
+void cache_instance::slow_release(int fd)
+{
+    ext_state& x = *m_xs;
+    const auto it = x.slow_held.find(fd);
+    if (it == x.slow_held.end()) return;
+    // Served by another client's command, it is logged after that command, as Redis serves it once the command ran.
+    if (m_in_hook) x.slow_after.push_back(std::move(it->second));
+    else if (x.slower_than_us >= 0 && x.slow_max > 0 && it->second.micros >= x.slower_than_us)
+        slow_push(x, std::move(it->second));
+    x.slow_held.erase(it);
+}
+
 void cache_instance::ext_run_observed(client_connection* conn, std::string_view* args, int argc, bool local)
 {
     ext_state& x = *m_xs;
@@ -1208,17 +1370,22 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     std::vector<std::string> shown;
     if (may_log)
     {
-        const int n = std::min(argc, 32);
-        shown.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i)
+        // slowlog-entry-max-argc keeps the name and fills its last slot with the count of what it left out.
+        const int keep = static_cast<int>(std::min<int64_t>(argc, x.slow_argc_max));
+        const size_t len = static_cast<size_t>(x.slow_str_max);
+        const std::vector<bool> hide = slow_redacted(args, argc);
+        shown.reserve(static_cast<size_t>(keep));
+        for (int i = 0; i < keep; ++i)
         {
-            if (i == 31 && argc > 32)
+            if (i == keep - 1 && argc > keep)
             {
-                shown.push_back("... (" + std::to_string(argc - 31) + " more arguments)");
+                shown.push_back("... (" + std::to_string(argc - keep + 1) + " more arguments)");
                 break;
             }
-            std::string a(args[i].substr(0, 128));
-            if (args[i].size() > 128) a += "... (" + std::to_string(args[i].size() - 128) + " more bytes)";
+            // A secret is replaced before the cut, so a short limit cuts "(redacted)" as well.
+            const std::string_view v = hide[static_cast<size_t>(i)] ? std::string_view("(redacted)") : args[i];
+            std::string a(v.substr(0, len));
+            if (v.size() > len) a += "... (" + std::to_string(v.size() - len) + " more bytes)";
             shown.push_back(std::move(a));
         }
     }
@@ -1260,6 +1427,19 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     const int64_t cpu_ns = x.timing || hot ? thread_cpu_ns() - cpu0 : 0;
     m_in_hook = was;
+    // Entries of the commands this one served, logged once it has been, whatever the path it returns by.
+    struct after_flush
+    {
+        ext_state& x;
+        bool outer;
+        ~after_flush()
+        {
+            if (!outer || x.slow_after.empty()) return;
+            for (auto& e : x.slow_after)
+                if (x.slower_than_us >= 0 && x.slow_max > 0 && e.micros >= x.slower_than_us) slow_push(x, std::move(e));
+            x.slow_after.clear();
+        }
+    } flush_after{x, !was};
     if (feed)
     {
         --x.rrepl_depth;
@@ -1297,26 +1477,30 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     int b = 0;
     while (b < 39 && (int64_t{1} << b) < us) ++b;
     ++st.hist[b];
-    if (may_log && us >= x.slower_than_us)
+    // The command may have changed the threshold or the length, and Redis reads both once it has run; a command that
+    // blocked is held and logged when its client leaves the wait (slow_release).
+    const bool held = may_log && conn->blocked && conn->fd >= 0;
+    if (may_log && x.slower_than_us >= 0 && x.slow_max > 0 && (held || us >= x.slower_than_us))
     {
         ext_state::slow_entry e;
-        e.id = x.slow_next++;
+        e.id = 0;
         e.when_s = static_cast<int64_t>(std::time(nullptr));
         e.micros = us;
         e.args = std::move(shown);
         e.peer = conn->fd >= 0 ? cache_peer_addr(conn->fd, false) : std::string();
         e.name = conn->client_name;
         e.argc = argc;
+        e.cmd = name;
         // Measured from 10 ms on, as Redis does; a run of this length always used some CPU, so the floor is 1.
         e.cpu_us = 0;
         if (x.off_cpu && us >= 10000)
         {
             e.cpu_us = std::max<int64_t>(1, std::min<int64_t>((cpu_ns + 999) / 1000, us));
-            if (us - e.cpu_us >= 10000) ++x.off_cpu_events;
+            // The turn that ran it was off the CPU as long as the command was.
+            if (us - e.cpu_us >= 10000) { ++x.off_cpu_events; ++x.loop_off_cpu_events; }
         }
-        x.slowlog.push_front(std::move(e));
-        ++x.slow_logged;
-        while (x.slowlog.size() > x.slow_max) x.slowlog.pop_back();
+        if (held) x.slow_held[conn->fd] = std::move(e);
+        else slow_push(x, std::move(e));
     }
     ext_latency_add(info && has_flag(info->flags, "fast") ? "fast-command" : "command", us / 1000);
 }
@@ -1343,9 +1527,11 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
     keys.clear();
     cache_spec_keys(args, argc, keys, false);
     if (keys.empty()) return false;
-    const uint32_t owner = cache_shard_of(keys[0], m_shard_n);
+    // Keys in two slots are refused as Redis Cluster refuses them, though one shard may hold both slots.
+    const uint32_t slot0 = cache_slot_of(keys[0]);
+    const uint32_t owner = cache_shard_of_slot(slot0, m_shard_n);
     for (size_t i = 1; i < keys.size(); ++i)
-        if (cache_shard_of(keys[i], m_shard_n) != owner)
+        if (cache_slot_of(keys[i]) != slot0)
         {
             run_in_reply_order(conn, [&] {
                 resp::encode_error_code_into(conn->response_buf,
@@ -1368,10 +1554,11 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
         });
         return true;
     }
-    // HIMPORT SET names a fieldset this connection holds, so the owner is sent the fields with the values.
+    // HIMPORT SET names a fieldset this connection holds, so the owner is sent the fields with the values; one too short
+    // for its count goes as it came, for the owner to refuse as Redis does before looking for the fieldset.
     std::vector<std::string> spelled;
     std::vector<std::string_view> spelled_v;
-    if (SOCKETLEY_UNLIKELY(argc >= 4 && fnv1a_lower(args[0]) == fnv1a("himport") &&
+    if (SOCKETLEY_UNLIKELY(argc >= 5 && fnv1a_lower(args[0]) == fnv1a("himport") &&
                            fnv1a_lower(args[1]) == fnv1a("set")) &&
         himport_spelled(conn, args, argc, spelled))
     {

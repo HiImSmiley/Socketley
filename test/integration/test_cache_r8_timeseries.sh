@@ -112,7 +112,7 @@ golden() {
     eq "LATEST shows the bucket still filling" "$(rc TS.GET "${t}avg:temp:1" LATEST)" "15000 25"
     eq "a second source is refused" "$(rc TS.CREATERULE "${t}temp:1" "${t}avg:temp:1" AGGREGATION avg 5000)" \
         "ERR TSDB: the destination key already has a src rule"
-    eq "TS.DELETERULE of no rule" "$(rc TS.DELETERULE "${t}temp:1" nosuch)" "ERR TSDB: compaction rule does not exist"
+    eq "TS.DELETERULE of no rule" "$(rc TS.DELETERULE "${t}temp:1" "${t}nosuch")" "ERR TSDB: compaction rule does not exist"
     echo "--- refusals and the type ---"
     eq "a bad timestamp" "$(rc TS.ADD "${t}temp:1" abc 1)" "ERR TSDB: invalid timestamp"
     eq "a bad value" "$(rc TS.ADD "${t}temp:1" 5 abc)" "ERR TSDB: invalid value"

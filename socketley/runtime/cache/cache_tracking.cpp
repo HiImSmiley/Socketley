@@ -277,7 +277,7 @@ void cache_instance::client_trackinginfo(const client_connection* conn, std::str
 
 void cache_instance::tracking_note_write(uint32_t h, std::string_view* args, int argc)
 {
-    if (cache_is_read_only(h)) return;
+    if (cache_is_read_only(h) || cache_flagged_readonly(args, argc)) return;
     if (h == fnv1a("flushall") || h == fnv1a("flushdb"))
     {
         m_tr_pending_all = true;
@@ -336,7 +336,7 @@ void cache_instance::tracking_after(client_connection* conn, uint32_t h, std::st
     m_tr_pending.clear();
     m_tr_pending_all = false;
 
-    if (conn->tracking && !conn->tr_bcast && !refused && cache_is_read_only(h))
+    if (conn->tracking && !conn->tr_bcast && !refused && cache_flagged_readonly(args, argc))
     {
         // OPTIN counts a read only after CACHING yes, OPTOUT every read but one after CACHING no.
         const bool take = conn->tr_optin ? conn->tr_caching == 1 : conn->tr_optout ? conn->tr_caching != 0 : true;

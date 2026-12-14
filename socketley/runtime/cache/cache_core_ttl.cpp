@@ -45,7 +45,11 @@ struct core_ttl
         // A Redis replica hears one HDEL or SREM per member, at once.
         if (SOCKETLEY_UNLIKELY(ci.m_xs && !ci.m_xs->rreplicas.empty()))
             for (const auto& m : members) ci.rrepl_send_now({hash ? "HDEL" : "SREM", std::string(key), m});
-        if (!key_gone || active) ci.keyspace_notify(hash ? nk_hash : nk_set, hash ? "hexpired" : "sexpired", key);
+        if (!key_gone || active)
+        {
+            const std::vector<std::string_view> mv(members.begin(), members.end());
+            ci.keyspace_notify(hash ? nk_hash : nk_set, hash ? "hexpired" : "sexpired", key, &mv);
+        }
         if (key_gone) ci.keyspace_notify(nk_generic, "del", key);
         ci.note_key_written(key);
         if (SOCKETLEY_UNLIKELY(!ci.m_trackers.empty())) ci.tracking_invalidate(key, nullptr);
@@ -102,7 +106,7 @@ void cache_instance::expire_named_members(const std::string_view* args, int argc
 bool cache_instance::himport_spelled(client_connection* conn, const std::string_view* args, int argc,
                                      std::vector<std::string>& out)
 {
-    if (argc < 4) return false;
+    if (argc < 5) return false;
     out.clear();
     out.emplace_back(args[0]);
     out.emplace_back("SETFIELDS");
@@ -349,11 +353,11 @@ void expire_generic(ext_ctx& c, bool hash, bool seconds, bool absolute)
     {
         if (hash) core_ttl::count(c.ci, deleted.size());
         repl_names(c, key, {hash ? "HDEL" : "SREM", key}, deleted);
-        c.notify(hash ? 'h' : 's', hash ? "hdel" : "srem", key);
+        c.notify(hash ? 'h' : 's', hash ? "hdel" : "srem", key, &deleted.v);
     }
     if (!updated.empty())
     {
-        c.notify(hash ? 'h' : 's', hash ? "hexpire" : "sexpire", key);
+        c.notify(hash ? 'h' : 's', hash ? "hexpire" : "sexpire", key, &updated.v);
         const std::string when = i64s(o.at);
         const std::string cnt = i64s(static_cast<int64_t>(updated.size()));
         repl_names(c, key, {hash ? "HPEXPIREAT" : "SPEXPIREAT", key, when, hash ? "FIELDS" : "MEMBERS", cnt}, updated);
@@ -446,7 +450,7 @@ void persist_generic(ext_ctx& c, bool hash)
         c.out.integer(1);
     }
     if (done.empty()) return;
-    c.notify(hash ? 'h' : 's', hash ? "hpersist" : "spersist", key);
+    c.notify(hash ? 'h' : 's', hash ? "hpersist" : "spersist", key, &done.v);
     const std::string cnt = i64s(static_cast<int64_t>(done.size()));
     repl_names(c, key, {hash ? "HPERSIST" : "SPERSIST", key, hash ? "FIELDS" : "MEMBERS", cnt}, done);
 }
@@ -475,7 +479,7 @@ void cmd_hgetdel(ext_ctx& c)
         deleted.add(c.a[i]);
     }
     if (deleted.empty()) return;
-    c.notify('h', "hdel", key);
+    c.notify('h', "hdel", key, &deleted.v);
     repl_names(c, key, {"HDEL", key}, deleted);
     gone_if_empty(c, key, h);
 }
@@ -607,12 +611,12 @@ void cmd_hgetex(ext_ctx& c)
         const std::string cnt = i64s(static_cast<int64_t>(updated.size()));
         if (o.flags & f_persist)
         {
-            c.notify('h', "hpersist", key);
+            c.notify('h', "hpersist", key, &updated.v);
             repl_names(c, key, {"HPERSIST", key, "FIELDS", cnt}, updated);
         }
         else
         {
-            c.notify('h', "hexpire", key);
+            c.notify('h', "hexpire", key, &updated.v);
             const std::string when = i64s(o.at);
             repl_names(c, key, {"HPEXPIREAT", key, when, "FIELDS", cnt}, updated);
             c.ttl_marked();
@@ -622,7 +626,7 @@ void cmd_hgetex(ext_ctx& c)
     {
         core_ttl::count(c.ci, deleted.size());
         repl_names(c, key, {"HDEL", key}, deleted);
-        if (updated.empty()) c.notify('h', "hdel", key);
+        if (updated.empty()) c.notify('h', "hdel", key, &deleted.v);
     }
     gone_if_empty(c, key, h);
 }
@@ -658,7 +662,7 @@ void cmd_hsetex(ext_ctx& c)
         const std::string_view f = c.a[o.first + 2 * i], v = c.a[o.first + 2 * i + 1];
         if (!c.st.hset(key, f, v, nullptr, keep))
         {
-            if (!fields.empty()) c.notify('h', "hset", key);
+            if (!fields.empty()) c.notify('h', "hset", key, &fields.v);
             return c.out.err(oom_text);
         }
         if (i == 0 && h == held::none) c.notify('n', "new", key);
@@ -671,11 +675,11 @@ void cmd_hsetex(ext_ctx& c)
             else updated.add(f);
         }
     }
-    c.notify('h', "hset", key);
+    c.notify('h', "hset", key, &fields.v);
     if (!deleted.empty())
     {
         core_ttl::count(c.ci, deleted.size());
-        c.notify('h', "hdel", key);
+        c.notify('h', "hdel", key, &deleted.v);
         // The fields went as soon as they came: the followers are told of both.
         c.repl_as(key, rec);
         repl_names(c, key, {"HDEL", key}, deleted);
@@ -684,7 +688,7 @@ void cmd_hsetex(ext_ctx& c)
     {
         if (!updated.empty())
         {
-            c.notify('h', "hexpire", key);
+            c.notify('h', "hexpire", key, &updated.v);
             c.ttl_marked();
         }
         c.repl_as(key, rec);
@@ -837,7 +841,7 @@ void himport_store(ext_ctx& c, std::string_view key, const std::vector<std::stri
         if (!c.st.hset(key, fields[i], vals[i])) return c.out.err(oom_text);
     c.st.mark_template(key);
     c.notify(h == held::none ? 'n' : 'o', h == held::none ? "new" : "overwritten", key);
-    c.notify('h', "hset", key);
+    c.notify('h', "hset", key, &fields);
     std::vector<std::string_view> rec{"HIMPORT", "SETFIELDS", key};
     const std::string cnt = i64s(static_cast<int64_t>(fields.size()));
     rec.emplace_back(cnt);
@@ -1004,7 +1008,7 @@ void cmd_saddex(ext_ctx& c)
             if (c.st.srem(key, c.a[o.first + i])) deleted.add(c.a[o.first + i]);
         if (!deleted.empty())
         {
-            c.notify('s', "srem", key);
+            c.notify('s', "srem", key, &deleted.v);
             repl_names(c, key, {"SREM", key}, deleted);
         }
         c.out.integer(deleted.empty() ? 0 : 1);
@@ -1022,7 +1026,7 @@ void cmd_saddex(ext_ctx& c)
         if (!changed) continue;
         if (!had && c.st.sadd(key, m) != 1)
         {
-            if (!added.empty()) c.notify('s', "sadd", key);
+            if (!added.empty()) c.notify('s', "sadd", key, &added.v);
             return c.out.err(oom_text);
         }
         if (!had && h == held::none && !made)
@@ -1042,8 +1046,8 @@ void cmd_saddex(ext_ctx& c)
     if (expiring && c.st.exists(key)) c.st.mark_member_ttl_capable(key);
     if (!added.empty())
     {
-        c.notify('s', "sadd", key);
-        if (!updated.empty()) c.notify('s', "sexpire", key);
+        c.notify('s', "sadd", key, &added.v);
+        if (!updated.empty()) c.notify('s', "sexpire", key, &updated.v);
         const std::string cnt = i64s(static_cast<int64_t>(added.size()));
         const std::string when = i64s(o.at);
         if (expiring) repl_names(c, key, {"SADDEX", key, "PXAT", when, "MEMBERS", cnt}, added);

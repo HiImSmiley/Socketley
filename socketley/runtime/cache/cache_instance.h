@@ -754,6 +754,8 @@ public:
     // Values Redis would have handed to its lazyfree thread; this cache frees them at once and counts them alike.
     uint64_t m_stat_lazyfreed{0};
     bool m_lazy_user_del{false};
+    // lazyfree-lazy-user-flush, which decides whether FLUSHALL in MULTI or a script counts its keys.
+    bool m_lazy_user_flush{false};
     bool m_active_expire{true};
     // Error replies, all of them and by their first word, as INFO's total_error_replies and errorstats count them.
     uint64_t m_stat_error_replies{0};
@@ -1123,6 +1125,10 @@ private:
     // INFO's counters for the siblings, in the words after this shard's load word, stored at the end of a turn.
     static constexpr uint32_t info_words = 7;
     static constexpr uint32_t info_word(uint32_t shard, uint32_t k) { return shard * 8 + 1 + k; }
+    // Shard i's count of keys with field or member deadlines (INFO's subexpiry), past every shard's line of eight.
+    static constexpr uint32_t subexpiry_word(uint32_t shard) { return max_shards * 8 + shard; }
+    static_assert(max_shards * 9 <= shard_stats::common_words);
+    uint64_t m_pub_subexpiry{0};
     void publish_info_words();
     void info_figures(std::array<uint64_t, info_words>& out) const;
     std::array<uint64_t, info_words> m_pub_info{};
@@ -1439,7 +1445,9 @@ private:
     void ext_command(client_connection* conn, uint32_t h, std::string_view* args, int argc);
     // A follower's or the journal's "rapply" record run again.
     void ext_apply_record(client_connection* conn, std::string_view args, std::string& rb);
-    void keyspace_notify(uint32_t cls, std::string_view event, std::string_view key);
+    // `subs`, where given, are the fields or members the event touched, told on the four subkey channels as well.
+    void keyspace_notify(uint32_t cls, std::string_view event, std::string_view key,
+                         const std::vector<std::string_view>* subs = nullptr);
     // A list or sorted set at `key` got elements: its blocked clients are served.
     void key_ready(std::string_view key);
     // Set while a sibling shard runs a command a RESP3 client sent: the families answer RESP3.
@@ -1467,11 +1475,13 @@ private:
     {
         uint32_t cls;
         std::string event, key;
+        std::vector<std::string> subs;
     };
     std::vector<ks_event> m_ks_queue;
     // The keys eviction took while notifications are on, told as "evicted".
     std::vector<std::string> m_ks_evicted;
-    void ks_publish(uint32_t cls, std::string_view event, std::string_view key);
+    void ks_publish(uint32_t cls, std::string_view event, std::string_view key,
+                    const std::vector<std::string_view>* subs = nullptr);
     void ks_flush();
     // SET with options (NX XX GET EX PX EXAT PXAT KEEPTTL IFEQ IFNE IFDEQ IFDNE), true when it wrote; plain SET is
     // the core case's.
@@ -1575,6 +1585,8 @@ private:
 
     // Drops one waiter from all three, and is the only way any of them shrink.
     void forget_waiter(uint64_t seq);
+    // A blocked command's slow log entry, logged now that its client left the wait.
+    void slow_release(int fd);
 
     // ─── WATCH ──────────────────────────────────────────────────────────────
     // key -> the descriptors watching it, the shape the subscriber set has and
