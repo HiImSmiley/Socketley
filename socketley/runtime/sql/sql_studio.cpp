@@ -172,7 +172,11 @@ struct studio::link
     uint64_t users_gen{0};   // the --users it signed in under
 };
 
-studio::studio(sql_run& run) : m_run(run) {}
+studio::studio(sql_run& run) : m_run(run)
+{
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_bar.reports_to(m_run.owner().shield_link());
+}
 
 studio::~studio() = default;
 

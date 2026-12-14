@@ -12,6 +12,7 @@
 #include "../../shared/net/dns_client.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/net/endpoint.h"
+#include "../../shared/net/list_fetch.h"
 #include "../../shared/net/peer_address.h"
 #include "../../shared/net/rtnl.h"
 #include "../../shared/util/thread_buffer.h"
@@ -768,8 +769,7 @@ void resolve_role::load_lists()
             if (f.next_ms == 0)
             {
                 // Fetched again a day after the last time it was asked, whatever this run's age.
-                const list_stamp asked = stamp_of(f.path + ".etag");
-                f.next_ms = asked.size < 0 ? 1 : asked.mtime_ns / 1000000 + list_refresh_ms();
+                f.next_ms = net::lists::next_fetch_ms(f.path, list_refresh_ms());
             }
             src = f.path;
             fetches.push_back(std::move(f));
@@ -916,8 +916,7 @@ bool resolve_role::log_key(int64_t day)
 
 std::string resolve_role::list_path(const std::string& source) const
 {
-    const std::string d = jws::sha256(source);
-    return resolver_dir() + "/lists/" + hex_encode(d.data(), 8) + ".list";
+    return net::lists::copy_path(resolver_dir(), source);
 }
 
 int64_t resolve_role::list_refresh_ms()
@@ -1055,47 +1054,7 @@ void resolve_role::fetch_lists(bool now)
                     it.ok = fetch_rpz(it.url, it.path, keys_path, it.status, it.refresh_ms);
                     continue;
                 }
-                https_client::client c;
-                std::string err, etag;
-                if (!c.init(err, ca))
-                {
-                    it.status = "error: " + err;
-                    continue;
-                }
-                std::vector<std::pair<std::string, std::string>> headers;
-                if (socketley::read_file(it.path + ".etag", etag, socketley::read_options{true, 1024, true}) &&
-                    !etag.empty() && std::filesystem::exists(it.path, ec))
-                    headers.emplace_back("If-None-Match", etag);
-                https_client::reply r;
-                const std::string when = std::to_string(wall::now_sec());
-                if (!c.request("GET", it.url, {}, {}, r, err, 120, size_t(256) << 20, headers))
-                {
-                    it.status = "error: " + err;
-                    continue;
-                }
-                if (r.status == 304)
-                {
-                    it.ok = true;
-                    it.status = "not modified";
-                }
-                else if (r.status == 200)
-                {
-                    if (!socketley::replace_file(it.path, r.body, socketley::durability::data, &err))
-                    {
-                        it.status = "error: " + err;
-                        continue;
-                    }
-                    it.ok = true;
-                    it.status = "fetched, " + std::to_string(r.body.size()) + " bytes";
-                    etag = r.header("etag");
-                }
-                else
-                {
-                    it.status = "error: HTTP " + std::to_string(r.status);
-                    continue;
-                }
-                // Written each time it is asked, so its time says when the list was last asked for.
-                if (!socketley::replace_file(it.path + ".etag", etag, socketley::durability::none)) {}
+                it.ok = net::lists::fetch(it.url, it.path, ca, it.status);
             }
             return std::string();
         },

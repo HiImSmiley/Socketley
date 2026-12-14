@@ -502,6 +502,8 @@ std::vector<std::string> search_run::path_parts(const std::string& path)
 
 bool search_run::start(std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_wrong_keys.reports_to(m_owner.shield_link());
     m_dir = m_owner.data_dir();
     cache_mark_loop();
     m_nshards = std::max<uint32_t>(1, m_owner.get_shards());

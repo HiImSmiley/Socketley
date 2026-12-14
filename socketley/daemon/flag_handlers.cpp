@@ -35,6 +35,8 @@
 #include "../runtime/stream/stream_instance.h"
 #include "../runtime/search/search_instance.h"
 #include "../runtime/sql/sql_instance.h"
+#include "../runtime/shield/shield_instance.h"
+#include "../shared/net/list_fetch.h"
 #include "../runtime/mesh/mesh_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
@@ -649,6 +651,33 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
             return 0;
         }
 
+        // The shield it reports failed sign-ins to and whose bans it refuses at accept; live on a running runtime.
+        case fnv1a("--shield"):
+        case fnv1a("--no-shield"):
+        {
+            const runtime_type t = instance->get_type();
+            const bool off = pa.hashes[i] == fnv1a("--no-shield");
+            if (t == runtime_client || t == runtime_sync || t == runtime_shield)
+            {
+                flag_out() << pa.args[i] << " applies to a runtime others connect to: a client, a sync and a shield take "
+                                            "no connections\n";
+                return 1;
+            }
+            if (off)
+            {
+                instance->set_shield({});
+                return 0;
+            }
+            const std::string_view v = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+            if (v.empty() || !socketley::valid_runtime_name(v))
+            {
+                flag_out() << "--shield requires the name of a shield runtime of this daemon\n";
+                return 1;
+            }
+            instance->set_shield(pa.args[++i]);
+            return 0;
+        }
+
         case fnv1a("--read-buffer"):
         {
             size_t bytes;
@@ -1253,11 +1282,38 @@ int parse_client_flags(client_instance* cli, const parsed_args& pa, size_t& i,
     }
 }
 
-// --auth and --redirect-https, which create and edit read alike; -1 for any other flag.
+// --challenge's value, on when none follows it: a browser opening a page works a moment for a pass first.
+static int take_challenge(const parsed_args& pa, size_t& i, std::string& spec)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (next == "no-crawlers" || next == "none" || next == "on")
+    {
+        spec = next == "none" ? std::string() : std::string(next);
+        ++i;
+        return 0;
+    }
+    if (!next.empty() && !next.starts_with('-'))
+    {
+        flag_out() << "--challenge takes no-crawlers or none, or nothing: " << next << "\n";
+        return 1;
+    }
+    spec = "on";
+    return 0;
+}
+
+// --auth, --challenge and --redirect-https, which create and edit read alike; -1 for any other flag.
 static int parse_proxy_gate_flag(proxy_instance* proxy, const parsed_args& pa, size_t& i)
 {
     switch (pa.hashes[i])
     {
+        case fnv1a("--challenge"):
+        {
+            std::string spec;
+            if (take_challenge(pa, i, spec) != 0)
+                return 1;
+            proxy->set_challenge(spec);
+            return 0;
+        }
         case fnv1a("--auth"):
         {
             if (i + 1 >= pa.count || pa.args[i + 1].starts_with('-'))
@@ -3337,6 +3393,14 @@ int parse_web_flags(web_instance* wb, const parsed_args& pa, size_t& i, std::str
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
     switch (pa.hashes[i])
     {
+        case fnv1a("--challenge"):
+        {
+            std::string spec;
+            if (take_challenge(pa, i, spec) != 0)
+                return 1;
+            wb->set_challenge(spec);
+            return 0;
+        }
         // The directory whose files are the site, as a FastCGI proxy's --root is its scripts'.
         case fnv1a("--root"):
             if (next.empty() || next.front() != '/')
@@ -4405,6 +4469,62 @@ static bool parse_millis(std::string_view v, uint32_t& out)
     return true;
 }
 
+int parse_shield_flags(shield_instance* sh, const parsed_args& pa, size_t& i, std::string_view /*name*/)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    switch (pa.hashes[i])
+    {
+        // The interfaces its XDP program drops on, comma-separated.
+        case fnv1a("--interface"):
+        {
+            const auto names = socketley::net::lists::split(next);
+            if (next.empty() || next.starts_with("--") || names.empty() ||
+                std::any_of(names.begin(), names.end(), [](const std::string& n) {
+                    return n.size() > 15 || n == "." || n == ".." ||
+                           std::any_of(n.begin(), n.end(), [](char c) { return c == '/' || c == ':' || c <= ' '; });
+                }))
+            {
+                flag_out() << "--interface requires interface names, comma-separated, such as eth0 or eth0,eth1\n";
+                return 1;
+            }
+            sh->set_interfaces(pa.args[++i]);
+            return 0;
+        }
+        case fnv1a("--nodes"):
+            if (next.empty() || next.front() != '/')
+            {
+                flag_out() << "--nodes requires the absolute path of a nodes file: self, node and key lines\n";
+                return 1;
+            }
+            sh->set_nodes(pa.args[++i]);
+            return 0;
+        // Files and https:// addresses, comma-separated: networks it bans, and networks it never bans.
+        case fnv1a("--blocklist"):
+        case fnv1a("--allowlist"):
+        {
+            const bool allow = pa.hashes[i] == fnv1a("--allowlist");
+            const auto sources = socketley::net::lists::split(next);
+            const bool ok = !next.empty() && !next.starts_with("--") && !sources.empty() &&
+                            std::all_of(sources.begin(), sources.end(), [](const std::string& s) {
+                                return socketley::net::lists::fetched(s) || (!s.empty() && s.front() == '/');
+                            });
+            if (!ok || (!allow && sources.size() > 64))
+            {
+                flag_out() << pa.args[i] << " requires absolute paths and https:// addresses, comma-separated"
+                           << (allow ? "" : ", at most 64") << "\n";
+                return 1;
+            }
+            if (allow)
+                sh->set_allowlist(pa.args[++i]);
+            else
+                sh->set_blocklist(pa.args[++i]);
+            return 0;
+        }
+        default:
+            return -1;
+    }
+}
+
 int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
@@ -4608,6 +4728,7 @@ int parse_create_flag(runtime_instance* instance, runtime_type type, const parse
         case runtime_search:  return parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
         case runtime_mesh:    return parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
         case runtime_sql:     return parse_sql_flags(static_cast<sql_instance*>(instance), pa, i, name);
+        case runtime_shield:  return parse_shield_flags(static_cast<shield_instance*>(instance), pa, i, name);
         // A registered type's flags come from its manifest schema.
         default:              return type_manifest::parse_registered_flag(instance, pa, i);
     }
@@ -4841,8 +4962,9 @@ int parse_client_edit_flags(client_instance* cli, const parsed_args& pa, size_t&
 
 int parse_proxy_edit_flags(proxy_instance* proxy, const parsed_args& pa, size_t& i, bool is_running)
 {
-    // Both are taken up when the proxy starts, so a running one is not told it has them.
-    if (pa.hashes[i] == fnv1a("--auth") || pa.hashes[i] == fnv1a("--redirect-https"))
+    // They are taken up when the proxy starts, so a running one is not told it has them.
+    if (pa.hashes[i] == fnv1a("--auth") || pa.hashes[i] == fnv1a("--redirect-https") ||
+        pa.hashes[i] == fnv1a("--challenge"))
     {
         if (is_running)
         {

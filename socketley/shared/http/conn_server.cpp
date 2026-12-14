@@ -440,7 +440,9 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
 
 bool conn_server::answer_refusal(int fd)
 {
-    if (!m_hooks.answers_refusal() || m_refusing >= refusing_max)
+    // A banned address is closed without a word, so it learns nothing from the answer it would get.
+    if (!m_hooks.answers_refusal() || m_refusing >= refusing_max ||
+        m_rt.last_refusal() == socketley::overload::reason::banned)
         return false;
     const auto why = static_cast<int8_t>(m_rt.last_refusal());
     // open_conn closes the descriptor itself where it fails.

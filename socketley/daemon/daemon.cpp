@@ -981,8 +981,9 @@ int daemon_start(runtime_manager& manager, event_loop& loop,
                       (lo_shortcut.error() ? std::string(" (") + std::strerror(lo_shortcut.error()) + ")"
                                            : std::string())).c_str());
     }
-    // After the shortcut has attached and before any worker: CAP_NET_ADMIN and CAP_NET_RAW only for the mesh nodes.
-    if (const std::string kept = socketley::caps::keep_for_mesh_nodes(lo_mode != socketley::fast_lo_mode::off);
+    // After the shortcut has attached and before any worker: CAP_NET_ADMIN and CAP_NET_RAW only for the mesh nodes, CAP_BPF
+    // and CAP_NET_ADMIN only for the shields.
+    if (const std::string kept = socketley::caps::keep_for_workers(lo_mode != socketley::fast_lo_mode::off);
         !kept.empty())
         LOG_INFO(kept.c_str());
 

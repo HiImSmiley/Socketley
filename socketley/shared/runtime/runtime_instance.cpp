@@ -8,6 +8,7 @@
 #include "../net/endpoint.h"
 #include "../net/mesh_whois.h"
 #include "../net/name_gate.h"
+#include "../net/shield_link.h"
 #include "runtime_names.h"
 #include "../ipc/worker_env.h"
 #include "../lua/lua_suspend.h"
@@ -1411,8 +1412,32 @@ double runtime_instance::get_rate_limit() const { return m_rate_limit; }
 void runtime_instance::set_global_rate_limit(double rate) { m_global_rate_limit = rate; m_global_tokens = rate; m_global_last = std::chrono::steady_clock::now(); }
 double runtime_instance::get_global_rate_limit() const { return m_global_rate_limit; }
 
+void runtime_instance::set_shield(std::string_view shield)
+{
+    m_shield = std::string(shield);
+    if (m_shield_link)
+        m_shield_link->retarget(m_shield);
+}
+
+socketley::shield::link* runtime_instance::shield_link() const
+{
+    if (!m_shield_link)
+    {
+        m_shield_link = std::make_unique<socketley::shield::link>(std::string(get_name()));
+        m_shield_link->retarget(m_shield);
+    }
+    return m_shield_link.get();
+}
+
 bool runtime_instance::admit_connection(int fd)
 {
+    // A banned address is closed before anything else is spent on it; the ban file is looked at once in 100 ms.
+    if (!m_shield.empty() && fd >= 0 && shield_link()->banned_fd(fd))
+    {
+        m_overload.count(socketley::overload::reason::banned);
+        m_last_refusal = socketley::overload::reason::banned;
+        return false;
+    }
     socketley::overload::limits l = m_overload.configured();
     l.per_network = m_max_per_network;
     if (!(l == m_overload.configured()))
@@ -1703,6 +1728,18 @@ std::string runtime_instance::stats_ring() const
         if (const uint64_t n = m_overload.shed(static_cast<socketley::overload::reason>(r)))
             out += std::string("shed_") + socketley::overload::reason_name(static_cast<socketley::overload::reason>(r)) + ":"
                  + std::to_string(n) + "\n";
+    // Its shield, and a note when that shield's ban file is not there, which leaves every address let in.
+    if (!m_shield.empty())
+    {
+        socketley::shield::link* l = shield_link();
+        out += "shield:" + m_shield + "\n";
+        if (l->reported())
+            out += "shield_reported:" + std::to_string(l->reported()) + "\n";
+        if (l->lost())
+            out += "shield_lost:" + std::to_string(l->lost()) + "\n";
+        if (!l->attached_now())
+            out += "note:shield " + m_shield + " is not running, so nothing is refused\n";
+    }
     return out;
 }
 

@@ -15,6 +15,7 @@
 #include <time.h>
 
 #include "web_instance.h"
+#include "../../shared/http/challenge.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/loop/event_loop_definitions.h"
@@ -133,6 +134,8 @@ public:
     bool drained() const;
     size_t conn_count() const { return m_http.size(); }
     std::string stats() const;
+    // --challenge asked of one whole request: true to answer it, false when the challenge answered it.
+    bool challenge_admits(const std::shared_ptr<web_conn>& c, const socketley::http::request_view& v);
 
 private:
     enum class pump_result { done, waiting, failed };
@@ -232,6 +235,7 @@ private:
     std::string m_fallback;
     // --lua-pages, and the version of each page compiled into the runtime's Lua state.
     bool m_pages{false};
+    socketley::http::challenge m_challenge;
     std::unique_ptr<socketley::lua_pages::cache> m_page_cache;
     // Moved on by every change inotify reports, which is what lets a page found current skip the disk.
     uint64_t m_site_gen{1};

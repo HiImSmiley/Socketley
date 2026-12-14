@@ -243,7 +243,7 @@ cli_commands() {
 
     echo -e "${BOLD}create <type> <name> [flags]${NC}"
     echo "  Create a new runtime: server, client, proxy, cache, storage, dns, sync, idp, db,"
-    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or a type"
+    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield, or a type"
     echo "  registered by a manifest in the daemon's types directory"
     echo "  (/etc/socketley/types/ or ~/.config/socketley/types/), whose"
     echo "  schema keys become --<key> flags. See REGISTERED TYPES in man."
@@ -1328,6 +1328,27 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-query${NC} <sql> '<statement>' [--db ..]             ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-restore${NC} <sql> <archive url> [--at time]         ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"
+    echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${CYAN}│${NC} ${BOLD}SHIELD${NC}                                                          ${CYAN}│${NC}"
+    echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
+    echo -e "${CYAN}│${NC} One ban list for the host: what fails to sign in at a runtime   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} of --shield <name>, knocks on a trap port, or a list names.     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --interface eth0[,eth1]: XDP drops banned packets in the driver ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   (CAP_BPF: the packaged service, or setcap ...+p; else accept) ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --blocklist f|https://..[,..] (DROP, Tor, ipdeny, CIDR), daily  ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --allowlist f[,..]: never banned; nor loopback, own, --nodes    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --nodes file: bans shared with the other shields, signed        ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --lua f: on_report(addr, reason, runtime) -> nil|false|secs|"1d"${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Bans: 10m, doubled within a day, 7d at most; 1M kept at most    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Traps: 23, 2323, 1433, 3389, 5900, ... minus ports in use       ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Verbs: bans [--json], ban <prefix> [1d], unban <prefix>,        ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}        why <address>                                            ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} At the runtimes: --shield guard (live by edit), --no-shield     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} proxy, web: --challenge [no-crawlers|none]: a browser works     ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   a moment for a 7-day pass; APIs and programs pass untouched   ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
 
@@ -4308,7 +4329,7 @@ sdk_node() {
 plain_help() {
     cat <<'EOF'
 socketley — a daemon for long-living network runtimes (server, client, proxy, cache, storage, dns, sync, idp,
-db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql)
+db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield)
 
 USAGE
   socketley <command> [options]
@@ -4319,7 +4340,7 @@ USAGE
 
 RUNTIMES
   create <type> <name> [flags]   create a server, client, proxy, cache, storage, dns, sync, idp,
-                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or a manifest-registered
+                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield, or a manifest-registered
                                  type (man: REGISTERED TYPES)
   start|stop|restart <name>      lifecycle
   remove <name>                  remove a runtime
@@ -4359,6 +4380,7 @@ OTHER
   db-query <db> <collection>     the documents a query of a db runtime finds
   sql-query <sql> '<statement>'  a statement run in a sql runtime, as <sql> query
   sql-restore <sql> <url>        an empty sql runtime brought back from its archive, as <sql> restore
+  <shield> bans|ban|unban|why    a shield's bans, a ban by hand, its lifting, what holds for an address
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,
                                  search-repartition <search> <index> <partitions>
   search-task <search> <task>    how a drop, a repair or a repartition stands: running, done, or its error

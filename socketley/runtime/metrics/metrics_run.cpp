@@ -146,6 +146,8 @@ metrics_run::~metrics_run()
 
 bool metrics_run::start(std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_wrong_keys.reports_to(m_owner.shield_link());
     m_every_ms = static_cast<int64_t>(m_owner.get_every()) * 1000;
     m_engine.limits().timeout_ms = static_cast<int64_t>(m_owner.get_query_timeout()) * 1000;
     store_config cfg;

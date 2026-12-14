@@ -840,6 +840,8 @@ bool sql_run::load_users(std::string& why)
 bool sql_run::start(std::string& why)
 {
     m_loop.register_owner(this);
+    // An address barred for failed sign-ins is told to the runtime's --shield.
+    m_bar.reports_to(m_owner.shield_link());
     // --nodes speaks on its node port plus the shard, so the shard is known before the links start.
     m_shard = m_owner.get_shard_index();
     m_nshards = std::max<uint32_t>(1, m_owner.get_shards());

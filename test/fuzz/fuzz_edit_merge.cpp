@@ -126,7 +126,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     fuzz::set_current(data, size);
     if (size < 2 || size > (64u << 10))
         return 0;
-    const auto type = static_cast<runtime_type>(data[0] % 19);
+    const auto type = static_cast<runtime_type>(data[0] % 20);
     const std::string_view rest(reinterpret_cast<const char*>(data) + 1, size - 1);
     const size_t nul = rest.find('\0');
     if (nul == std::string_view::npos)

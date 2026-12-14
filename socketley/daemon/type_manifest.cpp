@@ -114,7 +114,9 @@ constexpr std::string_view reserved_keys[] = {
     "sieve", "smb", "sse_key_file", "ssh_ca", "statsd", "submission", "submissions", "sync", "tiers", "tls_rpt", "to",
     "tools", "transfer", "trust_anchor", "user_verification", "website_domain", "ws_port", "zones",
     // The sql runtime's.
-    "slow", "max_tx_bytes", "max_prepared_transactions"
+    "slow", "max_tx_bytes", "max_prepared_transactions",
+    // The shield's, and every runtime's report to one.
+    "shield", "challenge"
 };
 
 bool is_reserved(std::string_view key)

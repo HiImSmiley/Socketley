@@ -4,12 +4,26 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "../util/transparent_string.h"
 
 namespace socketley
 {
+
+namespace shield
+{
+class link;
+}
+
+// Where a bar keyed by client addresses says an address just crossed it: its runtime's shield (shield_link.cpp).
+using failure_bar_report = void (*)(shield::link* to, std::string_view key);
+inline failure_bar_report& failure_bar_hook()
+{
+    static failure_bar_report hook = nullptr;
+    return hook;
+}
 
 // Failed sign-ins counted per address: past `tries` within `window` from the first of them, the address is barred
 // until that window ends, and at most `cap` addresses are remembered.
@@ -39,6 +53,10 @@ public:
         return std::max<int64_t>(1, std::chrono::ceil<std::chrono::seconds>(it->second.first + m_window - now).count());
     }
 
+    // The keys are client addresses (as address_key or text), so an address that crosses the bar is told to the
+    // runtime's shield through `to`; a bar of account names is never given one.
+    void reports_to(shield::link* to) { m_reports = to; }
+
     void missed(const std::string& key, clock::time_point now)
     {
         if (m_misses.size() >= m_cap && !m_misses.contains(key))
@@ -50,6 +68,8 @@ public:
             m.first = now;
         }
         ++m.count;
+        if (m_reports && m.count == m_tries && failure_bar_hook())
+            failure_bar_hook()(m_reports, key);
     }
 
     // One failure counted ahead of a check that then held is taken back.
@@ -91,6 +111,7 @@ private:
     uint32_t                                 m_tries;
     clock::duration                          m_window;
     size_t                                   m_cap;
+    shield::link*                            m_reports{nullptr};
     std::unordered_map<std::string, misses, string_hash, string_equal> m_misses;
 };
 

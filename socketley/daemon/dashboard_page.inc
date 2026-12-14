@@ -300,6 +300,7 @@ Object.assign(P, {
   search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/>',
   mesh: '<circle cx="5.5" cy="6" r="2"/><circle cx="18.5" cy="6" r="2"/><circle cx="12" cy="18.5" r="2"/><path d="M7.5 6h9M6.6 7.8l4.3 8.9M17.4 7.8l-4.3 8.9"/>',
   sql: '<ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6"/><path d="M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5"/>',
+  shield: '<path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
   web: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 9h18M6.5 6.8h.01M9 6.8h.01"/><path d="M7.5 13h9M7.5 16h5.5"/>',
   mcp: '<path d="M8 4v4M16 4v4"/><rect x="5.5" y="8" width="13" height="6" rx="2"/><path d="M12 14v6"/>',
   sync: '<path d="M4 11a8 8 0 0 1 13.7-5.6L20 7.5"/><path d="M20 13a8 8 0 0 1-13.7 5.6L4 16.5"/><path d="M20 3.5V7.5h-4M4 20.5v-4h4"/>',
@@ -325,7 +326,8 @@ const TYPES = {
   stream: ['stream', 'Stream', 'A durable event log in topics on disk that Kafka clients and tools write and read unchanged.'],
   search: ['search', 'Search', 'Full-text search with typos, filters and facets over the Meilisearch API, for the apps that use one.'],
   mesh: ['mesh', 'Mesh', 'A private WireGuard network of your machines and devices: a coordination they join, or a node that is one.'],
-  sql: ['sql', 'SQL', 'A SQL database of its own that psql, the Postgres drivers and the ORMs on them speak to as to Postgres.']
+  sql: ['sql', 'SQL', 'A SQL database of its own that psql, the Postgres drivers and the ORMs on them speak to as to Postgres.'],
+  shield: ['shield', 'Shield', 'Bans the addresses that guess passwords, knock on trap ports or are on a block list, at every runtime and before the kernel with XDP.']
 };
 const ARRAYS = new Set(['backends', 'upstreams']);
 const TUNNEL_AGENT = new Set(['--to', '--join', '--offer']);

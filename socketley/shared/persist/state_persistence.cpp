@@ -24,6 +24,7 @@
 #include "../../runtime/search/search_instance.h"
 #include "../../runtime/mesh/mesh_instance.h"
 #include "../../runtime/sql/sql_instance.h"
+#include "../../runtime/shield/shield_instance.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 #include "../../cli/command_hashing.h"
@@ -811,6 +812,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
     cfg.global_rate_limit = instance->get_global_rate_limit();
     cfg.idle_timeout = instance->get_idle_timeout();
     cfg.congestion = instance->get_congestion();
+    cfg.shield = std::string(instance->get_shield());
     cfg.write_buffer = instance->get_write_buffer();
     cfg.read_buffer  = instance->get_read_buffer();
     cfg.drain = instance->get_drain();
@@ -903,6 +905,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.mesh_client_cert = mesh.client_cert;
             cfg.mesh_client_key = mesh.client_key;
             cfg.proxy_auth = prx->get_auth();
+            cfg.challenge = std::string(prx->get_challenge());
             cfg.https_redirect = prx->get_https_redirect();
             break;
         }
@@ -1051,6 +1054,15 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.idp_audience = std::string(se->get_idp_audience());
             break;
         }
+        case runtime_shield:
+        {
+            auto* sh = static_cast<const shield_instance*>(instance);
+            cfg.shield_interfaces = std::string(sh->get_interfaces());
+            cfg.shield_nodes = std::string(sh->get_nodes());
+            cfg.shield_blocklist = std::string(sh->get_blocklist());
+            cfg.shield_allowlist = std::string(sh->get_allowlist());
+            break;
+        }
         case runtime_sql:
         {
             auto* sq = static_cast<const sql_instance*>(instance);
@@ -1156,6 +1168,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         {
             auto* wb = static_cast<const web_instance*>(instance);
             cfg.web_root = std::string(wb->get_root());
+            cfg.challenge = std::string(wb->get_challenge());
             cfg.web_index = std::string(wb->get_index());
             cfg.web_fallback = std::string(wb->get_fallback());
             cfg.web_lua_pages = wb->get_lua_pages();
@@ -1403,6 +1416,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         append_int_field("idle_timeout", cfg.idle_timeout);
     if (!cfg.congestion.empty())
         append_str_field("congestion", cfg.congestion);
+    if (!cfg.shield.empty())
+        append_str_field("shield", cfg.shield);
     // Written only when it differs, so the records of every runtime nobody
     // configured stay byte-identical to what they were.
     if (cfg.write_buffer > 0 && cfg.write_buffer != socketley::write_queue_max_bytes)
@@ -1553,6 +1568,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_bool_field("compress", true);
             if (!cfg.proxy_auth.empty())
                 append_str_field("auth", cfg.proxy_auth);
+            if (!cfg.challenge.empty())
+                append_str_field("challenge", cfg.challenge);
             if (cfg.https_redirect != 0)
                 append_int_field("redirect_https", cfg.https_redirect);
             if (cfg.health_threshold != defaults.health_threshold)
@@ -1845,6 +1862,16 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             if (!cfg.idp_audience.empty())
                 append_str_field("idp_audience", cfg.idp_audience);
             break;
+        case runtime_shield:
+            if (!cfg.shield_interfaces.empty())
+                append_str_field("interface", cfg.shield_interfaces);
+            if (!cfg.shield_nodes.empty())
+                append_str_field("nodes", cfg.shield_nodes);
+            if (!cfg.shield_blocklist.empty())
+                append_str_field("blocklist", cfg.shield_blocklist);
+            if (!cfg.shield_allowlist.empty())
+                append_str_field("allowlist", cfg.shield_allowlist);
+            break;
         case runtime_sql:
             append_str_field("protocol", cfg.sql_protocol);
             if (!cfg.sql_users.empty())
@@ -2012,6 +2039,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
         case runtime_web:
             if (!cfg.web_root.empty())
                 append_str_field("root", cfg.web_root);
+            if (!cfg.challenge.empty())
+                append_str_field("challenge", cfg.challenge);
             if (!cfg.web_index.empty() && cfg.web_index != "index.html")
                 append_str_field("index", cfg.web_index);
             if (!cfg.web_fallback.empty())
@@ -2252,6 +2281,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
     cfg.global_rate_limit = json_get_double(d, "global_rate_limit");
     cfg.idle_timeout = json_get_uint32(d, "idle_timeout");
     cfg.congestion = json_get_string(d, "congestion");
+    cfg.shield = json_get_string(d, "shield");
     cfg.write_buffer = json_get_size(d, "write_buffer");
     cfg.read_buffer  = json_get_size(d, "read_buffer");
     cfg.drain = json_get_bool(d, "drain");
@@ -2343,6 +2373,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.fcgi_index = json_get_string(d, "index");
             cfg.compress = json_get_bool(d, "compress");
             cfg.proxy_auth = json_get_string(d, "auth");
+            cfg.challenge = json_get_word(d, "challenge", {"on", "no-crawlers"});
             { auto v = json_get_uint16(d, "redirect_https"); if (v > 0) cfg.https_redirect = v; }
             { auto v = json_get_uint32(d, "health_threshold", 0, INT_MAX); if (v > 0) cfg.health_threshold = static_cast<int>(v); }
             { auto v = json_get_uint32(d, "circuit_threshold", 0, INT_MAX); if (v > 0) cfg.circuit_threshold = static_cast<int>(v); }
@@ -2530,6 +2561,12 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             break;
+        case runtime_shield:
+            cfg.shield_interfaces = json_get_string(d, "interface");
+            cfg.shield_nodes = json_get_string(d, "nodes");
+            cfg.shield_blocklist = json_get_string(d, "blocklist");
+            cfg.shield_allowlist = json_get_string(d, "allowlist");
+            break;
         case runtime_sql:
         {
             cfg.sql_protocol = json_get_word(d, "protocol", {"postgres", "mysql"});
@@ -2636,6 +2673,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             break;
         case runtime_web:
             cfg.web_root = json_get_string(d, "root");
+            cfg.challenge = json_get_word(d, "challenge", {"on", "no-crawlers"});
             cfg.web_index = json_get_string(d, "index");
             if (cfg.web_index.empty())
                 cfg.web_index = "index.html";

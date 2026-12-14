@@ -88,7 +88,7 @@ parsers = {"parse_common_flags": None, "parse_shared_flags": None, "parse_server
            "parse_idp_flags": "idp", "parse_db_flags": "db", "parse_mqtt_flags": "mqtt", "parse_mail_flags": "mail",
            "parse_tunnel_flags": "tunnel", "parse_metrics_flags": "metrics", "parse_mcp_flags": "mcp",
            "parse_web_flags": "web", "parse_stream_flags": "stream", "parse_search_flags": "search",
-           "parse_mesh_flags": "mesh", "parse_sql_flags": "sql"}
+           "parse_mesh_flags": "mesh", "parse_sql_flags": "sql", "parse_shield_flags": "shield"}
 out = []
 for fn, ty in parsers.items():
     m = re.search(r"\n(?:static )?int " + fn + r"\(.*?\n\}\n", src, re.S)

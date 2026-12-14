@@ -39,6 +39,7 @@
 #include "../runtime/search/search_instance.h"
 #include "../runtime/mesh/mesh_instance.h"
 #include "../runtime/sql/sql_instance.h"
+#include "../runtime/shield/shield_instance.h"
 #include "../shared/ipc/call_markers.h"
 #include "../shared/json/json_doc.h"
 #include "../shared/json/json_escape.h"
@@ -494,6 +495,17 @@ std::string state_column(const runtime_instance* inst)
     // A worker that crashed on the last stop, which the stop's own answer could not say.
     if (!inst->stop_exit().empty())
         s += " (last stop: " + inst->stop_exit() + ")";
+    // What a running runtime says of itself in its figures' note: lines, such as a shield whose XDP is off.
+    if (inst->get_state() == runtime_running)
+    {
+        const std::string detail = inst->stat_detail_snapshot();
+        for (size_t at = detail.rfind("note:", 0) == 0 ? 0 : detail.find("\nnote:"); at != std::string::npos;
+             at = detail.find("\nnote:", at + 1))
+        {
+            const size_t from = (detail[at] == '\n' ? at + 1 : at) + 5;
+            s += " (" + detail.substr(from, detail.find('\n', from) - from) + ")";
+        }
+    }
     return inst->is_cluster_owned() ? s + " [cluster]" : s;
 }
 
@@ -7908,6 +7920,12 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                         return 1;
                     result = parse_sql_flags(static_cast<sql_instance*>(instance), pa, i, name);
                     break;
+                case runtime_shield:
+                    // A shield reads its flags when it starts; its lists' files it reads again when they change.
+                    if (refused_at_start("a shield", pa.args[i]))
+                        return 1;
+                    result = parse_shield_flags(static_cast<shield_instance*>(instance), pa, i, name);
+                    break;
                 default:
                     // A registered type's fields reach its worker at the next
                     // start, which is when the config frame is built.
@@ -10538,7 +10556,7 @@ bool daemon_handler::serve_map_request(const std::string& op,
             cfg.type == runtime_mqtt || cfg.type == runtime_mail || cfg.type == runtime_tunnel ||
             cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web ||
             cfg.type == runtime_stream || cfg.type == runtime_search || cfg.type == runtime_mesh ||
-            cfg.type == runtime_sql)
+            cfg.type == runtime_sql || cfg.type == runtime_shield)
             inst->mark_out_of_process();
         inst->set_lua_created(true);
         inst->set_child_policy(

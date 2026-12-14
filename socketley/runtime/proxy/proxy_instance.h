@@ -31,6 +31,7 @@
 #include "../../shared/http/http_framing.h"
 #include "../../shared/util/transparent_string.h"
 #include "../../shared/http/request_auth.h"
+#include "../../shared/http/challenge.h"
 
 namespace socketley::quic { class relay; }
 
@@ -800,6 +801,9 @@ public:
     // --auth: who may send a request through, as request_auth.h reads it; empty for anybody.
     void set_auth(std::string_view spec) { m_auth_spec = spec; }
     std::string_view get_auth() const { return m_auth_spec; }
+    // --challenge: on, no-crawlers, or empty for none (challenge.h).
+    void set_challenge(std::string_view spec) { m_challenge_spec = spec; }
+    std::string_view get_challenge() const { return m_challenge_spec; }
     // --redirect-https: every request answered with a redirect to the same name and path over HTTPS on this port,
     // 0 for none.
     void set_https_redirect(uint16_t port) { m_https_redirect = port; }
@@ -1274,6 +1278,7 @@ private:
     // --auth asked of a parsed request, answered here (401, or 429 for an address that keeps failing) when it
     // refuses, and false then.
     bool auth_admits(proxy_client_connection* conn);
+    bool challenge_admits(proxy_client_connection* conn);
     // --redirect-https's answer to a parsed request.
     void answer_https_redirect(proxy_client_connection* conn);
     // The one answer for a request that will never reach a backend, where 502
@@ -1527,6 +1532,8 @@ private:
     // The Alt-Svc value every answer over TCP carries, empty when no UDP socket is open.
     std::string m_alt_svc;
     std::string m_auth_spec;
+    std::string m_challenge_spec;
+    socketley::http::challenge m_challenge;
     request_auth m_auth;
     uint16_t m_https_redirect{0};
     // What a stranger must name to be answered, over TLS and HTTP/3 and in a cleartext request's Host; null without

@@ -34,7 +34,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     // An empty directory makes the object a parser and nothing else: no writer thread, no file.
     static const state_persistence parser{std::filesystem::path{}};
     const std::optional<runtime_type> assumed =
-        data[0] < 0x80 ? std::optional<runtime_type>(static_cast<runtime_type>(data[0] % 19)) : std::nullopt;
+        data[0] < 0x80 ? std::optional<runtime_type>(static_cast<runtime_type>(data[0] % 20)) : std::nullopt;
     const std::string json(reinterpret_cast<const char*>(data) + 1, size - 1);
 
     for (const char* key : {"name", "listen", "type", "extra", "backends"})

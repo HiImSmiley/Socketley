@@ -15,8 +15,9 @@
 namespace socketley::overload
 {
 
-enum class reason : uint8_t { connections, network, rate, global_rate, queue, pressure };
-inline constexpr size_t reasons = 6;
+// banned: the client's address is one its --shield banned.
+enum class reason : uint8_t { connections, network, rate, global_rate, queue, pressure, banned };
+inline constexpr size_t reasons = 7;
 // The label value socketley_runtime_shed_total carries.
 const char* reason_name(reason r);
 

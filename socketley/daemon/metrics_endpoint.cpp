@@ -1125,7 +1125,7 @@ constexpr family rt_cg_high{"socketley_runtime_memory_high_events_total", kind::
 constexpr family rt_cg_oom{"socketley_runtime_oom_kills_total", kind::counter,
                            "Processes of a runtime the kernel killed at its --memory."};
 constexpr family rt_shed{"socketley_runtime_shed_total", kind::counter,
-                         "What a runtime refused under load, by reason: connections, network, rate, global_rate, queue, pressure."};
+                         "What a runtime refused under load, by reason: connections, network, rate, global_rate, queue, pressure, and banned, an address its --shield banned."};
 constexpr family rt_unknown_name{"socketley_runtime_unknown_name_total", kind::counter,
                                  "Strangers a runtime turned away, unanswered, for naming none of its --domain names (TLS server name or HTTP Host)."};
 constexpr family rt_cg_pressure{"socketley_runtime_pressure_some_ratio", kind::gauge,

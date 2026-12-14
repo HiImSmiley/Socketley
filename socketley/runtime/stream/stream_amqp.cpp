@@ -241,6 +241,8 @@ amqp_front::~amqp_front() { *m_alive = false; }
 
 bool amqp_front::start(uint16_t port, std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_bar.reports_to(m_run.m_owner.shield_link());
     if (m_run.m_owner.get_tls())
         m_server.use_tls(&m_run.m_tls);
     if (!m_server.listen_tcp(m_run.m_owner.get_bind_address(), port, false, false, why))

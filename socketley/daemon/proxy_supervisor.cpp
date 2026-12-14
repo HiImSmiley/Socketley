@@ -701,9 +701,13 @@ bool proxy_supervisor::spawn(const runtime_config& cfg)
     const socketley::worker_env child_env(cfg.type == runtime_cache, {{"SOCKETLEY_RING_FACTS", ring_facts}});
     // Its stderr through a pipe of its own, so the daemon's recent log knows which runtime wrote each line.
     const int log_fd = log_ring::worker_pipe(cfg.name);
-    // A mesh node's worker is the one given CAP_NET_ADMIN and CAP_NET_RAW, decided here since the child only makes calls.
-    const socketley::caps::child_plan child_caps =
-        socketley::caps::plan_for_worker(cfg.type == runtime_mesh && cfg.mesh_mode == 1, m_exec_path.c_str());
+    // A mesh node's worker is given CAP_NET_ADMIN and CAP_NET_RAW, a shield's CAP_BPF and CAP_NET_ADMIN, decided here since
+    // the child only makes calls.
+    const socketley::caps::child_plan child_caps = socketley::caps::plan_for_worker(
+        cfg.type == runtime_mesh && cfg.mesh_mode == 1 ? socketley::caps::role::mesh_node
+        : cfg.type == runtime_shield                   ? socketley::caps::role::shield
+                                                       : socketley::caps::role::other,
+        m_exec_path.c_str());
 
     // The line this child's callbacks are watched through, made once and zeroed for every child, and not fatal when
     // it cannot be made: that child then watches itself and keeps its compiler closed under a limit.

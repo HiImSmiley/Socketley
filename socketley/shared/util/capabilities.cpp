@@ -18,8 +18,14 @@ struct sets
     uint64_t effective{0}, permitted{0}, inheritable{0};
 };
 
+#ifndef CAP_BPF
+#define CAP_BPF 39
+#endif
+
 constexpr uint64_t bit(int cap) { return uint64_t{1} << cap; }
 constexpr uint64_t mesh_caps = bit(CAP_NET_ADMIN) | bit(CAP_NET_RAW);
+constexpr uint64_t shield_caps = bit(CAP_BPF) | bit(CAP_NET_ADMIN);
+constexpr uint64_t kept_caps = mesh_caps | shield_caps;
 
 // Root whose execve gives every capability back, which SECBIT_NOROOT turns off.
 bool root_as_root()
@@ -59,43 +65,74 @@ bool set(const sets& s)
     return ::syscall(SYS_capset, &h, d) == 0;
 }
 
-}   // namespace
+uint64_t caps_of(role r)
+{
+    return r == role::mesh_node ? mesh_caps : r == role::shield ? shield_caps : 0;
+}
 
-std::string keep_for_mesh_nodes(bool keep_net_admin)
+std::string names_of(uint64_t caps)
+{
+    std::string out;
+    for (const auto& [c, name] : {std::pair{CAP_NET_ADMIN, "CAP_NET_ADMIN"}, std::pair{CAP_NET_RAW, "CAP_NET_RAW"},
+                                  std::pair{CAP_BPF, "CAP_BPF"}})
+        if (caps & bit(c))
+            out += (out.empty() ? "" : ", ") + std::string(name);
+    return out;
+}
+
+void into_effect(uint64_t caps)
 {
     sets s;
-    if (root_as_root() || !get(s) || (s.permitted & mesh_caps) == 0)
+    if (get(s) && (s.permitted & caps & ~s.effective))
+    {
+        s.effective |= s.permitted & caps;
+        if (!set(s)) {}
+    }
+}
+
+}   // namespace
+
+std::string keep_for_workers(bool keep_net_admin)
+{
+    sets s;
+    if (root_as_root() || !get(s) || (s.permitted & kept_caps) == 0)
         return {};
-    const uint64_t held = s.permitted & mesh_caps;
+    const uint64_t held = s.permitted & kept_caps;
     s.inheritable |= held;
     s.effective &= ~(held | bit(CAP_SETPCAP));
     if (keep_net_admin)
         s.effective |= held & bit(CAP_NET_ADMIN);
     if (!set(s))
-        return "capabilities: CAP_NET_ADMIN and CAP_NET_RAW could not be kept back from the workers; every one holds them";
+        return "capabilities: " + names_of(held) + " could not be kept back from the workers; every one holds them";
     if (file_in_effect("/proc/self/exe"))
-        return "capabilities: every worker holds CAP_NET_ADMIN and CAP_NET_RAW, since this binary's capabilities are in "
-               "effect on each start; `setcap cap_net_admin,cap_net_raw,cap_setpcap+p` keeps them for mesh nodes";
-    for (const int c : {CAP_NET_ADMIN, CAP_NET_RAW})
-        if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, c, 0, 0) != 0) {}
-    std::string names = (held & bit(CAP_NET_ADMIN)) ? "CAP_NET_ADMIN" : "";
-    if (held & bit(CAP_NET_RAW))
-        names += names.empty() ? "CAP_NET_RAW" : " and CAP_NET_RAW";
-    return "capabilities: " + names + " kept for mesh nodes, in effect in no other worker" +
-           (keep_net_admin && (held & bit(CAP_NET_ADMIN)) ? " (CAP_NET_ADMIN in effect in the daemon for --fast-lo)" : "");
+        return "capabilities: every worker holds " + names_of(held) + ", since this binary's capabilities are in "
+               "effect on each start; `setcap cap_net_admin,cap_net_raw,cap_bpf,cap_setpcap+p` keeps them for mesh "
+               "nodes and shields";
+    for (int c = 0; c < 64; ++c)
+        if (held & bit(c))
+            if (::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, c, 0, 0) != 0) {}
+    std::string line = "capabilities:";
+    if (const uint64_t m = held & mesh_caps)
+        line += " " + names_of(m) + " kept for mesh nodes;";
+    if (const uint64_t sh = held & shield_caps)
+        line += " " + names_of(sh) + " kept for shields;";
+    line += " in effect in no other worker";
+    if (keep_net_admin && (held & bit(CAP_NET_ADMIN)))
+        line += " (CAP_NET_ADMIN in effect in the daemon for --fast-lo)";
+    return line;
 }
 
-child_plan plan_for_worker(bool mesh_node, const char* exec_path)
+child_plan plan_for_worker(role r, const char* exec_path)
 {
     child_plan p;
     sets s;
     if (root_as_root() || !get(s))
         return p;
-    if (mesh_node)
-        p.raise = s.permitted & s.inheritable & mesh_caps;
+    const uint64_t mine = caps_of(r);
+    p.raise = s.permitted & s.inheritable & mine;
     // Only CAP_SETPCAP drops from the bounding set; a daemon without it starts workers whose file holds no capabilities.
     if ((s.permitted & bit(CAP_SETPCAP)) && !file_in_effect(exec_path))
-        p.drop = bit(CAP_SETPCAP) | (mesh_node ? 0 : mesh_caps);
+        p.drop = bit(CAP_SETPCAP) | (kept_caps & ~mine);
     return p;
 }
 
@@ -120,12 +157,12 @@ void apply_in_child(const child_plan& p)
 
 void mesh_caps_into_effect()
 {
-    sets s;
-    if (get(s) && (s.permitted & mesh_caps & ~s.effective))
-    {
-        s.effective |= s.permitted & mesh_caps;
-        if (!set(s)) {}
-    }
+    into_effect(mesh_caps);
+}
+
+void shield_caps_into_effect()
+{
+    into_effect(shield_caps);
 }
 
 bool in_effect(int cap)

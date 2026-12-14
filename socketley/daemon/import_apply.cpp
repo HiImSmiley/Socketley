@@ -73,6 +73,7 @@ bool import_apply(runtime_instance& rt, const runtime_config& cfg, std::string& 
     if (has("idle_timeout"))      instance->set_idle_timeout(cfg.idle_timeout);
     // Read, written by `show` and taken by --congestion, and applied by no import: the document said it, 0 came back.
     if (has("congestion"))        instance->set_congestion(cfg.congestion);
+    if (has("shield"))            instance->set_shield(cfg.shield);
     if (has("write_buffer"))      instance->set_write_buffer(cfg.write_buffer);
     if (has("read_buffer"))       instance->set_read_buffer(cfg.read_buffer);
     if (has("drain"))             instance->set_drain(cfg.drain);

@@ -953,6 +953,26 @@ constexpr field sql_fields[] = {
     counter("violations", "socketley_sql_protocol_violations_total", "Clients closed for breaking the protocol."),
 };
 
+constexpr family shield_banned_by{"socketley_shield_banned_total", kind::counter,
+                                  "Bans a shield made, by reason: auth, tls-name, trap, challenge, scan, manual."};
+constexpr family shield_dropped_by{"socketley_shield_dropped_total", kind::counter,
+                                   "Packets a shield's XDP program dropped, by reason: a ban's, rate or udp-trap."};
+
+constexpr field shield_fields[] = {
+    gauge("bans", "socketley_shield_bans", "Bans a shield holds now.", merge::first),
+    gauge("prefixes", "socketley_shield_prefixes", "Prefixes a shield's bans and block lists name.", merge::first),
+    counter("reports", "socketley_shield_reports_total", "Reports runtimes sent a shield."),
+    counter("bad_reports", "socketley_shield_bad_reports_total", "Reports a shield threw away as malformed or not a runtime's to make."),
+    counter("unbanned", "socketley_shield_unbanned_total", "Bans that ended or were lifted."),
+    counter("never_refused", "socketley_shield_never_refused_total", "Bans refused because the address is never banned."),
+    counter("evicted", "socketley_shield_evicted_total", "Bans dropped early at the million-ban bound."),
+    counter("trapped", "socketley_shield_trapped_total", "Connections that completed a handshake to a trap port."),
+    counter("to_nodes", "socketley_shield_node_frames_sent_total", "Frames a shield sent the other shields of --nodes."),
+    counter("from_nodes", "socketley_shield_node_frames_taken_total", "Frames a shield took from the other shields of --nodes."),
+    field{"banned_", shield_banned_by, "reason", {}, merge::sum, true},
+    field{"dropped_", shield_dropped_by, "reason", {}, merge::sum, true},
+};
+
 constexpr field mesh_fields[] = {
     // A node's peers by name, the 256 with the most traffic, which the node itself holds its figures to.
     field{"peer_rx_", mesh_peer_rx, "peer", {}, merge::sum, true},
@@ -1030,6 +1050,7 @@ constexpr type_entry entries[] = {
      {"socketley_stream_stat", kind::untyped, "A stream runtime's other stats figures, by name."}},
     {runtime_mesh, mesh_fields, {"socketley_mesh_stat", kind::untyped, "A mesh runtime's other stats figures, by name."}},
     {runtime_sql, sql_fields, {"socketley_sql_stat", kind::untyped, "A sql runtime's other stats figures, by name."}},
+    {runtime_shield, shield_fields, {"socketley_shield_stat", kind::untyped, "A shield's other stats figures, by name."}},
 };
 
 // Each type's keys sorted, for the one lookup a figure costs; built once, on first use, by whichever thread comes.

@@ -238,6 +238,9 @@ storage_run::~storage_run()
 
 bool storage_run::open(std::string& err)
 {
+    // An address barred for failed sign-ins is told to the runtime's --shield.
+    m_misses.reports_to(m_owner.shield_link());
+    m_ldap_misses.reports_to(m_owner.shield_link());
     recovery_report rep;
     if (!m_store.open(err, &rep))
         return false;

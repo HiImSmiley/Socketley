@@ -2244,6 +2244,17 @@ bool proxy_instance::setup(event_loop& loop)
     // --domain is reached by its name instead, and passes the path on as it came.
     m_prefix = get_domains().empty() ? "/" + std::string(get_name()) + "/" : std::string();
     m_auth.configure(m_auth_spec, get_name());
+    m_auth.reports_to(shield_link());
+    if (!m_challenge_spec.empty())
+    {
+        std::string why;
+        if (!m_challenge.configure(get_name(), m_challenge_spec == "on" ? std::string_view{} : m_challenge_spec, why))
+        {
+            LOG_ERROR(("proxy " + std::string(get_name()) + ": " + why).c_str());
+            return false;
+        }
+        m_challenge.reports_to(shield_link());
+    }
 
     if (!listen_path.empty())
     {
@@ -4230,6 +4241,8 @@ void proxy_instance::drive_client_request(proxy_client_connection* conn, int fd,
             answer_https_redirect(conn);
             return;
         }
+        if (SOCKETLEY_UNLIKELY(m_challenge.enabled()) && !challenge_admits(conn))
+            return;
         if (SOCKETLEY_UNLIKELY(m_auth.enabled()) && !auth_admits(conn))
             return;
 
@@ -5181,6 +5194,18 @@ bool proxy_instance::append_backend_host_header(std::string& out,
     out.append(port_buf, static_cast<size_t>(pend - port_buf));
     out += "\r\n";
     return true;
+}
+
+bool proxy_instance::challenge_admits(proxy_client_connection* conn)
+{
+    const size_t end = conn->partial.find("\r\n\r\n");
+    const std::string_view head(conn->partial.data(), end == std::string::npos ? conn->partial.size() : end + 2);
+    socketley::http::challenge::answer a =
+        m_challenge.decide(head, conn->peer_addr, conn->tls(), conn->ex.method, conn->ex.path);
+    if (a.pass)
+        return true;
+    send_error(conn, a.status, a.body, true, a.headers);
+    return false;
 }
 
 bool proxy_instance::auth_admits(proxy_client_connection* conn)
@@ -11651,6 +11676,7 @@ std::string proxy_instance::stats_lines() const
         out += '\n';
     }
 
+    out += m_challenge.stats();
     return out;
 }
 

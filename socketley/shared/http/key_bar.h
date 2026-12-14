@@ -49,6 +49,9 @@ public:
             m_misses.missed(client, failure_bar::clock::now());
     }
 
+    // A client barred is told to the runtime's shield (its --shield) through `to`.
+    void reports_to(socketley::shield::link* to) { m_misses.reports_to(to); }
+
 private:
     static bool is_this_machine(const std::string& key)
     {

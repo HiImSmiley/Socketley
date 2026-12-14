@@ -4569,6 +4569,38 @@ If the kernel refuses the name, the start fails and the log says why. The
 runtime never falls back to the default silently. A tunnel agent, which has no
 listener, says a refusal once in the log and keeps its link on the default.
 .TP
+.BI "\-\-shield " name
+The
+.B shield
+runtime of this daemon this one reports to and whose bans it keeps: an
+address the shield banned is closed at accept, before a byte is read and
+without a word, and an address that fails to sign in as often as the runtime's
+own bar allows (a wrong password, key, token or signature) is reported to it,
+which bans it at every runtime that names it, and with
+.B \-\-interface
+before the kernel. Any runtime others connect to takes it: a client, a sync and
+a shield refuse it. Behind the entrance or another hop on this machine the
+client reported is the one the hop names last in
+.BR X\-Forwarded\-For ;
+a visitor of a tunnel's TCP service reaches the origin from 127.0.0.2 and is
+never reported there, so its ban comes from the edge's shield through
+.BR \-\-nodes .
+The bans are read from a file the shield writes, looked at once in 100 ms, so
+a ban is in force at every runtime within a tenth of a second; while the shield
+does not run, nothing is refused, and
+.B ls
+says so. Live on a running runtime:
+.B socketley edit
+.I runtime
+.B \-\-shield
+.I name
+moves it to another shield, and
+.B \-\-no\-shield
+to none.
+.TP
+.B \-\-no\-shield
+Report to no shield and refuse no address one banned.
+.TP
 .B \-\-drain
 Enables graceful shutdown. On stop, the runtime closes its listener but flushes
 all pending write queues before it closes connections.
@@ -7197,6 +7229,45 @@ hop between entrance and proxy.
 socketley create proxy hub \-p 8089 \-\-bind 127.0.0.1 \\
     \-\-backend 127.0.0.1:8088 \-\-domain hub \-\-backend\-timeout 5m \-s
 .fi
+.TP
+.BR \-\-challenge " [" no\-crawlers | none ]
+A browser that opens a page without a pass works a moment first: the page it
+gets runs SHA\-256 over a task and a counter (by WebCrypto, or by its own code
+over plain HTTP) until enough leading bits are zero, then sends the answer to
+.B /.socketley/challenge
+and gets a cookie,
+.BR socketley_pass ,
+that lets it through for 7 days from its network (an IPv4 /24, an IPv6 /64).
+Only a GET or HEAD that carries
+.B Sec\-Fetch\-Mode: navigate
+is asked, or one that carries no Sec\-Fetch\-Mode and a User\-Agent with
+.B Mozilla/
+in it, which no browser of the last years sends without the Sec\-Fetch fields:
+APIs, WebDAV, S3, feeds, a page's own fetches and every program that names
+itself are never asked.
+The page names its one script by its hash in its Content\-Security\-Policy,
+loads nothing else, and says in a
+.B <noscript>
+that it needs JavaScript.
+The work is 12 leading zero bits at rest, about 4,000 hashes, a fifth of a
+second on a phone; it grows while more than half the tasks go unsolved, and by
+up to 8 bits more for one network that leaves 20 unsolved in ten seconds, which
+is reported to its
+.B \-\-shield
+as
+.BR challenge .
+Each task is good for 5 minutes and once.
+A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot
+passes when its address's reverse name is one of that search engine's and the
+name's addresses hold it, as each documents; asked first, it is answered 503
+with Retry\-After for the few seconds the lookups take, four lookups a minute
+from one network at most, the answers kept for 6 hours.
+.B no\-crawlers
+asks them the task too;
+.B none
+turns it off. The key the passes are signed with is the state directory's
+.BI challenge/ name .key\fR,
+one derived from it each week, last week's still taken.
 .TP
 .BI \-\-auth " bearer:file\fR|\fBbasic:\fIfile\fR|\fBidp:\fIruntime\fR|\fBmesh:\fInode\fR[/\fIselector\fR]|\fBnone"
 Require clients to authenticate before any part of their request reaches a
@@ -24409,6 +24480,45 @@ and
 .B \-\-lua
 are refused; a script of a web runtime is a page.
 .TP
+.BR \-\-challenge " [" no\-crawlers | none ]
+A browser that opens a page without a pass works a moment first: the page it
+gets runs SHA\-256 over a task and a counter (by WebCrypto, or by its own code
+over plain HTTP) until enough leading bits are zero, then sends the answer to
+.B /.socketley/challenge
+and gets a cookie,
+.BR socketley_pass ,
+that lets it through for 7 days from its network (an IPv4 /24, an IPv6 /64).
+Only a GET or HEAD that carries
+.B Sec\-Fetch\-Mode: navigate
+is asked, or one that carries no Sec\-Fetch\-Mode and a User\-Agent with
+.B Mozilla/
+in it, which no browser of the last years sends without the Sec\-Fetch fields:
+APIs, WebDAV, S3, feeds, a page's own fetches and every program that names
+itself are never asked.
+The page names its one script by its hash in its Content\-Security\-Policy,
+loads nothing else, and says in a
+.B <noscript>
+that it needs JavaScript.
+The work is 12 leading zero bits at rest, about 4,000 hashes, a fifth of a
+second on a phone; it grows while more than half the tasks go unsolved, and by
+up to 8 bits more for one network that leaves 20 unsolved in ten seconds, which
+is reported to its
+.B \-\-shield
+as
+.BR challenge .
+Each task is good for 5 minutes and once.
+A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot
+passes when its address's reverse name is one of that search engine's and the
+name's addresses hold it, as each documents; asked first, it is answered 503
+with Retry\-After for the few seconds the lookups take, four lookups a minute
+from one network at most, the answers kept for 6 hours.
+.B no\-crawlers
+asks them the task too;
+.B none
+turns it off. The key the passes are signed with is the state directory's
+.BI challenge/ name .key\fR,
+one derived from it each week, last week's still taken.
+.TP
 .BI "\-\-root " directory
 The directory whose files are the site, absolute; required. It may be a
 symbolic link to a release: a deploy that swaps the link to a new directory
@@ -29452,8 +29562,178 @@ the entrance on 443 passes a ClientHello offering ALPN
 .B postgresql
 for that name to the runtime (libpq 17's
 .BR sslnegotiation=direct ).
+.SH SHIELD FLAGS
+A
+.B shield
+runtime is one ban list for the host. The runtimes that name it with
+.B \-\-shield
+report the addresses that fail to sign in to it and refuse the ones it banned
+at accept; with
+.B \-\-interface
+its XDP program drops their packets in the network driver, before the kernel
+makes a connection of them, on every port.
+It also bans what knocks on a trap port, what its block lists name, and what
+the shields of
+.B \-\-nodes
+banned.
+.PP
+.nf
+.RS 4
+socketley create shield guard \-\-interface eth0 \e
+    \-\-blocklist https://www.spamhaus.org/drop/drop.txt \e
+    \-\-allowlist /etc/socketley/never\-ban \-s
+socketley create proxy web \-p 443 \-\-tls ... \-\-shield guard \-\-challenge \-s
+socketley edit auth \-\-shield guard
+socketley guard bans
+socketley guard why 203.0.113.7
+socketley guard unban 203.0.113.7
+socketley guard ban 198.51.100.0/24 1d
+.RE
+.fi
+.PP
+A ban is of an IPv4 address or an IPv6 /64, which one holder is given whole,
+or of the network given by hand or by a list.
+The first ban of an address lasts 10 minutes, each one more within a day of
+the last twice as long, at most 7 days; a day without one starts it short
+again. A ban by hand without a duration lasts until it is lifted.
+Past a million bans the one with the least time left goes first.
+Bans are kept in the state directory's
+.BI shield/ name /state
+with what is left of them, so a restart keeps them.
+.PP
+Never banned, whatever reports or lists say: the
+.B \-\-allowlist
+networks, 127.0.0.0/8 and ::1, this machine's own addresses and the addresses
+of the
+.B \-\-nodes
+hosts.
+.B why
+names the rule.
+.PP
+What is banned for: a runtime's failed sign\-ins
+.RB ( auth ),
+three TLS handshakes in ten minutes that name no name the runtime has
+.RB ( tls\-name ),
+a completed handshake to a trap port
+.RB ( trap ),
+a network that leaves challenges unsolved
+.RB ( challenge ),
+a script's word
+.RB ( scan ),
+a hand
+.RB ( manual ),
+a list
+.RB ( list ),
+another shield
+.RB ( node ).
+.PP
+Trap ports: 23, 2323, 1433, 3389, 5555, 5900, 6379, 7547, 8291 and 37215, which
+scanners knock on, less each that something on this machine listens on when the
+shield starts and each a runtime of this daemon is given, so a trap never takes
+a service's port.
+The address is banned once its handshake is complete, so a forged SYN bans
+nobody. With XDP, a datagram to a trap port is dropped and bans nobody.
+.B SOCKETLEY_SHIELD_TRAPS
+names other ports.
+.PP
+The XDP program is socketley's own, built when the shield starts and loaded
+without clang or libbpf; it is held by the shield's worker through a bpf_link,
+so a shield that stops or dies takes it off the interface, and nothing is
+pinned. Each packet's source is looked up in the never\-banned networks (passed)
+and the bans (dropped, counted by the ban's reason); then its packets in a
+second are counted against 50,000 a second for one source on one CPU, and
+dropped past that, never banned, since a source address can be forged. VLAN
+tags are read, IPv6 extension headers are not. It goes into the driver where the
+driver takes it (native), else into the kernel's generic hook;
+.B stats
+says which. An interface that holds another program keeps it: the shield names
+that program and bans at accept alone there.
+.PP
+XDP needs CAP_BPF and CAP_NET_ADMIN. The packaged service gives the daemon both,
+and the daemon keeps them out of effect and hands them to the shield workers
+alone, as it hands CAP_NET_ADMIN and CAP_NET_RAW to the mesh nodes. A daemon run
+from a binary of its own gets them with
+.BR "sudo setcap cap_net_admin,cap_net_raw,cap_bpf,cap_setpcap+p" " the binary" .
+Without them a shield bans at each runtime's accept, and
+.B ls
+says XDP is off and why.
+.TP
+.BI \-\-interface " name\fR[,\fIname\fR...]"
+The interfaces its XDP program drops banned packets on, comma\-separated, such as
+.BR eth0 .
+None unless given, which leaves the bans to the runtimes' accept.
+.TP
+.BI \-\-blocklist " source\fR[,\fIsource\fR...]"
+Networks it bans: absolute paths and https:// addresses, at most 64.
+A line is a network or an address, with # and ; comments, as Spamhaus DROP,
+the Tor exit list, ipdeny's country zones and a plain CIDR file write them;
+Spamhaus' JSON lines are read by their
+.B cidr
+field. A file is read again when it changes, an address fetched again daily
+.RB ( SOCKETLEY_SHIELD_LIST_REFRESH ),
+with If\-None\-Match, into the state directory; a source that cannot be read or
+names nothing keeps what it named before.
+.TP
+.BI \-\-allowlist " source\fR[,\fIsource\fR...]"
+Networks it never bans, in the form
+.B \-\-blocklist
+reads; a ban that names one is refused.
+.TP
+.BI \-\-nodes " path"
+A nodes file of the other shields it shares bans with, in the form
+.B \-\-nodes
+of a stream or sql runtime reads (self, node and key lines; with ca= on TLS by
+.B \-\-cert
+and
+.BR \-\-key ).
+A ban this shield makes goes to the others, and an unban too; one another node
+made is kept as
+.B node
+and not sent on. After a link was down the two send each other every ban still
+running. A node sends at most 10,000 bans a minute; the rest of the minute's are
+dropped. The nodes' addresses are never banned.
+.TP
+.BI \-\-lua " script"
+A script whose
+.B on_report(address, reason, runtime)
+hears each report before it bans: nil or true bans for as long as the history
+says, false bans nothing, a number of seconds or a duration such as
+.B """1d"""
+bans that long.
+.B self.ban(prefix [, duration])
+and
+.B self.unban(prefix)
+write bans,
+.B self.rate(packets)
+sets the packets a second one source may send each CPU. A script writes bans
+alone and loads no code into the kernel.
+.PP
+The verbs:
+.TP
+.B bans \fR[\fB\-\-json\fR]
+The bans, newest first: prefix, reason, time left and where each came from;
+then each block list's size.
+.TP
+.BI ban " prefix " \fR[\fIduration\fR]
+A ban by hand, until it is lifted or for a duration such as 1d.
+.TP
+.BI unban " prefix"
+The ban of exactly that prefix lifted and its history forgotten, at the other
+nodes too; a list's ban stays until the list changes.
+.TP
+.BI why " address"
+What holds for one address now: never banned and by which rule, banned and by
+what, or free.
+.PP
+.B stats
+gives the bans, the reports, the bans by reason
+.RB ( banned_ reason ),
+the packets dropped by reason
+.RB ( dropped_ reason ),
+the XDP mode of each interface, the trap ports, each list with its size and
+state, and each node with its state.
 .SH REGISTERED TYPES
-A runtime type beyond the built-in nineteen is delivered as a manifest plus a
+A runtime type beyond the built-in twenty is delivered as a manifest plus a
 worker binary.
 The manifest is a declarative file, never code.
 From it, the daemon learns the type's name, its worker executable and the schema of its configuration keys.

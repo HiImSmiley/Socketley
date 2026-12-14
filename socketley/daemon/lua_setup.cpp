@@ -64,6 +64,7 @@ constexpr config_key config_keys[] = {
     { "cert",               "--cert",               key_kind::text    },
     { "key",                "--key",                key_kind::text    },
     { "ca",                 "--ca",                 key_kind::text    },
+    { "shield",             "--shield",             key_kind::text    },
 
     // ── Server ──────────────────────────────────────────────────────────────
     { "mode",               "--mode",               key_kind::text    },
@@ -833,7 +834,7 @@ void flatten(const sol::table& list, const std::string& base, std::vector<runtim
         runtime_type type;
         if (!type_opt || type_opt->empty())
             e.refused = "it has no type (server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, "
-                        "tunnel, metrics, mcp, web, stream, search, mesh, sql, or a registered type)\n";
+                        "tunnel, metrics, mcp, web, stream, search, mesh, sql, shield, or a registered type)\n";
         else if (e.type = *type_opt; !parse_runtime_type(e.type.c_str(), type))
             e.refused = "unknown runtime type: " + e.type + "\n";
         else

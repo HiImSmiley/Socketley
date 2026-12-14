@@ -14,7 +14,8 @@ namespace
 {
 
 // The types a flag is offered for, one letter each: Server, Client, Proxy, cache (K), sTorage, Dns, sYnc, Idp, dB, Mqtt,
-// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log), searcH, mesh (N, for network), sQl.
+// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log), searcH, mesh (N, for network), sQl,
+// shield (G, for guard).
 struct row
 {
     std::string_view flag, types, kind, label, help, section, choices = {}, placeholder = {}, aliases = {};
@@ -24,25 +25,28 @@ struct row
 constexpr row rows[] = {
     // ── basics ──────────────────────────────────────────────────────────────
     {"-p", "SCPKTDIBMEURXWLHNQ", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
-    {"-s", "SCPKTDYIBMEURXWLHNQ", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
+    {"-s", "SCPKTDYIBMEURXWLHNQG", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
     {"-g", "SCPKTDME", "text", "Group", "Puts it in a group; a proxy with --backend @group reaches every member.", "Basics", {}, "web", "--group"},
-    {"--lua", "SCPKTDYIBMEURXLHNQ", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
+    {"--lua", "SCPKTDYIBMEURXLHNQG", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
     {"--lua-ffi", "SCPKTMEXWHL", "switch", "Lua FFI", "Let the script require(\"ffi\"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process.", "Basics"},
-    {"--test", "SCPKTDIBMEURXWLHNQ", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
+    {"--test", "SCPKTDIBMEURXWLHNQG", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
 
     // ── network ─────────────────────────────────────────────────────────────
-    {"--bind", "SPKTDIBMEURXWLHNQ", "text", "Bind address", "Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
+    {"--bind", "SPKTDIBMEURXWLHNQG", "text", "Bind address", "Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
     {"--listen", "SPKTQ", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
     {"--shards", "SPKTDIBMEXWLNQ", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
     {"--domain", "SPKTIBEURXWLDHNQ", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
     {"--no-name-check", "SPKTIBEURXWLDHNQ", "switch", "Any name", "Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner.", "Network"},
     {"--name-check", "SPKTIBEURXWLDHNQ", "switch", "Its names only", "Answer only a client that names one of --domain's names; the default.", "Network", {}, {}, {}, true},
     {"--cpus", "SCPKTDIBMERXWLHNQ", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
+    {"--shield", "SPKTDIBMEURXWLHNQ", "text", "Shield", "The shield runtime it reports failed sign-ins to and whose bans it refuses at accept.", "Network", {}, "guard"},
+    {"--no-shield", "SPKTDIBMEURXWLHNQ", "switch", "No shield", "Report to no shield and refuse no address one banned.", "Network"},
+    {"--challenge", "PW", "text", "Bot challenge", "A browser opening a page works a moment (a proof of work) for a pass kept 7 days; APIs, feeds and programs pass. no-crawlers asks verified search engines too; none turns it off.", "Network", {}, "no-crawlers"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
     {"--tls", "SCPKTMEDLNQR", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
-    {"--cert", "SCPKTMEDLNQR", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
-    {"--key", "SCPKTMEDLNQR", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
+    {"--cert", "SCPKTMEDLNQRG", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
+    {"--key", "SCPKTMEDLNQRG", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
     {"--ca", "SCPKTMLQR", "path", "CA", "On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against.", "TLS", {}, "/etc/ssl/ca.pem"},
     {"--acme", "SPKT", "list", "ACME names", "Names to get a Let's Encrypt certificate for, renewed by itself.", "TLS", {}, "example.com, www.example.com"},
     {"--acme-email", "SPKT", "text", "ACME e-mail", "The address the CA writes to about the certificate.", "TLS", {}, "ops@example.com"},
@@ -61,7 +65,7 @@ constexpr row rows[] = {
     {"--reconnect", "C", "int", "Reconnect", "Reconnect with backoff when the connection drops: the most attempts, 0 for no limit.", "Limits", {}, "0"},
 
     // ── output ──────────────────────────────────────────────────────────────
-    {"--log", "SCPKTDMEURXWLHNQ", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
+    {"--log", "SCPKTDMEURXWLHNQG", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
     {"-w", "SC", "path", "Message file", "A file every received message is written to.", "Output", {}, "/var/log/socketley/msgs"},
     {"-b", "SC", "switch", "Print messages", "Print every received message.", "Output"},
     {"-bp", "SC", "switch", "…with name", "Print them with the runtime's name before each.", "Output"},
@@ -370,6 +374,12 @@ constexpr row rows[] = {
     {"--keys", "Q", "path", "Keys", "Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line.", "Changes", {}, "/etc/socketley/sql.keys"},
     {"--fsync", "Q", "choice", "Sync to disk", "always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones.", "Durability", "always,interval,never"},
 
+    // ── shield ──────────────────────────────────────────────────────────────
+    {"--interface", "G", "list", "Interfaces", "The interfaces its XDP program drops banned addresses on, before the kernel's stack; none unless given, which leaves the bans to each runtime's accept.", "Shield", {}, "eth0"},
+    {"--blocklist", "G", "list", "Block lists", "Files and https:// addresses of networks it bans: Spamhaus DROP, the Tor exit list, ipdeny zones or one CIDR a line; fetched again daily.", "Shield", {}, "https://www.spamhaus.org/drop/drop.txt"},
+    {"--allowlist", "G", "list", "Allow lists", "Files and https:// addresses of networks it never bans, whatever a report or a list says.", "Shield", {}, "/etc/socketley/office.txt"},
+    {"--nodes", "G", "path", "Shield nodes", "A file of the other shields it shares bans with: self, node <name> <host:port> <node host:port> [ca=] and key lines.", "Shield", {}, "/etc/socketley/shield.nodes"},
+
     // ── mqtt ────────────────────────────────────────────────────────────────
     {"--users", "M", "path", "Users", "Password accounts, one user:hash per line, as `socketley mqtt passwd` writes them.", "MQTT", {}, "/etc/socketley/mqtt.users"},
     {"--idp", "M", "text", "Identity provider", "The idp runtime whose access tokens sign clients in, given as the password; a connection ends with its sign-in.", "MQTT", {}, "auth"},
@@ -643,6 +653,8 @@ constexpr state_key_row state_keys[] = {
     {"--key-expiry", "key_expiry"},
     {"--device-approval", "device_approval"},
     {"--interface", "interface"},
+    {"--shield", "shield"},
+    {"--challenge", "challenge"},
     {"--mtu", "mtu"},
     {"--stun", "stun"},
     {"--no-dns", "no_dns"},
@@ -782,7 +794,7 @@ constexpr std::pair<char, runtime_type> letters[] = {
     {'D', runtime_dns},    {'Y', runtime_sync},   {'I', runtime_idp},   {'B', runtime_db},     {'M', runtime_mqtt},
     {'E', runtime_mail},   {'U', runtime_tunnel}, {'R', runtime_metrics}, {'X', runtime_mcp},
     {'W', runtime_web},    {'L', runtime_stream},
-    {'H', runtime_search}, {'N', runtime_mesh}, {'Q', runtime_sql},
+    {'H', runtime_search}, {'N', runtime_mesh}, {'Q', runtime_sql}, {'G', runtime_shield},
 };
 
 char letter_of(runtime_type type)

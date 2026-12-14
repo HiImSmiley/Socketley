@@ -62,6 +62,9 @@ public:
     // A .lua file under --root is run as a page rather than served (--lua-pages).
     void set_lua_pages(bool on) { m_lua_pages = on; }
     bool get_lua_pages() const { return m_lua_pages; }
+    // --challenge: on, no-crawlers, or empty for none (shared/http/challenge.h).
+    void set_challenge(std::string_view spec) { m_challenge = std::string(spec); }
+    std::string_view get_challenge() const { return m_challenge; }
 
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
@@ -79,6 +82,7 @@ private:
     std::string m_root;
     std::string m_index{"index.html"};
     std::string m_fallback;
+    std::string m_challenge;
     bool m_lua_pages{false};
     std::string m_backend;
     std::string m_fastcgi_root;

@@ -67,6 +67,8 @@ mcp_run::~mcp_run() = default;
 
 bool mcp_run::start(std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_wrong_keys.reports_to(m_owner.shield_link());
     m_info.name = std::string(m_owner.get_name());
     m_info.title = m_info.name;
     m_info.version = SOCKETLEY_VERSION;

@@ -16,6 +16,7 @@
 #include "lua_mail_api.h"
 #include "lua_http.h"
 #include "../../runtime/mqtt/mqtt_lua_table.h"
+#include "../../runtime/shield/shield_lua.h"
 #include "../../runtime/mcp/mcp_lua_table.h"
 #endif
 #include "../crypto/tls_context.h"
@@ -3347,6 +3348,9 @@ void lua_context::register_bindings(runtime_instance* owner)
         case runtime_metrics:
         case runtime_sql:
             // No verbs of their own yet.
+            break;
+        case runtime_shield:
+            socketley::shield::register_lua_table(owner, m_lua, self);
             break;
         case runtime_web:
         case runtime_stream:

@@ -125,6 +125,8 @@ stream_run::~stream_run()
 
 bool stream_run::start(std::string& why)
 {
+    // An address barred for failed sign-ins is told to the runtime's --shield.
+    m_misses.reports_to(m_owner.shield_link());
     m_shard = m_owner.get_shard_index();
     if (const char* lose = socketley::settings::text("SOCKETLEY_STREAM_LOSE_ANSWERS"))
         m_lose_prefix = lose;

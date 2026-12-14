@@ -187,6 +187,8 @@ changes_front::~changes_front()
 
 bool changes_front::start(uint16_t port, bool shared, std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_bar.reports_to(m_run.owner().shield_link());
     m_http.bound_requests();
     // HTTP on 127.0.0.1 behind the entrance, as stream's and mail's --web.
     if (!m_http.listen_tcp(std::string_view(), port, shared, true, why))

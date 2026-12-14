@@ -139,6 +139,8 @@ web_front::~web_front()
 
 bool web_front::start(uint16_t port, std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_bar.reports_to(m_run.m_owner.shield_link());
     m_origins = socketley::http::cors::origins::parse(m_run.m_owner.get_origins());
     m_http.bound_requests();
     if (!m_http.listen_tcp(std::string_view(), port, m_run.m_shards > 1, true, why))

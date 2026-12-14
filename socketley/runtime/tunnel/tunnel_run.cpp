@@ -246,6 +246,7 @@ leg_hooks::leg_hooks(tunnel_run& r, std::string a, service sv)
         {
             auth.push_back(std::make_unique<request_auth>());
             auth.back()->configure(method, r.m_owner.get_name());
+            auth.back()->reports_to(r.m_owner.shield_link());
         }
 }
 

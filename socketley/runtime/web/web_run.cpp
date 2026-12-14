@@ -255,6 +255,12 @@ bool web_run::start(std::string& why)
         while (m_fcgi_root.size() > 1 && m_fcgi_root.back() == '/')
             m_fcgi_root.pop_back();
     }
+    if (const std::string_view spec = m_owner.get_challenge(); !spec.empty())
+    {
+        if (!m_challenge.configure(m_owner.get_name(), spec == "on" ? std::string_view{} : spec, why))
+            return false;
+        m_challenge.reports_to(m_owner.shield_link());
+    }
     m_loop.register_owner(this);
 
     // Changes are seen as they happen; without inotify each file is looked at again on each use.
@@ -979,6 +985,14 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
             answer_plain(c, refusal, std::string(socketley::http::status_text(refusal)) + "\n");
             break;
         }
+        // A browser opening a page without a pass works for one first (--challenge).
+        if (m_challenge.enabled() && !challenge_admits(c, v))
+        {
+            c->in.consume(v.head_len + v.body_len);
+            if (!c->keep_alive)
+                break;
+            continue;
+        }
         // Answered from views into `in`, which is let go of only after: an answer writes to `out` alone.
         const size_t used = v.head_len + v.body_len;
         c->http10 = std::string_view(c->in).substr(0, c->in.find("\r\n")).ends_with(" HTTP/1.0");
@@ -993,6 +1007,29 @@ void web_run::serve(const std::shared_ptr<socketley::http::server_conn>& sc)
         if (!more || !c->keep_alive)
             break;
     }
+}
+
+bool web_run::challenge_admits(const std::shared_ptr<web_conn>& c, const socketley::http::request_view& v)
+{
+    char peer[INET6_ADDRSTRLEN] = {};
+    if (c->peer.ss_family == AF_INET)
+        ::inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(c->peer).sin_addr, peer, sizeof peer);
+    else if (c->peer.ss_family == AF_INET6)
+        ::inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(c->peer).sin6_addr, peer, sizeof peer);
+    const std::string_view head = std::string_view(c->in).substr(0, v.head_len);
+    const std::string target = v.query.empty() ? std::string(v.path) : std::string(v.path) + "?" + std::string(v.query);
+    const socketley::http::challenge::answer a = m_challenge.decide(head, peer, false, v.method, target);
+    if (a.pass)
+        return true;
+    c->keep_alive = !v.close;
+    c->head = v.method == "HEAD";
+    std::string& o = c->out;
+    o.append("HTTP/1.1 ").append(a.status).append("\r\n").append(date_field()).append(a.headers);
+    o.append("Content-Length: ").append(std::to_string(a.body.size())).append("\r\n");
+    o.append("X-Content-Type-Options: nosniff\r\n").append(connection_field(*c)).append("\r\n");
+    if (!c->head)
+        o.append(a.body);
+    return false;
 }
 
 std::string_view web_run::connection_field(const web_conn& c)
@@ -1756,6 +1793,7 @@ std::string web_run::stats() const
     line(o, "kept_bytes", m_kept->bytes.load(std::memory_order_relaxed));
     line(o, "kept_files", m_kept->fds.load(std::memory_order_relaxed));
     line(o, "watching", m_watching ? 1 : 0);
+    o += m_challenge.stats();
     return o;
 }
 

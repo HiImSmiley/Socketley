@@ -86,6 +86,9 @@ public:
     // Whether the `proof` a request passed with would pass now, against the file or the provider as they are now.
     bool still_admits(std::string_view proof);
 
+    // A client barred is told to the runtime's shield (its --shield) through `to`.
+    void reports_to(socketley::shield::link* to) { m_misses.reports_to(to); }
+
     // Failures from one address that bar it, and for how long from the first of them.
     static constexpr uint32_t tries = 5;
     static constexpr std::chrono::minutes window{15};

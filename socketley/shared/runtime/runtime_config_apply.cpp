@@ -22,6 +22,7 @@
 #include "../../runtime/search/search_instance.h"
 #include "../../runtime/mesh/mesh_instance.h"
 #include "../../runtime/sql/sql_instance.h"
+#include "../../runtime/shield/shield_instance.h"
 #include "../net/service_mesh_defaults.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
@@ -88,6 +89,8 @@ void apply_proxy_config(proxy_instance& prx, const runtime_config& cfg,
         prx.set_mesh_client_key(cfg.mesh_client_key);
     if (want("auth", !cfg.proxy_auth.empty()))
         prx.set_auth(cfg.proxy_auth);
+    if (want("challenge", !cfg.challenge.empty()))
+        prx.set_challenge(cfg.challenge);
     if (want("redirect_https", cfg.https_redirect != 0))
         prx.set_https_redirect(cfg.https_redirect);
 }
@@ -330,6 +333,8 @@ void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_prese
     };
     if (asked("root", !cfg.web_root.empty()))
         wb.set_root(cfg.web_root);
+    if (asked("challenge", !cfg.challenge.empty()))
+        wb.set_challenge(cfg.challenge);
     if (asked("index", cfg.web_index != "index.html"))
         wb.set_index(cfg.web_index.empty() ? std::string("index.html") : cfg.web_index);
     if (asked("fallback", !cfg.web_fallback.empty()))
@@ -340,6 +345,21 @@ void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_prese
         wb.set_backend(cfg.backends.empty() ? std::string() : cfg.backends.front());
     if (asked("fastcgi_root", !cfg.fcgi_remote_root.empty()))
         wb.set_fastcgi_root(cfg.fcgi_remote_root);
+}
+
+void apply_shield_config(shield_instance& sh, const runtime_config& cfg, bool by_presence)
+{
+    auto asked = [&](std::string_view key, bool nondefault) {
+        return by_presence ? cfg.has(key) : nondefault;
+    };
+    if (asked("interface", !cfg.shield_interfaces.empty()))
+        sh.set_interfaces(cfg.shield_interfaces);
+    if (asked("nodes", !cfg.shield_nodes.empty()))
+        sh.set_nodes(cfg.shield_nodes);
+    if (asked("blocklist", !cfg.shield_blocklist.empty()))
+        sh.set_blocklist(cfg.shield_blocklist);
+    if (asked("allowlist", !cfg.shield_allowlist.empty()))
+        sh.set_allowlist(cfg.shield_allowlist);
 }
 
 void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_presence)
@@ -851,6 +871,7 @@ void apply_common_config(runtime_instance& rt, const runtime_config& cfg)
     if (cfg.global_rate_limit > 0.0) rt.set_global_rate_limit(cfg.global_rate_limit);
     if (cfg.idle_timeout > 0)        rt.set_idle_timeout(cfg.idle_timeout);
     if (!cfg.congestion.empty())     rt.set_congestion(cfg.congestion);
+    if (!cfg.shield.empty())         rt.set_shield(cfg.shield);
     if (cfg.write_buffer > 0)        rt.set_write_buffer(cfg.write_buffer);
     if (cfg.read_buffer > 0)         rt.set_read_buffer(cfg.read_buffer);
     if (cfg.drain)                   rt.set_drain(true);
@@ -900,6 +921,8 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
     rt.set_rate_limit(cfg.rate_limit);
     rt.set_global_rate_limit(cfg.global_rate_limit);
     rt.set_idle_timeout(cfg.idle_timeout);
+    // The shield is asked on each accept and report, so an edit moves a serving runtime to another or to none.
+    rt.set_shield(cfg.shield);
     if (cfg.write_buffer > 0)        rt.set_write_buffer(cfg.write_buffer);
     if (cfg.read_buffer > 0)         rt.set_read_buffer(cfg.read_buffer);
 
@@ -1142,6 +1165,9 @@ bool apply_typed_config(runtime_instance& rt, const runtime_config& cfg, bool by
             break;
         case runtime_sql:
             apply_sql_config(static_cast<sql_instance&>(rt), cfg, by_presence);
+            break;
+        case runtime_shield:
+            apply_shield_config(static_cast<shield_instance&>(rt), cfg, by_presence);
             break;
     }
 

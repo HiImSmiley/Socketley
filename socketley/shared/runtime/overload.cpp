@@ -18,6 +18,7 @@ const char* reason_name(reason r)
     case reason::global_rate: return "global_rate";
     case reason::queue:       return "queue";
     case reason::pressure:    return "pressure";
+    case reason::banned:      return "banned";
     }
     return "connections";
 }

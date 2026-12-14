@@ -41,6 +41,7 @@ class endpoint_table;
 class request_sink;
 class server_instance;
 namespace worker_proto { struct verb_call; }
+namespace socketley::shield { class link; }
 
 class runtime_instance : public io_handler
 {
@@ -205,6 +206,13 @@ public:
     const socketley::overload::gate& overload() const { return m_overload; }
     // Why connections_full() or admit_connection() last turned a connection away.
     socketley::overload::reason last_refusal() const { return m_last_refusal; }
+
+    // --shield: the shield runtime this one reports failed sign-ins to and whose bans admit_connection() refuses.
+    void set_shield(std::string_view shield);
+    std::string_view get_shield() const { return m_shield; }
+    // Its link to that shield, made at the first ask and kept for the runtime's life, so a failure_bar may hold it;
+    // with no --shield it reports nothing and bans nothing.
+    socketley::shield::link* shield_link() const;
 
     // Rate limiting (messages per second, 0 = unlimited)
     void set_rate_limit(double rate);
@@ -1154,6 +1162,8 @@ private:
     uint32_t m_max_per_network = 0;
     socketley::overload::gate m_overload;
     socketley::overload::reason m_last_refusal{};
+    std::string m_shield;
+    mutable std::unique_ptr<socketley::shield::link> m_shield_link;
     // The peer of each connection counted against its network, only while a per-network bound is set.
     std::unordered_map<int, sockaddr_storage> m_conn_networks;
     // The runtime's own cgroup's memory.pressure, opened once and read at most once a second.

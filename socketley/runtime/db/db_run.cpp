@@ -113,6 +113,8 @@ db_run::~db_run()
 
 bool db_run::start(std::string& why)
 {
+    // A client barred for wrong keys is told to the runtime's --shield.
+    m_wrong_keys.reports_to(m_owner.shield_link());
     schema s;
     if (const std::string path(m_owner.get_schema_path()); !path.empty())
     {

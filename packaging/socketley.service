@@ -35,9 +35,10 @@ User=socketley
 Group=socketley
 # Ports below 1024 -- a dns runtime's 53, and 80 and 443 -- without root, and NoNewPrivileges above keeps any program
 # a runtime starts from gaining more. CAP_NET_ADMIN and CAP_NET_RAW are a mesh node's, its interface, routes, nftables
-# and disco: the daemon keeps them out of effect and hands them to the mesh node workers alone.
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW
+# and disco; CAP_BPF and CAP_NET_ADMIN a shield's, its XDP program: the daemon keeps them out of effect and hands them
+# to the mesh node and shield workers alone.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW CAP_BPF
 
 [Install]
 WantedBy=multi-user.target

@@ -47,6 +47,8 @@ struct runtime_config
     uint32_t idle_timeout = 0;
     // The TCP congestion control its listener's connections run (--congestion), the kernel's default when empty.
     std::string congestion;
+    // The shield it reports to and whose bans it refuses (--shield), none when empty.
+    std::string shield;
     // 0 means "not given", so a record written before this existed restores a
     // runtime to the default rather than to a bound of zero.
     size_t   write_buffer = 0;
@@ -162,6 +164,8 @@ struct runtime_config
     std::string fcgi_index;
     // --auth and --redirect-https.
     std::string proxy_auth;
+    // --challenge of a proxy or a web runtime: on, no-crawlers, or empty for none.
+    std::string challenge;
     uint16_t https_redirect = 0;
 
     // Cache
@@ -400,6 +404,8 @@ struct runtime_config
     std::string sql_nodes;
     uint16_t sql_web = 0;
     std::string sql_keys;
+    // A shield's: --interface, --nodes, --blocklist and --allowlist, each as given.
+    std::string shield_interfaces, shield_nodes, shield_blocklist, shield_allowlist;
     bool web_lua_pages = false;
 
     // Metrics

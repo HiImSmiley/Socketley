@@ -40,6 +40,7 @@
 #include "../../shared/http/request_head.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/net/shield_link.h"
 #include "../../shared/http/cookie.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/random_id.h"
@@ -1381,12 +1382,17 @@ std::string idp_run::account_key(const request& rq, std::string_view prefix, con
 
 void idp_run::missed(const std::string& ip, const std::string& acct, int64_t now, std::function<void()> then)
 {
-    std::vector<std::string> keys{address_key(ip)};
+    const std::string own = address_key(ip);
+    const bool was = m_limits.barred(own, now, miss_limit);
+    std::vector<std::string> keys{own};
     if (std::string net = network_key(ip); !net.empty())
         keys.push_back(std::move(net));
     if (!acct.empty())
         keys.push_back(acct);
     count_failed(std::move(keys), now, std::move(then));
+    // The failure that bars the address is told to the runtime's --shield, once.
+    if (!was && m_limits.barred(own, now, miss_limit))
+        m_owner.shield_link()->report_to(socketley::shield::reason::auth, ip);
 }
 
 void idp_run::count_failed(std::vector<std::string> keys, int64_t now, std::function<void()> then)

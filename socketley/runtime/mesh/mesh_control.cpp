@@ -193,6 +193,8 @@ control_run::~control_run()
 bool control_run::start(std::string& why)
 {
     m_loop.register_owner(this);
+    // An address barred for failed sign-ins is told to the runtime's --shield.
+    m_misses.reports_to(m_owner.shield_link());
     m_dir = state_dir(m_owner.get_name());
     if (!private_dir(m_dir, false))
     {

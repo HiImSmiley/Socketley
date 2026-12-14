@@ -49,6 +49,7 @@
 #include "mail_feed.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/net/shield_link.h"
 #include "../../shared/net/bind_address.h"
 #include "../../shared/net/dns_feed.h"
 #include "../../shared/persist/read_file.h"
@@ -1200,7 +1201,11 @@ void mail_run::accept_done(listener& l, struct io_uring_cqe* cqe)
                                      : l.kind == port_kind::sieve ? "BYE \"" + why + "\"\r\n"
                                      : l.kind == port_kind::pop3  ? "-ERR [SYS/TEMP] " + why + "\r\n"
                                                                   : std::string();
-            if (!m_stopped && !said.empty() && ::send(fd, said.data(), said.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {}
+            // An address its --shield banned is closed without a word.
+            const bool banned = !full && !crowded && !stranger &&
+                                m_owner.last_refusal() == socketley::overload::reason::banned;
+            if (!m_stopped && !banned && !said.empty() &&
+                ::send(fd, said.data(), said.size(), MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {}
             if (m_clients[net].conns == 0 && m_clients[net].failures == 0)
                 m_clients.erase(net);
             m_loop.close_fd(fd);
@@ -2015,6 +2020,8 @@ void mail_run::conn::authenticate(std::string_view protocol, std::string user, s
                 LOG_WARN(("mail " + std::string(r.m_owner.get_name()) + ": " + ip + " failed to sign in " +
                           std::to_string(cl.failures) + " times, and is refused for ten minutes")
                              .c_str());
+                // The lock is told to the runtime's --shield, which bans the address at every runtime it guards.
+                r.m_owner.shield_link()->report_to(socketley::shield::reason::auth, seen);
             }
         }
         if (!r.m_fio.after(auth_delay, [alive, done](int64_t) {
