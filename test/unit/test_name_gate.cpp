@@ -105,6 +105,10 @@ TEST_CASE("a Host field with its port, and a request head's one Host")
     CHECK_FALSE(g.admits_host("[::1]:80"));
     CHECK_FALSE(g.admits_host("::1"));
     CHECK_FALSE(g.admits_host(""));
+    // A port of anything but digits, which a fuzzer found carrying a bracket, makes no authority.
+    CHECK_FALSE(g.admits_host("secret.example.org:3.0.[1z1313"));
+    CHECK_FALSE(g.admits_host("secret.example.org:80x"));
+    CHECK(g.admits_host("secret.example.org:"));
     CHECK(g.admits_head("GET / HTTP/1.1\r\nhost: secret.example.org\r\nAccept: */*\r\n\r\n"));
     CHECK(g.admits_head("GET / HTTP/1.1\r\nUser-Agent: x\r\nHOST: secret.example.org:80\r\n\r\n"));
     CHECK_FALSE(g.admits_head("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));

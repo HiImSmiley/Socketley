@@ -292,8 +292,9 @@ r=$(curl -sk --resolve "mta-sts.example.test:$STS:127.0.0.1" "https://mta-sts.ex
 check "its MTA-STS policy is served for its domain" "$(printf '%s' "$r" | tr -d '\r' | head -2 | tr '\n' ' ')" \
     "version: STSv1 mode: enforce "
 [[ "$r" == *"mx: "* ]] && ok "and names its exchanger" || bad "and names its exchanger" "$r"
+# Another domain's name is turned away in the handshake, before any policy or certificate.
 check "and not for another" "$(curl -sk -o /dev/null -w '%{http_code}' --resolve "mta-sts.else.test:$STS:127.0.0.1" \
-    "https://mta-sts.else.test:$STS/.well-known/mta-sts.txt")" "404"
+    "https://mta-sts.else.test:$STS/.well-known/mta-sts.txt")" "000"
 # A request of its first line alone, which has no header to split, is answered and kills nothing.
 bare=$(python3 - "$STS" <<'PY'
 import socket, ssl, sys

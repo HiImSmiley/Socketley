@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket and port window, so it runs beside the others
-# Integration test: a mail runtime's ports that speak TLS from the first byte (IMAPS, POP3S, submissions) answer a
-# client that names the runtime's host or a name under its domains, and no other; port 25 and STARTTLS answer all.
+# Integration test: a mail runtime's ports that speak TLS from the first byte (IMAPS, POP3S, submissions, JMAP and
+# MTA-STS) answer a client that names the runtime's host or a name under its domains, and no other; port 25 and
+# STARTTLS answer all.
 #
 # What each part would catch:
-#   * a scanner that knows the address shown the certificate, and the domain in it, on 993, 995 or 465
+#   * a scanner that knows the address shown the certificate, and the domain in it, on 993, 995 or 465, on the JMAP
+#     port or on the MTA-STS port
+#   * a JMAP client naming the host, or a sender fetching mta-sts.<domain>'s policy (RFC 8461), turned away
 #   * a mail program that names the host, or another name under the mail domain, turned away
 #   * a sender on 25 or a client upgrading by STARTTLS on 587, 143 or 110 turned away for naming no server
 #   * --no-name-check not answering every client again
@@ -35,7 +38,7 @@ daemon_start "$BIN"
 T="$SOCKETLEY_TMPD"
 B=$SL_PORT_BASE
 P=$((B + 1)); PI=$((B + 2)); PS=$((B + 3)); IMS=$((B + 4)); POS=$((B + 5)); SUBS=$((B + 6)); IM=$((B + 7))
-PO=$((B + 8)); SUB=$((B + 9)); P2=$((B + 10)); SUBS2=$((B + 11))
+PO=$((B + 8)); SUB=$((B + 9)); P2=$((B + 10)); SUBS2=$((B + 11)); JM=$((B + 12)); STS=$((B + 13))
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=mail.example.test" \
     -addext "subjectAltName=DNS:mail.example.test,DNS:*.example.test" -keyout "$T/k.pem" -out "$T/c.pem" >/dev/null 2>&1
 printf 'spa - http://localhost:5173/cb\n' >"$T/clients"
@@ -48,11 +51,12 @@ for p in "$PI/jwks" "$PS/"; do
 done
 "$BIN" idp-user auth add alice --password alicepassword1 --email alice@example.test >/dev/null 2>&1
 "$BIN" create mail m -p "$P" --mail-domain example.test --idp auth --storage st/mail --imaps "$IMS" --pop3s "$POS" \
-    --submissions "$SUBS" --imap "$IM" --pop3 "$PO" --submission "$SUB" "${TLS[@]}" -s >/dev/null 2>&1
+    --submissions "$SUBS" --imap "$IM" --pop3 "$PO" --submission "$SUB" --jmap "$JM" --mta-sts enforce \
+    --mta-sts-port "$STS" "${TLS[@]}" -s >/dev/null 2>&1
 # The same with --no-name-check.
 "$BIN" create mail off -p "$P2" --mail-domain other.test --submissions "$SUBS2" --no-name-check "${TLS[@]}" \
     -s >/dev/null 2>&1
-for p in "$P" "$IMS" "$POS" "$SUBS" "$IM" "$PO" "$SUB" "$SUBS2"; do
+for p in "$P" "$IMS" "$POS" "$SUBS" "$IM" "$PO" "$SUB" "$SUBS2" "$JM" "$STS"; do
     ready_tcp 127.0.0.1 "$p" || bad "port $p listens" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 
@@ -67,7 +71,7 @@ hello() {
     else echo "other: $(grep -m1 -iE 'error|alert' <<<"$out")"; fi
 }
 
-for port in "imaps $IMS" "pop3s $POS" "submissions $SUBS"; do
+for port in "imaps $IMS" "pop3s $POS" "submissions $SUBS" "jmap $JM" "mta-sts $STS"; do
     set -- $port
     check "$1: no server name gets no certificate" "$(hello "$2" -)" alert
     check "$1: the address as the name gets none" "$(hello "$2" 127.0.0.1)" alert
@@ -82,6 +86,17 @@ for port in "smtp $P smtp" "submission $SUB smtp" "imap $IM imap" "pop3 $PO pop3
     check "$1: STARTTLS with another name gets it" "$(hello "$2" mail.other.test "$3")" cert
 done
 check "--no-name-check answers a hello with no server name" "$(hello "$SUBS2" -)" cert
+
+# Over HTTP: a JMAP client naming the host is answered, and a sender fetching the policy at mta-sts.<domain> gets it.
+code() { curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "$@"; }
+check "mta-sts: the name gets the certificate" "$(hello "$STS" mta-sts.example.test)" cert
+pol=$(curl -sk --max-time 5 --resolve "mta-sts.example.test:$STS:127.0.0.1" \
+    "https://mta-sts.example.test:$STS/.well-known/mta-sts.txt" | tr -d '\r' | head -1)
+check "mta-sts: a sender naming mta-sts.<domain> gets the policy" "$pol" "version: STSv1"
+check "mta-sts: by address alone it gets no answer" "$(code "https://127.0.0.1:$STS/.well-known/mta-sts.txt")" 000
+jm=$(code --resolve "mail.example.test:$JM:127.0.0.1" "https://mail.example.test:$JM/.well-known/jmap")
+[ "$jm" != 000 ] && ok || bad "jmap: a client naming the host is answered over HTTPS" "got $jm"
+check "jmap: by address alone it gets no answer" "$(code "https://127.0.0.1:$JM/.well-known/jmap")" 000
 
 # A mail program as people use one: IMAP over TLS, naming the host.
 r=$(python3 -I - "$IMS" <<'PY' 2>&1

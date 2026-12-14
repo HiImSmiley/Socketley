@@ -14,7 +14,8 @@ not build is one nobody fuzzes. For each premake project fuzz_*, this says:
 The last is read from the GCC objects a build leaves in make/obj: a symbol the target's objects leave undefined that
 one core object defines is that object's source, missing from the libFuzzer build. Existence alone had let
 fuzz_idp_upstream go without scrypt.cpp and fuzz_sqldb_copy_ops without db_range.cpp, db_geo.cpp and pg_format.cpp,
-so neither linked under clang. With no objects yet (nothing built), that part says so and is skipped.
+so neither linked under clang. With no objects yet (nothing built), that part says so and is skipped, and a target
+whose own objects are missing (a build cut short) is skipped alone.
 
 usage: check_libfuzzer_sources.py [<root>]; exit 0 when they agree, 1 with each difference on a line of its own.
 """
@@ -139,8 +140,11 @@ else:
         for name in syms.get(str(o), (set(),))[0]:
             provider.setdefault(name, set()).add(source_of[str(o)])
     for name in sorted(set(built) - whole_sdk):
-        # A source neither in the core nor the target's own project (none today) adds no symbols, and so no fault.
         objs = [o for o in (own[name].get(s) or core.get(s) for s in built[name]) if o is not None]
+        # A target whose own objects are not built yet is not judged: the stubs its fuzz source defines (as
+        # fuzz_mail_sessions.cpp defines dav_serve and webmail_page) would read as sources it leaves out.
+        if len(objs) < len(built[name]):
+            continue
         defined, undefined = set(), set()
         for o in objs:
             _, d, u = syms.get(str(o), (set(), set(), set()))

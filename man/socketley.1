@@ -4969,8 +4969,13 @@ names an address, since both are reached by their address. A mail runtime
 checks the ports that speak TLS from the first byte
 .RB ( \-\-imaps ,
 .BR \-\-pop3s ,
-.BR \-\-submissions ),
-which people's mail programs reach by name, against its
+.BR \-\-submissions ,
+.B \-\-jmap
+and
+.BR \-\-mta\-sts\-port ),
+which mail programs and senders fetching the MTA\-STS policy reach by name
+.RB ( mta\-sts. \fIdomain\fP),
+against its
 .B \-\-hostname
 and its mail domains with every name under them; port 25 and the ports that
 begin in the clear and upgrade by STARTTLS answer every client, since other
@@ -5001,7 +5006,7 @@ open, and what DNS says of the address, since the A, AAAA, MX and NS records
 .BR \-\-publish )
 point names at it anyway. A mail runtime greets on port 25 with its host name,
 as SMTP requires (RFC 5321), and its MX record names the address; its IMAP and
-POP3 greetings name no host, and IMAPS, POP3S and submissions show its
+POP3 greetings name no host, and IMAPS, POP3S, submissions, JMAP and MTA\-STS show its
 certificate only to a client that names it, but STARTTLS shows it to anyone,
 since it serves senders that ask for no name. An SFTP server's SSH host
 certificate names its principals to any SSH client, since SSH asks for no

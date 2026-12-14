@@ -107,7 +107,8 @@ bool name_gate::admits_host(std::string_view authority) const
         return false;
     if (const size_t colon = authority.find(':'); colon != std::string_view::npos)
     {
-        if (authority.find(':', colon + 1) != std::string_view::npos)
+        // A port is digits (RFC 3986), so whatever else follows the colon makes no authority at all.
+        if (authority.find_first_not_of("0123456789", colon + 1) != std::string_view::npos)
             return false;
         authority = authority.substr(0, colon);
     }

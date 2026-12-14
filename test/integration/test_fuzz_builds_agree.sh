@@ -22,5 +22,36 @@ TOTAL=1
 if [ "$rc" -eq 0 ]; then PASS=1; echo "  PASS: ${out##*$'\n'}"
 else FAIL=1; echo "  FAIL [every fuzz target built from premake's sources]: $(head -c 2000 <<<"$out")"; fi
 
+# The completeness check itself, on a tree of its own: one core source (a.cpp) calls b(), which another (b.cpp) defines
+# and the fuzz source stubs. Built whole, they agree; with the core built and the target's own object not yet (a build
+# cut short), the stub is not seen and b.cpp must not be called missing; with no stub, it is.
+if command -v g++ >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
+    R=$(mktemp -d /tmp/socketley-fuzzagree-XXXXXX)
+    trap 'rm -rf "$R"' EXIT
+    mkdir -p "$R/test/fuzz" "$R/socketley" "$R/make/obj/x64/Release/socketley_sdk_asan" "$R/make/obj/x64/Release/fuzz_x"
+    printf 'project "fuzz_x"\n    files { "test/fuzz/fuzz_x.cpp", "test/fuzz/fuzz_replay_main.cpp" }\n    fuzz_target_settings()\n' \
+        >"$R/premake5.lua"
+    printf 'ALL_TARGETS="fuzz_x"\nwant fuzz_x && build fuzz_x "$ROOT/test/fuzz/fuzz_x.cpp" "$ROOT/socketley/a.cpp"\n' \
+        >"$R/test/fuzz/build_libfuzzer.sh"
+    printf 'int b();\nint a() { return b(); }\n' >"$R/socketley/a.cpp"
+    printf 'int b() { return 1; }\n' >"$R/socketley/b.cpp"
+    printf 'int a();\nint b() { return 2; }\nint main() { return a(); }\n' >"$R/test/fuzz/fuzz_x.cpp"
+    printf 'OBJDIR = obj/x64/Release/socketley_sdk_asan\n$(OBJDIR)/a.o: ../socketley/a.cpp\n$(OBJDIR)/b.o: ../socketley/b.cpp\n' \
+        >"$R/make/socketley_sdk_asan.make"
+    printf 'OBJDIR = obj/x64/Release/fuzz_x\n$(OBJDIR)/fuzz_x.o: ../test/fuzz/fuzz_x.cpp\n' >"$R/make/fuzz_x.make"
+    core=$R/make/obj/x64/Release/socketley_sdk_asan
+    g++ -c "$R/socketley/a.cpp" -o "$core/a.o" && g++ -c "$R/socketley/b.cpp" -o "$core/b.o" &&
+        g++ -c "$R/test/fuzz/fuzz_x.cpp" -o "$R/make/obj/x64/Release/fuzz_x/fuzz_x.o"
+    agree() { SOCKETLEY_CONFIG= python3 "$ROOT/test/fuzz/check_libfuzzer_sources.py" "$R" >/dev/null 2>&1 && echo agree || echo differ; }
+    one() { TOTAL=$((TOTAL+1)); if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS: $1"
+            else FAIL=$((FAIL+1)); echo "  FAIL [$1]: got $2, want $3"; fi; }
+    one "a target stubbing what its core source calls agrees" "$(agree)" agree
+    rm -f "$R/make/obj/x64/Release/fuzz_x/fuzz_x.o"
+    one "one whose own object is not built yet is not called short of a source" "$(agree)" agree
+    printf 'int a();\nint main() { return a(); }\n' >"$R/test/fuzz/fuzz_x.cpp"
+    g++ -c "$R/test/fuzz/fuzz_x.cpp" -o "$R/make/obj/x64/Release/fuzz_x/fuzz_x.o"
+    one "one that leaves b() to b.cpp, which it does not name, is" "$(agree)" differ
+fi
+
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ]

@@ -990,9 +990,11 @@ bool mail_run::start(std::string& why)
 SSL* mail_run::new_ssl(port_kind kind) const
 {
     SSL* ssl = m_tls ? m_tls->create_ssl_server() : nullptr;
-    // The name is asked only where a person's mail program speaks TLS from the first byte, and it always sends one:
-    // another server's sender on 25 and an old client upgrading by STARTTLS often send none, and are left to come in.
-    if (ssl && kind != port_kind::imaps && kind != port_kind::pop3s && kind != port_kind::submissions)
+    // The name is asked only where a program speaks TLS from the first byte, which reaches the port by name: a mail
+    // program, a JMAP client, or a sender fetching mta-sts.<domain>; another server's sender on 25 and an old client
+    // upgrading by STARTTLS often name no server, and are left to come in.
+    if (ssl && kind != port_kind::imaps && kind != port_kind::pop3s && kind != port_kind::submissions &&
+        kind != port_kind::jmap && kind != port_kind::sts)
         tls_context::leave_names(ssl);
     return ssl;
 }
