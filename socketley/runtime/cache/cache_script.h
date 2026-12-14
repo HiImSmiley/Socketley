@@ -81,6 +81,28 @@ public:
     // The hex SHA1 of a string, which is also `redis.sha1hex`.
     static std::string sha1_hex(std::string_view in);
 
+    // ─── FUNCTION ────────────────────────────────────────────────────────────
+    // A function's flags, as redis.register_function names them.
+    enum : uint32_t
+    {
+        fn_no_writes = 1, fn_allow_oom = 2, fn_allow_stale = 4, fn_no_cluster = 8, fn_allow_cross_slot = 16
+    };
+    struct function_reg
+    {
+        std::string name, desc;
+        uint32_t flags{0};
+        int ref{-1};
+    };
+    // Runs a library's code (its first line, the header, read as a comment) with only redis.register_function and
+    // the log in reach, its registrations in `out`: false with Redis's error text in `err`, nothing kept then.
+    bool load_library(std::string_view code, std::vector<function_reg>& out, std::string& err);
+    // Calls a registered function with its keys and arguments as Lua tables, as eval runs a script.
+    bool call_function(int ref, std::string_view name, std::span<const std::string_view> keys,
+                       std::span<const std::string_view> argv, const command_fn& call, std::string& resp_out,
+                       std::string& err);
+    // Lets a function's callback go.
+    void drop_function(int ref);
+
 private:
     // Built on the first EVAL and not before: a cache that is never scripted
     // pays nothing, and the state is the largest thing here.
@@ -93,6 +115,21 @@ private:
     static int call_protected(lua_State* L);
     // Pushes the reply and answers 1, or pushes the error text and answers 0.
     int run_call(lua_State* L, bool raising);
+
+    // FUNCTION's environment: one table every library's code and callbacks read their globals through, whose
+    // metatable is the load's API while a library loads and the script globals otherwise.
+    void ensure_functions();
+    static int fn_register(lua_State* L);
+    static int fn_load_index(lua_State* L);
+    static int fn_run_index(lua_State* L);
+    static int fn_readonly(lua_State* L);
+    int  m_fn_env{-1}, m_fn_load_mt{-1}, m_fn_run_mt{-1};
+    // The line of the script a raising redis.call came from, for the error's " script: ..., on @...:N." as Redis
+    // ends a script's error with it.
+    int  m_err_line{0};
+    static std::string where(std::string err, std::string_view name, std::string_view chunk, int line);
+    bool m_fn_loading{false};
+    std::vector<function_reg>* m_fn_out{nullptr};
 
     bool                m_ready{false};
     // The state, before every table and function that lives in it.

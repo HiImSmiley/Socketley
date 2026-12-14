@@ -463,6 +463,8 @@ ext_state& cache_instance::xs()
 void cache_instance::ext_command(client_connection* conn, uint32_t h, std::string_view* args, int argc)
 {
     const ext_cmd* c = ext_lookup(h);
+    // A container's subcommand, for CLIENT LIST's cmd=.
+    if (c && argc > 1 && !conn->in_exec) conn->cl_sub = fnv1a_lower(args[1]);
     std::string& rb = conn->response_buf;
     const bool r3 = conn->resp_proto == 3 || m_reply_r3;
     ext_ctx ctx{ *this, conn, args, argc, h, rw{ rb, r3 }, m_store };
@@ -824,7 +826,7 @@ void ext_ctx::core(const std::vector<std::string_view>& args)
 
 void cache_instance::ext_hooks_update()
 {
-    m_ext_hooks = m_xs && (!m_xs->monitors.empty() || m_xs->timing);
+    m_ext_hooks = m_xs && (!m_xs->monitors.empty() || m_xs->timing || m_xs->gate || m_xs->hot_on);
     m_ext_nofast = m_ext_hooks || (m_xs && m_xs->notify != 0);
     m_ks_notify = m_xs && (m_xs->notify & (nk_keyspace | nk_keyevent)) && (m_xs->notify & ~(nk_keyspace | nk_keyevent));
     m_store.log_evictions(m_ks_notify && (m_xs->notify & nk_evicted) ? &m_ks_evicted : nullptr);
@@ -883,6 +885,12 @@ void quote_arg(std::string& out, std::string_view a)
 
 void cache_instance::ext_observe(client_connection* conn, std::string_view* args, int argc)
 {
+    // CLIENT PAUSE, CLIENT REPLY and the ACL see a command first.
+    if (m_xs->gate && !m_xs->in_gate)
+    {
+        core_c_observe(*this, conn, args, argc);
+        return;
+    }
     // A command a transaction queues is seen when EXEC runs it, as Redis feeds MONITOR and the slow log from there.
     if (conn->in_multi)
     {
@@ -994,14 +1002,23 @@ void cache_instance::ext_run_observed(client_connection* conn, std::string_view*
     const bool was = m_in_hook;
     m_in_hook = true;
     const size_t at = conn->response_buf.size();
-    const int64_t cpu0 = x.timing ? thread_cpu_ns() : 0;
+    // HOTKEYS: the keys and the request's size, read before the command may consume its arguments.
+    const bool hot = x.hot_on && known && fits && conn->fd >= 0;
+    std::vector<std::string> hot_keys;
+    uint64_t hot_in = 0;
+    if (hot) core_c_hot_keys(args, argc, hot_keys, hot_in);
+    const int64_t cpu0 = x.timing || hot ? thread_cpu_ns() : 0;
     const auto t0 = std::chrono::steady_clock::now();
     if (local) process_resp_command_local(conn, args, argc);
     else process_resp_command(conn, args, argc);
     const int64_t us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    const int64_t cpu_ns = x.timing ? thread_cpu_ns() - cpu0 : 0;
+    const int64_t cpu_ns = x.timing || hot ? thread_cpu_ns() - cpu0 : 0;
     m_in_hook = was;
+    // HOTKEYS: the command's CPU and bytes to the keys it names (cache_core_c.cpp).
+    if (hot && x.hot_on)
+        core_c_hot(*this, hot_keys, hot_in + (conn->response_buf.size() > at ? conn->response_buf.size() - at : 0),
+                   static_cast<uint64_t>(cpu_ns / 1000));
     if (!line.empty())
         for (int fd : x.monitors)
         {

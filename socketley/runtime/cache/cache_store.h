@@ -685,6 +685,10 @@ public:
     void adopt_owned(cache_store& other, uint32_t shard_index, uint32_t shard_count);
 
     bool save(std::string_view path, std::string_view prefix = {}) const;
+    // FUNCTION's libraries as FUNCTION DUMP writes them (cache_core_c.cpp keeps it), saved beside a dump as
+    // <path>.functions, read back by load(), and sent to a follower with the keys; `functions_gen` counts the loads.
+    std::string functions_blob;
+    uint64_t functions_gen{0};
     bool load(std::string_view path, size_t offset = 0);
     // What a key costs in memory, its name and its books included (MEMORY USAGE).
     size_t memory_usage(std::string_view key) const { return key_cost(key); }
@@ -729,10 +733,14 @@ public:
     const std::unordered_set<std::string, string_hash, string_equal>& blessed_keys() const { return m_blessed; }
     // Told of each key a module type's value is made at, while keyspace notifications ask for "new".
     void on_new(void (*fn)(void*, std::string_view), void* ctx) { m_on_new = fn; m_on_new_ctx = ctx; }
+    // While a script flagged allow-oom runs, its writes are admitted past maxmemory, as Redis admits them.
+    bool oom_allowed{false};
     // Inline fast-path: most configs have no memory limit
     bool check_memory(size_t needed)
     {
         if (__builtin_expect(m_max_memory == 0, 1))
+            return true;
+        if (oom_allowed)
             return true;
         if (__builtin_expect(get_memory_used() + needed <= m_max_memory, 1))
             return true;
@@ -746,6 +754,8 @@ public:
     bool check_memory(size_t needed, std::string_view key)
     {
         if (__builtin_expect(m_max_memory == 0, 1))
+            return true;
+        if (oom_allowed)
             return true;
         if (__builtin_expect(get_memory_used() + needed <= m_max_memory, 1))
             return true;

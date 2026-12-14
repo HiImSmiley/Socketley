@@ -304,8 +304,9 @@ want "SUBSCRIBE from a script is refused" "not allowed from script" \
 # Redis answers a blocking pop in a script as its non-blocking twin.
 want "a blocking pop in a script answers at once" "+PONG" \
   '[["EVAL","return redis.call(\"blpop\",\"nolist\",0)","0"],["PING"]]'
-# The arguments reach the dispatch as they are, so the parser's limit is kept.
-want "a call with more arguments than a command takes is refused" "too many arguments" \
+# The arguments reach the dispatch as they are, up to the parser's hard limit, so a call with more than 1024 runs as
+# it does on Redis.
+want "a call with more than 1024 arguments runs" ":0" \
   '[["EVAL","local t = {\"del\"} for i = 1, 1100 do t[#t+1] = \"k\" .. i end return redis.call(unpack(t))","0"]]'
 want "an error caught in the script is the cache's own text" '$58 | ERR Wrong number of args calling Redis command from script' \
   '[["EVAL","local ok, e = pcall(redis.call, \"set\", \"k\") return e","0"]]'

@@ -5283,6 +5283,23 @@ project "fuzz_json_path"
 
     fuzz_target_settings()
 
+-- ─── Fuzz: the cache's ACL rules, library and script headers, and FUNCTION DUMP payloads ───
+
+project "fuzz_cache_rules"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+
+    files {
+        "test/fuzz/fuzz_cache_rules.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
+
 -- ─── Fuzz: import's merge of a document into a runtime, against one restored from its state ───
 
 project "fuzz_edit_merge"
