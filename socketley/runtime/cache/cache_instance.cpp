@@ -3858,6 +3858,9 @@ void cache_instance::run_local_raw(client_connection* conn, std::string_view raw
 {
     // The reply is written into `out`'s own buffer, so a caller that keeps it
     // between calls allocates nothing.
+    const bool was_part = m_running_part;
+    m_running_part = true;
+    struct restore { bool& f; bool v; ~restore() { f = v; } } back{ m_running_part, was_part };
     std::string held;
     held.swap(conn->response_buf);
     out.clear();
@@ -11334,7 +11337,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     }
     const cache_cmd_meta meta{conn->meta_v >> 3, (conn->meta_v & 1) != 0};
     if (const int ar = meta.arity;
-        SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar) && cache_arity_refused(conn->response_buf, args, argc))
+        SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar) &&
+        cache_arity_refused(conn->response_buf, args, argc,
+                            m_running_part || m_serving_shard_batch || m_applying_replicated || m_journal_replaying))
     {
 #ifndef SOCKETLEY_NO_LUA
         // A script's call is refused in the words Redis gives a script.

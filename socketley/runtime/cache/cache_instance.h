@@ -1726,6 +1726,8 @@ private:
     // True while this shard is answering a crossing from a sibling rather than
     // a client of its own, read by publish().
     bool m_serving_shard_batch{false};
+    // True while run_local_raw runs a part the router or a sibling composed, whose marker arguments are its own.
+    bool m_running_part{false};
 
     // Both report whether the submission reached the ring; see the definitions
     // for why a caller must not ignore that.

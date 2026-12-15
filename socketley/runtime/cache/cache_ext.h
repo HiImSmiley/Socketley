@@ -250,7 +250,7 @@ inline cache_cmd_meta cache_command_meta(uint32_t h)
 inline int cache_direct_ki(int32_t word) { return (word >> 1) & 3; }
 // Redis's refusal of a command whose count of arguments its entry, or its subcommand's, does not allow; false when
 // the count is allowed or the table does not know it.
-bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc);
+bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc, bool inside = false);
 // Redis's reply to a command given the wrong number of arguments, naming it in lower case.
 // The resident set of this process in bytes, as /proc says.
 uint64_t cache_rss_bytes();

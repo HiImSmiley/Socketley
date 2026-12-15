@@ -105,6 +105,8 @@ golden() {
     eq 'arring a 0 x' "$(rc arring a 0 x)" 'ERR size must be positive'
     eq 'arring a x y' "$(rc arring a x y)" 'ERR invalid size'
     eq 'arlastitems a x' "$(rc arlastitems a x)" 'ERR invalid COUNT'
+    # A client's argument that starts with \x01 is a value, not a shard's marker that lets a short command through.
+    eq 'arlastitems \x01x' "$(rc arlastitems $'\x01x')" 'ERR wrong number of arguments for '"'"'arlastitems'"'"' command'
     eq 'arinfo nokey' "$(rc arinfo nokey)" 'ERR no such key'
     eq 'arinfo a fully' "$(rc arinfo a fully)" 'ERR syntax error'
     eq 'set str v' "$(rc set str v)" OK
