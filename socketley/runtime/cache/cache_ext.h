@@ -208,7 +208,7 @@ struct resp_command_info;
 const resp_command_info* cache_command_info(std::string_view name);
 // Redis's arity of the command whose lower-case name hashes to `h` (fnv1a), 0 when the table has no such command,
 // and cache_arity_container for a command with subcommands.
-inline constexpr int cache_arity_container = 0x3fffffff;
+inline constexpr int cache_arity_container = 0x0fffffff;
 int cache_command_arity(uint32_t h);
 // What the dispatcher asks of a command's hash once: its arity as cache_command_arity gives it, and whether
 // cache_ext.cpp answers it (ext_owns), from one table so a command pays one probe for both.
@@ -217,7 +217,8 @@ struct cache_cmd_meta
     int arity;
     bool ext;
 };
-// A slot of that table: the hash, and the arity twice over plus the ext bit, 0 in a slot nothing took.
+// A slot of that table: the hash, and the arity eight times over plus the direct key index (cache_direct_ki) and the
+// ext bit, 0 in a slot nothing took.
 struct cache_meta_slot
 {
     uint32_t h;
@@ -227,8 +228,8 @@ inline constexpr uint32_t cache_meta_bits = 12;
 // The table once built, and what builds it on the first command (cache_ext.cpp).
 extern std::atomic<const cache_meta_slot*> cache_meta_slots;
 [[gnu::cold, gnu::noinline]] const cache_meta_slot* cache_meta_build();
-// The slot's word for `h` (arity twice over plus the ext bit), inline, so the dispatcher's probe is a multiply, a load
-// and a compare, with no call and no guard of a static.
+// The slot's word for `h` (arity eight times over plus the direct key index and the ext bit), inline, so the
+// dispatcher's probe is a multiply, a load and a compare, with no call and no guard of a static.
 inline int32_t cache_command_word(uint32_t h)
 {
     const cache_meta_slot* t = cache_meta_slots.load(std::memory_order_acquire);
@@ -242,8 +243,11 @@ inline int32_t cache_command_word(uint32_t h)
 inline cache_cmd_meta cache_command_meta(uint32_t h)
 {
     const int32_t v = cache_command_word(h);
-    return {v >> 1, (v & 1) != 0};
+    return {v >> 3, (v & 1) != 0};
 }
+// The argument a sharded cache routes a command by when nothing but its one key decides where it runs, 0 when its
+// verb takes the router's longer way (several keys, a transaction verb, a script, set algebra, a stream read).
+inline int cache_direct_ki(int32_t word) { return (word >> 1) & 3; }
 // Redis's refusal of a command whose count of arguments its entry, or its subcommand's, does not allow; false when
 // the count is allowed or the table does not know it.
 bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc);

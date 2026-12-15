@@ -10663,14 +10663,18 @@ bool cache_instance::process_resp(client_connection* conn)
         {
             SKL_TRACE_ADD(conn, commands_parsed, 1);
             const size_t rb_before = conn->response_buf.size();
-            // One shard over RESP2 with nobody tracking is what process_resp_command and its routing pass straight
-            // through, so it is called past them; the routed path forwards these bytes as they came.
+            // RESP2 with nobody tracking is what process_resp_command passes straight through, so it is called past
+            // it: one shard runs the command here, several route it, and the routed path forwards these bytes as
+            // they came.
             // A RESP2 subscriber goes the long way, where what it may still send is checked.
-            if (SOCKETLEY_LIKELY(m_shard_n <= 1 && conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks &&
+            if (SOCKETLEY_LIKELY(conn->resp_proto != 3 && m_trackers.empty() && !m_ext_hooks &&
                                  (conn->sub_count | conn->ssub_count) == 0))
             {
                 m_rb_sent = false;
-                process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
+                if (SOCKETLEY_LIKELY(m_shard_n <= 1))
+                    process_resp_command_local(conn, cargs, argc, fnv1a_lower(cargs[0]));
+                else
+                    process_resp_command_routed(conn, cargs, argc);
                 // An error reply counted for INFO, as process_resp_command counts it.
                 if (SOCKETLEY_UNLIKELY(conn->response_buf.size() > rb_before && conn->response_buf[rb_before] == '-') &&
                     !m_rb_sent)
@@ -10901,7 +10905,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         conn->meta_v = cache_command_word(h);
         conn->meta_h = h;
     }
-    const cache_cmd_meta meta{conn->meta_v >> 1, (conn->meta_v & 1) != 0};
+    const cache_cmd_meta meta{conn->meta_v >> 3, (conn->meta_v & 1) != 0};
     if (const int ar = meta.arity; SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar))
     {
         std::string refusal;
@@ -10959,112 +10963,117 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
         return;
     }
 
-    // A transaction is queued and replayed by this shard alone, so inside one
-    // -- and in the WATCH that guards it -- a command this shard cannot run by
-    // itself is refused and the transaction with it, where routing it ran it
-    // at once, outside the transaction, and answered it in the wrong place.
-    const bool txn_verb = h == fnv1a("multi") || h == fnv1a("exec") ||
-                          h == fnv1a("discard") || h == fnv1a("unwatch") ||
-                          h == fnv1a("reset") || h == fnv1a("quit");
-    if (SOCKETLEY_UNLIKELY((conn->in_multi && !txn_verb) || h == fnv1a("watch")))
+    // A one-key command outside a transaction is routed by its key alone, so none of the checks below apply to it.
+    const int direct_ki = conn->in_multi ? 0 : cache_direct_ki(conn->meta_v);
+    if (SOCKETLEY_UNLIKELY(direct_ki == 0))
     {
-        const int away = (h == fnv1a("watch"))
-            ? first_foreign_key(args, 1, argc - 1, 1)
-            : resp_first_foreign_key(h, args, argc);
-        if (away != -1)
+        // A transaction is queued and replayed by this shard alone, so inside one
+        // -- and in the WATCH that guards it -- a command this shard cannot run by
+        // itself is refused and the transaction with it, where routing it ran it
+        // at once, outside the transaction, and answered it in the wrong place.
+        const bool txn_verb = h == fnv1a("multi") || h == fnv1a("exec") ||
+                              h == fnv1a("discard") || h == fnv1a("unwatch") ||
+                              h == fnv1a("reset") || h == fnv1a("quit");
+        if (SOCKETLEY_UNLIKELY((conn->in_multi && !txn_verb) || h == fnv1a("watch")))
         {
-            if (conn->in_multi) conn->multi_broken = true;
-            run_in_reply_order(conn, [&] {
-                if (conn->cluster_port && away >= 0)
-                    emit_moved(conn, args[away], cache_shard_of(args[away], m_shard_n), true);
-                else
-                    resp::encode_error_code_into(conn->response_buf,
-                        "CROSSSLOT a transaction on a sharded cache may only "
-                        "name keys of the shard it runs on");
-            });
-            return;
-        }
-        run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
-        return;
-    }
-
-    // A client on the per-shard port is asking this node, so DBSIZE, KEYS,
-    // SCAN and FLUSH answer for it alone, while a publish still fans out and a
-    // single-key command is handled by -MOVED.
-    if (SOCKETLEY_UNLIKELY(conn->cluster_port))
-    {
-        const cache_cmd_class cc = cache_classify_resp(h, argc);
-        if (cc == cache_cmd_class::keyspace || cc == cache_cmd_class::cursor_scan)
-        {
-            run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
-            return;
-        }
-    }
-
-#ifndef SOCKETLEY_NO_LUA
-    // EVAL is routed by the keys it DECLARES, because args[1] is the script.
-    // Redis says a script may only touch keys it declared; here that is not a
-    // convention but the routing itself, and a script reaching past its own
-    // KEYS on a sharded cache would be reaching into another process's store.
-    if (SOCKETLEY_UNLIKELY(h == fnv1a("eval") || h == fnv1a("evalsha")))
-    {
-        int64_t nkeys = 0;
-        if (argc >= 3 && parse_int_sv(args[2], nkeys) && nkeys > 0 && nkeys <= argc - 3)
-            if (route_all_keys_one_shard(conn, args, argc, 3, static_cast<int>(nkeys)))
-                return;
-    }
-
-    // Set algebra reads several whole sets and answers one thing, so it cannot
-    // be split into per-key parts the way MGET or DEL can: an intersection
-    // computed on two shards separately is not an intersection.  Same rule as
-    // EVAL therefore -- one shard owns all of it or the command is refused --
-    // and Redis Cluster answers CROSSSLOT for exactly this reason.
-    if (SOCKETLEY_UNLIKELY(cache_needs_one_shard(h)) && argc >= 2)
-    {
-        // SMOVE names two keys and then a member; RENAME and COPY name exactly
-        // two and COPY may carry REPLACE after them; the set forms are all
-        // keys, and for the STORE forms that includes the destination.
-        const int nk = (h == fnv1a("smove") || h == fnv1a("rename")
-                     || h == fnv1a("renamenx") || h == fnv1a("copy"))
-                     ? 2 : argc - 1;
-        if (route_all_keys_one_shard(conn, args, argc, 1, nk))
-            return;
-    }
-#endif
-
-    // XREAD answers several streams as one reply, so its streams have to be
-    // one shard's, the rule EVAL and set algebra follow; a BLOCK waits where it
-    // is served and a crossing is answered once, so it is served only at home.
-    if (SOCKETLEY_UNLIKELY(h == fnv1a("xread") || h == fnv1a("xreadgroup")))
-    {
-        const stream_read_keys k = find_stream_read_keys(args, argc);
-        if (k.count > 0)
-        {
-            if (!k.blocks)
+            const int away = (h == fnv1a("watch"))
+                ? first_foreign_key(args, 1, argc - 1, 1)
+                : resp_first_foreign_key(h, args, argc);
+            if (away != -1)
             {
-                if (route_all_keys_one_shard(conn, args, argc, k.first, k.count))
-                    return;
-            }
-            else if (const int away = first_foreign_key(args, k.first, k.count, 1); away >= 0)
-            {
+                if (conn->in_multi) conn->multi_broken = true;
                 run_in_reply_order(conn, [&] {
-                    if (conn->cluster_port)
+                    if (conn->cluster_port && away >= 0)
                         emit_moved(conn, args[away], cache_shard_of(args[away], m_shard_n), true);
                     else
                         resp::encode_error_code_into(conn->response_buf,
-                            "ERR a blocking read waits on the shard that owns its streams -- "
-                            "connect to that shard's own cluster port to block on them");
+                            "CROSSSLOT a transaction on a sharded cache may only "
+                            "name keys of the shard it runs on");
                 });
                 return;
+            }
+            run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
+            return;
+        }
+
+        // A client on the per-shard port is asking this node, so DBSIZE, KEYS,
+        // SCAN and FLUSH answer for it alone, while a publish still fans out and a
+        // single-key command is handled by -MOVED.
+        if (SOCKETLEY_UNLIKELY(conn->cluster_port))
+        {
+            const cache_cmd_class cc = cache_classify_resp(h, argc);
+            if (cc == cache_cmd_class::keyspace || cc == cache_cmd_class::cursor_scan)
+            {
+                run_in_reply_order(conn, [&] { process_resp_command_local(conn, args, argc, h); });
+                return;
+            }
+        }
+
+#ifndef SOCKETLEY_NO_LUA
+        // EVAL is routed by the keys it DECLARES, because args[1] is the script.
+        // Redis says a script may only touch keys it declared; here that is not a
+        // convention but the routing itself, and a script reaching past its own
+        // KEYS on a sharded cache would be reaching into another process's store.
+        if (SOCKETLEY_UNLIKELY(h == fnv1a("eval") || h == fnv1a("evalsha")))
+        {
+            int64_t nkeys = 0;
+            if (argc >= 3 && parse_int_sv(args[2], nkeys) && nkeys > 0 && nkeys <= argc - 3)
+                if (route_all_keys_one_shard(conn, args, argc, 3, static_cast<int>(nkeys)))
+                    return;
+        }
+
+        // Set algebra reads several whole sets and answers one thing, so it cannot
+        // be split into per-key parts the way MGET or DEL can: an intersection
+        // computed on two shards separately is not an intersection.  Same rule as
+        // EVAL therefore -- one shard owns all of it or the command is refused --
+        // and Redis Cluster answers CROSSSLOT for exactly this reason.
+        if (SOCKETLEY_UNLIKELY(cache_needs_one_shard(h)) && argc >= 2)
+        {
+            // SMOVE names two keys and then a member; RENAME and COPY name exactly
+            // two and COPY may carry REPLACE after them; the set forms are all
+            // keys, and for the STORE forms that includes the destination.
+            const int nk = (h == fnv1a("smove") || h == fnv1a("rename")
+                         || h == fnv1a("renamenx") || h == fnv1a("copy"))
+                         ? 2 : argc - 1;
+            if (route_all_keys_one_shard(conn, args, argc, 1, nk))
+                return;
+        }
+#endif
+
+        // XREAD answers several streams as one reply, so its streams have to be
+        // one shard's, the rule EVAL and set algebra follow; a BLOCK waits where it
+        // is served and a crossing is answered once, so it is served only at home.
+        if (SOCKETLEY_UNLIKELY(h == fnv1a("xread") || h == fnv1a("xreadgroup")))
+        {
+            const stream_read_keys k = find_stream_read_keys(args, argc);
+            if (k.count > 0)
+            {
+                if (!k.blocks)
+                {
+                    if (route_all_keys_one_shard(conn, args, argc, k.first, k.count))
+                        return;
+                }
+                else if (const int away = first_foreign_key(args, k.first, k.count, 1); away >= 0)
+                {
+                    run_in_reply_order(conn, [&] {
+                        if (conn->cluster_port)
+                            emit_moved(conn, args[away], cache_shard_of(args[away], m_shard_n), true);
+                        else
+                            resp::encode_error_code_into(conn->response_buf,
+                                "ERR a blocking read waits on the shard that owns its streams -- "
+                                "connect to that shard's own cluster port to block on them");
+                    });
+                    return;
+                }
             }
         }
     }
 
-    switch (cache_classify_resp(h, argc))
+    switch (direct_ki != 0 ? cache_cmd_class::single_key : cache_classify_resp(h, argc))
     {
         case cache_cmd_class::single_key:
         {
-            const int ki = cache_key_arg(h);
+            const int ki = direct_ki != 0 ? direct_ki : cache_key_arg(h);
             if (argc > ki && !args[ki].empty())
             {
                 const uint32_t owner = cache_shard_of(args[ki], m_shard_n);
@@ -11323,7 +11332,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         conn->meta_v = cache_command_word(verb);
         conn->meta_h = verb;
     }
-    const cache_cmd_meta meta{conn->meta_v >> 1, (conn->meta_v & 1) != 0};
+    const cache_cmd_meta meta{conn->meta_v >> 3, (conn->meta_v & 1) != 0};
     if (const int ar = meta.arity;
         SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar) && cache_arity_refused(conn->response_buf, args, argc))
     {

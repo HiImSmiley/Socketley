@@ -925,6 +925,23 @@ const resp_command_info* cache_command_info(std::string_view name)
 
 std::atomic<const cache_meta_slot*> cache_meta_slots{nullptr};
 
+// The direct key index of `h` shifted into its word: a one-key command whose router asks nothing but where that key
+// lives, which every check process_resp_command_routed makes before its classification passes untouched.
+static int32_t cache_direct_word(uint32_t h)
+{
+    if (cache_classify(h) != cache_cmd_class::single_key || cache_needs_one_shard(h)) return 0;
+    switch (h)
+    {
+        case fnv1a("exists"): case fnv1a("touch"): case fnv1a("del"): case fnv1a("unlink"):
+        case fnv1a("multi"): case fnv1a("exec"): case fnv1a("discard"): case fnv1a("unwatch"):
+        case fnv1a("reset"): case fnv1a("quit"): case fnv1a("watch"):
+        case fnv1a("eval"): case fnv1a("evalsha"): case fnv1a("xread"): case fnv1a("xreadgroup"):
+            return 0;
+        default:
+            return cache_key_arg(h) << 1;
+    }
+}
+
 const cache_meta_slot* cache_meta_build()
 {
     static constexpr uint32_t mask = (1u << cache_meta_bits) - 1;
@@ -943,14 +960,15 @@ const cache_meta_slot* cache_meta_build()
             cache_meta_slot& e = slot(fnv1a(c.name));
             if (e.v != 0) continue;
             // A container's count is its subcommand's to judge, so no count of arguments passes its entry.
-            e = {fnv1a(c.name), (c.help3.empty() ? c.arity : cache_arity_container) * 2};
+            const uint32_t h = fnv1a(c.name);
+            e = {h, (c.help3.empty() ? c.arity : cache_arity_container) * 8 | cache_direct_word(h)};
         }
         // A command only the families know has no arity here, and its bit alone keeps the slot taken.
         for (const ext_entry& x : ext_table())
         {
             cache_meta_slot& e = slot(x.h);
             e.h = x.h;
-            e.v |= 1;
+            e.v = (e.v & ~6) | 1;
         }
         return t;
     }();
