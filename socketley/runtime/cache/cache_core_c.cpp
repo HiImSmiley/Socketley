@@ -826,9 +826,10 @@ struct core_state
     std::map<std::string, fn_lib> libs;
     std::map<std::string, std::pair<std::string, size_t>> fns;
     uint64_t fn_gen{0};
-    // The script running now: whether it may write, and EVAL_RO's word for the EVAL it runs next.
-    bool running{false}, run_ro{false}, ro_next{false};
 #endif
+    // The script running now: whether it may write, and EVAL_RO's word for the EVAL it runs next (EVAL's hooks build
+    // without Lua too).
+    bool running{false}, run_ro{false}, ro_next{false};
 };
 
 }   // namespace
