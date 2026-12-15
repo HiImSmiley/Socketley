@@ -371,6 +371,7 @@ inline constexpr setting table[] = {
     {"SOCKETLEY_MANAGED", kind::flag, audience::internal, 0, 0, "off", "this process was started by a daemon"},
     {"SOCKETLEY_NAME", kind::text, audience::internal, 0, 0, "none", "the runtime this process runs"},
     {"SOCKETLEY_FAST_LO", kind::text, audience::internal, 0, 0, "none", "the loopback shortcut the daemon attached"},
+    {"SOCKETLEY_NOFILE_SOFT", kind::number, audience::internal, 1, no_max, "none", "the open-file limit before the daemon raised it"},
     {"SOCKETLEY_RING_FACTS", kind::text, audience::internal, 0, 0, "none", "the daemon's answers to the ring probes"},
 };
 

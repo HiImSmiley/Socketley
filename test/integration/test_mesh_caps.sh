@@ -61,7 +61,7 @@ stage() {   # the checks inside one daemon, given its capabilities by the caller
         for _ in $(seq 1 100); do "$BIN" n1 peers 2>/dev/null | head -1 | grep -q " running " && break; sleep 0.1; done
         nw=$(pid_of n1)
         check "the daemon says it keeps them for mesh nodes" \
-            'grep -q "capabilities: CAP_NET_ADMIN and CAP_NET_RAW kept for mesh nodes" "$SOCKETLEY_DLOG"' \
+            'grep -q "capabilities: CAP_NET_ADMIN, CAP_NET_RAW kept for mesh nodes" "$SOCKETLEY_DLOG"' \
             "$(grep capabilities "$SOCKETLEY_DLOG")"
         check "the daemon has neither in effect" '[ $(( $(capmask "$SOCKETLEY_DPID" CapEff) & (ADMIN_RAW | SETPCAP) )) -eq 0 ]' \
             "$(grep ^Cap "/proc/$SOCKETLEY_DPID/status")"

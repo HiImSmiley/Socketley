@@ -614,7 +614,10 @@ done
 eq "PEXPIRETIME is the deadline SET PXAT and PEXPIREAT set, 400 times" "$miss" "0"
 
 # ─── a real redis-server follows the cache ─────────────────────────────────
-if command -v redis-server >/dev/null 2>&1; then
+# The forms for a field's and a member's deadline are 8.12's, so an older redis-server refuses the file as it would 8.12's own.
+RS=${REDIS_SERVER:-redis-server}
+RSV=$("$RS" --version 2>/dev/null | sed -n 's/.* v=\([0-9]*\)\.\([0-9]*\)\..*/\1 \2/p')
+if [ -n "$RSV" ] && read -r rmaj rmin <<<"$RSV" && [ "$rmaj" -gt 8 -o \( "$rmaj" -eq 8 -a "$rmin" -ge 12 \) ]; then
     redis-cli -p "$P" flushall >/dev/null
     redis-cli -p "$P" set s1 hello >/dev/null
     redis-cli -p "$P" set n1 12345 >/dev/null
@@ -630,7 +633,7 @@ if command -v redis-server >/dev/null 2>&1; then
     redis-cli -p "$P" sadd sm a b >/dev/null
     redis-cli -p "$P" sexpire sm 1000 members 1 b >/dev/null
     mkdir -p "$WORK/r"
-    redis-server --port "$RP" --dir "$WORK/r" --save '' --appendonly no --daemonize yes --logfile "$WORK/r/log" \
+    "$RS" --port "$RP" --dir "$WORK/r" --save '' --appendonly no --daemonize yes --logfile "$WORK/r/log" \
         --replicaof 127.0.0.1 "$P" >/dev/null 2>&1
     for _ in $(seq 1 100); do
         redis-cli -p "$RP" info replication 2>/dev/null | grep -q "master_link_status:up" && break; sleep 0.1
@@ -667,7 +670,7 @@ if command -v redis-server >/dev/null 2>&1; then
                                       "z,a,b,c|f2"
     redis-cli -p "$RP" shutdown nosave >/dev/null 2>&1
 else
-    echo "  (redis-server absent — the replica arm did not run)"
+    echo "  (no redis-server 8.12 or later (${RSV:-none}; REDIS_SERVER names one) — the replica arm did not run)"
 fi
 
 echo "  $PASS/$TOTAL passed"

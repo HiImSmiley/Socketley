@@ -614,11 +614,6 @@ want fuzz_metrics_chunk && build fuzz_metrics_chunk "$ROOT/test/fuzz/fuzz_metric
     "$ROOT/socketley/runtime/metrics/metrics_chunk.cpp" "$ROOT/socketley/runtime/metrics/metrics_block.cpp" \
     "$ROOT/socketley/shared/util/crc.cpp"
 
-# fuzz_cache_ops needs one .cpp out of the runtime rather than the whole SDK,
-# because cache_store.cpp includes nothing but libc headers.
-want fuzz_cache_ops && build fuzz_cache_ops \
-    "$ROOT/test/fuzz/fuzz_cache_ops.cpp" "$ROOT/socketley/runtime/cache/cache_store.cpp"
-
 # fuzz_http_response is as cheap as the parser targets because the response
 # framing was lifted into a header that includes nothing else of ours.
 want fuzz_http_response && build fuzz_http_response "$ROOT/test/fuzz/fuzz_http_response.cpp"
@@ -658,7 +653,7 @@ want fuzz_event_loop && build fuzz_event_loop \
 # targets exist to assert.
 if want fuzz_http_request || want fuzz_server_ops || want fuzz_client_ops || \
    want fuzz_proxy_ops || want fuzz_storage_parsers || want fuzz_ftp_session || want fuzz_state_json || want fuzz_cache_rules || want fuzz_edit_merge || want fuzz_ws_reassembly || \
-   want fuzz_resp_dispatch || want fuzz_search_redis || want fuzz_sqldb_wal_ops || want fuzz_sqldb_expr_ops || want fuzz_sqldb_range_ops; then
+   want fuzz_resp_dispatch || want fuzz_cache_ops || want fuzz_search_redis || want fuzz_sqldb_wal_ops || want fuzz_sqldb_expr_ops || want fuzz_sqldb_range_ops; then
 SDK_OBJ="$OUT/sdk-obj"
 mkdir -p "$SDK_OBJ"
 # What a build cut off mid-compile left under its temporary names.
@@ -785,6 +780,9 @@ else
                 "$ROOT/test/fuzz/fuzz_ws_reassembly.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
             want fuzz_resp_dispatch && build fuzz_resp_dispatch \
                 "$ROOT/test/fuzz/fuzz_resp_dispatch.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
+            # The store's module types and RDB values reach the rest of the cache, so it links the runtime too.
+            want fuzz_cache_ops && build fuzz_cache_ops \
+                "$ROOT/test/fuzz/fuzz_cache_ops.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
             want fuzz_search_redis && build fuzz_search_redis \
                 "$ROOT/test/fuzz/fuzz_search_redis.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
             # The SDK holds the engine's sources too: as an archive, like premake's, it adds only what is missing.

@@ -3248,11 +3248,12 @@ bool core_c::route(cache_instance& ci, client_connection* conn, uint32_t h, std:
 namespace
 {
 
-void cmd_function(ext_ctx& c) { core_c::function(c); }
 #ifndef SOCKETLEY_NO_LUA
+void cmd_function(ext_ctx& c) { core_c::function(c); }
 void cmd_fcall(ext_ctx& c) { core_c::fcall(c, false); }
 void cmd_fcall_ro(ext_ctx& c) { core_c::fcall(c, true); }
 #else
+void cmd_function(ext_ctx& c) { c.out.err("ERR this build has no Lua"); }
 void cmd_fcall(ext_ctx& c) { c.out.err("ERR this build has no Lua"); }
 void cmd_fcall_ro(ext_ctx& c) { c.out.err("ERR this build has no Lua"); }
 #endif

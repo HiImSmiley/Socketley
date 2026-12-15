@@ -1023,13 +1023,12 @@ bool event_loop::init_fd_tables()
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
     {
         // A worker starts with the daemon's raised limit and learns the one before it from the daemon.
-        if (const char* s = ::getenv("SOCKETLEY_NOFILE_SOFT"); s && inherited_nofile() == 0)
-        {
-            const unsigned long v = std::strtoul(s, nullptr, 10);
-            unsigned long none = 0;
-            if (v != 0)
-                g_inherited_nofile.compare_exchange_strong(none, v);
-        }
+        if (inherited_nofile() == 0)
+            if (const auto v = socketley::settings::number<unsigned long>("SOCKETLEY_NOFILE_SOFT"))
+            {
+                unsigned long none = 0;
+                g_inherited_nofile.compare_exchange_strong(none, *v);
+            }
         // The soft limit raised to the hard one, up to the table's ceiling: systemd's 1,024 is for select(), which
         // nothing here calls, and a drive session alone may hold 16,384 opens, past which a new connection was never
         // answered. The raise comes before liburing's own and the table spans it.

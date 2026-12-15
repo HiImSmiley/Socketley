@@ -38,9 +38,10 @@ else
     ppid=$(field "$wpid" PPid)
     [ "$ppid" = "$SOCKETLEY_DPID" ] && ok || bad "the worker is the daemon's own child" "PPid $ppid, daemon $SOCKETLEY_DPID"
     facts=$(tr '\0' '\n' < "/proc/$wpid/environ" 2>/dev/null | sed -n 's/^SOCKETLEY_RING_FACTS=//p')
-    # The five the daemon's own ring asked at its start; the sixth is asked only by a server that bundles receives.
+    # The five and the seventh (FUTEX_WAIT) the daemon's own ring asked at its start; the sixth is asked only by a
+    # server that bundles receives.
     case "$facts" in
-        [01][01][01][01][01]?) ok ;;
+        [01][01][01][01][01]?[01]) ok ;;
         *) bad "the worker was handed the daemon's ring answers" "SOCKETLEY_RING_FACTS='$facts'" ;;
     esac
 

@@ -5100,9 +5100,7 @@ project "fuzz_storage_parsers"
 -- the header comment in test/fuzz/fuzz_cache_ops.cpp for why the parsers cannot
 -- reach the defects this one is for.
 --
--- It compiles cache_store.cpp directly instead of linking socketley_sdk.  That
--- file needs nothing but libc, so the target stays three translation units and
--- is cheap enough for the per-push job, where fuzz_http_request is not.
+-- It links the core like the runtime targets: the store's module types and RDB values reach the rest of the cache.
 
 project "fuzz_cache_ops"
     kind "ConsoleApp"

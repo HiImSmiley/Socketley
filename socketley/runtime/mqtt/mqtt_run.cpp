@@ -613,6 +613,9 @@ void mqtt_run::tls_in(conn& c, const char* p, size_t n)
     {
         const int r = tls_context::do_handshake(c.ssl);
         queue_tls_out(c);
+        // A failed handshake's alert is written now, before the close below, not at the turn's end.
+        if (r < 0)
+            c.closing = true;
         flush(c);
         if (r < 0)
         {
