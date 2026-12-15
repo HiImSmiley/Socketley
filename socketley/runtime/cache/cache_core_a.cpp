@@ -885,7 +885,7 @@ void cache_instance::core_a_copy(client_connection* conn, std::string_view* args
     // A vector set has no copy in Redis 8 (its module type leaves the copy callback out).
     if (st == "vectorset") return c.out.err("ERR not supported for this module key");
     const int r = m_store.copy_key(src, dst, replace);
-    if (r == -3) return c.out.err("OOM command not allowed when used memory > 'maxmemory'");
+    if (r == -3) return c.out.err("OOM command not allowed when used memory > 'maxmemory'.");
     if (r <= 0) return c.out.integer(0);
     c.notify('n', "new", dst);
     c.notify('g', "copy_to", dst);

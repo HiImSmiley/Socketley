@@ -485,7 +485,7 @@ const std::string* cache_store::check_expiry_and_get_ptr(std::string_view key)
         auto eit = m_expiry.find(key);
         if (eit != m_expiry.end())
         {
-            if (std::chrono::steady_clock::now() >= eit->second)
+            if (clock_now() >= eit->second)
             {
                 // Expired — remove
                 m_expiry.erase(eit);
@@ -1153,7 +1153,7 @@ int64_t cache_store::expire_time(std::string_view key, bool millis) const
     };
     if (const int64_t u = far_unix_ms(e->second); u >= 0)
         return millis ? u : rounded(u);
-    const int64_t ms = unix_deadline_ms(e->second, std::chrono::steady_clock::now(),
+    const int64_t ms = unix_deadline_ms(e->second, clock_now(),
                                         std::chrono::system_clock::now());
     return millis ? ms : rounded(ms);
 }
@@ -1414,7 +1414,7 @@ int64_t cache_store::get_ttl(std::string_view key) const
     // Redis computes (ms + 500) / 1000, and a client treating TTL == 0 as
     // "expiring now" acted a whole second early against the old answer.
     // A deadline passed and not yet reaped is expiring now: below zero the answer would read as no expiry or no key.
-    const auto ms = std::max<int64_t>(0, left_ms(it->second, std::chrono::steady_clock::now()));
+    const auto ms = std::max<int64_t>(0, left_ms(it->second, clock_now()));
     return (ms + 500) / 1000;
 }
 
@@ -1439,7 +1439,7 @@ void cache_store::check_expiry(std::string_view key)
     }
 
     auto it = m_expiry.find(key);
-    if (__builtin_expect(it == m_expiry.end() || std::chrono::steady_clock::now() < it->second, 1))
+    if (__builtin_expect(it == m_expiry.end() || clock_now() < it->second, 1))
     {
         // A key that stays may still have members past their own deadlines.
         if (__builtin_expect(m_mttl_live != 0, 0))
@@ -1813,7 +1813,7 @@ int64_t cache_store::get_pttl(std::string_view key) const
         return -1;
 
     // As get_ttl(): never below zero, where -1 and -2 mean something else.
-    return std::max<int64_t>(0, left_ms(it->second, std::chrono::steady_clock::now()));
+    return std::max<int64_t>(0, left_ms(it->second, clock_now()));
 }
 
 // A key that is there and not past its deadline, read without expiring anything.
@@ -1822,7 +1822,7 @@ bool cache_store::live(std::string_view key) const
     if (!exists(key))
         return false;
     const auto it = m_expiry.find(key);
-    return it == m_expiry.end() || left_ms(it->second, std::chrono::steady_clock::now()) > 0;
+    return it == m_expiry.end() || left_ms(it->second, clock_now()) > 0;
 }
 
 void cache_store::key_sizes(key_size_bins& out) const
@@ -1840,7 +1840,7 @@ int64_t cache_store::ttl_sample_ms(size_t n, size_t& seen) const
 {
     seen = 0;
     int64_t sum = 0;
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_now();
     const size_t cap = m_expiry.bucket_count();
     for (size_t b = 0; b < cap && seen < n; ++b)
         for (auto it = m_expiry.begin(b); it != m_expiry.end(b) && seen < n; ++it)
@@ -1861,7 +1861,7 @@ int64_t cache_store::expire_then_pttl(std::string_view key)
         auto it = m_expiry.find(key);
         if (it != m_expiry.end())
         {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = clock_now();
             if (now >= it->second)
             {
                 m_expiry.erase(it);
@@ -2113,7 +2113,7 @@ uint64_t cache_store::scan(uint64_t cursor, std::string_view pattern,
     // whole page has so far, not what this one map contributed.
     // A key past its deadline is gone to every reader, the sweep only not having reached it yet.
     const bool any_ttl = !m_expiry.empty();
-    const auto now = any_ttl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto now = any_ttl ? clock_now() : std::chrono::steady_clock::time_point{};
     auto live = [&](std::string_view k) -> bool {
         if (!any_ttl) return true;
         const auto e = m_expiry.find(k);
@@ -3070,7 +3070,7 @@ void cache_store::keys(std::string_view pattern, std::vector<std::string_view>& 
     bool match_all = (pattern == "*");
     // As in scan(): a key past its deadline is listed by nobody.
     const bool any_ttl = !m_expiry.empty();
-    const auto now = any_ttl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto now = any_ttl ? clock_now() : std::chrono::steady_clock::time_point{};
     auto match = [&](std::string_view key) -> bool {
         if (any_ttl)
             if (const auto e = m_expiry.find(key); e != m_expiry.end() && now >= e->second)
@@ -4795,7 +4795,47 @@ bool cache_store::try_evict(size_t needed, const std::string_view* protect)
         size_t skip = 0;
         std::string victim;
         bool found = false;
-        if (m_eviction != evict_allkeys_lru)   // evict_allkeys_random
+        if (m_eviction >= evict_volatile_lru)
+        {
+            if (m_eviction == evict_volatile_lru)
+                m_lru.each_cold_first([&](const std::string& k, char&) {
+                    if (is_held(k) || m_expiry.find(k) == m_expiry.end())
+                        return true;
+                    victim = k;
+                    found  = true;
+                    return false;
+                });
+            else
+            {
+                // Sixteen samples, as Redis's eviction pool takes: the first for random, the nearest deadline for ttl.
+                static thread_local std::mt19937_64 vrng(std::random_device{}());
+                std::chrono::steady_clock::time_point best{};
+                for (int t = 0; t < 16; ++t)
+                {
+                    const auto e = m_expiry.at_random([&] { return vrng(); });
+                    if (e == m_expiry.end() || is_held(e->first))
+                        continue;
+                    if (!found || e->second < best)
+                    {
+                        victim = std::string(e->first);
+                        best   = e->second;
+                        found  = true;
+                    }
+                    if (m_eviction == evict_volatile_random)
+                        break;
+                }
+                for (auto e = m_expiry.begin(); !found && e != m_expiry.end(); ++e)
+                    if (!is_held(e->first))
+                    {
+                        victim = std::string(e->first);
+                        found  = true;
+                    }
+            }
+            // No key with a deadline is left to take, so the write is refused, as Redis refuses it.
+            if (!found)
+                break;
+        }
+        else if (m_eviction != evict_allkeys_lru)   // evict_allkeys_random
         {
             static thread_local std::mt19937 rng(std::random_device{}());
 

@@ -610,6 +610,7 @@ bool parse_definition(const std::vector<std::string>& a, rq::schema& s, std::str
     };
     s = rq::schema{};
     s.stopwords = rq::default_stopwords();
+    s.min_phonetic = static_cast<uint32_t>(std::max<int64_t>(0, cfg_int("MIN_PHONETIC_TERM_LEN", 3)));
     size_t i = 0;
     const auto count = [&](std::string_view what, int64_t& n) {
         if (i + 1 >= a.size())
@@ -1585,6 +1586,7 @@ void cache_ft::commands(std::vector<std::vector<std::string>>& out)
 
 void cache_ft::reset()
 {
+    m_dialects_used = 0;
     m_indexes.clear();
     m_aliases.clear();
     m_dicts.clear();
@@ -1707,11 +1709,22 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
     if (!m_loaded)
         load();
     bool gathered = false;
-    if (argc > 1 && (args[argc - 1] == "\x01gather" || args[argc - 1] == "\x01gather3"))
+    gather_round round = gather_round::whole;
+    std::string_view global;
+    if (argc > 1 && args[argc - 1].starts_with("\x01gather"))
     {
-        gathered = true;
-        r3 = args[argc - 1] == "\x01gather3";
-        --argc;
+        const std::string_view m = args[argc - 1].substr(7);
+        if (m == "" || m == "3" || m == "s" || m == "s3" || ((m == "g" || m == "g3") && argc > 2))
+        {
+            gathered = true;
+            r3 = m.ends_with('3');
+            round = m.starts_with('s') ? gather_round::stats : m.starts_with('g') ? gather_round::global
+                                                                                 : gather_round::whole;
+            --argc;
+            // The global statistics come before the mark.
+            if (round == gather_round::global)
+                global = args[--argc];
+        }
     }
     const std::string cmd = ftx::lower(args[0]);
     // A shard's part of a gathered command that changes definitions is its own answer, the first shard's the one
@@ -1739,7 +1752,7 @@ void cache_ft::command(const std::string_view* args, int argc, std::string& rb, 
         cmd == "ft.info" || cmd == "ft.cursor" || cmd == "ft.mget" || cmd == "ft.syndump")
     {
         catch_up();
-        return query(args, argc, rb, r3, gathered);
+        return query(args, argc, rb, r3, gathered, round, global);
     }
     if (cmd == "ft._list")
     {
@@ -2280,8 +2293,13 @@ void cache_ft::info(std::string& out)
             kv(std::string("search_coord_total_query_") + t, "0");
         out += "\r\n# search_multi_threading\r\n";
         for (const char* k : {"search_uv_threads_running_queries", "search_uv_threads_running_topology_update", "search_active_worker_threads",
-                              "search_active_coord_threads", "search_workers_low_priority_pending_jobs", "search_workers_high_priority_pending_jobs"})
+                              "search_active_coord_threads", "search_workers_low_priority_pending_jobs", "search_workers_high_priority_pending_jobs",
+                              "search_workers_admin_priority_pending_jobs", "search_coord_high_priority_pending_jobs"})
             kv(k, "0");
+        // Whether a query of each dialect was parsed since the last flush, as Redis keeps it across a dropped index.
+        out += "\r\n# search_dialect_statistics\r\n";
+        for (int d = 0; d < 4; ++d)
+            kv("search_dialect_" + std::to_string(d + 1), (m_dialects_used >> d) & 1 ? "1" : "0");
     }
     out += "\r\n# search_runtime_configurations\r\n";
     const auto c = [](std::string_view n) { return ftx::cfg(n); };

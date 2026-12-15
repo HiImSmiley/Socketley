@@ -81,6 +81,8 @@ struct result
     rq::partial part;
     std::vector<doc_content> docs;
     std::vector<char> have;
+    // The hits the shards found where they sent only their best, 0 when every hit is here.
+    uint64_t total{0};
 };
 
 // Steady clock milliseconds and microseconds.

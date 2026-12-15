@@ -96,7 +96,7 @@ print("given back |", abs(freed - before) < 500_000, c.cmd("SET", "more", "x" * 
 PY
 out=$(python3 "$SOCKETLEY_TMPD/mem.py" "$P" "$SOCKETLEY_TMPD" 2>&1)
 line() { echo "$out" | grep "^$1 | " | head -1 | sed "s/^$1 | //"; }
-oom="ERR OOM command not allowed when used memory > 'maxmemory'"
+oom="ERR OOM command not allowed when used memory > 'maxmemory'."
 same "an index over 20,000 hashes is built" "$(line 'create')" "OK True"
 same "what it holds is in used_memory ($(line 'figures'))" "$(line 'counted')" "True"
 same "which is past the cache's limit" "$(line 'past the limit')" "True"

@@ -93,7 +93,11 @@ private:
     void alter(const std::string_view* args, int argc, std::string& rb, bool ifnx);
     void dropindex(const std::string_view* args, int argc, std::string& rb, std::vector<std::string>& doomed,
                    bool legacy, bool ifx);
-    void query(const std::string_view* args, int argc, std::string& rb, bool r3, bool gathered);
+    // A gathered FT.SEARCH under --shards answers in two rounds: each shard's statistics for the query, then its best
+    // hits scored with the statistics of them all (`global`), so no shard sends a hit that cannot be on the page.
+    enum class gather_round : uint8_t { whole, stats, global };
+    void query(const std::string_view* args, int argc, std::string& rb, bool r3, bool gathered,
+               gather_round round = gather_round::whole, std::string_view global = {});
     void legacy(const std::string_view* args, int argc, std::string& rb, std::vector<std::string>& doomed,
                 std::vector<std::vector<std::string>>* hsets);
 
@@ -112,10 +116,15 @@ private:
     // The store's evictions: the names it logged while an index exists, and its count when they were last read.
     std::vector<std::string> m_evicted;
     uint64_t m_evicted_seen{0};
+    // A bit for each dialect a query was parsed in since the last flush (INFO's search_dialect_statistics).
+    uint8_t m_dialects_used{0};
 };
 
 // The parts the shards answered for a gathered FT.* command, as the one reply (cache_ext.cpp's ext_gather_merge).
 bool ext_gather_ft(const std::string_view* parts, size_t n, std::string& out);
+// A gathered FT.SEARCH's second round from its first: the command again with the statistics of every shard summed,
+// as RESP; false when the parts are not such a first round's.
+bool ext_gather_ft_global(const std::string_view* parts, size_t n, std::string& raw);
 // FT.CONFIG's parameters as CONFIG GET and CONFIG SET name them (search-*): false when `name` is none of them.
 bool cache_ft_config_get(std::string_view name, std::string& out);
 // False with `why` when the value is refused; true when it would be taken (and is, with `apply`) or names none of

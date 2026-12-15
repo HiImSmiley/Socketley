@@ -160,14 +160,43 @@ kept() {
     eq 'FT.AGGREGATE idx * GROUPBY 1 @tags REDUCE COUNT 0 AS n SORTBY 2 @tags ASC' "$(R FT.AGGREGATE idx * GROUPBY 1 @tags REDUCE COUNT 0 AS n SORTBY 2 @tags ASC)" '5|tags||n|1|tags|dessert|n|1|tags|fruit|n|1|tags|fruit,dessert|n|1|tags|weather|n|1'
 }
 
+# PHONETIC dm:* as Redis 8.12.2 codes and scores it (Double Metaphone's primary code, words of three letters and
+# more), and LANGUAGE chinese finding a word inside a run of Han characters; the indexes go again at the end.
+sounds() {
+    eq 'FT.CREATE ph ON HASH PREFIX 1 ph: SCHEMA name TEXT PHONETIC dm:en other TEXT' "$(R FT.CREATE ph ON HASH PREFIX 1 ph: SCHEMA name TEXT PHONETIC dm:en other TEXT)" 'OK'
+    eq 'HSET ph:1 name Jon other Jon' "$(R HSET ph:1 name Jon other Jon)" '2'
+    eq 'HSET ph:2 name John other John' "$(R HSET ph:2 name John other John)" '2'
+    eq 'HSET ph:3 name Al' "$(R HSET ph:3 name Al)" '1'
+    eq 'HSET ph:4 name Ali' "$(R HSET ph:4 name Ali)" '1'
+    eq 'FT.SEARCH ph Jon WITHSCORES NOCONTENT' "$(R FT.SEARCH ph Jon WITHSCORES NOCONTENT)" '2|ph:1|2.123535335753067|ph:2|0.6099695175706785'
+    eq 'FT.SEARCH ph Ali NOCONTENT' "$(R FT.SEARCH ph Ali NOCONTENT)" '1|ph:4'
+    eq 'FT.EXPLAIN ph @name:jon' "$(R FT.EXPLAIN ph @name:jon)" '@name:UNION {|  @name:jon|  @name:<JN(expanded)|  @name:+jon(expanded)|}|'
+    eq 'FT.EXPLAIN ph @name:(jon=>{$phonetic:false})' "$(R FT.EXPLAIN ph '@name:(jon=>{$phonetic:false})')" '@name:UNION {|  @name:jon|  @name:+jon(expanded)|}|'
+    eq 'FT.SEARCH ph @other:(jon=>{$phonetic:true})' "$(R FT.SEARCH ph '@other:(jon=>{$phonetic:true})')" 'SEARCH_QUERY_BAD field does not support phonetics|'
+    eq 'FT.SEARCH ph Schmidt NOCONTENT' "$(R FT.SEARCH ph Schmidt NOCONTENT)" '0'
+    eq 'HSET ph:5 name Schmidt' "$(R HSET ph:5 name Schmidt)" '1'
+    eq 'FT.SEARCH ph Shmit NOCONTENT' "$(R FT.SEARCH ph Shmit NOCONTENT)" '1|ph:5'
+    eq 'FT.CREATE cn ON HASH PREFIX 1 cn: LANGUAGE chinese SCHEMA txt TEXT' "$(R FT.CREATE cn ON HASH PREFIX 1 cn: LANGUAGE chinese SCHEMA txt TEXT)" 'OK'
+    eq 'FT.CREATE en ON HASH PREFIX 1 en: SCHEMA txt TEXT' "$(R FT.CREATE en ON HASH PREFIX 1 en: SCHEMA txt TEXT)" 'OK'
+    eq 'HSET cn:1 txt 我喜欢编程' "$(R HSET cn:1 txt 我喜欢编程)" '1'
+    eq 'HSET en:1 txt 我喜欢编程' "$(R HSET en:1 txt 我喜欢编程)" '1'
+    eq 'FT.SEARCH cn 编程 NOCONTENT' "$(R FT.SEARCH cn 编程 NOCONTENT)" '1|cn:1'
+    eq 'FT.SEARCH en 编程 NOCONTENT' "$(R FT.SEARCH en 编程 NOCONTENT)" '0'
+    eq 'FT.DROPINDEX ph DD' "$(R FT.DROPINDEX ph DD)" 'OK'
+    eq 'FT.DROPINDEX cn DD' "$(R FT.DROPINDEX cn DD)" 'OK'
+    eq 'FT.DROPINDEX en DD' "$(R FT.DROPINDEX en DD)" 'OK'
+}
+
 echo "=== one shard ==="
 redis-cli -p "$P" FLUSHALL >/dev/null 2>&1
 golden
+sounds
 
 echo "=== four shards ==="
 CUR=$PS
 redis-cli -p "$PS" FLUSHALL >/dev/null 2>&1
 golden
+sounds
 
 echo "=== a restart reads it all back ==="
 redis-cli -p "$P" SAVE >/dev/null 2>&1

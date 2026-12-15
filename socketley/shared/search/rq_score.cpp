@@ -378,6 +378,36 @@ void score_all(const partial& p, scorer k, double tanh_factor, std::string_view 
         }
 }
 
+void keep_hits(partial& p, const std::vector<size_t>& keep)
+{
+    partial q;
+    q.num_docs = p.num_docs;
+    q.total_len = p.total_len;
+    q.terms = std::move(p.terms);
+    q.df = std::move(p.df);
+    // A record and the ones under it, copied depth first, its kids laid out together as the tree reads them.
+    const std::function<uint32_t(uint32_t)> copy = [&](uint32_t nd) -> uint32_t {
+        const uint32_t at = static_cast<uint32_t>(q.nodes.size());
+        q.nodes.push_back(p.nodes[nd]);
+        const rnode& n = p.nodes[nd];
+        std::vector<uint32_t> kids(n.nkids);
+        for (uint32_t i = 0; i < n.nkids; ++i)
+            kids[i] = copy(p.kids[n.kid0 + i]);
+        q.nodes[at].kid0 = static_cast<uint32_t>(q.kids.size());
+        q.kids.insert(q.kids.end(), kids.begin(), kids.end());
+        return at;
+    };
+    q.hits.reserve(keep.size());
+    for (const size_t i : keep)
+    {
+        hit h = std::move(p.hits[i]);
+        if (h.root < p.nodes.size())
+            h.root = copy(h.root);
+        q.hits.push_back(std::move(h));
+    }
+    p = std::move(q);
+}
+
 void merge_partials(std::vector<partial>& parts, partial& out)
 {
     out = partial{};

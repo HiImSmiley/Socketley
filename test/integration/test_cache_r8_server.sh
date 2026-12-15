@@ -363,6 +363,70 @@ eq "struct.pack with byte order and alignment" \
    '000102000300000004000000'
 eq "struct.size" "$(R eval "local r = struct.size('i4!8db') return r" 0)" '17'
 
+echo "--- INFO memory names Redis 8.12.2's fields in its order (the Lua and function figures left out: an exception) ---"
+eq "INFO memory fields" "$(redis-cli -p "$P" info memory | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "used_memory used_memory_human used_memory_rss used_memory_rss_human used_memory_peak used_memory_peak_human used_memory_peak_time used_memory_peak_perc used_memory_overhead used_memory_startup used_memory_dataset used_memory_dataset_perc allocator_allocated allocator_active allocator_resident allocator_muzzy total_system_memory total_system_memory_human maxmemory maxmemory_human maxmemory_policy allocator_frag_ratio allocator_frag_bytes allocator_rss_ratio allocator_rss_bytes rss_overhead_ratio rss_overhead_bytes mem_fragmentation_ratio mem_fragmentation_bytes mem_not_counted_for_evict mem_replication_backlog mem_total_replication_buffers mem_replica_full_sync_buffer mem_clients_slaves mem_clients_normal mem_clients_normal_shared mem_clients_normal_unshared mem_cluster_slot_migration_output_buffer mem_cluster_slot_migration_input_buffer mem_cluster_slot_migration_input_buffer_peak mem_cluster_links mem_aof_buffer mem_allocator mem_overhead_db_hashtable_rehashing active_defrag_running lazyfree_pending_objects lazyfreed_objects"
+
+echo "--- INFO clients, stats, persistence, replication and threads name Redis 8.12.2's fields in its order ---"
+eq "INFO clients fields" "$(redis-cli -p "$P" info clients | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "connected_clients cluster_connections maxclients client_recent_max_input_buffer client_recent_max_output_buffer blocked_clients tracking_clients pubsub_clients watching_clients clients_in_timeout_table active_clients total_watched_keys total_blocking_keys total_blocking_keys_on_nokey"
+eq "INFO stats fields" "$(redis-cli -p "$P" info stats | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "total_connections_received total_commands_processed instantaneous_ops_per_sec total_net_input_bytes total_net_output_bytes total_net_repl_input_bytes total_net_repl_output_bytes instantaneous_input_kbps instantaneous_output_kbps instantaneous_input_repl_kbps instantaneous_output_repl_kbps rejected_connections sync_full sync_partial_ok sync_partial_err expired_subkeys expired_subkeys_active expired_keys expired_keys_active expired_stale_perc expired_time_cap_reached_count expire_cycle_cpu_milliseconds evicted_keys blessed_keys evicted_clients evicted_scripts total_eviction_exceeded_time current_eviction_exceeded_time keyspace_hits keyspace_misses pubsub_channels pubsub_patterns pubsubshard_channels latest_fork_usec total_forks migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time tracking_total_keys tracking_total_items tracking_total_prefixes unexpected_error_replies total_error_replies dump_payload_sanitizations total_reads_processed total_writes_processed io_threaded_reads_processed io_threaded_writes_processed io_threaded_total_prefetch_batches io_threaded_total_prefetch_entries client_query_buffer_limit_disconnections client_output_buffer_limit_disconnections reply_buffer_shrinks reply_buffer_expands eventloop_cycles eventloop_duration_sum eventloop_duration_cmd_sum instantaneous_eventloop_cycles_per_sec instantaneous_eventloop_duration_usec eventloop_cycles_with_clients_processing total_client_processing_events avg_pipeline_length_sum avg_pipeline_length_cnt avg_pipeline_length slowlog_commands_count slowlog_commands_time_ms_max slowlog_commands_time_ms_sum slow_command_off_cpu_events eventloop_off_cpu_events hash_templates hash_template_keys acl_access_denied_auth acl_access_denied_cmd acl_access_denied_key acl_access_denied_channel acl_access_denied_tls_cert"
+eq "INFO persistence fields" "$(redis-cli -p "$P" info persistence | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "loading async_loading current_cow_peak current_cow_size current_cow_size_age current_fork_perc current_save_keys_processed current_save_keys_total rdb_changes_since_last_save rdb_bgsave_in_progress rdb_last_save_time rdb_last_bgsave_status rdb_last_bgsave_time_sec rdb_current_bgsave_time_sec rdb_saves rdb_saves_consecutive_failures rdb_last_cow_size rdb_last_load_keys_expired rdb_last_load_keys_loaded aof_enabled aof_rewrite_in_progress aof_rewrite_scheduled aof_last_rewrite_time_sec aof_current_rewrite_time_sec aof_last_bgrewrite_status aof_rewrites aof_rewrites_consecutive_failures aof_last_write_status aof_last_cow_size backup_in_progress module_fork_in_progress module_fork_last_cow_size"
+eq "INFO replication fields" "$(redis-cli -p "$P" info replication | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "role connected_slaves master_failover_state master_replid master_replid2 master_repl_offset second_repl_offset repl_backlog_active repl_backlog_size repl_backlog_first_byte_offset repl_backlog_histlen"
+eq "INFO threads fields" "$(redis-cli -p "$P" info threads | tr -d '\r' | grep -a ':' | cut -d: -f1 | paste -sd' ')" \
+   "io_thread_0"
+eq "INFO all's sections" "$(redis-cli -p "$P" info all | tr -d '\r' | grep -a '^#' | paste -sd' ')" \
+   "# Server # Clients # Memory # Persistence # Threads # Stats # Replication # CPU # Hotkeys # Modules # Commandstats # Errorstats # Latencystats # Cluster # Keyspace # Keysizes # Streams"
+eq "INFO modules is the module list and then the Query Engine's sections" "$(redis-cli -p "$P" info modules | tr -d '\r' | grep -a '^#' | paste -sd' ')" \
+   "# Modules # search_version # search_indexes # search_runtime_configurations"
+eq "INFO everything ends on the Query Engine's sections" "$(redis-cli -p "$P" info everything | tr -d '\r' | grep -a '^#' | tail -4 | paste -sd' ')" \
+   "# Streams # search_version # search_indexes # search_runtime_configurations"
+eq "a HOTKEYS session shows in INFO hotkeys until it is reset" \
+   "$(redis-cli -p "$P" info hotkeys | tr -d '\r' | paste -sd'|'),$(redis-cli -p "$P" hotkeys start metrics 1 cpu >/dev/null; redis-cli -p "$P" info hotkeys | tr -d '\r' | paste -sd'|'),$(redis-cli -p "$P" hotkeys stop >/dev/null; redis-cli -p "$P" info hotkeys | tr -d '\r' | paste -sd'|'),$(redis-cli -p "$P" hotkeys reset >/dev/null; redis-cli -p "$P" info hotkeys | tr -d '\r' | paste -sd'|')" \
+   "# Hotkeys,# Hotkeys|hotkeys-tracking-active:1|hotkeys-cmd-cpu-time:0,# Hotkeys|hotkeys-tracking-active:0|hotkeys-cmd-cpu-time:0,# Hotkeys"
+stat() { redis-cli -p "$P" info "$1" | tr -d '\r' | grep -a "^$2:" | cut -d: -f2; }
+redis-cli -p "$P" config resetstat >/dev/null
+printf 'PING\r\nPING\r\nPING\r\nPING\r\n' | redis-cli -p "$P" >/dev/null
+eq "the reads and writes clients made are counted, with the four commands one of them pipelined" \
+   "$([ "$(stat stats total_reads_processed)" -ge 2 ] && [ "$(stat stats total_writes_processed)" -ge 2 ] && [ "$(stat stats avg_pipeline_length_sum)" -ge 5 ] && echo counted)" "counted"
+eq "CLIENT LIST's idle is the time since the client last read, not since it came" \
+   "$(python3 - "$P" <<'PY'
+import socket, subprocess, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(b"*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$5\r\nidler\r\n"); s.recv(64)
+time.sleep(2.2)
+s.sendall(b"*1\r\n$4\r\nPING\r\n"); s.recv(64)
+out = subprocess.run(["redis-cli", "-p", sys.argv[1], "CLIENT", "LIST"], capture_output=True, text=True).stdout
+print(" ".join(w for l in out.splitlines() if "name=idler" in l for w in l.split() if w.startswith(("age=", "idle="))))
+PY
+)" "age=2 idle=0"
+eq "INFO search's dialect statistics: each dialect a query was parsed in since the flush, kept past a dropped index" \
+   "$(redis-cli -p "$P" flushall >/dev/null; redis-cli -p "$P" ft.create dx schema t text >/dev/null; redis-cli -p "$P" ft.search dx x dialect 3 >/dev/null; redis-cli -p "$P" ft.search dx '@t:(' dialect 2 >/dev/null; redis-cli -p "$P" ft.create dy schema t text >/dev/null; redis-cli -p "$P" ft.dropindex dx >/dev/null; redis-cli -p "$P" info search | tr -d '\r' | grep -a '^search_dialect_' | paste -sd'|'),$(redis-cli -p "$P" flushall >/dev/null; redis-cli -p "$P" ft.create dz schema t text >/dev/null; redis-cli -p "$P" info search | tr -d '\r' | grep -a '^search_dialect_' | paste -sd'|')" \
+   "search_dialect_1:0|search_dialect_2:0|search_dialect_3:1|search_dialect_4:0,search_dialect_1:0|search_dialect_2:0|search_dialect_3:0|search_dialect_4:0"
+
+echo "--- a volatile-* policy evicts only keys with a deadline, and refuses the write once none is left (as Redis 8.12.2) ---"
+used_now() { redis-cli -p "$P" info memory | tr -d '\r' | grep -a '^used_memory:' | cut -d: -f2; }
+evict_case() {
+    redis-cli -p "$P" flushall >/dev/null
+    redis-cli -p "$P" config set maxmemory 0 maxmemory-policy "$1" >/dev/null
+    redis-cli -p "$P" set p1 "$(head -c 1000 /dev/zero | tr '\0' p)" >/dev/null
+    redis-cli -p "$P" set v1 x ex 100 >/dev/null
+    redis-cli -p "$P" set v2 x ex 50 >/dev/null
+    redis-cli -p "$P" config set maxmemory $(( $(used_now) + 200 )) >/dev/null
+    local w; w=$(redis-cli -p "$P" set big "$(head -c 3000 /dev/zero | tr '\0' b)" 2>&1)
+    echo "$w|$(redis-cli -p "$P" exists p1)|$(redis-cli -p "$P" exists v1 v2)|$(redis-cli -p "$P" exists big)"
+    redis-cli -p "$P" config set maxmemory 0 maxmemory-policy noeviction >/dev/null
+}
+eq "volatile-ttl keeps the key without a deadline" "$(evict_case volatile-ttl)" \
+   "OOM command not allowed when used memory > 'maxmemory'.|1|0|0"
+eq "volatile-random the same" "$(evict_case volatile-random)" "OOM command not allowed when used memory > 'maxmemory'.|1|0|0"
+eq "volatile-lru the same" "$(evict_case volatile-lru)" "OOM command not allowed when used memory > 'maxmemory'.|1|0|0"
+eq "allkeys-lru takes every key, and still has no room" "$(evict_case allkeys-lru)" \
+   "OOM command not allowed when used memory > 'maxmemory'.|0|0|0"
+
 echo ""
 echo "  $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] || exit 1

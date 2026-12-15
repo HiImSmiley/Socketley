@@ -93,7 +93,8 @@ struct ext_state
     std::string run_id, replid;
     int64_t rate_at_us{0};
     uint64_t rate_cmds{0}, rate_in{0}, rate_out{0};
-    double ops_per_sec{0}, in_kbps{0}, out_kbps{0};
+    double ops_per_sec{0}, in_kbps{0}, out_kbps{0}, turns_per_sec{0};
+    uint64_t rate_turns{0};
     uint64_t mem_peak{0};
     int64_t mem_peak_s{0};
 

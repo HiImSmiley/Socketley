@@ -21,7 +21,7 @@ constexpr sv wrongtype = "WRONGTYPE Operation against a key holding the wrong ki
 constexpr sv bad_id    = "Invalid stream ID specified as stream command argument";
 constexpr sv syntax    = "syntax error";
 constexpr sv not_int   = "value is not an integer or out of range";
-constexpr sv oom       = "OOM command not allowed when used memory > 'maxmemory'";
+constexpr sv oom       = "OOM command not allowed when used memory > 'maxmemory'.";
 
 using socketley::ascii::iequals;
 
@@ -187,7 +187,8 @@ int parse_trim(sv* a, int argc, bool xadd, trim_args& t, std::string& rb, uint64
     {
         const int more = argc - 1 - i;
         const sv  o = a[i];
-        if (xadd && o == "*")
+        // A byte compare, since `*` is what nearly every XADD sends and a string compare there was a call per entry.
+        if (xadd && o.size() == 1 && o[0] == '*')
             break;
         const bool maxlen = iequals(o, "maxlen");
         if ((maxlen || iequals(o, "minid")) && more)
@@ -405,12 +406,13 @@ struct stream_commands
         if (!s && t.nomkstream) { put_null(rb); return; }
 
         // An id this producer already sent answers the entry it became, and adds nothing (a record's always adds).
-        const int64_t now_ms = socketley::wall::now_ms();
         std::string auto_iid;
         if (t.idmp_auto) auto_iid = idmp_auto_iid(a + fpos, static_cast<size_t>(argc - fpos) / 2);
         const sv iid = t.idmp_auto ? sv(auto_iid) : t.idmp_iid;
-        if (s && !t.idmp_pid.empty() && !t.id_given)
+        if (SOCKETLEY_UNLIKELY(s && !t.idmp_pid.empty() && !t.id_given))
         {
+            // The clock is read here only, since a plain XADD reads it once below and every read is paid per entry.
+            const int64_t now_ms = socketley::wall::now_ms();
             stream_id was;
             bool dup = false;
             ci.m_store.stream_change(key, *s, [&](stream_inner& st) { dup = st.idmp_find(t.idmp_pid, iid, now_ms, was, true); });

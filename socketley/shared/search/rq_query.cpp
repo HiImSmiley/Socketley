@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "phonetic.h"
+#include "rq_text.h"
 #include "stem.h"
 #include "text.h"
 #include "../util/nesting.h"
@@ -85,6 +87,7 @@ struct parser
     size_t last_tok{0};      // where the last token began
     int depth{0};
     fmask stem_mask = fmask::none();
+    fmask phonetic_mask = fmask::none();
 
     bool syntax(size_t off)
     {
@@ -245,7 +248,32 @@ struct parser
         t.text = std::move(w);
         t.number = number;
         t.mask = mask;
-        if (number || !expand || o.verbatim)
+        if (number)
+            return t;
+        // Chinese written without spaces: the word itself, or all of its characters, as they were indexed.
+        if (o.chinese)
+            if (std::vector<std::string> parts = han_pieces(t.text); parts.size() > 1)
+            {
+                qnode all;
+                all.k = qnode::kind::inter;
+                all.mask = mask;
+                for (std::string& p : parts)
+                {
+                    qnode a;
+                    a.k = qnode::kind::term;
+                    a.expanded = true;
+                    a.mask = mask;
+                    a.text = std::move(p);
+                    all.kids.push_back(std::move(a));
+                }
+                qnode u;
+                u.k = qnode::kind::uni;
+                u.mask = mask;
+                u.kids.push_back(std::move(t));
+                u.kids.push_back(std::move(all));
+                return u;
+            }
+        if (!expand || o.verbatim)
             return t;
         std::vector<qnode> alts;
         if (o.synonyms)
@@ -259,6 +287,17 @@ struct parser
                     a.text = "~" + g;
                     alts.push_back(a);
                 }
+        // The word's sound, for the PHONETIC fields the term may match.
+        if (!phonetic_mask.empty() && (mask.all() || !(mask & phonetic_mask).empty()))
+            if (const std::string code = metaphone_primary(t.text); !code.empty())
+            {
+                qnode a;
+                a.k = qnode::kind::term;
+                a.expanded = true;
+                a.mask = mask.all() ? fmask{} : mask & phonetic_mask;
+                a.text = "<" + code;
+                alts.push_back(a);
+            }
         if (o.stem)
         {
             // A query over every field is expanded whatever its fields say, as Redis does.
@@ -1483,6 +1522,16 @@ bool parser::unary(fmask mask, qnode& out)
         qnode attrs;
         if (!attributes(attrs))
             return false;
+        // `$phonetic: false` takes back the sound the term was expanded by.
+        if (attrs.phonetic == 0 && out.k == qnode::kind::uni)
+        {
+            std::erase_if(out.kids, [](const qnode& k) { return k.expanded && !k.text.empty() && k.text[0] == '<'; });
+            if (out.kids.size() == 1)
+            {
+                qnode one = std::move(out.kids[0]);
+                out = std::move(one);
+            }
+        }
         // Onto the term itself where the node is a term's expansion.
         qnode* target = &out;
         if (out.k == qnode::kind::uni && !out.kids.empty() && out.kids.size() >= 2 && out.kids[1].expanded)
@@ -1964,8 +2013,12 @@ namespace
 bool parse_query_in(parser& p, std::string_view q, const schema& s, qnode& out, std::string& err)
 {
     for (const field_def& f : s.fields)
+    {
         if (f.type == ftype::text && !f.nostem)
             p.stem_mask.set(f.text_bit);
+        if (f.type == ftype::text && !f.phonetic.empty())
+            p.phonetic_mask.set(f.text_bit);
+    }
     out = qnode{};
     p.ws();
     if (p.at >= q.size())

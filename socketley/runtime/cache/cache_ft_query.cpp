@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -1001,7 +1002,7 @@ void query_terms(const rq::qnode& q, std::set<std::string>& words, std::set<std:
     {
         if (!q.text.empty() && q.text[0] == '+')
             stems.insert(q.text.substr(1));
-        else if (!q.text.empty() && q.text[0] != '~')
+        else if (!q.text.empty() && q.text[0] != '~' && q.text[0] != '<')
             words.insert(q.text);
     }
     if (q.k == rq::qnode::kind::neg)
@@ -1537,14 +1538,14 @@ void finisher::search(std::string& rb)
             o.arr(0);
         }
         o.bulk("total_results");
-        o.integer(static_cast<int64_t>(n));
+        o.integer(static_cast<int64_t>(res.total ? res.total : n));
         o.bulk("warning");
         o.arr(0);
         return;
     }
     const size_t per = 1 + (r.withscores || r.explainscore) + r.withpayloads + r.withsortkeys + (content ? 1 : 0);
     o.arr(1 + (to - from) * per);
-    o.integer(static_cast<int64_t>(n));
+    o.integer(static_cast<int64_t>(res.total ? res.total : n));
     for (size_t p = from; p < to; ++p)
     {
         const size_t i = order[p];
@@ -1692,7 +1693,7 @@ struct rows_in
             for (const uint32_t t : ts)
             {
                 const std::string& term = fn.res.part.terms[fn.res.part.nodes[t].term];
-                if (term.empty() || term[0] == '+' || term[0] == '~' || term[0] == '\x01')
+                if (term.empty() || term[0] == '+' || term[0] == '~' || term[0] == '<' || term[0] == '\x01')
                     continue;
                 if (seen.insert(term).second && v.a.size() < max)
                     v.a.push_back(value::string(term));
@@ -2320,7 +2321,8 @@ bool get_part(std::string_view& in, std::vector<std::string>& args, std::string&
 
 }   // namespace
 
-void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bool r3, bool gathered)
+void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bool r3, bool gathered, gather_round round,
+                     std::string_view global)
 {
     const std::string cmd = ftx::lower(args[0]);
     rw o{rb, r3};
@@ -2521,6 +2523,7 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
         po.params = &r.params;
         po.synonyms = f->ix->synonyms().empty() ? nullptr : &f->ix->synonyms();
         po.stem = f->ix->stemmer_for(r.language.empty() ? s.language : r.language);
+    po.chinese = (r.language.empty() ? s.language : r.language) == "chinese";
         rq::qnode q;
         if (!rq::parse_query(r.query, s, po, q, e))
             return err(rb, e);
@@ -2591,7 +2594,7 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
         std::function<void(const rq::qnode&)> walk = [&](const rq::qnode& n) {
             if (n.k == rq::qnode::kind::neg)
                 return;
-            if (n.k == rq::qnode::kind::term && !n.number && !n.text.empty() && n.text[0] != '+' && n.text[0] != '~' &&
+            if (n.k == rq::qnode::kind::term && !n.number && !n.text.empty() && n.text[0] != '+' && n.text[0] != '~' && n.text[0] != '<' &&
                 std::find(words.begin(), words.end(), n.text) == words.end())
                 words.push_back(n.text);
             for (const rq::qnode& k : n.kids)
@@ -2614,7 +2617,7 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
             put_u(part, own);
             std::vector<std::pair<std::string, uint64_t>> cands;
             f->ix->each_term([&](const std::string& t, uint64_t df) {
-                if (t != w && rq::fuzzy_match(w, t, static_cast<int>(dist)))
+                if (t != w && t[0] != '<' && rq::fuzzy_match(w, t, static_cast<int>(dist)))
                     cands.emplace_back(t, df);
             });
             for (const auto& [inc, d] : dicts)
@@ -2648,9 +2651,13 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
         return arity();
     if (!parse_request(args, argc, r, e))
         return err(rb, e);
-    ++f->uses;
     const int dialect = dialect_of(r);
-    ++f->dialects[std::clamp(dialect, 1, 4) - 1];
+    // A search asked in two rounds is counted once, in the round that answers it.
+    if (round != gather_round::stats)
+    {
+        ++f->uses;
+        ++f->dialects[std::clamp(dialect, 1, 4) - 1];
+    }
     rq::parse_options po;
     po.dialect = dialect;
     po.verbatim = r.verbatim;
@@ -2658,10 +2665,25 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
     po.params = &r.params;
     po.synonyms = f->ix->synonyms().empty() ? nullptr : &f->ix->synonyms();
     po.stem = f->ix->stemmer_for(r.language.empty() ? s.language : r.language);
+    po.chinese = (r.language.empty() ? s.language : r.language) == "chinese";
     rq::qnode q;
     if (!rq::parse_query(r.query, s, po, q, e))
         return err(rb, e);
+    m_dialects_used |= static_cast<uint8_t>(1u << (std::clamp(dialect, 1, 4) - 1));
     drop_short_affixes(q, static_cast<size_t>(ftx::cfg_int("MINPREFIX", 2)));
+    // A page ranked by score alone can be cut on each shard once the scores are the whole index's: no SORTBY, no
+    // nearest neighbours, and not the document order dialect 4 gives `*`.
+    bool by_score = r.k == request::kind::search && !r.has_sort && !r.profile &&
+                    !(dialect == 4 && q.k == rq::qnode::kind::wildcard);
+    {
+        const std::function<void(const rq::qnode&)> walk = [&](const rq::qnode& n) {
+            if (n.k == rq::qnode::kind::knn || n.k == rq::qnode::kind::vrange)
+                by_score = false;
+            for (const rq::qnode& k : n.kids)
+                walk(k);
+        };
+        walk(q);
+    }
     // An index without offsets or highlighting has nothing to mark, the error keeps Redis's spelling.
     if ((s.nooffsets || s.nohl) && (r.highlight || r.summarize))
         return err(rb, "SEARCH_QUERY_BAD Cannot use HIGHLIGHT/SUMMARIZE because NOOFSETS was specified at index level");
@@ -2795,6 +2817,81 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
                 h.slop = ids.count(h.id) ? std::max<uint32_t>(h.slop, 1) : 0;
         }
     }
+    // The first of two rounds: what this shard's hits add to the statistics a score reads, and nothing else.
+    if (round == gather_round::stats)
+    {
+        std::string part = std::string("ft\nW") + (r3 ? '3' : '2');
+        put_list(part, std::vector<std::string>(args, args + argc));
+        put_u(part, res.part.num_docs);
+        uint64_t b = 0;
+        std::memcpy(&b, &res.part.total_len, 8);
+        put_u(part, b);
+        put_u(part, res.part.terms.size());
+        for (size_t i = 0; i < res.part.terms.size(); ++i)
+        {
+            put_s(part, res.part.terms[i]);
+            put_u(part, res.part.df[i]);
+        }
+        return resp::encode_bulk_into(rb, part);
+    }
+    // The second: the whole index's statistics in place of this shard's, and with them only the hits that can still
+    // reach the page, as the merge orders them (score, then id, then place).
+    uint64_t total = res.part.hits.size();
+    if (round == gather_round::global)
+    {
+        std::string_view in = global;
+        uint64_t nd = 0, b = 0, nt = 0;
+        if (!get_u(in, nd) || !get_u(in, b) || !get_u(in, nt))
+            return err(rb, "ERR the shards disagree on a search's statistics");
+        std::unordered_map<std::string, uint64_t> gdf;
+        for (uint64_t i = 0; i < nt; ++i)
+        {
+            std::string t;
+            uint64_t d = 0;
+            if (!get_s(in, t) || !get_u(in, d))
+                return err(rb, "ERR the shards disagree on a search's statistics");
+            gdf.emplace(std::move(t), d);
+        }
+        res.part.num_docs = nd;
+        std::memcpy(&res.part.total_len, &b, 8);
+        for (size_t i = 0; i < res.part.terms.size(); ++i)
+            if (const auto it = gdf.find(res.part.terms[i]); it != gdf.end())
+                res.part.df[i] = it->second;
+        const size_t want = static_cast<size_t>(std::max<int64_t>(0, r.off)) + static_cast<size_t>(std::max<int64_t>(0, r.num));
+        if (by_score && want < res.part.hits.size())
+        {
+            rq::scorer k = rq::scorer::bm25std;
+            rq::scorer_named(r.scorer.empty() ? ftx::cfg("DEFAULT_SCORER") : r.scorer, k);
+            std::vector<double> sc;
+            std::vector<rq::value> why;
+            rq::score_all(res.part, k, static_cast<double>(ftx::cfg_int("BM25STD_TANH_FACTOR", 4)), r.payload, false, sc,
+                          why);
+            const auto& hits = res.part.hits;
+            std::vector<size_t> order(hits.size());
+            for (size_t i = 0; i < order.size(); ++i)
+                order[i] = i;
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(want), order.end(),
+                              [&](size_t a, size_t b2) {
+                                  if (sc[a] != sc[b2])
+                                      return sc[a] > sc[b2];
+                                  return hits[a].id != hits[b2].id ? hits[a].id < hits[b2].id : a < b2;
+                              });
+            // A score within a rounding of the last kept one stays too, since the merge adds a hit's records up in
+            // its own order and may land an ulp away; an equal score is ordered by id alike on both sides.
+            size_t keep = want;
+            if (want > 0)
+            {
+                const double last = sc[order[want - 1]];
+                for (size_t j = want; j < order.size(); ++j)
+                    if (sc[order[j]] != last && sc[order[j]] >= last - std::fabs(last) * 1e-9)
+                        order[keep++] = order[j];
+            }
+            order.resize(keep);
+            // The kept hits in the order they came, so the merge's last tie-break, the place, reads as before.
+            std::sort(order.begin(), order.end());
+            rq::keep_hits(res.part, order);
+        }
+    }
     // A hit whose key went away since is dropped from the index and the result.
     res.docs.resize(res.part.hits.size());
     res.have.assign(res.part.hits.size(), 0);
@@ -2813,8 +2910,11 @@ void cache_ft::query(const std::string_view* args, int argc, std::string& rb, bo
     std::vector<std::string> sargs(args, args + argc);
     if (gathered)
     {
-        std::string part = std::string("ft\nQ") + (r3 ? '3' : '2');
+        // A second round's part carries the whole index's statistics, which the merge takes once, and its own count.
+        std::string part = std::string(round == gather_round::global ? "ft\nG" : "ft\nQ") + (r3 ? '3' : '2');
         put_part(part, r, sargs, f->name, f->definition, res);
+        if (round == gather_round::global)
+            put_u(part, total);
         return resp::encode_bulk_into(rb, part);
     }
     finish(r, s, res, [&](size_t i) {
@@ -3161,6 +3261,96 @@ void info_reply(std::string& rb, bool r3, const std::string& name, const std::ve
 
 }   // namespace
 
+namespace
+{
+
+// A gathered FT.SEARCH's parts read back, each shard's hits merged with the documents they came with; a second
+// round's parts ('G') carry the whole index's statistics, taken once rather than summed, and their own counts.
+struct gathered_search
+{
+    std::vector<std::string> args, def;
+    std::string name;
+    ftx::result res;
+
+    bool take(const std::string_view* parts, size_t n)
+    {
+        std::vector<rq::partial> ps;
+        bool global = false;
+        rq::partial stats;
+        // Each term's whole-index frequency, from whichever second-round part has the term at all.
+        std::unordered_map<std::string, uint64_t> gdf;
+        // The shards' own counts, which stand for the hits only where a shard sent fewer than it had.
+        uint64_t total = 0, sent = 0;
+        for (size_t p = 0; p < n; ++p)
+        {
+            // A first round's statistics, which the second round already holds.
+            if (parts[p].starts_with("ft\nW"))
+                continue;
+            if (parts[p].size() < 5 || !(parts[p].starts_with("ft\nQ") || parts[p].starts_with("ft\nG")))
+                return false;
+            const bool g = parts[p][3] == 'G';
+            std::string_view in = parts[p].substr(5);
+            ftx::result one;
+            if (!get_part(in, args, name, def, one))
+                return false;
+            if (g)
+            {
+                uint64_t t = 0;
+                if (!get_u(in, t))
+                    return false;
+                total += t;
+                if (!global)
+                {
+                    stats.num_docs = one.part.num_docs;
+                    stats.total_len = one.part.total_len;
+                }
+                for (size_t i = 0; i < one.part.terms.size() && i < one.part.df.size(); ++i)
+                    gdf.emplace(one.part.terms[i], one.part.df[i]);
+                sent += one.part.hits.size();
+                global = true;
+            }
+            ps.push_back(std::move(one.part));
+            for (size_t i = 0; i < one.docs.size(); ++i)
+            {
+                res.docs.push_back(std::move(one.docs[i]));
+                res.have.push_back(1);
+            }
+        }
+        if (ps.empty())
+            return false;
+        rq::merge_partials(ps, res.part);
+        if (global)
+        {
+            res.part.num_docs = stats.num_docs;
+            res.part.total_len = stats.total_len;
+            for (size_t i = 0; i < res.part.terms.size() && i < res.part.df.size(); ++i)
+                if (const auto it = gdf.find(res.part.terms[i]); it != gdf.end())
+                    res.part.df[i] = it->second;
+            if (total > sent)
+                res.total = total;
+        }
+        return true;
+    }
+
+    // The request and the schema the parts were answered for; false with `e` set for a request the client is told
+    // is wrong, and with it empty for parts that do not read.
+    bool ready(request& r, rq::schema& s, std::string& e)
+    {
+        if (!ftx::parse_definition(def, s, e))
+        {
+            e.clear();
+            return false;
+        }
+        std::vector<std::string_view> av(args.begin(), args.end());
+        if (!parse_request(av.data(), static_cast<int>(av.size()), r, e))
+            return false;
+        r.index = name;
+        return true;
+    }
+};
+
+}   // namespace
+
 bool ext_gather_ft(const std::string_view* parts, size_t n, std::string& out)
 {
     if (n == 0 || parts[0].size() < 5 || !parts[0].starts_with("ft\n"))
@@ -3374,40 +3564,73 @@ bool ext_gather_ft(const std::string_view* parts, size_t n, std::string& out)
         info_reply(out, r3, name, def, nums, dbls, last_error, last_key, fields);
         return true;
     }
-    if (kind == 'Q')
+    if (kind == 'Q' || kind == 'W')
     {
-        std::vector<rq::partial> ps;
-        std::vector<ftx::doc_content> docs;
-        std::vector<std::string> args, def;
-        std::string name;
-        for (size_t p = 0; p < n; ++p)
-        {
-            std::string_view in = parts[p].substr(5);
-            ftx::result one;
-            if (!get_part(in, args, name, def, one))
-                return false;
-            ps.push_back(std::move(one.part));
-            for (auto& d : one.docs)
-                docs.push_back(std::move(d));
-        }
-        ftx::result res;
-        rq::merge_partials(ps, res.part);
-        res.docs = std::move(docs);
-        res.have.assign(res.docs.size(), 1);
+        gathered_search g;
+        if (!g.take(parts, n))
+            return false;
+        request r;
         rq::schema s;
         std::string e;
-        if (!ftx::parse_definition(def, s, e))
-            return false;
-        std::vector<std::string_view> av(args.begin(), args.end());
-        request r;
-        if (!parse_request(av.data(), static_cast<int>(av.size()), r, e))
+        if (!g.ready(r, s, e))
         {
+            if (e.empty())
+                return false;
             err(out, e);
             return true;
         }
-        r.index = name;
-        finish(r, s, res, nullptr, r3, out);
+        finish(r, s, g.res, nullptr, r3, out);
         return true;
     }
     return false;
+}
+
+bool ext_gather_ft_global(const std::string_view* parts, size_t n, std::string& raw)
+{
+    std::vector<std::string> args;
+    std::map<std::string, uint64_t> df;
+    uint64_t docs = 0;
+    double len = 0;
+    bool r3 = false;
+    for (size_t p = 0; p < n; ++p)
+    {
+        if (parts[p].size() < 5 || !parts[p].starts_with("ft\nW"))
+            return false;
+        r3 = parts[p][4] == '3';
+        std::string_view in = parts[p].substr(5);
+        uint64_t nd = 0, b = 0, nt = 0;
+        if (!get_list(in, args) || !get_u(in, nd) || !get_u(in, b) || !get_u(in, nt))
+            return false;
+        double l = 0;
+        std::memcpy(&l, &b, 8);
+        docs += nd;
+        len += l;
+        for (uint64_t i = 0; i < nt; ++i)
+        {
+            std::string t;
+            uint64_t d = 0;
+            if (!get_s(in, t) || !get_u(in, d))
+                return false;
+            df[t] += d;
+        }
+    }
+    if (args.empty())
+        return false;
+    std::string stats;
+    put_u(stats, docs);
+    uint64_t b = 0;
+    std::memcpy(&b, &len, 8);
+    put_u(stats, b);
+    put_u(stats, df.size());
+    for (const auto& [t, d] : df)
+    {
+        put_s(stats, t);
+        put_u(stats, d);
+    }
+    resp::encode_array_header_into(raw, static_cast<int>(args.size()) + 2);
+    for (const std::string& a : args)
+        resp::encode_bulk_into(raw, a);
+    resp::encode_bulk_into(raw, stats);
+    resp::encode_bulk_into(raw, r3 ? std::string_view("\x01gatherg3") : std::string_view("\x01gatherg"));
+    return true;
 }

@@ -113,6 +113,7 @@ struct parse_options
     // Synonym groups a term belongs to, by the term (lower case); null when the index has none.
     const std::map<std::string, std::vector<std::string>>* synonyms{nullptr};
     const socketley::search::stemmer* stem{nullptr};   // the language's stemmer, null for none
+    bool chinese{false};                               // LANGUAGE chinese: a word is also its Han characters
 };
 
 // The query read into `out`; false with `err` Redis's whole error ("SEARCH_SYNTAX Syntax error at offset ...").

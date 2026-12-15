@@ -1004,8 +1004,14 @@ bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc
 
 bool cache_flagged_readonly(const std::string_view* args, int argc)
 {
+    if (argc >= 1 && !cache_command_info(args[0])) return cache_is_read_only(fnv1a_lower(args[0]));
+    return cache_flagged(args, argc, "readonly");
+}
+
+bool cache_flagged(const std::string_view* args, int argc, std::string_view flag)
+{
     const resp_command_info* c = argc >= 1 ? cache_command_info(args[0]) : nullptr;
-    if (!c) return argc >= 1 && cache_is_read_only(fnv1a_lower(args[0]));
+    if (!c) return false;
     if (!c->help3.empty() && argc >= 2)
     {
         std::string sub = lower(args[0]);
@@ -1016,7 +1022,7 @@ bool cache_flagged_readonly(const std::string_view* args, int argc)
     for (std::string_view s = c->flags; !s.empty();)
     {
         const size_t sp = s.find(' ');
-        if (s.substr(0, sp) == "readonly") return true;
+        if (s.substr(0, sp) == flag) return true;
         s = sp == std::string_view::npos ? std::string_view{} : s.substr(sp + 1);
     }
     return false;
@@ -1530,11 +1536,21 @@ bool cache_instance::ext_route(client_connection* conn, std::string_view* args, 
         !(args[argc - 1].size() > 1 && args[argc - 1][0] == '\x01'))
         if (const ext_cmd* c = ext_lookup(fnv1a_lower(args[0])); c && (c->flags & xf_gather) && can_cross(conn))
         {
+            // FT.SEARCH asks the shards their statistics first, and in a second round (ft_second_round), into the
+            // slot's second half of parts, their best hits scored by the statistics of all.
+            const bool two = fnv1a_lower(args[0]) == fnv1a("ft.search");
             std::string raw;
             resp::encode_array_header_into(raw, argc + 1);
             for (int i = 0; i < argc; ++i) resp::encode_bulk_into(raw, args[i]);
-            resp::encode_bulk_into(raw, conn->resp_proto == 3 ? std::string_view("\x01gather3") : std::string_view("\x01gather"));
-            const uint32_t s = slot_open(conn, true, cache_merge::gather, m_shard_n);
+            const bool r3 = conn->resp_proto == 3;
+            resp::encode_bulk_into(raw, two ? (r3 ? std::string_view("\x01gathers3") : std::string_view("\x01gathers"))
+                                            : (r3 ? std::string_view("\x01gather3") : std::string_view("\x01gather")));
+            const uint32_t s = slot_open(conn, true, cache_merge::gather, two ? 2 * m_shard_n : m_shard_n);
+            if (two)
+            {
+                m_collect->slots[s].tag.ft_round = true;
+                m_collect->ft_rounds = true;
+            }
             for (uint32_t sh = 0; sh < m_shard_n; ++sh) route_part(conn, sh, s, sh, raw, true);
             return true;
         }
@@ -1611,6 +1627,8 @@ bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out)
     for (size_t i = 0; i < n; ++i)
     {
         const std::string_view p = parts[i];
+        // A shard a second round did not ask.
+        if (p.empty()) continue;
         const size_t eol = p.find("\r\n");
         size_t len = 0;
         if (p.size() < 4 || p[0] != '$' || eol == std::string_view::npos ||
@@ -1618,8 +1636,8 @@ bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out)
             return false;
         blobs.push_back(p.substr(eol + 2, len));
     }
-    if (n > 0 && blobs[0].starts_with("ft\n")) return ext_gather_ft(blobs.data(), blobs.size(), out);
-    return n > 0 && blobs[0].starts_with("ts\n") && ext_gather_ts(blobs.data(), blobs.size(), out);
+    if (!blobs.empty() && blobs[0].starts_with("ft\n")) return ext_gather_ft(blobs.data(), blobs.size(), out);
+    return !blobs.empty() && blobs[0].starts_with("ts\n") && ext_gather_ts(blobs.data(), blobs.size(), out);
 }
 
 // ─── blocking ──────────────────────────────────────────────────────────────

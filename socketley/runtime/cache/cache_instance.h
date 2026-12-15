@@ -55,6 +55,8 @@ void core_c_script_end(cache_instance& ci);
 // A command HOTKEYS counts, a command every shard takes (true: sent to them), a held command whose pause is due.
 void core_c_hot_keys(const std::string_view* args, int argc, std::vector<std::string>& keys, uint64_t& in_bytes);
 void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64_t net_bytes, uint64_t us);
+// Whether a HOTKEYS session was started and not yet reset, for INFO's Hotkeys section.
+bool core_c_hot_session(cache_instance& ci);
 bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc);
 // The parts of a gathering ext command (xf_gather) as its one reply, false when they do not read as such (cache_ext.cpp).
 bool ext_gather_merge(const std::string_view* parts, size_t n, std::string& out);
@@ -751,6 +753,19 @@ public:
     uint64_t m_stat_get_hits{0};
     uint64_t m_stat_get_misses{0};
     uint64_t m_stat_keys_expired{0};
+    // Reads taken from the kernel, writes handed to it and loop turns, for INFO's Threads and Stats.
+    uint64_t m_stat_reads{0};
+    uint64_t m_stat_writes{0};
+    uint64_t m_stat_turns{0};
+    // The commands each read carried and the reads that carried any, for INFO's avg_pipeline_length.
+    uint64_t m_stat_pipe_sum{0};
+    uint64_t m_stat_pipe_cnt{0};
+    // Turns in which a client's read was taken, against the count of reads the last turn saw.
+    uint64_t m_stat_busy_turns{0};
+    uint64_t m_turn_reads_seen{0};
+    // Keys the active sweep expired and the time it took, for INFO's expired_keys_active and expire_cycle_cpu_milliseconds.
+    uint64_t m_stat_keys_expired_active{0};
+    uint64_t m_stat_expire_cycle_us{0};
     // Values Redis would have handed to its lazyfree thread; this cache frees them at once and counts them alike.
     uint64_t m_stat_lazyfreed{0};
     bool m_lazy_user_del{false};
@@ -957,6 +972,8 @@ private:
         uint32_t             run_first{0}, run_n{0};
         // Left out of the reply, for a client that said CLIENT REPLY OFF or SKIP.
         bool                 quiet{false};
+        // A sharded FT.SEARCH: its first half of parts each shard's statistics, its second the hits scored by them all.
+        bool                 ft_round{false};
     };
 
     // A part whose shard failed answers with its error in its place, which the merge then reads like any other part.
@@ -986,6 +1003,9 @@ private:
 
         // Its id in m_batches, given when the parse opens it so its pieces can name it in the turn's crossings.
         uint64_t id{0};
+
+        // A slot of it is a sharded FT.SEARCH still owed its second round (slot_tag::ft_round).
+        bool ft_rounds{false};
 
         // Where in a fast lane run's local replies each sibling's next reply goes, and which part holds it.
         struct run_mark
@@ -1148,6 +1168,8 @@ private:
     // Append a finished batch's slots to the connection's reply buffer and let
     // the rest of its pipeline run.
     void batch_finish(uint64_t id);
+    // The second round of the batch's sharded FT.SEARCHes, true when it sent one and the batch waits for it.
+    bool ft_second_round(shard_batch& b, client_connection* conn);
 
     // Give up a batch a connection can no longer be told about.
     void batch_drop(client_connection* conn);
@@ -1249,6 +1271,21 @@ private:
     std::vector<std::string> m_tr_pending;
     bool                     m_tr_pending_all{false};
     uint64_t                 m_tr_evicted_seen{0};
+    // Keys a lookup found past their deadline while someone tracks, invalidated with no writer once the command answered.
+    std::vector<std::string> m_tr_expired;
+    // The connection whose command is being answered, whose own invalidations follow its reply rather than precede it.
+    client_connection*       m_tr_here{nullptr};
+    // BCAST's invalidations of this turn by prefix, each key with the one descriptor that wrote it (-1: several or
+    // none), told once per prefix at the turn's end as Redis tells them before it sleeps.
+    std::map<std::string, std::map<std::string, int, std::less<>>, std::less<>> m_tr_bcast;
+    void tracking_bcast_note(const std::string& prefix, const std::string& key, int writer);
+    void tracking_bcast_flush();
+    // The keys lazily expired during `conn`'s command, invalidated with no writer.
+    void tracking_expired(client_connection* conn);
+    // The invalidations of the writes a command (or one command of an EXEC) noted, unless it was refused.
+    void tracking_writes_done(client_connection* conn, bool refused);
+    // Invalidations for a connection whose EXEC is still running, appended once its reply is.
+    std::string m_tr_deferred;
     // CLIENT TRACKING, CACHING, TRACKINGINFO and GETREDIR, answered into `rb`.
     void client_tracking(client_connection* conn, std::string_view* args, int argc, std::string& rb);
     // A closing descriptor ends every redirect to it.
@@ -1260,11 +1297,18 @@ private:
     // A command that has run on `conn` (its reply from `mark`): invalidations sent, its reads remembered.
     void tracking_after(client_connection* conn, uint32_t h, std::string_view* args, int argc, size_t mark);
     void tracking_note_read(client_connection* conn, uint32_t h, std::string_view* args, int argc);
+    // Whether a tracker's read is remembered now: under OPTIN only after CACHING yes, under OPTOUT unless CACHING no.
+    static bool tracking_takes(const client_connection* c)
+    {
+        return c->tr_optin ? c->tr_caching == 1 : c->tr_optout ? c->tr_caching != 0 : true;
+    }
     // One key changed, or every key; `writer` is the connection whose command changed it, null for an expiry.
     void tracking_invalidate(std::string_view key, client_connection* writer);
     void tracking_invalidate_all(client_connection* writer);
-    // One invalidation of `key` (null: every key) to tracker `t`, if it still is one.
-    void tracking_send(const tracker& t, const std::string* key, client_connection* writer);
+    // One invalidation of `n` keys (null: every key) to tracker `t`, if it still is one.
+    void tracking_send(const tracker& t, const std::string_view* keys, size_t n, client_connection* writer);
+    // One frame to `to`: after the reply for the writer's own connection, queued and sent now for anyone else's.
+    void tracking_deliver(client_connection* to, const std::string& frame, client_connection* writer);
     // A connection's tracking ended (TRACKING off, RESET, close).
     void tracking_off(client_connection* conn);
     // A line-protocol command run while someone tracks, its writes invalidated once it has answered.

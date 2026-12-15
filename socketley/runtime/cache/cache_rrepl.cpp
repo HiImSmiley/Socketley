@@ -717,6 +717,7 @@ void cache_instance::rrepl_key_expired(void* ci, std::string_view key)
 {
     auto& c = *static_cast<cache_instance*>(ci);
     ++c.m_stat_keys_expired;
+    if (SOCKETLEY_UNLIKELY(!c.m_trackers.empty())) c.m_tr_expired.emplace_back(key);
     c.rrepl_expired(key);
 }
 

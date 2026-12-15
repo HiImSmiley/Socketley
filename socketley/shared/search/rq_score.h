@@ -22,6 +22,9 @@ void score_all(const partial& p, scorer k, double tanh_factor, std::string_view 
 // The partials of several shards as one: statistics summed, terms by text with their frequencies summed.
 void merge_partials(std::vector<partial>& parts, partial& out);
 
+// Only the hits at `keep`, in that order, with only the records they reach; the statistics stay as they were.
+void keep_hits(partial& p, const std::vector<size_t>& keep);
+
 // A partial written to bytes and read back (a shard's part of a gathered search).
 void put_partial(std::string& out, const partial& p);
 bool get_partial(std::string_view& in, partial& p);

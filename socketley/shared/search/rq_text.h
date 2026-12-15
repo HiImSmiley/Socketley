@@ -22,6 +22,11 @@ struct token
 
 // The words of `text` as the default tokenizer cuts them, in order.
 void tokenize(std::string_view text, std::vector<token>& out);
+// A word cut for LANGUAGE chinese with no dictionary to hand: each Han character alone, the runs between kept whole
+// (one piece where the word has no Han character).
+std::vector<std::string> han_pieces(std::string_view word);
+// Every token of `toks` cut so.
+void split_han(std::vector<token>& toks);
 bool is_separator(unsigned char c);
 
 // A TAG value cut at `sep`, each piece's surrounding spaces taken off.

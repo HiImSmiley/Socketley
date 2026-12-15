@@ -21,6 +21,87 @@ bool is_separator(unsigned char c)
     return t[c];
 }
 
+namespace
+{
+
+// The CJK ideographs, their extensions and compatibility forms.
+bool han(uint32_t cp)
+{
+    return (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+           (cp >= 0x20000 && cp <= 0x2EBEF) || (cp >= 0x30000 && cp <= 0x323AF);
+}
+
+// The code point at `i` and its length in bytes; a byte that starts none reads as itself.
+uint32_t utf8_at(std::string_view s, size_t i, size_t& len)
+{
+    const auto b = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const unsigned char c = b(i);
+    len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+    if (i + len > s.size())
+        len = 1;
+    if (len == 1)
+        return c;
+    uint32_t cp = c & (0x7F >> len);
+    for (size_t k = 1; k < len; ++k)
+    {
+        if ((b(i + k) & 0xC0) != 0x80)
+        {
+            len = 1;
+            return c;
+        }
+        cp = cp << 6 | (b(i + k) & 0x3F);
+    }
+    return cp;
+}
+
+}   // namespace
+
+std::vector<std::string> han_pieces(std::string_view word)
+{
+    std::vector<std::string> out;
+    std::string run;
+    for (size_t i = 0, len = 0; i < word.size(); i += len)
+    {
+        const uint32_t cp = utf8_at(word, i, len);
+        if (!han(cp))
+        {
+            run.append(word.substr(i, len));
+            continue;
+        }
+        if (!run.empty())
+            out.push_back(std::move(run));
+        run.clear();
+        out.emplace_back(word.substr(i, len));
+    }
+    if (!run.empty())
+        out.push_back(std::move(run));
+    return out;
+}
+
+void split_han(std::vector<token>& toks)
+{
+    std::vector<token> out;
+    bool any = false;
+    for (const token& t : toks)
+    {
+        std::vector<std::string> parts = t.number ? std::vector<std::string>{} : han_pieces(t.term);
+        if (parts.size() <= 1)
+        {
+            out.push_back(t);
+            continue;
+        }
+        any = true;
+        for (std::string& p : parts)
+        {
+            token x = t;
+            x.term = std::move(p);
+            out.push_back(std::move(x));
+        }
+    }
+    if (any)
+        toks = std::move(out);
+}
+
 void tokenize(std::string_view text, std::vector<token>& out)
 {
     size_t i = 0;

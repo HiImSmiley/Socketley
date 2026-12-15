@@ -1610,8 +1610,13 @@ struct core_c
         if (!quiet && !(conn->cl_flags & any_quiet)) return;
         // A reply the client asked not to get is dropped once written, as Redis drops it: all while OFF, and the one
         // command after SKIP, unless that command was CLIENT REPLY ON.
-        const bool drop =
-            (conn->cl_flags & cf_reply_off) || ((quiet & cf_skip_this) && (conn->cl_flags & cf_skip_this));
+        // An (un)subscribe is answered as a pushed message, which Redis sends whatever CLIENT REPLY says.
+        const uint32_t ch = argc > 0 ? fnv1a_lower(args[0]) : 0;
+        const bool pushes =
+            (ch == fnv1a("subscribe") || ch == fnv1a("psubscribe") || ch == fnv1a("ssubscribe") ||
+             ch == fnv1a("unsubscribe") || ch == fnv1a("punsubscribe") || ch == fnv1a("sunsubscribe"));
+        const bool drop = !pushes &&
+            ((conn->cl_flags & cf_reply_off) || ((quiet & cf_skip_this) && (conn->cl_flags & cf_skip_this)));
         if (drop && conn->response_buf.size() >= at) conn->response_buf.resize(at);
         if ((quiet & cf_skip_this) && !reply_cmd) conn->cl_flags &= static_cast<uint8_t>(~cf_skip_this);
         if (!(conn->cl_flags & any_quiet))
@@ -3288,6 +3293,8 @@ void core_c_hot(cache_instance& ci, const std::vector<std::string>& keys, uint64
 {
     core_c::hot(ci, keys, net_bytes, us);
 }
+
+bool core_c_hot_session(cache_instance& ci) { return core_c::cs(ci).hot_session; }
 
 bool core_c_route(cache_instance& ci, client_connection* conn, uint32_t h, std::string_view* args, int argc)
 {

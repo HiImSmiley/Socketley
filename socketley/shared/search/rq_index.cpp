@@ -8,6 +8,7 @@
 #include <set>
 #include <unordered_set>
 
+#include "phonetic.h"
 #include "rq_text.h"
 #include "stem.h"
 #include "../util/glob_match.h"
@@ -348,6 +349,7 @@ bool index::put(const doc_input& in, uint64_t id, std::string& why)
     uint32_t pos = 0;
     double len = 0;
     const socketley::search::stemmer* st = stemmer_for(in.language);
+    const bool chinese = (in.language.empty() ? m_s.language : in.language) == "chinese";
     std::vector<token> toks;
     for (size_t f = 0; f < nf && f < in.f.size(); ++f)
     {
@@ -372,6 +374,8 @@ bool index::put(const doc_input& in, uint64_t id, std::string& why)
                         continue;
                     toks.clear();
                     tokenize(txt, toks);
+                    if (chinese)
+                        split_han(toks);
                     for (const token& t : toks)
                     {
                         if (m_s.is_stopword(t.term))
@@ -393,6 +397,15 @@ bool index::put(const doc_input& in, uint64_t id, std::string& why)
                                 x.offs.push_back(pos);
                             }
                         }
+                        // A PHONETIC field's word also stands under its sound, weighed as the word is.
+                        if (!fd.phonetic.empty() && !t.number && t.term.size() >= m_s.min_phonetic)
+                            if (const std::string code = metaphone_primary(t.term); !code.empty())
+                            {
+                                occ& x = words["<" + code];
+                                x.freq += static_cast<float>(fd.weight);
+                                x.mask.set(fd.text_bit);
+                                x.offs.push_back(pos);
+                            }
                         if (const auto sy = m_syn.find(t.term); sy != m_syn.end())
                             for (const std::string& g : sy->second)
                             {
@@ -508,7 +521,7 @@ bool index::put(const doc_input& in, uint64_t id, std::string& why)
             p.noff = 0;
         l.p.push_back(p);
         ++m->records;
-        if (t[0] != '+' && t[0] != '~')
+        if (t[0] != '+' && t[0] != '~' && t[0] != '<')
             maxf = std::max(maxf, o.freq);
     }
     d.len = static_cast<uint32_t>(len);
@@ -789,7 +802,7 @@ struct runner
         std::vector<hl> kids;
         for (const auto& [t, l] : m.terms)
         {
-            if (t.empty() || t[0] == '+' || t[0] == '~')
+            if (t.empty() || t[0] == '+' || t[0] == '~' || t[0] == '<')
                 continue;
             if (!pick(t))
                 continue;

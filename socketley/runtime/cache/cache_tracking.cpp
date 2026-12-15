@@ -27,24 +27,18 @@ namespace
 // tracking-table-max-keys default).
 constexpr size_t tracking_max_keys = 1'000'000;
 
-void put_invalidate(std::string& out, bool push, const std::string* key)
+void put_invalidate(std::string& out, bool push, const std::string_view* keys, size_t n)
 {
     if (push) out.append(">2\r\n$10\r\ninvalidate\r\n", 21);
     else      out.append("*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n", 44);
-    if (!key) out.append(push ? "_\r\n" : "$-1\r\n");
+    if (!keys) out.append(push ? "_\r\n" : "$-1\r\n");
     else
     {
-        out.append("*1\r\n", 4);
-        resp::encode_bulk_into(out, *key);
+        out.push_back('*');
+        out.append(std::to_string(n));
+        out.append("\r\n", 2);
+        for (size_t i = 0; i < n; ++i) resp::encode_bulk_into(out, keys[i]);
     }
-}
-
-bool has_prefix(std::string_view key, const std::vector<std::string>& prefixes)
-{
-    if (prefixes.empty()) return true;
-    for (const std::string& p : prefixes)
-        if (key.starts_with(p)) return true;
-    return false;
 }
 
 }   // namespace
@@ -327,47 +321,57 @@ void cache_instance::tracking_after(client_connection* conn, uint32_t h, std::st
     }
     // A command refused changed nothing, so it invalidates nothing.
     const bool refused = conn->response_buf.size() > mark && conn->response_buf[mark] == '-';
-    if (!refused && !m_trackers.empty())
-    {
-        if (m_tr_pending_all) tracking_invalidate_all(conn);
-        else
-            for (const std::string& k : m_tr_pending) tracking_invalidate(k, conn);
-    }
-    m_tr_pending.clear();
-    m_tr_pending_all = false;
+    tracking_writes_done(conn, refused);
+    tracking_expired(conn);
 
-    if (conn->tracking && !conn->tr_bcast && !refused && cache_flagged_readonly(args, argc))
-    {
-        // OPTIN counts a read only after CACHING yes, OPTOUT every read but one after CACHING no.
-        const bool take = conn->tr_optin ? conn->tr_caching == 1 : conn->tr_optout ? conn->tr_caching != 0 : true;
-        if (take) tracking_note_read(conn, h, args, argc);
-    }
+    // A read-only script is tracked by the reads inside it (script_command), not by the keys it declares.
+    const bool script = h == fnv1a("eval_ro") || h == fnv1a("evalsha_ro") || h == fnv1a("fcall_ro");
+    // A command only queued in a MULTI has read nothing yet; EXEC notes its reads as they run.
+    if (conn->tracking && !conn->tr_bcast && !refused && !script && !conn->in_multi && tracking_takes(conn) &&
+        cache_flagged_readonly(args, argc))
+        tracking_note_read(conn, h, args, argc);
     // CACHING's word lasts until the next command that is not CLIENT, or through a whole MULTI.
     if (h != fnv1a("client") && !conn->in_multi) conn->tr_caching = -1;
 }
 
-void cache_instance::tracking_send(const tracker& t, const std::string* key, client_connection* writer)
+void cache_instance::tracking_send(const tracker& t, const std::string_view* keys, size_t n,
+                                   client_connection* writer)
 {
     if (t.fd < 0 || t.fd >= MAX_FDS) return;
     client_connection* c = m_conn_idx[t.fd];
     if (!c || c->closing || !c->tracking || c->tr_epoch != t.epoch) return;
     if (c->tr_noloop && c == writer) return;
     client_connection* to = c;
+    std::string frame;
     if (c->tr_redirect >= 0)
     {
-        if (c->tr_redirect_broken) return;
-        to = m_conn_idx[c->tr_redirect];
-        if (!to || to->closing) return;
+        to = c->tr_redirect_broken ? nullptr : m_conn_idx[c->tr_redirect];
+        if (!to || to->closing)
+        {
+            // A RESP3 tracker is told its redirect is gone each time an invalidation finds it so, as Redis tells it.
+            if (!c->resp_mode || c->resp_proto != 3) return;
+            frame.append(std::string_view(">2\r\n$21\r\ntracking-redir-broken\r\n"));
+            resp::encode_integer_into(frame, client_id(c->tr_redirect));
+            tracking_deliver(c, frame, writer);
+            return;
+        }
     }
     if (!to->resp_mode) return;
     const bool push = to->resp_proto == 3;
     // A RESP2 connection without a redirect has nowhere to be told, as in Redis, and a RESP2 target is told only
     // once it subscribed: a message in a stream of replies would be read as the answer to its next command.
     if (!push && (to == c || to->sub_count == 0)) return;
-    // The writer's own invalidation follows its reply; anyone else's is queued and sent now, as a publish is.
-    if (to == writer)
+    put_invalidate(frame, push, keys, n);
+    tracking_deliver(to, frame, writer);
+}
+
+void cache_instance::tracking_deliver(client_connection* to, const std::string& frame, client_connection* writer)
+{
+    // The writer's own message follows its reply; anyone else's is queued and sent now, as a publish is.
+    if (to == writer || (to == m_tr_here && to))
     {
-        put_invalidate(to->response_buf, push, key);
+        // Inside EXEC it waits for the transaction's whole reply, as Redis holds it until the EXEC has answered.
+        (to->in_exec ? m_tr_deferred : to->response_buf).append(frame);
         return;
     }
     // The bound publish holds a subscriber to: one that stopped reading is dropped, said once.
@@ -378,8 +382,6 @@ void cache_instance::tracking_send(const tracker& t, const std::string* key, cli
         to->closing = true;
         return;
     }
-    std::string frame;
-    put_invalidate(frame, push, key);
     to->write_queue.push_coalesced(frame, client_connection::WRITE_COALESCE_LIMIT);
     if (!to->write_pending && SOCKETLEY_UNLIKELY(!flush_write_queue(to)))
         to->closing = true;
@@ -393,14 +395,48 @@ void cache_instance::tracking_invalidate(std::string_view key, client_connection
         // Told once, then forgotten until it is read again.
         const std::vector<tracker> readers = std::move(it->second);
         m_tracked.erase(it);
-        for (const tracker& t : readers) tracking_send(t, &k, writer);
+        const std::string_view kv(k);
+        for (const tracker& t : readers) tracking_send(t, &kv, 1, writer);
     }
+    const int w = writer ? writer->fd : -1;
     for (const int fd : m_trackers)
     {
         client_connection* c = m_conn_idx[fd];
-        if (c && c->tracking && c->tr_bcast && has_prefix(k, c->tr_prefixes))
-            tracking_send(tracker{fd, c->tr_epoch}, &k, writer);
+        if (!c || !c->tracking || !c->tr_bcast) continue;
+        // A BCAST tracker hears of the key once per prefix it falls under, at the turn's end.
+        if (c->tr_prefixes.empty()) tracking_bcast_note(std::string(), k, w);
+        else
+            for (const std::string& p : c->tr_prefixes)
+                if (k.starts_with(p)) tracking_bcast_note(p, k, w);
     }
+}
+
+void cache_instance::tracking_bcast_note(const std::string& prefix, const std::string& key, int writer)
+{
+    auto& keys = m_tr_bcast[prefix];
+    const auto [it, fresh] = keys.try_emplace(key, writer);
+    // A key two connections wrote is told even to a NOLOOP one of them, as Redis forgets its writer then.
+    if (!fresh && it->second != writer) it->second = -1;
+}
+
+void cache_instance::tracking_bcast_flush()
+{
+    std::vector<std::string_view> keys;
+    for (const auto& [prefix, written] : m_tr_bcast)
+        for (const int fd : m_trackers)
+        {
+            client_connection* c = m_conn_idx[fd];
+            if (!c || !c->tracking || !c->tr_bcast) continue;
+            const bool under = c->tr_prefixes.empty()
+                ? prefix.empty()
+                : std::find(c->tr_prefixes.begin(), c->tr_prefixes.end(), prefix) != c->tr_prefixes.end();
+            if (!under) continue;
+            keys.clear();
+            for (const auto& [k, by] : written)
+                if (!c->tr_noloop || by != fd) keys.emplace_back(k);
+            if (!keys.empty()) tracking_send(tracker{fd, c->tr_epoch}, keys.data(), keys.size(), nullptr);
+        }
+    m_tr_bcast.clear();
 }
 
 void cache_instance::tracking_invalidate_all(client_connection* writer)
@@ -409,7 +445,7 @@ void cache_instance::tracking_invalidate_all(client_connection* writer)
     const std::vector<int> all(m_trackers.begin(), m_trackers.end());
     for (const int fd : all)
         if (client_connection* c = m_conn_idx[fd]; c && c->tracking)
-            tracking_send(tracker{fd, c->tr_epoch}, nullptr, writer);
+            tracking_send(tracker{fd, c->tr_epoch}, nullptr, 0, writer);
 }
 
 void cache_instance::tracking_off(client_connection* conn)
@@ -460,6 +496,30 @@ void cache_instance::tracking_text_command(client_connection* conn, std::string_
     }
     m_tr_pending.clear();
     m_tr_pending_all = false;
+    tracking_expired(conn);
+}
+
+void cache_instance::tracking_writes_done(client_connection* conn, bool refused)
+{
+    if (!refused && !m_trackers.empty())
+    {
+        if (m_tr_pending_all) tracking_invalidate_all(conn);
+        else
+            for (const std::string& k : m_tr_pending) tracking_invalidate(k, conn);
+    }
+    m_tr_pending.clear();
+    m_tr_pending_all = false;
+}
+
+void cache_instance::tracking_expired(client_connection* conn)
+{
+    if (SOCKETLEY_LIKELY(m_tr_expired.empty())) return;
+    // A lazy expiry has no writer, so even a NOLOOP tracker hears of it, after the reply of the command that found it.
+    std::vector<std::string> keys;
+    keys.swap(m_tr_expired);
+    m_tr_here = conn;
+    for (const std::string& k : keys) tracking_invalidate(k, nullptr);
+    m_tr_here = nullptr;
 }
 
 // A socket's address as Redis prints it in CLIENT LIST and MONITOR: ip:port, or /unix.

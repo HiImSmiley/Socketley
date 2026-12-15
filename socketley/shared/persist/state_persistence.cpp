@@ -241,6 +241,9 @@ const char* eviction_str(uint8_t e)
     {
         case 1: return "allkeys-lru";
         case 2: return "allkeys-random";
+        case 3: return "volatile-lru";
+        case 4: return "volatile-random";
+        case 5: return "volatile-ttl";
         default: return "noeviction";
     }
 }
@@ -251,6 +254,9 @@ uint8_t str_to_eviction(std::string_view s)
     {
         case fnv1a("allkeys-lru"):    return 1;
         case fnv1a("allkeys-random"): return 2;
+        case fnv1a("volatile-lru"):    return 3;
+        case fnv1a("volatile-random"): return 4;
+        case fnv1a("volatile-ttl"):    return 5;
         default:                      return 0;
     }
 }
@@ -2404,7 +2410,8 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
                         d.bad("cluster_replica");
             }
             cfg.max_memory = json_get_size(d, "max_memory");
-            cfg.eviction = str_to_eviction(json_get_word(d, "eviction", {"noeviction", "allkeys-lru", "allkeys-random"}));
+            cfg.eviction = str_to_eviction(json_get_word(d, "eviction", {"noeviction", "allkeys-lru", "allkeys-random",
+                                                                         "volatile-lru", "volatile-random", "volatile-ttl"}));
             cfg.cache_public = json_get_bool(d, "public");
             break;
         case runtime_storage:

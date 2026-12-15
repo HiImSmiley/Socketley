@@ -23,6 +23,8 @@
 #include "fuzz_common.h"
 #include "runtime/cache/cache_ft.h"
 #include "runtime/cache/cache_store.h"
+#include "shared/search/phonetic.h"
+#include "shared/search/rq_text.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -157,6 +159,27 @@ std::string unbulk(const std::string& rb)
     return nl + 2 + n <= rb.size() ? rb.substr(nl + 2, n) : std::string();
 }
 
+// A request's arguments back out of the array of bulk strings it was sent as.
+std::vector<std::string> bulks(const std::string& raw)
+{
+    std::vector<std::string> out;
+    size_t at = raw.find("\r\n");
+    if (raw.empty() || raw[0] != '*' || at == std::string::npos)
+        return out;
+    for (at += 2; at < raw.size() && raw[at] == '$';)
+    {
+        const size_t nl = raw.find("\r\n", at);
+        if (nl == std::string::npos)
+            break;
+        const size_t n = std::stoul(raw.substr(at + 1, nl - at - 1));
+        if (nl + 2 + n > raw.size())
+            break;
+        out.push_back(raw.substr(nl + 2, n));
+        at = nl + 4 + n;
+    }
+    return out;
+}
+
 std::vector<std::string> words(std::string_view s)
 {
     std::vector<std::string> out;
@@ -202,6 +225,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     if (size < 1 || size > (16u << 10))
         return 0;
     const std::string_view rest(reinterpret_cast<const char*>(data) + 1, size - 1);
+    // A sound code is at most four of Double Metaphone's letters, and a word cut at its Han characters is all of it.
+    {
+        const std::string code = socketley::search::rq::metaphone_primary(rest);
+        FUZZ_CHECK(code.size() <= 4 && code.find_first_not_of("0AFHJKLMNPRSTX") == std::string::npos,
+                   "a sound code holds a letter Double Metaphone has none of");
+        std::string whole;
+        for (const std::string& piece : socketley::search::rq::han_pieces(rest))
+        {
+            FUZZ_CHECK(!piece.empty(), "a word cut at its Han characters gave an empty piece");
+            whole += piece;
+        }
+        FUZZ_CHECK(whole == rest, "a word cut at its Han characters lost or gained bytes");
+    }
     const std::string dialect = std::to_string(1 + (data[0] >> 3) % 4);
     world w;
     w.r3 = (data[0] >> 5) & 1;
@@ -293,6 +329,37 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             parts.push_back(part);
             std::vector<std::string_view> pv(parts.begin(), parts.end());
             // A part only a broken shard would send may pass through as it is, so these are held to no harm alone.
+            out.clear();
+            ext_gather_ft(pv.data(), pv.size(), out);
+        }
+        {
+            // A two-round search: each shard's statistics, summed into the request every shard scores by.
+            const std::string mark = w.r3 ? "\x01gathers3" : "\x01gathers";
+            const std::string stats = unbulk(w.run({"FT.SEARCH", "idx", "apple", "DIALECT", dialect, mark}));
+            FUZZ_CHECK(!stats.empty(), "a shard's statistics are no bulk string");
+            const std::string_view two[] = {stats, stats};
+            std::string raw;
+            FUZZ_CHECK(ext_gather_ft_global(two, 2, raw), "two shards' statistics made no second round");
+            const std::vector<std::string> second = bulks(raw);
+            FUZZ_CHECK(second.size() > 2, "the second round is no request");
+            const std::string g = unbulk(w.run(second));
+            FUZZ_CHECK(!g.empty(), "a shard's second round is no bulk string");
+            std::string out;
+            const std::string_view both[] = {stats, stats, g, g};
+            ext_gather_ft(both, 4, out);
+            FUZZ_CHECK(!out.empty() && resp_end(out, 0, 0) == out.size(), "two rounds made no whole reply");
+            // Statistics a broken shard would send, read by the summing and by every shard's second round.
+            std::vector<std::string> parts{stats};
+            size_t at = 0;
+            for (size_t nul; (nul = rest.find('\0', at)) != std::string_view::npos && parts.size() < 8; at = nul + 1)
+                parts.emplace_back(rest.substr(at, nul - at));
+            parts.emplace_back(rest.substr(std::min(at, rest.size())));
+            std::vector<std::string_view> pv(parts.begin(), parts.end());
+            raw.clear();
+            ext_gather_ft_global(pv.data(), pv.size(), raw);
+            w.run({"FT.SEARCH", "idx", "apple", "DIALECT", dialect, std::string(rest),
+                   w.r3 ? "\x01gatherg3" : "\x01gatherg"});
+            pv.push_back(g);
             out.clear();
             ext_gather_ft(pv.data(), pv.size(), out);
             break;

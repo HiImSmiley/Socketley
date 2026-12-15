@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "../../shared/ipc/shard_stats.h"
+#include "../../shared/loop/turn_clock.h"
 #include "../../shared/util/version.h"
 
 
@@ -167,7 +168,9 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             x.ops_per_sec = static_cast<double>(commands - x.rate_cmds) / dt;
             x.in_kbps = static_cast<double>(fig.bytes_in - x.rate_in) / dt / 1024;
             x.out_kbps = static_cast<double>(fig.bytes_out - x.rate_out) / dt / 1024;
+            x.turns_per_sec = static_cast<double>(i.m_stat_turns - std::min(i.m_stat_turns, x.rate_turns)) / dt;
         }
+        x.rate_turns = i.m_stat_turns;
         x.rate_at_us = now_us;
         x.rate_cmds = commands;
         x.rate_in = fig.bytes_in;
@@ -190,6 +193,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "socketley_version", SOCKETLEY_VERSION);
         kv(o, "redis_git_sha1", "00000000");
         kv(o, "redis_git_dirty", "0");
+        // This build's own, from its version as Redis takes it from its sources.
+        uint64_t build = 1469598103934665603ull;
+        for (const char ch : std::string_view(SOCKETLEY_VERSION)) build = (build ^ static_cast<unsigned char>(ch)) * 1099511628211ull;
+        char bid[17];
+        std::snprintf(bid, sizeof bid, "%016" PRIx64, build);
+        kv(o, "redis_build_id", bid);
         kv(o, "redis_mode", i.m_cluster_on ? "cluster" : "standalone");
         utsname u{};
         if (uname(&u) == 0) kv(o, "os", std::string(u.sysname) + " " + u.release + " " + u.machine);
@@ -249,6 +258,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "pubsub_clients", pubsub);
         kv(o, "watching_clients", watching);
         kv(o, "clients_in_timeout_table", timed);
+        // The clients that read in the last half second, as Redis counts them over its four 128 ms slots.
+        const uint64_t now_ns = socketley::turn_clock::now_ns();
+        size_t active = 0;
+        for (const auto& [fd, cc] : i.m_clients)
+            active += cc && (cc.get() == conn || (cc->cl_last_ns && now_ns - std::min(now_ns, cc->cl_last_ns) < 512'000'000));
+        kv(o, "active_clients", active);
         kv(o, "total_watched_keys", distinct);
         kv(o, "total_blocking_keys", i.m_wait_key.size() + i.m_stream_wait_key.size());
         kv(o, "total_blocking_keys_on_nokey", "0");
@@ -267,7 +282,15 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "used_memory_peak_human", human(x.mem_peak));
         kvi(o, "used_memory_peak_time", x.mem_peak_s);
         kvf(o, "used_memory_peak_perc", x.mem_peak ? 100.0 * static_cast<double>(used) / static_cast<double>(x.mem_peak) : 100.0, "%.2f%%");
+        // Every counted byte is a key's or a value's here, so nothing is overhead and nothing was there at startup.
+        kv(o, "used_memory_overhead", "0");
+        kv(o, "used_memory_startup", "0");
         kv(o, "used_memory_dataset", used);
+        kvf(o, "used_memory_dataset_perc", used ? 100.0 : 0.0, "%.2f%%");
+        kv(o, "allocator_allocated", used);
+        kv(o, "allocator_active", used);
+        kv(o, "allocator_resident", rss);
+        kv(o, "allocator_muzzy", "0");
         kv(o, "total_system_memory", sys);
         kv(o, "total_system_memory_human", human(sys));
         kv(o, "maxmemory", maxm);
@@ -277,10 +300,28 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "maxmemory_policy", pol != x.config.end() ? pol->second
                                   : ev == evict_none          ? "noeviction"
                                   : ev == evict_allkeys_random ? "allkeys-random"
+                                  : ev == evict_volatile_lru    ? "volatile-lru"
+                                  : ev == evict_volatile_random ? "volatile-random"
+                                  : ev == evict_volatile_ttl    ? "volatile-ttl"
                                                                : "allkeys-lru");
+        kvf(o, "allocator_frag_ratio", 1.0);
+        kv(o, "allocator_frag_bytes", "0");
+        kvf(o, "allocator_rss_ratio", used ? static_cast<double>(rss) / static_cast<double>(used) : 0.0);
+        kvi(o, "allocator_rss_bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
+        kvf(o, "rss_overhead_ratio", 1.0);
+        kv(o, "rss_overhead_bytes", "0");
         kvf(o, "mem_fragmentation_ratio", used ? static_cast<double>(rss) / static_cast<double>(used) : 0.0);
         kvi(o, "mem_fragmentation_bytes", static_cast<int64_t>(rss) - static_cast<int64_t>(used));
+        // Buffers Redis keeps outside its keyspace; none of them is counted in used_memory here.
+        for (const char* f : {"mem_not_counted_for_evict", "mem_replication_backlog", "mem_total_replication_buffers",
+                              "mem_replica_full_sync_buffer", "mem_clients_slaves", "mem_clients_normal",
+                              "mem_clients_normal_shared", "mem_clients_normal_unshared",
+                              "mem_cluster_slot_migration_output_buffer", "mem_cluster_slot_migration_input_buffer",
+                              "mem_cluster_slot_migration_input_buffer_peak", "mem_cluster_links", "mem_aof_buffer"})
+            kv(o, f, "0");
         kv(o, "mem_allocator", "libc");
+        kv(o, "mem_overhead_db_hashtable_rehashing", "0");
+        kv(o, "active_defrag_running", "0");
         kv(o, "lazyfree_pending_objects", "0");
         kv(o, "lazyfreed_objects", i.m_stat_lazyfreed + i.m_store.lazyfreed());
     }
@@ -289,19 +330,45 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         section("Persistence");
         kv(o, "loading", "0");
         kv(o, "async_loading", "0");
+        // A dump here is written by a child whose pages are not followed, so the copy-on-write figures stay at nought.
+        for (const char* f : {"current_cow_peak", "current_cow_size", "current_cow_size_age"}) kv(o, f, "0");
+        kv(o, "current_fork_perc", "0.00");
+        kv(o, "current_save_keys_processed", "0");
+        kv(o, "current_save_keys_total", "0");
         kvi(o, "rdb_changes_since_last_save", static_cast<int64_t>(i.m_dirty));
         kv(o, "rdb_bgsave_in_progress", "0");
         kvi(o, "rdb_last_save_time",
             x.last_save_s ? x.last_save_s
                           : std::chrono::duration_cast<std::chrono::seconds>(i.get_start_time().time_since_epoch()).count());
         kv(o, "rdb_last_bgsave_status", "ok");
+        kv(o, "rdb_last_bgsave_time_sec", i.m_stat_snapshots ? "0" : "-1");
+        kv(o, "rdb_current_bgsave_time_sec", "-1");
+        kv(o, "rdb_saves", i.m_stat_snapshots);
+        kv(o, "rdb_saves_consecutive_failures", "0");
+        kv(o, "rdb_last_cow_size", "0");
+        kv(o, "rdb_last_load_keys_expired", "0");
+        kv(o, "rdb_last_load_keys_loaded", "0");
         kv(o, "aof_enabled", i.m_journal.is_open() ? "1" : "0");
         kv(o, "aof_rewrite_in_progress", "0");
         kv(o, "aof_rewrite_scheduled", "0");
+        kv(o, "aof_last_rewrite_time_sec", "-1");
+        kv(o, "aof_current_rewrite_time_sec", "-1");
         kv(o, "aof_last_bgrewrite_status", "ok");
+        kv(o, "aof_rewrites", "0");
+        kv(o, "aof_rewrites_consecutive_failures", "0");
         kv(o, "aof_last_write_status", "ok");
+        kv(o, "aof_last_cow_size", "0");
         kv(o, "backup_in_progress",
            x.backup_state == ext_state::backup_pending || x.backup_state == ext_state::backup_incrementing ? "1" : "0");
+        kv(o, "module_fork_in_progress", "0");
+        kv(o, "module_fork_last_cow_size", "0");
+    }
+    // One loop serves every connection of a shard, as Redis's main thread does with io-threads 1.
+    if (on("threads", false))
+    {
+        section("Threads");
+        kv(o, "io_thread_0", "clients=" + std::to_string(i.m_clients.size()) + ",reads=" + std::to_string(i.m_stat_reads) +
+                                 ",writes=" + std::to_string(i.m_stat_writes));
     }
     if (on("stats", false))
     {
@@ -318,6 +385,7 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvf(o, "instantaneous_output_kbps", x.out_kbps);
         kv(o, "instantaneous_input_repl_kbps", "0.00");
         kv(o, "instantaneous_output_repl_kbps", "0.00");
+        kv(o, "rejected_connections", "0");
         kv(o, "sync_full", "0");
         kv(o, "sync_partial_ok", "0");
         kv(o, "sync_partial_err", "0");
@@ -325,11 +393,17 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "expired_subkeys", i.m_stat_expired_subkeys);
         kv(o, "expired_subkeys_active", i.m_stat_expired_subkeys_active);
         kv(o, "expired_keys", expired);
+        kv(o, "expired_keys_active", i.m_stat_keys_expired_active);
+        kv(o, "expired_stale_perc", "0.00");
+        kv(o, "expired_time_cap_reached_count", "0");
+        kv(o, "expire_cycle_cpu_milliseconds", i.m_stat_expire_cycle_us / 1000);
         kv(o, "evicted_keys", evicted);
         kv(o, "blessed_keys", i.m_store.blessed_keys().size());
         // Clients and scripts are never evicted here, so these count nothing.
         kv(o, "evicted_clients", "0");
         kv(o, "evicted_scripts", "0");
+        kv(o, "total_eviction_exceeded_time", "0");
+        kv(o, "current_eviction_exceeded_time", "0");
         kv(o, "keyspace_hits", hits);
         kv(o, "keyspace_misses", misses);
         kv(o, "pubsub_channels", i.m_store.channel_count());
@@ -338,8 +412,12 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         // Nothing here forks and nothing defragments, so their figures are nought by construction.
         kv(o, "latest_fork_usec", "0");
         kv(o, "total_forks", "0");
+        kv(o, "migrate_cached_sockets", "0");
+        kv(o, "slave_expires_tracked_keys", "0");
         kv(o, "active_defrag_hits", "0");
         kv(o, "active_defrag_misses", "0");
+        kv(o, "active_defrag_key_hits", "0");
+        kv(o, "active_defrag_key_misses", "0");
         kv(o, "total_active_defrag_time", "0");
         kv(o, "current_active_defrag_time", "0");
         // Keys in the tracking table, the client entries under them, and the distinct broadcast prefixes.
@@ -355,7 +433,34 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "tracking_total_keys", i.m_tracked.size());
         kv(o, "tracking_total_items", tracked_items);
         kv(o, "tracking_total_prefixes", prefixes.size());
+        kv(o, "unexpected_error_replies", "0");
         kv(o, "total_error_replies", errors);
+        kv(o, "dump_payload_sanitizations", "0");
+        kv(o, "total_reads_processed", i.m_stat_reads);
+        kv(o, "total_writes_processed", i.m_stat_writes);
+        for (const char* f : {"io_threaded_reads_processed", "io_threaded_writes_processed", "io_threaded_total_prefetch_batches",
+                              "io_threaded_total_prefetch_entries", "client_query_buffer_limit_disconnections",
+                              "client_output_buffer_limit_disconnections", "reply_buffer_shrinks", "reply_buffer_expands"})
+            kv(o, f, "0");
+        // The loop's turns are counted, not timed: one clock read a turn is all a worker takes.
+        kv(o, "eventloop_cycles", i.m_stat_turns);
+        kv(o, "eventloop_duration_sum", "0");
+        kv(o, "eventloop_duration_cmd_sum", "0");
+        kvi(o, "instantaneous_eventloop_cycles_per_sec", static_cast<int64_t>(x.turns_per_sec));
+        kv(o, "instantaneous_eventloop_duration_usec", "0");
+        kv(o, "eventloop_cycles_with_clients_processing", i.m_stat_busy_turns);
+        kv(o, "total_client_processing_events", i.m_stat_reads);
+        // The connections' last reads too, whose commands no later read has counted yet.
+        uint64_t pipe_sum = i.m_stat_pipe_sum, pipe_cnt = i.m_stat_pipe_cnt;
+        for (const auto& [fd, cc] : i.m_clients)
+            if (cc && cc->cl_cmds != cc->cl_mark)
+            {
+                pipe_sum += cc->cl_cmds - cc->cl_mark;
+                ++pipe_cnt;
+            }
+        kv(o, "avg_pipeline_length_sum", pipe_sum);
+        kv(o, "avg_pipeline_length_cnt", pipe_cnt);
+        kvf(o, "avg_pipeline_length", pipe_cnt ? static_cast<double>(pipe_sum) / static_cast<double>(pipe_cnt) : 0.0);
         kv(o, "slowlog_commands_count", x.slow_logged);
         kvf(o, "slowlog_commands_time_ms_max", static_cast<double>(x.slow_us_max) / 1000.0);
         kvf(o, "slowlog_commands_time_ms_sum", static_cast<double>(x.slow_us_sum) / 1000.0);
@@ -424,6 +529,10 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kv(o, "master_repl_offset", std::to_string(x.rrepl_offset));
         kv(o, "second_repl_offset", "-1");
         kv(o, "repl_backlog_active", "0");
+        const auto bl = x.config.find("repl-backlog-size");
+        kv(o, "repl_backlog_size", bl != x.config.end() ? bl->second : std::string("1048576"));
+        kv(o, "repl_backlog_first_byte_offset", "0");
+        kv(o, "repl_backlog_histlen", "0");
     }
     if (on("cpu", false))
     {
@@ -439,18 +548,21 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
         kvf(o, "used_cpu_sys_main_thread", secs(th.ru_stime), "%.6f");
         kvf(o, "used_cpu_user_main_thread", secs(th.ru_utime), "%.6f");
     }
+    if (on("hotkeys", false))
+    {
+        section("Hotkeys");
+        if (core_c_hot_session(i))
+        {
+            kv(o, "hotkeys-tracking-active", x.hot_on ? "1" : "0");
+            kv(o, "hotkeys-cmd-cpu-time", "0");
+        }
+    }
     if (on("modules", false) || has("module_list"))
     {
         section("Modules");
         for (const auto& m : cache_module_list())
             kv(o, "module", "name=" + std::string(m.first) + ",ver=" + std::to_string(m.second) +
                                 ",api=1,filters=0,usedby=[],using=[],options=[]");
-    }
-    // The Redis Query Engine's sections, asked for by name or by `everything` (cache_ft.cpp).
-    if (everything || has("search"))
-    {
-        if (!o.empty()) o.append("\r\n");
-        i.ft().info(o);
     }
     if (on("commandstats", true))
     {
@@ -548,6 +660,14 @@ std::string ext_ctx::info(const std::vector<std::string>& want, bool all, bool e
             }
             if (!line.empty()) kv(o, std::string("db0_distrib_") + names[t], line);
         }
+    }
+    // Rows only while stream-stats is on, which this cache does not keep.
+    if (all || everything || has("streams")) section("Streams");
+    // The Redis Query Engine's sections, last, asked for by name, by `modules` or by `everything` (cache_ft.cpp).
+    if (everything || has("modules") || has("search"))
+    {
+        if (!o.empty()) o.append("\r\n");
+        i.ft().info(o);
     }
     return o;
 }

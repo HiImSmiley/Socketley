@@ -225,6 +225,8 @@ inline constexpr std::string_view cache_restore_whole = "\x01whole";
 // Whether Redis's table flags a command readonly (a container's subcommand by its own entry), which is what makes
 // Redis remember the keys it names for a tracking client; a command the table lacks is asked of cache_is_read_only.
 bool cache_flagged_readonly(const std::string_view* args, int argc);
+// Whether Redis's table gives the command (or its subcommand) `flag`, as "denyoom"; false for a command it lacks.
+bool cache_flagged(const std::string_view* args, int argc, std::string_view flag);
 // The Redis version this cache answers as, in HELLO and INFO.
 inline constexpr std::string_view cache_dialect_version = "8.12.2";
 // The modules Redis 8 ships, which this cache answers for itself: their names and versions, as MODULE LIST and INFO

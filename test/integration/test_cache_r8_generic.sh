@@ -372,6 +372,10 @@ eq "and FLUSHDB a watch on a key already past its deadline" \
 R debug set-active-expire 1 >/dev/null
 eq "while a live watched key still aborts" \
    "$(R set lx 1 >/dev/null; printf 'WATCH lx\r\nFLUSHALL\r\nMULTI\r\nPING\r\nEXEC\r\n' | redis-cli -p "$P" | paste -sd'|')" "OK|OK|OK|QUEUED|"
+eq "over maxmemory a write is refused while queueing and aborts the EXEC, a read queued" \
+   "$(printf 'SET mo0 xxxxxxxxxxxx\r\nCONFIG SET maxmemory 1\r\nMULTI\r\nSET mo1 1\r\nLPUSH mo2 a\r\nGET mo0\r\nEXEC\r\nCONFIG SET maxmemory 0\r\nEXISTS mo1\r\n' | redis-cli -p "$P" | paste -sd'|')" \
+   "OK|OK|OK|OOM command not allowed when used memory > 'maxmemory'.||OOM command not allowed when used memory > 'maxmemory'.||QUEUED|EXECABORT Transaction discarded because of previous errors.||OK|0"
+R del mo0 >/dev/null
 
 echo "--- lazyfreed_objects for a flush, the server's own deletes and a stream, as Redis 8.12.2 counts them ---"
 # The count one shell line leaves behind, from a zeroed counter.

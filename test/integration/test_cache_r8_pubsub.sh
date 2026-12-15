@@ -6,7 +6,7 @@
 #   A shard channel's message reaching its subscribers as an smessage and nobody else, the counts PUBSUB gives, a RESP2
 #   subscriber refused what Redis refuses it, a subscriber that leaves leaving nothing behind; and on --shards 4 the
 #   counts taken over every shard, a message reaching a subscriber on any shard, and shard channels of two slots
-#   refused as Redis Cluster refuses them.
+#   refused as Redis Cluster refuses them.  A BCAST tracker told a command's keys once per prefix, as Redis tells them.
 #
 #   The golden answers were taken from redis-server 8.12.2 with redis-cli, line by line.
 set -uo pipefail
@@ -141,6 +141,83 @@ for port in "$P" "$PS"; do
     eq "a subscribed RESP3 PING (port $port)" "$(subping "$port" 3)" \
        '+PONG\r\n$3\r\nfoo\r\n>3\r\n$11\r\nunsubscribe\r\n$2\r\nsp\r\n:0\r\n+PONG\r\n'
 done
+
+# A BCAST tracker hears of one command's keys once per prefix, every key under it in one message, as Redis 8 sends them
+# before it sleeps; and a NOLOOP one does not hear of its own write.
+bcast() {
+    python3 - "$1" <<'PY'
+import socket, sys, time
+def enc(*a):
+    out = b"*%d\r\n" % len(a)
+    for x in a:
+        x = x.encode()
+        out += b"$%d\r\n%s\r\n" % (len(x), x)
+    return out
+def take(s, wait=0.4):
+    buf, end = b"", time.time() + 2
+    while time.time() < end:
+        s.settimeout(wait)
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            if buf: break
+            continue
+        if not d: break
+        buf += d
+    return buf
+port = int(sys.argv[1])
+t = socket.create_connection(("127.0.0.1", port))
+t.sendall(enc("HELLO", "3") + enc("CLIENT", "TRACKING", "on", "BCAST", "PREFIX", "tb:", "PREFIX", "tc:", "NOLOOP"))
+take(t)
+w = socket.create_connection(("127.0.0.1", port))
+w.sendall(enc("MSET", "tb:{x}2", "1", "tb:{x}1", "1", "tc:{x}1", "1", "td:{x}1", "1"))
+take(w)
+a = take(t)
+t.sendall(enc("SET", "tb:{x}3", "1"))
+b = take(t)
+w.sendall(enc("SET", "tb:{x}4", "1"))
+take(w)
+c = take(t)
+print(repr(a + b"|" + b + b"|" + c)[2:-1])
+PY
+}
+# Sharded, CLIENT TRACKING is refused (a key is written in another shard's process), so only the single process.
+for port in "$P"; do
+    eq "BCAST tells a command's keys once per prefix (port $port)" "$(bcast "$port")" \
+       '>2\r\n$10\r\ninvalidate\r\n*2\r\n$7\r\ntb:{x}1\r\n$7\r\ntb:{x}2\r\n>2\r\n$10\r\ninvalidate\r\n*1\r\n$7\r\ntc:{x}1\r\n|+OK\r\n|>2\r\n$10\r\ninvalidate\r\n*1\r\n$7\r\ntb:{x}4\r\n'
+done
+
+# Inside EXEC every deadline is judged at its start, so a key set to expire in 1 ms is still read after a 100 ms sleep;
+# its expiry, which has no writer, then reaches a NOLOOP tracker, which does not hear of the key it wrote itself.
+lazyexp() {
+    python3 - "$1" <<'PY'
+import socket, sys, time
+def enc(*a):
+    out = b"*%d\r\n" % len(a)
+    for x in a:
+        x = x.encode()
+        out += b"$%d\r\n%s\r\n" % (len(x), x)
+    return out
+t = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+t.sendall(enc("HELLO", "3") + enc("CLIENT", "TRACKING", "on", "BCAST", "NOLOOP"))
+time.sleep(0.3); t.recv(65536)
+t.sendall(enc("MULTI") + enc("SET", "le{t}", "v", "PX", "1") + enc("SET", "leother{t}", "v") + enc("DEBUG", "SLEEP", "0.1")
+          + enc("GET", "le{t}") + enc("EXEC"))
+buf, end = b"", time.time() + 3
+while time.time() < end:
+    t.settimeout(1.0)
+    try:
+        d = t.recv(65536)
+    except socket.timeout:
+        if buf: break
+        continue
+    if not d: break
+    buf += d
+print(repr(buf.split(b"+QUEUED\r\n")[-1])[2:-1])
+PY
+}
+eq "EXEC reads on its start's clock, and the expiry reaches a NOLOOP tracker" "$(lazyexp "$P")" \
+   '*4\r\n+OK\r\n+OK\r\n+OK\r\n$1\r\nv\r\n>2\r\n$10\r\ninvalidate\r\n*1\r\n$5\r\nle{t}\r\n'
 
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

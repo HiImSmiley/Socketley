@@ -123,7 +123,11 @@ enum eviction_policy : uint8_t
 {
     evict_none           = 0,
     evict_allkeys_lru    = 1,
-    evict_allkeys_random = 2
+    evict_allkeys_random = 2,
+    // Only keys with a deadline are taken, as Redis's volatile-* policies take them.
+    evict_volatile_lru    = 3,
+    evict_volatile_random = 4,
+    evict_volatile_ttl    = 5
 };
 
 // INCRBYFLOAT's text, stored and answered alike: the shortest digits that read
@@ -306,6 +310,20 @@ public:
     int64_t get_ttl(std::string_view key) const;    // -1 = no ttl, -2 = key not found
     bool persist(std::string_view key);
     void check_expiry(std::string_view key);
+    // While a transaction or a script runs, every deadline is judged at the moment it began, as Redis's commands
+    // there see one clock; true when this call froze it, so only the outermost thaws it.
+    bool freeze_clock()
+    {
+        if (m_frozen.time_since_epoch().count() != 0) return false;
+        m_frozen = std::chrono::steady_clock::now();
+        return true;
+    }
+    void thaw_clock() { m_frozen = {}; }
+    std::chrono::steady_clock::time_point clock_now() const
+    {
+        if (__builtin_expect(m_frozen.time_since_epoch().count() == 0, 1)) return std::chrono::steady_clock::now();
+        return m_frozen;
+    }
     std::vector<std::string> sweep_expired();  // removes expired keys, returns their names
     // The same from where the last call stopped until a millisecond or 10,000 keys are spent; `more` says the table's
     // end was not reached, and the next call goes on from there.
@@ -689,7 +707,7 @@ public:
     void ext_each(ext_kind k, F&& f) const
     {
         const bool any_ttl = !m_expiry.empty();
-        const auto now = any_ttl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto now = any_ttl ? clock_now() : std::chrono::steady_clock::time_point{};
         for (const auto& e : m_ext)
         {
             if (!e.second.p || e.second.p->kind() != k) continue;
@@ -1335,6 +1353,7 @@ private:
     restore_result restore_own(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace, bool whole);
     restore_result restore_rdb(std::string_view key, std::string_view payload, int64_t ttl_ms, bool replace);
     key_expiry_observer m_on_kexp{nullptr};
+    std::chrono::steady_clock::time_point m_frozen{};
     void* m_on_kexp_ctx{nullptr};
     void put_member_ttl(std::string_view key, std::string_view m, int64_t at, bool mark, bool mark_only = false);
     // The key's deadlines gone with the key.

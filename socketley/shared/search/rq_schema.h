@@ -58,6 +58,8 @@ struct schema
     std::vector<std::string> stopwords;   // as given (custom), else the default list
     bool nooffsets{false}, nohl{false}, nofields{false}, nofreqs{false}, maxtextfields{false};
     bool skip_initial_scan{false}, temporary{false}, indexall{false};
+    // The shortest word a PHONETIC field indexes a sound-alike code for (MIN_PHONETIC_TERM_LEN).
+    uint32_t min_phonetic{3};
     int64_t temporary_secs{0};
     std::vector<field_def> fields;
     int sort_slots{0};

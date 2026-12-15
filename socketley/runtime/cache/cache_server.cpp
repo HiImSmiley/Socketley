@@ -445,6 +445,9 @@ const char* policy_name(eviction_policy p)
     {
         case evict_allkeys_lru: return "allkeys-lru";
         case evict_allkeys_random: return "allkeys-random";
+        case evict_volatile_lru: return "volatile-lru";
+        case evict_volatile_random: return "volatile-random";
+        case evict_volatile_ttl: return "volatile-ttl";
         default: return "noeviction";
     }
 }
@@ -694,10 +697,13 @@ void cmd_config(ext_ctx& c)
             {
                 const std::string p = lower(v);
                 x.config[name] = p;
-                // The policies the store evicts by; the volatile and LFU ones evict as their nearest, LRU or random.
+                // The policies the store evicts by; the LFU and LRM ones as their LRU kin.
+                const bool vol = p.starts_with("volatile-");
                 c.ci.set_eviction(p == "noeviction" ? evict_none
-                                  : p.find("random") != std::string::npos ? evict_allkeys_random
-                                                                          : evict_allkeys_lru);
+                                  : p == "volatile-ttl" ? evict_volatile_ttl
+                                  : p.find("random") != std::string::npos ? (vol ? evict_volatile_random
+                                                                                 : evict_allkeys_random)
+                                  : vol ? evict_volatile_lru : evict_allkeys_lru);
             }
             else if (name == "slowlog-log-slower-than" && pi64(v, n))
             {
@@ -791,6 +797,10 @@ void cmd_config(ext_ctx& c)
         c.ci.m_stat_get_hits = 0;
         c.ci.m_stat_get_misses = 0;
         c.ci.m_stat_keys_expired = 0;
+        c.ci.m_stat_keys_expired_active = 0;
+        c.ci.m_stat_expire_cycle_us = 0;
+        c.ci.m_stat_reads = c.ci.m_stat_writes = c.ci.m_turn_reads_seen = 0;
+        c.ci.m_stat_turns = c.ci.m_stat_busy_turns = c.ci.m_stat_pipe_sum = c.ci.m_stat_pipe_cnt = 0;
         c.ci.m_evicted_base = c.st.evicted();
         c.ci.m_error_codes.clear();
         auto& x = c.xs();

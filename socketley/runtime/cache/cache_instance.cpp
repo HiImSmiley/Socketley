@@ -514,7 +514,15 @@ void cache_instance::close_client([[maybe_unused]] client_connection* conn, int 
     // in the one function every close goes through so a path added later
     // cannot forget it.
     if (conn)
+    {
         batch_drop(conn);
+        // The commands of its last read, which no read after it will count.
+        if (conn->cl_cmds != conn->cl_mark)
+        {
+            m_stat_pipe_sum += conn->cl_cmds - conn->cl_mark;
+            ++m_stat_pipe_cnt;
+        }
+    }
     connection_closed(fd);
 
     m_store.unsubscribe_all(fd);
@@ -1479,11 +1487,13 @@ void cache_instance::on_cqe(struct io_uring_cqe* cqe)
             more = more || members_left;
         }
         m_store.settle_tables();
+        const auto cycle_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        m_stat_expire_cycle_us += static_cast<uint64_t>(cycle_us);
         if (SOCKETLEY_UNLIKELY(m_xs != nullptr))
-            ext_latency_add("expire-cycle", std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                std::chrono::steady_clock::now() - t0).count());
+            ext_latency_add("expire-cycle", cycle_us / 1000);
         m_has_ttl_keys = m_store.has_expiry_keys();
         m_stat_keys_expired += expired_keys.size();
+        m_stat_keys_expired_active += expired_keys.size();
         if (SOCKETLEY_UNLIKELY(m_xs && !m_xs->rreplicas.empty()))
             for (const auto& key : expired_keys) rrepl_expired(key);
         if (SOCKETLEY_UNLIKELY(m_ks_notify))
@@ -2026,6 +2036,12 @@ void cache_instance::handle_accept(struct io_uring_cqe* cqe, io_request* req)
 
 void cache_instance::on_loop_turn()
 {
+    ++m_stat_turns;
+    if (m_stat_reads != m_turn_reads_seen)
+    {
+        ++m_stat_busy_turns;
+        m_turn_reads_seen = m_stat_reads;
+    }
     // First, so what this turn's parses crossed for is on its way before anything else here can run a command.
     if (m_turn_cross_any)
         post_turn_crossings();
@@ -2051,6 +2067,12 @@ void cache_instance::on_loop_turn()
         ready.swap(m_ext_ready);
         for (const std::string& k : ready) key_ready(k);
     }
+    // Keys a fast-lane read found expired, which no command's tracking_after saw.
+    if (SOCKETLEY_UNLIKELY(!m_tr_expired.empty()))
+        tracking_expired(nullptr);
+    // BCAST trackers hear of the turn's writes once per prefix, after every reply of the turn.
+    if (SOCKETLEY_UNLIKELY(!m_tr_bcast.empty()))
+        tracking_bcast_flush();
     // A direct send has no completion, so what one would have run runs here,
     // once the turn has settled what the connection wants.
     if (m_direct_fd >= 0)
@@ -2922,13 +2944,17 @@ void cache_instance::handle_read(struct io_uring_cqe* cqe, io_request* req)
     // diverges.
     stat_add(m_stat_bytes_in, static_cast<uint64_t>(cqe->res));
     conn->read_arrived = static_cast<uint32_t>(cqe->res);
-    // CLIENT LIST's tot-net-in, read-events and the pipeline the last read carried.
+    // CLIENT LIST's tot-net-in, read-events, idle and the pipeline the last read carried.
     conn->cl_in += static_cast<uint64_t>(cqe->res);
     ++conn->cl_reads;
+    conn->cl_last_ns = socketley::turn_clock::now_ns();
+    ++m_stat_reads;
     if (conn->cl_cmds != conn->cl_mark)
     {
         conn->cl_pipe_sum += conn->cl_cmds - conn->cl_mark;
         ++conn->cl_pipe_cnt;
+        m_stat_pipe_sum += conn->cl_cmds - conn->cl_mark;
+        ++m_stat_pipe_cnt;
         conn->cl_mark = conn->cl_cmds;
     }
     // A search offset names the partial it was taken over; changed since, it names nothing.
@@ -3286,7 +3312,7 @@ static constexpr std::string_view wrongtype_msg =
     "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 static constexpr std::string_view oom_msg =
-    "OOM command not allowed when used memory > 'maxmemory'";
+    "OOM command not allowed when used memory > 'maxmemory'.";
 
 // A write the store refused, told apart by what the key holds: another type is
 // WRONGTYPE, and otherwise it was room, which Redis answers -OOM and which went
@@ -5449,6 +5475,60 @@ void cache_instance::batch_drop(client_connection* conn)
     // dropped.
 }
 
+bool cache_instance::ft_second_round(shard_batch& b, client_connection* conn)
+{
+    b.ft_rounds = false;
+    if (!conn) return false;
+    const size_t resp = b.resp ? 1 : 0;
+    bool sent = false;
+    std::array<bool, max_shards> asked{};
+    for (uint32_t si = 0; si < b.slots.size(); ++si)
+    {
+        auto& sl = b.slots[si];
+        if (!sl.tag.ft_round) continue;
+        sl.tag.ft_round = false;
+        const uint32_t n = static_cast<uint32_t>(sl.parts.size() / 2);
+        std::vector<std::string_view> blobs;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            const std::string_view p = sl.parts[k];
+            const size_t eol = p.find("\r\n");
+            size_t len = 0;
+            // A refusal or a shard that failed is the answer as it stands.
+            if (p.size() < 4 || p[0] != '$' || eol == std::string_view::npos ||
+                std::from_chars(p.data() + 1, p.data() + eol, len).ec != std::errc{} || eol + 2 + len + 2 != p.size())
+                break;
+            blobs.push_back(p.substr(eol + 2, len));
+        }
+        std::string raw;
+        if (blobs.size() != n || n != m_shard_n || !ext_gather_ft_global(blobs.data(), n, raw)) continue;
+        for (uint32_t sh = 0; sh < m_shard_n; ++sh)
+        {
+            if (sh == m_shard_i)
+            {
+                std::string produced;
+                run_local_raw(conn, raw, true, produced);
+                b.fill(si, n + sh, std::move(produced));
+                continue;
+            }
+            turn_crossing& tc = m_turn_cross[static_cast<size_t>(sh) * 2 + resp];
+            if (tc.payload.empty()) tc.payload.append(b.resp ? shard_batch_resp : shard_batch_text);
+            shard_frame_append(tc.payload, raw);
+            tc.targets.push_back(post_target{b.id, si, n + sh});
+            if (!asked[sh])
+            {
+                asked[sh] = true;
+                b.expect();
+            }
+            sent = true;
+        }
+    }
+    // Posted now, since the turn's own posting may already be behind it.
+    for (uint32_t sh = 0; sh < m_shard_n; ++sh)
+        if (asked[sh]) post_turn_crossing(sh * 2 + static_cast<uint32_t>(resp), true);
+    return sent;
+}
+
 void cache_instance::batch_finish(uint64_t id)
 {
     const auto it = m_batches.find(id);
@@ -5459,6 +5539,8 @@ void cache_instance::batch_finish(uint64_t id)
     // back through the channel and the next request waiting behind it runs.
     if (it->second.ticket != 0)
     {
+        if (SOCKETLEY_UNLIKELY(it->second.ft_rounds) && ft_second_round(it->second, m_request_conn.get()))
+            return;
         shard_batch b = std::move(it->second);
         m_batches.erase(it);
 
@@ -5485,6 +5567,8 @@ void cache_instance::batch_finish(uint64_t id)
         m_batches.erase(it);
         return;
     }
+    if (SOCKETLEY_UNLIKELY(it->second.ft_rounds) && ft_second_round(it->second, conn))
+        return;
     it->second.done = true;
 
     // Rendered from the oldest batch forward and only as far as the answered
@@ -7033,8 +7117,10 @@ void cache_instance::process_command_local(client_connection* conn, std::string_
                 return;
             }
             conn->in_exec = true;
+            const bool froze = m_store.freeze_clock();
             for (const auto& q : queued)
                 process_command_local(conn, q);
+            if (froze) m_store.thaw_clock();
             conn->in_exec = false;
             rb.append("end\n", 4);
             return;
@@ -9208,6 +9294,7 @@ bool cache_instance::flush_responses(client_connection* conn)
             if (n > 0)
             {
                 sent = static_cast<size_t>(n);
+                ++m_stat_writes;
                 SKL_TRACE_ADD(conn, writes, 1);
                 SKL_TRACE_ADD(conn, bytes_written, sent);
                 stat_add(m_stat_bytes_out, sent);
@@ -9242,6 +9329,8 @@ bool cache_instance::flush_responses(client_connection* conn)
         conn->write_iovs[0].iov_len  = conn->write_batch[0].size() - sent;
         conn->write_batch_count = 1;
         conn->write_pending = true;
+        if (sent == 0)
+            ++m_stat_writes;
 
         auto len = static_cast<uint32_t>(conn->write_iovs[0].iov_len);
         bool queued;
@@ -9386,6 +9475,7 @@ bool cache_instance::flush_plain(client_connection* conn)
 
     conn->write_batch_count = count;
     conn->write_pending = true;
+    ++m_stat_writes;
 
     bool queued;
     if (count == 1)
@@ -11507,6 +11597,15 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 append_unknown_command(rb, args, argc);
                 return;
             }
+            // A command that may grow the keyspace is refused while queueing once memory is over maxmemory and
+            // eviction frees none, and the refusal aborts the EXEC, as Redis checks it before queueing.
+            if (SOCKETLEY_UNLIKELY(m_store.get_max_memory() != 0) && !m_store.check_memory(0) &&
+                cache_flagged(args, argc, "denyoom"))
+            {
+                conn->multi_broken = true;
+                resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'.");
+                return;
+            }
             std::string framed;
             rebuild_resp(framed, args, argc);
             if (conn->multi_queue.size() >= client_connection::MULTI_MAX_CMDS
@@ -11605,6 +11704,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             std::string body;
             size_t at = 0;
             conn->in_exec = true;
+            // Every command of the transaction judges deadlines at its start, as Redis's do.
+            const bool froze = m_store.freeze_clock();
             ++m_hold_wakes;
             for (size_t i = 0; i < queued.size(); ++i)
             {
@@ -11615,12 +11716,15 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 else process_resp_command_local(conn, qa, counts[i]);
                 if (!rb.empty() && rb[0] == '-') note_error_reply(rb);
                 at += static_cast<size_t>(counts[i]);
+                // Each command's writes invalidate before the next one reads, as each does in Redis's EXEC.
+                if (SOCKETLEY_UNLIKELY(!m_tr_pending.empty() || m_tr_pending_all))
+                    tracking_writes_done(conn, !rb.empty() && rb[0] == '-');
                 // Under RESP3 each reply takes its own command's shape, as Redis 8's EXEC answers.
                 const uint32_t qh = fnv1a_lower(qa[0]);
                 // A tracker's reads inside the transaction count as outside it, CACHING's word lasting through it.
                 if (SOCKETLEY_UNLIKELY(conn->tracking) && !conn->tr_bcast && cache_flagged_readonly(qa, counts[i]) &&
                     (rb.empty() || rb[0] != '-') &&
-                    (conn->tr_optin ? conn->tr_caching == 1 : conn->tr_optout ? conn->tr_caching != 0 : true))
+                    tracking_takes(conn))
                     tracking_note_read(conn, qh, qa, counts[i]);
                 const bool three = SOCKETLEY_UNLIKELY(conn->resp_proto == 3) &&
                                    resp3::convert(rb, resp3_shape_of(qh, qa, counts[i]), body);
@@ -11628,9 +11732,15 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 rb.swap(held);
             }
             --m_hold_wakes;
+            if (froze) m_store.thaw_clock();
             conn->in_exec = false;
             resp::encode_array_header_into(rb, static_cast<int>(queued.size()));
             rb.append(body);
+            if (SOCKETLEY_UNLIKELY(!m_tr_deferred.empty()))
+            {
+                rb.append(m_tr_deferred);
+                m_tr_deferred.clear();
+            }
             return;
         }
     }
@@ -11660,7 +11770,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // A verb that makes the indexes grow is a write, refused as one is when the memory limit leaves no room.
         if (cache_ft::grows(args[0]) && !m_store.check_memory(0))
         {
-            resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
+            resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'.");
             return;
         }
         std::vector<std::string> doomed;
@@ -11736,7 +11846,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 // A key of another type is replaced, as Redis's SET replaces whatever the key held.
                 if (SOCKETLEY_UNLIKELY(!m_store.set(args[1], args[2])) && !set_any(args[1], args[2]))
                 {
-                    resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
+                    resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'.");
                     break;
                 }
                 rb.append(resp::RESP_OK, 5);
@@ -11935,7 +12045,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (newlen == cache_store::append_wrong_type)
                 resp::encode_error_code_into(rb, wrongtype_msg);
             else if (newlen == cache_store::append_denied)
-                resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'");
+                resp::encode_error_code_into(rb, "OOM command not allowed when used memory > 'maxmemory'.");
             else
             { resp::encode_integer_into(rb, static_cast<int64_t>(newlen)); repl(args, argc); }
             break;
@@ -12749,7 +12859,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                         auto t = m_store.type(args[1]);
                         if (t == "none" || t == "hash")
                             resp::encode_error_code_into(rb,
-                                "OOM command not allowed when used memory > 'maxmemory'");
+                                "OOM command not allowed when used memory > 'maxmemory'.");
                         else
                             resp::encode_error_code_into(rb, wrongtype_msg);
                         return;
@@ -13602,6 +13712,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             std::string err;
             const bool was_exec = conn->in_exec;
             conn->in_exec = true;
+            const bool froze = m_store.freeze_clock();
             ++m_script_depth;
             ++m_hold_wakes;
             const bool okrun = m_scripts.eval(
@@ -13611,6 +13722,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
                 rb, err);
             --m_hold_wakes;
             --m_script_depth;
+            if (froze) m_store.thaw_clock();
             conn->in_exec = was_exec;
             if (checked) core_c_script_end(*this);
             if (!okrun)
@@ -13886,6 +13998,11 @@ void cache_instance::script_command(client_connection* conn, std::span<std::stri
         ext_run_observed(conn, args.data(), static_cast<int>(args.size()), true);
     else
         process_resp_command_local(conn, args.data(), static_cast<int>(args.size()));
+    // A tracker's script is tracked by the reads it makes, as Redis tracks them, not by the keys it declared.
+    if (SOCKETLEY_UNLIKELY(conn->tracking) && !conn->tr_bcast && !args.empty() &&
+        (conn->response_buf.empty() || conn->response_buf[0] != '-') && tracking_takes(conn) &&
+        cache_flagged_readonly(args.data(), static_cast<int>(args.size())))
+        tracking_note_read(conn, fnv1a_lower(args[0]), args.data(), static_cast<int>(args.size()));
     reply.swap(conn->response_buf);
     conn->response_buf.swap(held);
 }
