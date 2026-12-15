@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "../runtime/runtime_definitions.h"   // max_shards
+#include "../util/string_fill.h"
 
 inline constexpr char shard_target_sep = '#';
 
@@ -18,7 +19,7 @@ inline std::string shard_target(std::string_view name, uint32_t index)
     char digits[10];
     const size_t n = static_cast<size_t>(std::to_chars(digits, digits + sizeof(digits), index).ptr - digits);
     std::string out;
-    out.resize_and_overwrite(name.size() + 1 + n, [&](char* p, size_t len) {
+    socketley::string_fill(out, name.size() + 1 + n, [&](char* p, size_t len) {
         std::memcpy(p, name.data(), name.size());
         p[name.size()] = shard_target_sep;
         std::memcpy(p + name.size() + 1, digits, n);

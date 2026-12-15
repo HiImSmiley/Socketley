@@ -6,6 +6,8 @@
 #include <cstring>
 #include <charconv>
 
+#include "../../shared/util/string_fill.h"
+
 // RESP2 protocol encoder/decoder for Redis compatibility
 // Auto-detect: first byte '*' = RESP mode, else plaintext
 
@@ -157,7 +159,7 @@ inline void encode_bulk_into(std::string& buf, std::string_view str)
         hdr[hn + 1] = '\n';
         hn += 2;
         const size_t at = buf.size();
-        buf.resize_and_overwrite(at + hn + sz + 2, [&](char* p, size_t n) {
+        socketley::string_fill(buf, at + hn + sz + 2, [&](char* p, size_t n) {
             if (hn == 4)
                 std::memcpy(p + at, hdr, 4);
             else
