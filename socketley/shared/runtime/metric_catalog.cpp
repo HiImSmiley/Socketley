@@ -111,10 +111,17 @@ constexpr family challenge_pages{"socketley_challenge_pages_total", kind::counte
 constexpr family challenge_answers{"socketley_challenge_answers_total", kind::counter,
                                     "Answers to a challenge's task, by result: solved, wrong, or expired (a task "
                                     "of this runtime's whose 5 minutes had passed)."};
+// Of the two below, a sharded runtime's figure is its busiest shard's, since each shard judges the clients it serves.
+constexpr family challenge_nets_hard{"socketley_challenge_networks_raised", kind::gauge,
+                                     "Networks asked more work now for the challenges they left unsolved."};
+constexpr family challenge_prints_hard{"socketley_challenge_fingerprints_raised", kind::gauge,
+                                       "TLS fingerprints asked more work now for the challenges they left unsolved."};
 #define SOCKETLEY_CHALLENGE_FIELDS \
     field{"challenge_pages", challenge_pages}, member("challenge_solved", challenge_answers, "result", "solved"), \
     member("challenge_wrong", challenge_answers, "result", "wrong"), \
-    member("challenge_expired", challenge_answers, "result", "expired")
+    member("challenge_expired", challenge_answers, "result", "expired"), \
+    field{"challenge_nets_hard", challenge_nets_hard, {}, {}, merge::max}, \
+    field{"challenge_prints_hard", challenge_prints_hard, {}, {}, merge::max}
 
 // ── storage ─────────────────────────────────────────────────────────────────
 

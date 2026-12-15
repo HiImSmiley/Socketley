@@ -729,16 +729,17 @@ std::string challenge::stats() const
 {
     if (!m_on)
         return {};
+    const auto raised = [](const std::unordered_map<std::string, net_count>& m) {
+        return std::to_string(std::count_if(m.begin(), m.end(), [](const auto& p) { return p.second.extra > 0; }));
+    };
     return "challenge_pages:" + std::to_string(m_c.pages) + "\nchallenge_solved:" + std::to_string(m_c.solved) +
            "\nchallenge_wrong:" + std::to_string(m_c.wrong) + "\nchallenge_expired:" + std::to_string(m_c.expired) +
            "\nchallenge_passed:" + std::to_string(m_c.passed) +
            "\nchallenge_crawlers:" + std::to_string(m_c.crawlers) + "\nchallenge_crawler_lookups:" +
            std::to_string(m_c.crawler_lookups) + "\nchallenge_crawlers_refused:" + std::to_string(m_c.crawlers_refused) +
            "\nchallenge_bits:" + std::to_string(base_bits + m_level) + "\nchallenge_prints_raised:" +
-           std::to_string(m_c.prints_raised) + "\nchallenge_prints_hard:" +
-           std::to_string(std::count_if(m_prints.begin(), m_prints.end(),
-                                        [](const auto& p) { return p.second.extra > 0; })) +
-           "\n";
+           std::to_string(m_c.prints_raised) + "\nchallenge_prints_hard:" + raised(m_prints) +
+           "\nchallenge_nets_hard:" + raised(m_nets) + "\n";
 }
 
 }   // namespace socketley::http

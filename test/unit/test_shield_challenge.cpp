@@ -7,11 +7,14 @@
 //   * a task with a forged MAC and an end in the past counted as expired, which would let anyone hide forgeries there
 //   * an expired answer ending its connection, or a wrong one keeping it
 //   * a solved, wrong or expired answer missing from socketley_challenge_answers_total, or under another label
+//   * a network asked more work with nothing in the stats or the catalog saying so, which let a harness read the base
+//     bits while its own network was asked six more
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
 #include "shared/http/challenge.h"
 #include "shared/runtime/metric_catalog.h"
+#include "shared/util/wall_clock.h"
 
 #include <map>
 #include <string>
@@ -149,5 +152,37 @@ TEST_CASE("the catalog writes solved, wrong and expired as results of one family
         CHECK(s.at("socketley_challenge_answers_total{result=solved}") == 1);
         CHECK(s.at("socketley_challenge_answers_total{result=wrong}") == 1);
         CHECK(s.count("socketley_challenge_pages_total") == 1);
+    }
+}
+
+TEST_CASE("a network asked more work is counted in the stats and the catalog, and one that is not is left out")
+{
+    challenge c;
+    c.set_secret("0123456789abcdef0123456789abcdef");
+    const std::string head = "GET / HTTP/1.1\r\nHost: site\r\nSec-Fetch-Mode: navigate\r\nUser-Agent: Mozilla/5.0\r\n\r\n";
+    const auto bits_of = [&](const char* peer) {
+        const auto a = c.decide(head, peer, false, "GET", "/");
+        REQUIRE_FALSE(a.pass);
+        const size_t at = a.body.find("data-b=\"");
+        REQUIRE(at != std::string::npos);
+        return std::stoi(a.body.substr(at + 8));
+    };
+    // Twenty-five pages and no answer from one /24, one page from another.
+    for (int i = 0; i < 25; ++i)
+        bits_of("198.51.100.7");
+    bits_of("203.0.113.9");
+    CHECK(c.stats().find("challenge_nets_hard:0\n") != std::string::npos);
+
+    c.judge_window(socketley::wall::now_ms_coarse() + 60'000);
+    CHECK(c.stats().find("challenge_nets_hard:1\n") != std::string::npos);
+    CHECK(bits_of("198.51.100.200") == static_cast<int>(challenge::base_bits) + 2);
+    CHECK(bits_of("203.0.113.9") == static_cast<int>(challenge::base_bits));
+
+    for (const auto type : {runtime_proxy, runtime_web})
+    {
+        CAPTURE(static_cast<int>(type));
+        const auto s = series_of(type, c.stats());
+        CHECK(s.at("socketley_challenge_networks_raised") == 1);
+        CHECK(s.at("socketley_challenge_fingerprints_raised") == 0);
     }
 }

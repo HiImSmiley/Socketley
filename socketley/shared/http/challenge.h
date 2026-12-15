@@ -99,6 +99,9 @@ public:
                  bool* expired = nullptr) const;
     // The answer to /.socketley/challenge's query from `net` at `now_s`, which decide() hands it at the wall clock.
     answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s, std::string_view ja4);
+    // The ten seconds' judgement of the level, each network and each fingerprint, once `now_ms` is a window on from
+    // the last; decide() calls it at the wall clock.
+    void judge_window(int64_t now_ms);
 
 private:
     // The week's key, derived from the secret once a week rather than once a request: this week's and last week's
@@ -108,7 +111,6 @@ private:
     std::string page(std::string_view task, uint32_t bits, std::string_view back) const;
     // What is known of a crawler's address: 0 nothing yet, 1 asked, 2 verified, 3 not one.
     int crawler_state(std::string_view crawler, const ip_block& addr, int64_t now_ms);
-    void judge_window(int64_t now_ms);
 
     bool m_on{false};
     bool m_crawlers{true};
