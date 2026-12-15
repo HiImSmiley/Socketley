@@ -405,6 +405,25 @@ eq "a stream of 200 blocks counts one when UNLINKed, one entry with a destroyed 
    "$(lz 'R del lzx; for j in $(seq 0 999); do echo "XADD lzx $j-1 f $j"; done | redis-cli -p $P; R xgroup create lzx g 0; R xreadgroup group g a count 2 streams lzx ">"; R unlink lzx')|$(lz 'R del lzy; R xadd lzy "*" a b; R xgroup create lzy g "\$"; R xgroup destroy lzy g; R unlink lzy')" "1|0"
 R config set stream-node-max-entries 100 >/dev/null
 
+echo "--- COMMAND GETKEYSANDFLAGS for SORT's STORE and a key count past the arguments, as Redis 8.12.2 answers ---"
+eq "SORT's source reads and its STORE key is overwritten" "$(R command getkeysandflags sort k1 store k2)" \
+   "k1|RO|access|k2|OW|update"
+eq "a ZINTERSTORE whose numkeys runs past its arguments names no keys" \
+   "$(R command getkeysandflags zinterstore zz 1443677133621497600 asdf)|$(R command getkeys zinterstore zz 3 a b)" \
+   "ERR Invalid arguments specified for command|ERR Invalid arguments specified for command"
+eq "and one inside them names them all" "$(R command getkeys zinterstore zz 2 a b)" "zz|a|b"
+
+echo "--- a glob past a thousand runs of stars matches nothing, as Redis 8.12.2's nesting limit answers ---"
+globs() {
+    local n=$1 k p
+    k=$(printf 'a%.0s' $(seq 1 "$n")); p=$(printf '*?%.0s' $(seq 1 "$n"))
+    R del "$k" >/dev/null; R set "$k" 1 >/dev/null
+    echo "$(R keys "$p" | grep -c a)/$(R keys "${p}*" | grep -c a)"
+    R del "$k" >/dev/null
+}
+eq "a thousand runs still match, with a trailing star too" "$(globs 1000)" "1/1"
+eq "a thousand and one do not" "$(globs 1001)" "0/0"
+
 echo ""
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && { echo "  OK"; exit 0; } || exit 1

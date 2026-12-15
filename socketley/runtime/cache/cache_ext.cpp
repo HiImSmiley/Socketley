@@ -678,7 +678,7 @@ const ext_cmd* ext_lookup(uint32_t h)
 
 bool cache_instance::ext_owns(uint32_t h)
 {
-    return ext_lookup(h) != nullptr;
+    return cache_command_meta(h).ext;
 }
 
 bool cache_instance::ext_writes(uint32_t h)
@@ -923,32 +923,44 @@ const resp_command_info* cache_command_info(std::string_view name)
     return it != index.end() && it->first == h ? it->second : nullptr;
 }
 
-int cache_command_arity(uint32_t h)
+std::atomic<const cache_meta_slot*> cache_meta_slots{nullptr};
+
+const cache_meta_slot* cache_meta_build()
 {
-    // Open addressing on the hash the dispatcher already has, so the check costs one probe and no string work.
-    struct entry
-    {
-        uint32_t h;
-        int32_t arity;
-    };
-    static constexpr uint32_t mask = 2047;
+    static constexpr uint32_t mask = (1u << cache_meta_bits) - 1;
     static const auto table = [] {
-        std::array<entry, mask + 1> t{};
+        std::array<cache_meta_slot, mask + 1> t{};
+        // Open addressing spread by a Fibonacci multiply; the first entry of a hash is the one asked, as the sorted
+        // tables' searches found it.
+        const auto slot = [&t](uint32_t key) -> cache_meta_slot& {
+            uint32_t i = (key * 0x9E3779B1u) >> (32 - cache_meta_bits);
+            while (t[i].v != 0 && t[i].h != key) i = (i + 1) & mask;
+            return t[i];
+        };
         for (const auto& c : resp_command_table)
         {
             if (c.name.find('|') != std::string_view::npos || c.arity == 0) continue;
-            uint32_t i = fnv1a(c.name) & mask;
-            while (t[i].arity != 0) i = (i + 1) & mask;
+            cache_meta_slot& e = slot(fnv1a(c.name));
+            if (e.v != 0) continue;
             // A container's count is its subcommand's to judge, so no count of arguments passes its entry.
-            t[i] = {fnv1a(c.name), c.help3.empty() ? c.arity : cache_arity_container};
+            e = {fnv1a(c.name), (c.help3.empty() ? c.arity : cache_arity_container) * 2};
+        }
+        // A command only the families know has no arity here, and its bit alone keeps the slot taken.
+        for (const ext_entry& x : ext_table())
+        {
+            cache_meta_slot& e = slot(x.h);
+            e.h = x.h;
+            e.v |= 1;
         }
         return t;
     }();
-    for (uint32_t i = h & mask;; i = (i + 1) & mask)
-    {
-        if (table[i].arity == 0) return 0;
-        if (table[i].h == h) return table[i].arity;
-    }
+    cache_meta_slots.store(table.data(), std::memory_order_release);
+    return table.data();
+}
+
+int cache_command_arity(uint32_t h)
+{
+    return cache_command_meta(h).arity;
 }
 
 namespace
@@ -1031,7 +1043,7 @@ bool cache_flagged(const std::string_view* args, int argc, std::string_view flag
 // The keys `args` names by its command's key specs (a container's subcommand by its own), appended to `out`; with
 // `writes_only` only those a spec says may be written.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
-                     std::vector<const resp_key_spec*>* specs)
+                     std::vector<const resp_key_spec*>* specs, bool* bad)
 {
     if (argc < 1) return;
     const resp_command_info* c = cache_command_info(args[0]);
@@ -1072,6 +1084,7 @@ void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::st
     // stay, so CMS.MERGE's destination still finds the shard that answers for it, as a standalone server would.
     size_t out0 = out.size(), specs0 = specs ? specs->size() : 0;
     const auto invalid = [&] {
+        if (bad) *bad = true;
         out.resize(out0);
         if (specs) specs->resize(specs0);
     };

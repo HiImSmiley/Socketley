@@ -818,10 +818,13 @@ public:
     void encoding_forget(std::string_view key)
     {
         if (__builtin_expect(!m_enc_held.empty(), 0))
-        {
-            m_enc_held.erase(std::string(key));
-            if (!m_enc_qlen.empty()) m_enc_qlen.erase(std::string(key));
-        }
+            encoding_drop(key);
+    }
+    // The rare half of encoding_forget, kept out of line so every write inlines only the emptiness test.
+    [[gnu::cold, gnu::noinline]] void encoding_drop(std::string_view key)
+    {
+        m_enc_held.erase(std::string(key));
+        if (!m_enc_qlen.empty()) m_enc_qlen.erase(std::string(key));
     }
     void encoding_forget_all()
     {

@@ -2,7 +2,9 @@
 // A qualified NAME rather than a new frame, so the request channel's tickets,
 // liveness and bounds still apply, and '#' cannot collide because
 // runtime_manager admits no such name.
+#include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -13,11 +15,15 @@ inline constexpr char shard_target_sep = '#';
 // `name` + '#' + index, cheap enough to build per crossing.
 inline std::string shard_target(std::string_view name, uint32_t index)
 {
+    char digits[10];
+    const size_t n = static_cast<size_t>(std::to_chars(digits, digits + sizeof(digits), index).ptr - digits);
     std::string out;
-    out.reserve(name.size() + 4);
-    out.append(name);
-    out.push_back(shard_target_sep);
-    out.append(std::to_string(index));
+    out.resize_and_overwrite(name.size() + 1 + n, [&](char* p, size_t len) {
+        std::memcpy(p, name.data(), name.size());
+        p[name.size()] = shard_target_sep;
+        std::memcpy(p + name.size() + 1, digits, n);
+        return len;
+    });
     return out;
 }
 

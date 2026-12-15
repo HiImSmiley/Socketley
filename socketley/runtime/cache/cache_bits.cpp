@@ -138,9 +138,10 @@ void cmd_bitpos(ext_ctx& c)
     if (c.n >= 4 && !pi64(c.a[3], start)) return c.out.not_int();
     if (c.n >= 5)
     {
+        // The unit is judged before the end, as Redis judges it, so a bad unit is a syntax error whatever the end says.
+        if (!unit_of(c, 5, bit, bad)) return;
         if (!pi64(c.a[4], end)) return c.out.not_int();
         end_given = true;
-        if (!unit_of(c, 5, bit, bad)) return;
     }
     const std::string* s = nullptr;
     if (!read_string(c, c.a[1], s)) return;

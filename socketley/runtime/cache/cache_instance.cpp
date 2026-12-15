@@ -10412,6 +10412,8 @@ bool cache_instance::process_resp(client_connection* conn)
         return fast == 1;
     };
 
+    // What was wrong with the bytes, set only on the way to the refusal that ends this loop, so it is built once here.
+    std::string bad_protocol;
     while (offset < conn->partial.size())
     {
         // Same cut as parse_text_lines makes, for the same reason and in the
@@ -10537,7 +10539,6 @@ bool cache_instance::process_resp(client_connection* conn)
         }
 
         // A quoted inline line: its words decoded into strings of their own, as Redis splits them.
-        std::string bad_protocol;
         if (SOCKETLEY_UNLIKELY(result == resp::parse_result::inline_quoted))
         {
             thread_local std::vector<std::string> words;
@@ -10893,8 +10894,15 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
 
     const uint32_t h = fnv1a_lower(args[0]);
 
-    // A count Redis refuses is refused here, before shards that would each refuse it are asked.
-    if (const int ar = cache_command_arity(h); SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar))
+    // A count Redis refuses is refused here, before shards that would each refuse it are asked; the table's word is
+    // kept from the connection's last command when it is the same verb, as the local path keeps it.
+    if (SOCKETLEY_UNLIKELY(conn->meta_h != h))
+    {
+        conn->meta_v = cache_command_word(h);
+        conn->meta_h = h;
+    }
+    const cache_cmd_meta meta{conn->meta_v >> 1, (conn->meta_v & 1) != 0};
+    if (const int ar = meta.arity; SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar))
     {
         std::string refusal;
         if (cache_arity_refused(refusal, args, argc))
@@ -10906,7 +10914,7 @@ void cache_instance::process_resp_command_routed(client_connection* conn,
     }
 
     // Redis 8's newer commands go where their keys are, by Redis's key specs; keyless ones run here.
-    if (SOCKETLEY_UNLIKELY(ext_owns(h)) && !conn->in_multi)
+    if (SOCKETLEY_UNLIKELY(meta.ext) && !conn->in_multi)
     {
         // A subcommand's count is refused here too, before its owner is asked something it would not read alike.
         if (argc >= 2)
@@ -11219,6 +11227,34 @@ static bool refused_in_script(uint32_t h)
 }
 #endif
 
+// EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT's argument as the milliseconds left, refused as Redis refuses it: not a
+// number, seconds that do not fit as milliseconds, or a relative time that runs past 2^63 from now.
+// Out of the dispatcher's frame, so a command that sets no expiry does not build it.
+static bool expire_left_ms(const std::string_view* args, std::string& rb, bool seconds, bool relative, int64_t& left,
+                           int64_t& unix_at)
+{
+    int64_t when = 0;
+    if (!parse_int_sv(args[2], when))
+    {
+        resp::encode_error_into(rb, "value is not an integer or out of range");
+        return false;
+    }
+    const int64_t now = socketley::wall::now_ms();
+    const bool bad = (seconds && (when > INT64_MAX / 1000 || when < INT64_MIN / 1000)) ||
+                     (relative && (seconds ? when * 1000 : when) > INT64_MAX - now);
+    if (bad)
+    {
+        std::string name(args[0]);
+        for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        resp::encode_error_into(rb, "invalid expire time in '" + name + "' command");
+        return false;
+    }
+    if (seconds) when *= 1000;
+    left = relative ? when : (when < INT64_MIN + now ? INT64_MIN : when - now);
+    unix_at = relative ? INT64_MIN : when;
+    return true;
+}
+
 void cache_instance::process_resp_command_local(client_connection* conn, std::string_view* args, int argc)
 {
     process_resp_command_local(conn, args, argc, argc > 0 ? fnv1a_lower(args[0]) : 0);
@@ -11234,7 +11270,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     ++conn->cl_cmds;
     conn->cl_cmd = verb;
     // A sibling's crossing of a RESP3 client's command: the verb carries the mark, and the families answer RESP3.
-    if (SOCKETLEY_UNLIKELY(args[0].size() > 1 && args[0][0] == '\x03'))
+    if (SOCKETLEY_UNLIKELY(m_shard_n > 1) && args[0].size() > 1 && args[0][0] == '\x03')
     {
         args[0].remove_prefix(1);
         const bool was = m_reply_r3;
@@ -11282,7 +11318,13 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     }
 
     // Redis's arity, refused before anything runs and before it counts as processed, as Redis refuses it.
-    if (const int ar = cache_command_arity(verb);
+    if (SOCKETLEY_UNLIKELY(conn->meta_h != verb))
+    {
+        conn->meta_v = cache_command_word(verb);
+        conn->meta_h = verb;
+    }
+    const cache_cmd_meta meta{conn->meta_v >> 1, (conn->meta_v & 1) != 0};
+    if (const int ar = meta.arity;
         SOCKETLEY_UNLIKELY(ar > 0 ? argc != ar : argc < -ar) && cache_arity_refused(conn->response_buf, args, argc))
     {
 #ifndef SOCKETLEY_NO_LUA
@@ -11481,32 +11523,6 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         return c == 1;
     };
 
-    // EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT's argument as the milliseconds left, refused as Redis refuses it: not a
-    // number, seconds that do not fit as milliseconds, or a relative time that runs past 2^63 from now.
-    // The absolute deadline EXPIREAT and PEXPIREAT named, set as given rather than through the relative ms.
-    int64_t expire_unix = INT64_MIN;
-    const auto expire_left_ms = [&](bool seconds, bool relative, int64_t& left) {
-        int64_t when = 0;
-        if (!parse_int_sv(args[2], when))
-        {
-            resp::encode_error_into(rb, "value is not an integer or out of range");
-            return false;
-        }
-        const int64_t now = socketley::wall::now_ms();
-        const bool bad = (seconds && (when > INT64_MAX / 1000 || when < INT64_MIN / 1000)) ||
-                         (relative && (seconds ? when * 1000 : when) > INT64_MAX - now);
-        if (bad)
-        {
-            std::string name(args[0]);
-            for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            resp::encode_error_into(rb, "invalid expire time in '" + name + "' command");
-            return false;
-        }
-        if (seconds) when *= 1000;
-        left = relative ? when : (when < INT64_MIN + now ? INT64_MIN : when - now);
-        expire_unix = relative ? INT64_MIN : when;
-        return true;
-    };
 
     // One place turns the store's three answers into a reply, because four
     // commands share them and INCR wording the overflow differently from
@@ -11578,17 +11594,16 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
         // clear it would be filed behind the mess.  redis-server answers
         // +RESET at once and then "EXEC without MULTI" -- the transaction is
         // gone, not queued.  Both protocols, because both have the queue.
-        // The commands Redis flags no-multi are refused while queueing, and the refusal aborts the EXEC.
-        if (conn->in_multi && (mh == fnv1a("sync") || mh == fnv1a("psync") || mh == fnv1a("save") ||
-                               mh == fnv1a("shutdown")))
-        {
-            conn->multi_broken = true;
-            resp::encode_error_into(rb, "Command not allowed inside a transaction");
-            return;
-        }
         if (conn->in_multi && mh != fnv1a("exec")
                            && mh != fnv1a("reset") && mh != fnv1a("quit"))
         {
+            // The commands Redis flags no-multi are refused while queueing, and the refusal aborts the EXEC.
+            if (mh == fnv1a("sync") || mh == fnv1a("psync") || mh == fnv1a("save") || mh == fnv1a("shutdown"))
+            {
+                conn->multi_broken = true;
+                resp::encode_error_into(rb, "Command not allowed inside a transaction");
+                return;
+            }
             // A command nobody here knows is refused at once, and the refusal aborts the EXEC, as in Redis.
             if (SOCKETLEY_UNLIKELY(cache_classify(mh) == cache_cmd_class::unknown) && !ext_owns(mh) &&
                 !cache_command_info(args[0]))
@@ -11826,7 +11841,7 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
     // Redis 8's newer commands, and the older ones answered there whole (COMMAND, CONFIG...): cache_ext.cpp.
     if (SOCKETLEY_UNLIKELY(!m_blocked.empty()) && !m_ext_waking)
         ext_note_ready(args, argc);
-    if (SOCKETLEY_UNLIKELY(ext_owns(cmd_hash)))
+    if (SOCKETLEY_UNLIKELY(meta.ext))
     {
         ext_command(conn, cmd_hash, args, argc);
         return;
@@ -12944,7 +12959,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             // says 1, and a caller whose TTL arithmetic came out at zero means
             // "gone now", not "this call was a mistake".
             int64_t ms = 0;
-            if (!expire_left_ms(true, true, ms)) return;
+            int64_t unix_at = INT64_MIN;
+            if (!expire_left_ms(args, rb, true, true, ms, unix_at)) return;
             if (!expire_gated(ms)) break;
             answered_expire(m_store.expire_in(args[1], ms, true));
             break;
@@ -13040,7 +13056,8 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
-            if (!expire_left_ms(false, true, ms)) return;
+            int64_t unix_at = INT64_MIN;
+            if (!expire_left_ms(args, rb, false, true, ms, unix_at)) return;
             if (!expire_gated(ms)) break;
             answered_expire(m_store.expire_in(args[1], ms, true));
             break;
@@ -13056,7 +13073,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
-            if (!expire_left_ms(true, false, ms)) return;
+            // The absolute deadline as given rather than through the relative ms.
+            int64_t expire_unix = INT64_MIN;
+            if (!expire_left_ms(args, rb, true, false, ms, expire_unix)) return;
             if (!expire_gated(ms)) break;
             answered_expire(m_store.expire_in(args[1], ms, true, expire_unix));
             break;
@@ -13066,7 +13085,9 @@ void cache_instance::process_resp_command_local(client_connection* conn, std::st
             if (argc < 3) { cache_arity_error(rb, args[0]); return; }
             if (m_mode == cache_mode_readonly) { resp::encode_error_into(rb, "readonly mode"); return; }
             int64_t ms = 0;
-            if (!expire_left_ms(false, false, ms)) return;
+            // The absolute deadline as given rather than through the relative ms.
+            int64_t expire_unix = INT64_MIN;
+            if (!expire_left_ms(args, rb, false, false, ms, expire_unix)) return;
             if (!expire_gated(ms)) break;
             answered_expire(m_store.expire_in(args[1], ms, true, expire_unix));
             break;

@@ -3,12 +3,12 @@
 #
 # ─── WHAT THIS EXISTS TO CATCH ─────────────────────────────────────────────
 #
-#   SYNC answers the dataset as an RDB file whose CRC-64 holds, then every write's effect as Redis 8.12 propagates
-#   it: relative deadlines made absolute (SET PXAT, PEXPIREAT), GETSET and INCRBYFLOAT as SET, GETDEL and a past
-#   deadline as DEL or UNLINK by the lazyfree switch, SPOP and the blocking and multi-key pops as what they popped, a
-#   transaction's or a script's effects inside MULTI and EXEC (one alone outside them, none at all for a write that
-#   changed nothing), a blocked pop a later push serves as its own unit after the push, PUBLISH, an expired key's or
-#   field's deletion at once, and SELECT before the first.  A real
+#   SYNC answers the dataset as an RDB file whose CRC-64 holds, then every write's effect as Redis 8.12 propagates it:
+#   relative deadlines made absolute (SET PXAT, PEXPIREAT), GETSET and INCRBYFLOAT as SET, GETDEL and a past deadline as
+#   DEL or UNLINK by the lazyfree switch, SPOP and the blocking and multi-key pops as what they popped, BZMOVE and
+#   BLMOVEM as the ZMOVE and LMOVEM EXACTLY they were, a transaction's or a script's effects inside MULTI and EXEC (one
+#   alone outside them, none at all for a write that changed nothing), a blocked pop a later push serves as its own unit
+#   after the push, PUBLISH, an expired key's or field's deletion at once, and SELECT before the first.  A real
 #   redis-server made a replica of the cache loads the file and follows the writes.  A sharded cache refuses SYNC, and
 #   SYNC, PSYNC and SAVE inside MULTI are refused while queueing and abort the EXEC.  Beside it: INFO's expired_keys
 #   counts a key found expired by a read, and PEXPIRETIME answers exactly the PEXPIREAT that set it.
@@ -340,6 +340,16 @@ bitfield_ro b get u8 0
 setbit b 100 1
 setrange b 2 zz
 append b q
+---
+pre flushall
+pre zadd src 1 a 2 b 3 c
+pre rpush ls 1 2 3 4 5
+bzmove src dst MAX 0 COUNT 2
+bzmove src dst MIN 0
+zmove src dst MIN
+blmovem ls ld left right 0 count 2 bulk
+blmovem ls ld right left 0 exactly 2 obo
+blmovem ls ld left left 0
 IN
 cat > "$WORK/gold" <<'GOLD'
 RDB checksum holds
@@ -536,6 +546,14 @@ bitfield b overflow fail incrby u8 0 10 incrby u4 8 1
 setbit b 100 1
 setrange b 2 zz
 append b q
+---
+RDB checksum holds
+SELECT 0
+ZMOVE src dst MAX COUNT 2
+ZMOVE src dst MIN
+LMOVEM ls ld left right EXACTLY 2 BULK
+LMOVEM ls ld right left EXACTLY 2 OBO
+LMOVEM ls ld left left EXACTLY 1 BULK
 ---
 GOLD
 python3 "$WORK/replstream.py" "$P" < "$WORK/cases" > "$WORK/got" 2>&1

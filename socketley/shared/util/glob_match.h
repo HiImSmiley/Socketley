@@ -40,6 +40,26 @@ namespace socketley
 inline bool glob_match(std::string_view pat, std::string_view str) noexcept
 {
     constexpr size_t none = static_cast<size_t>(-1);
+    // Redis recurses once per run of stars a match passes with text left, and past a thousand it answers no match.
+    if (pat.size() > 1000)
+    {
+        size_t runs = 0;
+        for (size_t i = 0; i < pat.size(); ++i)
+        {
+            if (pat[i] == '\\') ++i;
+            else if (pat[i] == '[')
+            {
+                while (i + 1 < pat.size() && pat[i + 1] != ']')
+                    i += pat[i + 1] == '\\' ? 2 : 1;
+                ++i;
+            }
+            else if (pat[i] == '*')
+            {
+                while (i + 1 < pat.size() && pat[i + 1] == '*') ++i;
+                if (i + 1 < pat.size() && ++runs > 1000) return false;
+            }
+        }
+    }
     size_t pi = 0, si = 0, star = none, star_si = 0;
     // Linear in the input, so a pattern built to backtrack stops here and matches nothing, as Redis's nesting limit does.
     size_t budget = 64 * (pat.size() + str.size()) + 4096;

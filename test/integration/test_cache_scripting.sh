@@ -233,16 +233,25 @@ want "and redis.call still reaches the store" "+OK" \
   '[["EVAL","return redis.call(\"set\",KEYS[1],\"v\")","1","sealed:k"]]'
 # The metatable alone is NOT the guard: rawset walks straight past __newindex,
 # and it did -- rawset(_G,"sneak",1) stored and the next script read it back.
-# table.insert(_G, x) is the same hole by number.  Every route needs a
-# REFERENCE to the globals table, so the name is taken away as well, and these
-# now fail on the argument rather than on the permission -- rawset on its own
-# name, since the sandbox that locks the library tables took it away too.
+# table.insert(_G, x) is the same hole by number.  rawset is gone by name, and
+# _G names the sealed table as in Redis, so the routes that remain refuse it as
+# Redis does, with the readonly error.
 want "rawset cannot reach the globals" "nil value" \
   '[["EVAL","rawset(_G, \"sneak\", 1) return 1","0"]]'
-want "nor can table.insert" "table expected" \
+want "nor can table.insert" "readonly table" \
   '[["EVAL","table.insert(_G, \"x\") return 1","0"]]'
-want "nor setmetatable" "table expected" \
+want "nor setmetatable" "readonly table" \
   '[["EVAL","setmetatable(_G, {}) return 1","0"]]'
+want "nor the metatable getmetatable shows" "readonly table" \
+  '[["EVAL","local g = getmetatable(_G) g.__index = {} return 1","0"]]'
+want "nor _G itself" "readonly table" \
+  '[["EVAL","_G = {} return 1","0"]]'
+want "nor a field of _G" "readonly table" \
+  '[["EVAL","_G.redis = 1 return 1","0"]]'
+want "_G reads as an empty table" '*0' \
+  '[["EVAL","return _G","0"]]'
+want "and reaches what the globals hold" "table" \
+  '[["EVAL","return type(_G.redis)","0"]]'
 want "and no value survived any of them" "nil" \
   '[["EVAL","return tostring(sneak)","0"]]'
 # KEYS and ARGV are the two tables every script shares by name, so a metatable
@@ -381,6 +390,10 @@ want "nor replace one of its functions" "readonly table" \
   '[["EVAL","coroutine.wrap = function() return 1 end return 1","0"]]'
 want "while coroutines themselves still run" ":7 |" \
   '[["EVAL","local co = coroutine.wrap(function() coroutine.yield(3) coroutine.yield(4) end) return co() + co()","0"]]'
+echo "--- 12. tostring hides where a value lives, as Redis 8.12's scripts do ---"
+want "a table, a function, a thread and cjson.null read opaque; __tostring and a number keep their text" \
+  "table: <opaque>,function: <opaque>,thread: <opaque>,userdata: <opaque>,mine,42" \
+  '[["EVAL","return table.concat({tostring({}), tostring(tostring), tostring(coroutine.create(function() end)), tostring(cjson.null), tostring(setmetatable({}, {__tostring = function() return \"mine\" end})), tostring(42)}, \",\")","0"]]'
 want "the cache answers after them" "PONG" '[["PING"]]'
 
 echo ""

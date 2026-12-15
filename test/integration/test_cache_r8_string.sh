@@ -404,6 +404,14 @@ eq "1e308 + 1e308 is past a double and inside a long double" "$(md5 "$(R incrbyf
 eq "and comes back down" "$(R incrbyfloat ldb -1e308 | cut -c1-12)" "999999999999"
 eq "an increment of 1e4000 is a long double's number" "$(md5 "$(R incrbyfloat ld4 1e4000)")|$(R strlen ld4)" "e04646b6a2575e5117baad4b1ea190e2|4000"
 eq "and its 4000 digits read back as one" "$(R incrbyfloat ld4 -1e4000)" "0"
+echo "--- BITPOS judges its unit before its end, as Redis 8.12.2 does ---"
+R del bps >/dev/null
+eq "a bad unit is a syntax error on a missing key, whatever the end says" \
+   "$(R bitpos bps 0 1 hello hello2)|$(R bitpos bps 0 0 1 hello)" "ERR syntax error|ERR syntax error"
+R set bps 1 >/dev/null
+eq "and on a string" "$(R bitpos bps 0 1 hello hello2)|$(R bitpos bps 0 0 1 hello)" "ERR syntax error|ERR syntax error"
+eq "a bad end beside a good unit is still not an integer" "$(R bitpos bps 0 0 x bit)" \
+   "ERR value is not an integer or out of range"
 eq "the cache is still there" "$(R ping)" "PONG"
 
 echo ""

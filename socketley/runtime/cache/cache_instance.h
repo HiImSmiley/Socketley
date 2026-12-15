@@ -408,6 +408,9 @@ struct client_connection
     uint64_t cl_since_ns{0}, cl_last_ns{0};
     // Its last command and subcommand by hash, and CLIENT's switches (NO-EVICT, NO-TOUCH, REPLY OFF/SKIP).
     uint32_t cl_cmd{0}, cl_sub{0};
+    // The command table's word for the last verb the dispatcher looked up, so a run of one command probes it once.
+    uint32_t meta_h{0};
+    int32_t  meta_v{0};
     uint8_t  cl_flags{0};
     // What CLIENT SETINFO and AUTH gave it, made by the first of them.
     std::unique_ptr<client_meta> cl_meta;

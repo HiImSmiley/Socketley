@@ -414,6 +414,26 @@ bool lua_to_resp(lua_State* L, int idx, std::string& out, size_t cap, int depth 
 
 }  // namespace
 
+// tostring as Redis 8.12's scripts have it: a table, function, thread or userdata without __tostring reads
+// "<type>: <opaque>", since its address would tell a script where the server keeps things.
+static int opaque_tostring(lua_State* L)
+{
+    luaL_checkany(L, 1);
+    const int t = lua_type(L, 1);
+    const bool referenced = t == LUA_TTABLE || t == LUA_TFUNCTION || t == LUA_TTHREAD || t == LUA_TUSERDATA ||
+                            t == LUA_TLIGHTUSERDATA;
+    if (referenced && !luaL_getmetafield(L, 1, "__tostring"))
+    {
+        lua_pushfstring(L, "%s: <opaque>", luaL_typename(L, 1));
+        return 1;
+    }
+    if (referenced) lua_pop(L, 1);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, 1);
+    lua_call(L, 1, 1);
+    return 1;
+}
+
 // ─── redis.call ─────────────────────────────────────────────────────────────
 
 int cache_script_engine::call_raising(lua_State* L)
@@ -558,6 +578,10 @@ void cache_script_engine::ensure_state()
     lua_call(L, 1, 0);
     // And cjson, cmsgpack and struct, the other three libraries a Redis script may count on.
     socketley::lua_redis::open(L, static_cast<size_t>(m_box.heap_max()));
+    // The original tostring stays the wrapper's upvalue, so scalars and __tostring keep their conversions.
+    lua_getglobal(L, "tostring");
+    lua_pushcclosure(L, &opaque_tostring, 1);
+    lua_setglobal(L, "tostring");
 
     // KEYS and ARGV are bound HERE, before the globals are sealed below, and
     // refilled per call thereafter.  Binding them lazily would mean the first

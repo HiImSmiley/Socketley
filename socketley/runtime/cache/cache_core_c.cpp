@@ -928,7 +928,17 @@ struct core_c
     {
         const uint64_t now = socketley::turn_clock::now_ns();
         const auto secs = [&](uint64_t t) { return t && now > t ? (now - t) / 1000000000ull : 0; };
-        const size_t subs = c->sub_count ? ci.m_store.subscriptions_of(c->fd, false).size() : 0;
+        // The names a client listens on are its memory, as Redis charges them to it, one copy however often named.
+        size_t names = 0, subs = 0;
+        if (c->sub_count)
+        {
+            const std::vector<std::string> ch = ci.m_store.subscriptions_of(c->fd, false);
+            subs = ch.size();
+            for (const std::string& n : ch) names += n.size();
+            for (const std::string& n : ci.m_store.subscriptions_of(c->fd, true)) names += n.size();
+        }
+        if (c->ssub_count)
+            for (const std::string& n : ci.m_store.ssubscriptions_of(c->fd)) names += n.size();
         const size_t psubs = c->sub_count > subs ? c->sub_count - subs : 0;
         std::string flags;
         const bool monitor = ci.m_xs && ci.m_xs->monitors.count(c->fd);
@@ -955,8 +965,12 @@ struct core_c
         const size_t oll = c->write_queue.size();
         const size_t omem = c->write_queue.bytes();
         const size_t rbs = std::max<size_t>(c->response_buf.capacity(), 1024);
-        const size_t tot = sizeof(client_connection) + c->partial.capacity() + c->response_buf.capacity() + omem +
-                           watched + c->client_name.size() + c->sub_count * 64;
+        // The reply buffer is charged as Redis's fixed 16 KiB one, or what it holds past that, so the room an emptied buffer
+        // keeps from an earlier large reply is not counted (an exception: rbs still shows it).
+        const size_t reply_mem = std::max<size_t>(obl, 16384);
+        // The query buffer is counted only while it holds something, where qbuf and qbuf-free say what it is.
+        const size_t tot = sizeof(client_connection) + (qbuf ? c->partial.capacity() : 0) + reply_mem +
+                           omem + watched + c->client_name.size() + names + (c->sub_count + c->ssub_count) * 64;
         const uint64_t pend = c->cl_cmds > c->cl_mark ? c->cl_cmds - c->cl_mark : 0;
         // A command is counted once it is done: the one asking, and one a blocked client waits in, are not yet.
         const uint64_t undone = (c == self ? 1 : 0) + (c->blocked ? 1 : 0);

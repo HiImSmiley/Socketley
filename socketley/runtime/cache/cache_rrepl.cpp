@@ -615,6 +615,20 @@ void cache_instance::rrepl_effects(const std::vector<std::string>& a, std::strin
         return;
     }
     if (h == fnv1a("blmove")) return out.push_back({"LMOVE", a[1], a[2], a[3], a[4]});
+    // BZMOVE goes out as the ZMOVE it was without its timeout, its COUNT kept, as Redis 8.12 rewrites it.
+    if (h == fnv1a("bzmove"))
+    {
+        if (!parsed || r.t != '*' || r.k.empty()) return;
+        if (a.size() == 7) return out.push_back({"ZMOVE", a[1], a[2], a[3], a[5], a[6]});
+        return out.push_back({"ZMOVE", a[1], a[2], a[3]});
+    }
+    // BLMOVEM goes out as an LMOVEM of EXACTLY the elements it moved, in its order, BULK when it named none.
+    if (h == fnv1a("blmovem"))
+    {
+        if (!parsed || r.t != '*' || r.k.empty()) return;
+        const bool obo = a.size() == 9 && ieq(a[8], "obo");
+        return out.push_back({"LMOVEM", a[1], a[2], a[3], a[4], "EXACTLY", std::to_string(r.k.size()), obo ? "OBO" : "BULK"});
+    }
     if (h == fnv1a("brpoplpush")) return out.push_back({"RPOPLPUSH", a[1], a[2]});
     if (h == fnv1a("lmpop") || h == fnv1a("blmpop") || h == fnv1a("zmpop") || h == fnv1a("bzmpop"))
     {

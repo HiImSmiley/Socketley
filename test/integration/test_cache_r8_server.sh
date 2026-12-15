@@ -403,6 +403,39 @@ out = subprocess.run(["redis-cli", "-p", sys.argv[1], "CLIENT", "LIST"], capture
 print(" ".join(w for l in out.splitlines() if "name=idler" in l for w in l.split() if w.startswith(("age=", "idle="))))
 PY
 )" "age=2 idle=0"
+eq "CLIENT LIST's tot-mem charges the names a client listens on once, and lets them go with it" \
+   "$(python3 - "$P" <<'PY'
+import socket, sys
+port = int(sys.argv[1]); name = b"x" * 50000
+def cmd(*a): return b"*%d\r\n" % len(a) + b"".join(b"$%d\r\n%s\r\n" % (len(x), x) for x in a)
+def reply(s, want):
+    b = b""
+    while len(b) < want: b += s.recv(65536)
+    return b
+def mem(c):
+    c.sendall(cmd(b"CLIENT", b"LIST")); b = c.recv(65536)
+    head, _, rest = b.partition(b"\r\n")
+    n = int(head[1:])
+    while len(rest) < n + 2: rest += c.recv(65536)
+    f = dict(w.split("=", 1) for l in rest[:n].decode().splitlines() if "name=listener" in l for w in l.split() if "=" in w)
+    return int(f["tot-mem"]) - int(f["qbuf"]) - int(f["qbuf-free"])
+c = socket.create_connection(("127.0.0.1", port))
+out = []
+for sub, unsub in ((b"SUBSCRIBE", b"UNSUBSCRIBE"), (b"PSUBSCRIBE", b"PUNSUBSCRIBE"), (b"SSUBSCRIBE", b"SUNSUBSCRIBE")):
+    s = socket.create_connection(("127.0.0.1", port))
+    s.sendall(cmd(b"CLIENT", b"SETNAME", b"listener")); reply(s, 5)
+    m0 = mem(c)
+    s.sendall(cmd(sub, name)); reply(s, 50000)
+    m1 = mem(c)
+    s.sendall(cmd(sub, name)); reply(s, 50000)
+    m2 = mem(c)
+    s.sendall(cmd(unsub, name)); reply(s, 50000)
+    m3 = mem(c)
+    out.append("%s %d %d %d" % (sub.decode().lower(), m1 - m0 >= 50000, abs(m2 - m1) <= 5000, abs(m3 - m0) <= 5000))
+    s.close()
+print("|".join(out))
+PY
+)" "subscribe 1 1 1|psubscribe 1 1 1|ssubscribe 1 1 1"
 eq "INFO search's dialect statistics: each dialect a query was parsed in since the flush, kept past a dropped index" \
    "$(redis-cli -p "$P" flushall >/dev/null; redis-cli -p "$P" ft.create dx schema t text >/dev/null; redis-cli -p "$P" ft.search dx x dialect 3 >/dev/null; redis-cli -p "$P" ft.search dx '@t:(' dialect 2 >/dev/null; redis-cli -p "$P" ft.create dy schema t text >/dev/null; redis-cli -p "$P" ft.dropindex dx >/dev/null; redis-cli -p "$P" info search | tr -d '\r' | grep -a '^search_dialect_' | paste -sd'|'),$(redis-cli -p "$P" flushall >/dev/null; redis-cli -p "$P" ft.create dz schema t text >/dev/null; redis-cli -p "$P" info search | tr -d '\r' | grep -a '^search_dialect_' | paste -sd'|')" \
    "search_dialect_1:0|search_dialect_2:0|search_dialect_3:1|search_dialect_4:0,search_dialect_1:0|search_dialect_2:0|search_dialect_3:0|search_dialect_4:0"

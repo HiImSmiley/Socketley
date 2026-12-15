@@ -140,10 +140,36 @@ inline void encode_integer_into(std::string& buf, int64_t n)
 
 inline void encode_bulk_into(std::string& buf, std::string_view str)
 {
-    // Fast path for single-digit lengths, which covers values up to 9 bytes
-    // and avoids to_chars.
     size_t sz = str.size();
-    if (__builtin_expect(sz <= 9, 1))
+    // A value that lives in the buffer itself would move when it grows, so only one from elsewhere is written in place.
+    const bool apart = reinterpret_cast<uintptr_t>(str.data()) - reinterpret_cast<uintptr_t>(buf.data()) >= buf.capacity();
+    if (__builtin_expect(apart, 1))
+    {
+        // Header, value and end written in place behind one growth check, which three appends made three times.
+        char hdr[24];
+        hdr[0] = '$';
+        size_t hn = 2;
+        if (__builtin_expect(sz <= 9, 1))
+            hdr[1] = static_cast<char>('0' + sz);
+        else
+            hn = static_cast<size_t>(std::to_chars(hdr + 1, hdr + sizeof(hdr) - 2, sz).ptr - hdr);
+        hdr[hn] = '\r';
+        hdr[hn + 1] = '\n';
+        hn += 2;
+        const size_t at = buf.size();
+        buf.resize_and_overwrite(at + hn + sz + 2, [&](char* p, size_t n) {
+            if (hn == 4)
+                std::memcpy(p + at, hdr, 4);
+            else
+                std::memcpy(p + at, hdr, hn);
+            std::memcpy(p + at + hn, str.data(), sz);
+            p[n - 2] = '\r';
+            p[n - 1] = '\n';
+            return n;
+        });
+        return;
+    }
+    if (sz <= 9)
     {
         char hdr[4] = { '$', static_cast<char>('0' + sz), '\r', '\n' };
         buf.append(hdr, 4);

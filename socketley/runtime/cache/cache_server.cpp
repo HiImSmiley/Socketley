@@ -334,7 +334,9 @@ void cmd_command(ext_ctx& c)
             return c.out.err("ERR Invalid number of arguments specified for command");
         std::vector<std::string_view> keys;
         std::vector<const resp_key_spec*> specs;
-        cache_spec_keys(c.a + 2, argc, keys, false, &specs);
+        bool bad = false;
+        cache_spec_keys(c.a + 2, argc, keys, false, &specs, &bad);
+        if (bad) return c.out.err("ERR Invalid arguments specified for command");
         if (keys.empty())
         {
             if (e->nspecs == 0) return c.out.err("ERR The command has no key arguments");
@@ -375,8 +377,12 @@ void cmd_command(ext_ctx& c)
             if (!flags) { c.out.bulk(keys[ki]); continue; }
             c.out.arr(2);
             c.out.bulk(keys[ki]);
+            // SORT's STORE key has no spec Redis can write down, and its sortGetKeys flags it OW update.
+            std::string_view kf = varflags;
+            if (kf.empty())
+                kf = (verb == "sort" && ki == 1) || ki >= specs.size() ? std::string_view("OW update") : specs[ki]->sflags;
             std::vector<std::string_view> fl;
-            for (std::string_view f = varflags.empty() ? specs[ki]->sflags : std::string_view(varflags); !f.empty();)
+            for (std::string_view f = kf; !f.empty();)
             {
                 const size_t sp = f.find(' ');
                 fl.push_back(f.substr(0, sp));

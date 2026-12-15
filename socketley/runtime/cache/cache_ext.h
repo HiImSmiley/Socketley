@@ -5,6 +5,7 @@
 // the same way.  And the reply writer every new command answers through, which writes RESP3's own types where the
 // connection asked for them, so a reply whose RESP3 form is not RESP2's reshaped (TS.INFO, VSIM WITHSCORES, FT.*) is
 // written once, right.
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -207,8 +208,42 @@ struct resp_command_info;
 const resp_command_info* cache_command_info(std::string_view name);
 // Redis's arity of the command whose lower-case name hashes to `h` (fnv1a), 0 when the table has no such command,
 // and cache_arity_container for a command with subcommands.
-inline constexpr int cache_arity_container = 0x7fffffff;
+inline constexpr int cache_arity_container = 0x3fffffff;
 int cache_command_arity(uint32_t h);
+// What the dispatcher asks of a command's hash once: its arity as cache_command_arity gives it, and whether
+// cache_ext.cpp answers it (ext_owns), from one table so a command pays one probe for both.
+struct cache_cmd_meta
+{
+    int arity;
+    bool ext;
+};
+// A slot of that table: the hash, and the arity twice over plus the ext bit, 0 in a slot nothing took.
+struct cache_meta_slot
+{
+    uint32_t h;
+    int32_t v;
+};
+inline constexpr uint32_t cache_meta_bits = 12;
+// The table once built, and what builds it on the first command (cache_ext.cpp).
+extern std::atomic<const cache_meta_slot*> cache_meta_slots;
+[[gnu::cold, gnu::noinline]] const cache_meta_slot* cache_meta_build();
+// The slot's word for `h` (arity twice over plus the ext bit), inline, so the dispatcher's probe is a multiply, a load
+// and a compare, with no call and no guard of a static.
+inline int32_t cache_command_word(uint32_t h)
+{
+    const cache_meta_slot* t = cache_meta_slots.load(std::memory_order_acquire);
+    if (__builtin_expect(t == nullptr, 0)) t = cache_meta_build();
+    for (uint32_t i = (h * 0x9E3779B1u) >> (32 - cache_meta_bits);; i = (i + 1) & ((1u << cache_meta_bits) - 1))
+    {
+        const int32_t v = t[i].v;
+        if (v == 0 || t[i].h == h) return v;
+    }
+}
+inline cache_cmd_meta cache_command_meta(uint32_t h)
+{
+    const int32_t v = cache_command_word(h);
+    return {v >> 1, (v & 1) != 0};
+}
 // Redis's refusal of a command whose count of arguments its entry, or its subcommand's, does not allow; false when
 // the count is allowed or the table does not know it.
 bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc);
@@ -217,9 +252,10 @@ bool cache_arity_refused(std::string& rb, const std::string_view* args, int argc
 uint64_t cache_rss_bytes();
 void cache_arity_error(std::string& rb, std::string_view name);
 struct resp_key_spec;
-// The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given.
+// The keys a command names, by Redis's key specs, and the spec each came from when `specs` is given; `bad` is set
+// when a spec ran past the arguments, which COMMAND GETKEYS refuses where routing keeps the keys found before it.
 void cache_spec_keys(const std::string_view* args, int argc, std::vector<std::string_view>& out, bool writes_only,
-                     std::vector<const resp_key_spec*>* specs = nullptr);
+                     std::vector<const resp_key_spec*>* specs = nullptr, bool* bad = nullptr);
 // RESTORE's last argument in a follower's and a journal's copy of a module type: keep what ties it to other keys.
 inline constexpr std::string_view cache_restore_whole = "\x01whole";
 // Whether Redis's table flags a command readonly (a container's subcommand by its own entry), which is what makes
