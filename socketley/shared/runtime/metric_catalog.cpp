@@ -105,6 +105,17 @@ constexpr family quic_rtt{"socketley_quic_rtt_seconds", kind::histogram,
     field{"quic_retries", quic_retries}, field{"quic_packets_lost", quic_lost}, \
     field{"quic_bytes_received", quic_received}, field{"quic_bytes_sent", quic_sent}, field{"quic_rtt", quic_rtt}
 
+// ── --challenge, of a proxy and a web runtime: one family a figure for both, which /metrics writes under one head.
+constexpr family challenge_pages{"socketley_challenge_pages_total", kind::counter,
+                                  "Challenge pages a runtime sent instead of the page asked for."};
+constexpr family challenge_answers{"socketley_challenge_answers_total", kind::counter,
+                                    "Answers to a challenge's task, by result: solved, wrong, or expired (a task "
+                                    "of this runtime's whose 5 minutes had passed)."};
+#define SOCKETLEY_CHALLENGE_FIELDS \
+    field{"challenge_pages", challenge_pages}, member("challenge_solved", challenge_answers, "result", "solved"), \
+    member("challenge_wrong", challenge_answers, "result", "wrong"), \
+    member("challenge_expired", challenge_answers, "result", "expired")
+
 // ── storage ─────────────────────────────────────────────────────────────────
 
 constexpr family storage_requests{"socketley_storage_requests_total", kind::counter,
@@ -346,6 +357,7 @@ constexpr field client_fields[] = {
 
 constexpr field proxy_fields[] = {
     SOCKETLEY_QUIC_FIELDS,
+    SOCKETLEY_CHALLENGE_FIELDS,
     gauge("backend_connections", "socketley_proxy_backend_connections", "Connections a proxy holds to its backends now."),
     gauge("backends", "socketley_proxy_backends", "Backends a proxy was given.", merge::first),
     gauge("declared_routes", "socketley_proxy_declared_routes", "Routes a proxy enforces out of what its backends declared.",
@@ -761,6 +773,7 @@ constexpr field mcp_fields[] = {
 };
 
 constexpr field web_fields[] = {
+    SOCKETLEY_CHALLENGE_FIELDS,
     counter("requests", "socketley_web_requests_total", "Requests a web runtime answered."),
     counter("not_modified", "socketley_web_not_modified_total", "Requests answered 304, the browser's copy still the file."),
     counter("not_found", "socketley_web_not_found_total", "Requests for an address no file answers."),

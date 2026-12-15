@@ -1134,6 +1134,32 @@ project "test_shield_ja4"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Test: what --challenge counts an answer as, and the catalog's series of it ───
+
+project "test_shield_challenge"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+    links_core()
+    includedirs { "thirdparty/doctest", "socketley" }
+    files { "test/unit/test_shield_challenge.cpp" }
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Tests: the search library ───
 --
 -- shared/search/ with the little of shared/util it reads, nothing of the daemon.

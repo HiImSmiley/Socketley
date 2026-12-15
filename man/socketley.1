@@ -7262,6 +7262,11 @@ one that leaves more than 50 tasks and more than half of its own unsolved in
 ten seconds is asked up to 4 bits more wherever it comes from, and the report
 carries the fingerprint.
 Each task is good for 5 minutes and once.
+An answer to a task whose 5 minutes have passed counts as
+.BR challenge_expired ,
+not
+.BR challenge_wrong ,
+and only a wrong one ends its connection.
 A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot
 passes when its address's reverse name is one of that search engine's and the
 name's addresses hold it, as each documents; asked first, it is answered 503
@@ -24513,6 +24518,11 @@ is reported to its
 as
 .BR challenge .
 Each task is good for 5 minutes and once.
+An answer to a task whose 5 minutes have passed counts as
+.BR challenge_expired ,
+not
+.BR challenge_wrong ,
+and only a wrong one ends its connection.
 A client that says it is Googlebot, Bingbot, DuckDuckBot, Applebot or YandexBot
 passes when its address's reverse name is one of that search engine's and the
 name's addresses hold it, as each documents; asked first, it is answered 503

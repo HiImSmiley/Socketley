@@ -73,7 +73,8 @@ public:
     struct counters
     {
         uint64_t pages{0}, solved{0}, wrong{0}, passed{0}, crawlers{0}, crawler_lookups{0}, crawlers_refused{0};
-        uint64_t prints_raised{0};
+        // Answers to a task this gate made whose time ran out: a slow solver, not a wrong one, and counted apart.
+        uint64_t prints_raised{0}, expired{0};
     };
     const counters& counted() const { return m_c; }
     std::string stats() const;
@@ -93,7 +94,11 @@ public:
     std::string make_cookie(const ip_block& net, int64_t now_s, uint32_t bits) const;
     bool cookie_ok(std::string_view value, const ip_block& net, int64_t now_s) const;
     std::string make_task(const ip_block& net, int64_t now_s, uint32_t bits) const;
-    bool task_ok(std::string_view task, const ip_block& net, int64_t now_s, uint32_t& bits) const;
+    // A false for a task this gate made for `net` whose end has passed sets `*expired`, where given.
+    bool task_ok(std::string_view task, const ip_block& net, int64_t now_s, uint32_t& bits,
+                 bool* expired = nullptr) const;
+    // The answer to /.socketley/challenge's query from `net` at `now_s`, which decide() hands it at the wall clock.
+    answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s, std::string_view ja4);
 
 private:
     // The week's key, derived from the secret once a week rather than once a request: this week's and last week's
@@ -101,7 +106,6 @@ private:
     const crypto::hmac_sha256_key& key_of(int64_t epoch) const;
     void forget_weeks() { m_weeks[0].epoch = m_weeks[1].epoch = -1; }
     std::string page(std::string_view task, uint32_t bits, std::string_view back) const;
-    answer verify(std::string_view query, const ip_block& net, bool tls, int64_t now_s, std::string_view ja4);
     // What is known of a crawler's address: 0 nothing yet, 1 asked, 2 verified, 3 not one.
     int crawler_state(std::string_view crawler, const ip_block& addr, int64_t now_ms);
     void judge_window(int64_t now_ms);

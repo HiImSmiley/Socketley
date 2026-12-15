@@ -373,19 +373,29 @@ bool challenge::split_task(std::string_view v, int64_t& epoch, int64_t& end, uin
            nonce.size() == 16 && mac.size() == 24 && hexy(nonce) && hexy(mac);
 }
 
-bool challenge::task_ok(std::string_view task, const ip_block& net, int64_t now_s, uint32_t& bits) const
+bool challenge::task_ok(std::string_view task, const ip_block& net, int64_t now_s, uint32_t& bits,
+                        bool* expired) const
 {
     int64_t epoch = 0, end = 0;
     std::string_view nonce, mac;
     if (!m_on || !split_task(task, epoch, end, bits, nonce, mac))
         return false;
     const int64_t this_week = now_s / week_s;
-    if ((epoch != this_week && epoch != this_week - 1) || end < now_s || end > now_s + task_s + 60)
+    if ((epoch != this_week && epoch != this_week - 1) || end > now_s + task_s + 60)
         return false;
     const std::string_view body = task.substr(0, task.size() - mac.size() - 1);
     const std::string want =
         hex_encode(key_of(epoch).sign("task|" + std::string(body) + "|" + net_text(network_of(net))).substr(0, 12));
-    return equal_mac(want, mac);
+    if (!equal_mac(want, mac))
+        return false;
+    // Only a task whose MAC holds is called expired, so a forged end in the past is wrong like any other forgery.
+    if (end < now_s)
+    {
+        if (expired)
+            *expired = true;
+        return false;
+    }
+    return true;
 }
 
 bool challenge::solves(std::string_view task, std::string_view counter, uint32_t bits)
@@ -572,10 +582,18 @@ challenge::answer challenge::verify(std::string_view query, const ip_block& clie
     const std::string back = safe_back(percent_decode(query_value(query, "r")));
     uint32_t bits = 0;
     const std::string net = net_text(network_of(client));
-    if (!task_ok(task, client, now_s, bits) || !solves(task, counter, bits) || m_taken.contains(std::string(task)))
+    bool expired = false;
+    if (!task_ok(task, client, now_s, bits, &expired) || !solves(task, counter, bits) ||
+        m_taken.contains(std::string(task)))
     {
-        ++m_c.wrong;
-        a.close = true;
+        // An expired task is a slow browser's, kept on its connection for the fresh task it is sent back to fetch.
+        if (expired)
+            ++m_c.expired;
+        else
+        {
+            ++m_c.wrong;
+            a.close = true;
+        }
         // Sent back to the page it came from, whose next load gives a fresh task.
         a.status = "303 See Other";
         a.headers = "Location: " + back + "\r\nCache-Control: no-store\r\n";
@@ -712,7 +730,8 @@ std::string challenge::stats() const
     if (!m_on)
         return {};
     return "challenge_pages:" + std::to_string(m_c.pages) + "\nchallenge_solved:" + std::to_string(m_c.solved) +
-           "\nchallenge_wrong:" + std::to_string(m_c.wrong) + "\nchallenge_passed:" + std::to_string(m_c.passed) +
+           "\nchallenge_wrong:" + std::to_string(m_c.wrong) + "\nchallenge_expired:" + std::to_string(m_c.expired) +
+           "\nchallenge_passed:" + std::to_string(m_c.passed) +
            "\nchallenge_crawlers:" + std::to_string(m_c.crawlers) + "\nchallenge_crawler_lookups:" +
            std::to_string(m_c.crawler_lookups) + "\nchallenge_crawlers_refused:" + std::to_string(m_c.crawlers_refused) +
            "\nchallenge_bits:" + std::to_string(base_bits + m_level) + "\nchallenge_prints_raised:" +
