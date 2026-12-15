@@ -18,6 +18,7 @@
 #include "../../shared/util/logging.h"
 #include "../../shared/util/random_id.h"
 #include "../../shared/util/wall_clock.h"
+#include "../../shared/ipc/shard_target.h"
 #include "../../shared/runtime/runtime_manager.h"
 
 namespace socketley::storage
@@ -108,8 +109,13 @@ bool storage_run::serve_rpc(uint64_t ticket, std::string_view payload)
     }
     ++m_c.requests;
     runtime_instance::stat_add(m_owner.m_stat_total_messages, 1);
-    // Who asks, as the channel stamped it: the daemon (empty), or a runtime by its name (share_P76 H9).
-    const std::string from(request_channel::serving().from);
+    // Who asks, as the channel stamped it: the daemon (empty), or a runtime by its name (share_P76 H9), a shard as its
+    // runtime, so a bucket one shard made is its siblings' too and its tag holds no '#', which S3 refuses in a value.
+    std::string from(request_channel::serving().from);
+    std::string_view base;
+    uint32_t shard = 0;
+    if (parse_shard_target(from, base, shard))
+        from.resize(base.size());
     // The users and their passwords' hashes go to the daemon and to an identity provider, and to no other runtime.
     if (rq.kind == op::users && !from.empty())
     {
