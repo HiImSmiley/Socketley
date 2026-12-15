@@ -323,6 +323,12 @@ fuzz_corpus_of() {
         fuzz_ws_reassembly)  corpus=wsreassembly ;;
         fuzz_resp_dispatch)  corpus=respdispatch ;;
         fuzz_cache_rules)    corpus=cacherules ;;
+        fuzz_search_redis)   corpus=searchredis ;;
+        fuzz_json_path)      corpus=jsonpath ;;
+        fuzz_vset_filter)    corpus=vsetfilter ;;
+        fuzz_prob)           corpus=prob ;;
+        fuzz_rdb_payload)    corpus=rdbpayload ;;
+        fuzz_ts_label_filter) corpus=tslabelfilter ;;
         fuzz_sieve_budget)   corpus=sievebudget ;;
         fuzz_link_mux)     corpus=tunnelmux ;;
         fuzz_noise)          corpus=noise ;;

@@ -1074,9 +1074,8 @@ TEST_CASE("waiters answered together are each called once, in order, sync after 
         std::vector<int> want;
         for (int i = 0; i < batches; ++i)
         {
-            std::string b = batch_of({"v" + std::to_string(next)});
             sl::log::appended out;
-            REQUIRE(l->append(b.data(), static_cast<uint32_t>(b.size()), 0, 0, false, nullptr, out));
+            REQUIRE(l->append_copy(batch_of({"v" + std::to_string(next)}), 0, out));
             const int id = next++;
             want.push_back(id);
             l->when_durable(out.last + 1, [&calls, id](bool ok) { calls.push_back(ok ? id : -1 - id); });

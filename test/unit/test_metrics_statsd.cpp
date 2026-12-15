@@ -28,6 +28,12 @@ void* operator new(size_t n)
         return p;
     throw std::bad_alloc();
 }
+// The nothrow form too, which stable_sort's buffer takes, so its delete below frees what this malloc gave.
+void* operator new(size_t n, const std::nothrow_t&) noexcept
+{
+    ++g_allocations;
+    return std::malloc(n ? n : 1);
+}
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 void operator delete(void* p) noexcept { std::free(p); }
