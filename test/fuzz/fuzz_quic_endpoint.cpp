@@ -21,6 +21,9 @@ namespace q = socketley::quic;
 tls_context::tls_context() {}
 tls_context::~tls_context() {}
 bool tls_context::init_server(std::string_view, std::string_view, std::string_view) { return false; }
+// And what a refused hello reports, which a target with no names to refuse never reaches.
+bool tls_context::turned_away(SSL*) { return false; }
+std::string_view tls_context::ja4(SSL*) { return {}; }
 // And of the ring, which an endpoint without one (loop null) never calls.
 void event_loop::close_fd(int) {}
 bool event_loop::submit_recvmsg(int, struct msghdr*, io_request*, bool) { return false; }
