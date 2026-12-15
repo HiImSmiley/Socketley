@@ -164,7 +164,7 @@ inline void encode_bulk_into(std::string& buf, std::string_view str)
                 std::memcpy(p + at, hdr, 4);
             else
                 std::memcpy(p + at, hdr, hn);
-            std::memcpy(p + at + hn, str.data(), sz);
+            if (sz) std::memcpy(p + at + hn, str.data(), sz);
             p[n - 2] = '\r';
             p[n - 1] = '\n';
             return n;

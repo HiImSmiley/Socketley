@@ -134,16 +134,20 @@ s = socket.create_connection(("127.0.0.1", port), timeout=10); buf = b""
 def cmd(*parts):
     s.sendall(b"*%d\r\n" % len(parts) + b"".join(b"$%d\r\n%s\r\n" % (len(p), p) for p in parts))
     return reply()
+def more():
+    d = s.recv(1 << 20)
+    if not d: sys.exit("the cache closed the connection")
+    return d
 def reply():
     global buf
-    while b"\r\n" not in buf: buf += s.recv(1 << 20)
+    while b"\r\n" not in buf: buf += more()
     line, _, buf = buf.partition(b"\r\n")
     t = line[:1]
     if t == b"*": return [reply() for _ in range(int(line[1:]))]
     if t == b"$":
         n = int(line[1:])
         if n < 0: return None
-        while len(buf) < n + 2: buf += s.recv(1 << 20)
+        while len(buf) < n + 2: buf += more()
         v, buf = buf[:n], buf[n + 2:]
         return v
     return line

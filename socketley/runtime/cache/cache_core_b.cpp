@@ -870,6 +870,8 @@ void zmpop(ext_ctx& c, bool block)
     const int ni = block ? 2 : 1;
     int64_t numkeys = 0;
     if (!range_long(c.out, c.a[ni], 1, INT64_MAX, numkeys, "numkeys should be greater than 0")) return;
+    // More keys than arguments is the syntax error the index below would find, said before the sum can overflow.
+    if (numkeys >= c.n) return c.out.syntax();
     const int64_t wi = ni + numkeys + 1;
     if (wi >= c.n) return c.out.syntax();
     bool max = false;
