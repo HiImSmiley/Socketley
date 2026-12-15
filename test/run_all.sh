@@ -288,6 +288,7 @@ fuzz_corpus_of() {
         fuzz_http_request)   corpus=http ;;
         fuzz_http_response)  corpus=httpresp ;;
         fuzz_http_codecs)    corpus=httpcodecs ;;
+        fuzz_idp_upstream)   corpus=idpupstream ;;
         fuzz_cache_ops)      corpus=cache ;;
         fuzz_client_ops)     corpus=client ;;
         fuzz_server_ops)     corpus=server ;;
