@@ -94,7 +94,10 @@ EOF
     note_dispatcher
     bt=$(ls /usr/lib/linux-tools-*/bpftool 2>/dev/null | tail -1)
     # What the other program saw from 10.83.0.$1.
-    seen() { "$bt" -j map lookup name other_seen key "$1" 0 0 0 2>/dev/null | python3 -I -c 'import json,sys; v = json.load(sys.stdin)["value"]; print(v if isinstance(v, int) else int.from_bytes(bytes(int(b, 16) for b in v), "little"))'; }
+    # This run's map by its id: a dispatcher an earlier run left pinned keeps a map of the same name, and a name then
+    # matches two.
+    sid=$("$bt" -j map show 2>/dev/null | python3 -I -c 'import json,sys; print(max((m["id"] for m in json.load(sys.stdin) if m.get("name") == "other_seen"), default=""))')
+    seen() { "$bt" -j map lookup id "$sid" key "$1" 0 0 0 2>/dev/null | python3 -I -c 'import json,sys; v = json.load(sys.stdin)["value"]; print(v if isinstance(v, int) else int.from_bytes(bytes(int(b, 16) for b in v), "little"))'; }
     # Whether a component of worker $1 is loaded; another test's shields on the box have pids of their own.
     comp() { "$bt" prog show 2>/dev/null | grep -qE "name skl_sh_$1( |$)" && echo yes || echo no; }
 
