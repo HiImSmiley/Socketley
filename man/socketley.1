@@ -18363,9 +18363,12 @@ go to it, and closed after 30 seconds without one. A target given as
 .IB zone = target
 holds for the names in that zone, and the targets after it without a zone go
 with it; a target before any zone holds for every name. The longest zone that
-holds a name wins:
+holds a name wins. With
+.br
+.nf
 .B "\-\-forward tls://9.9.9.9#dns.quad9.net,fritz.box=192.168.1.1,168.192.in\-addr.arpa=192.168.1.1"
-asks the router about its own names and addresses and Quad9 about the rest,
+.fi
+the router is asked about its own names and addresses and Quad9 about the rest,
 encrypted. A private block's reverse zone that a target is given for is asked
 of it rather than answered here.
 Targets are addresses. Without
@@ -34885,7 +34888,7 @@ It is refused while a node runs another version, since that node could not read
 it.
 .PP
 .B Plans.
-.BI "socketley cluster plan " "command " "[\\; " "command" "]..."
+.BI "socketley cluster plan " "command " "[\e; " "command" "]..."
 works out what the leader would do with a list of
 .BR create ,
 .BR edit ,
@@ -34898,7 +34901,7 @@ and
 commands, each written as its cluster command takes it and separated by a lone
 .BR ; ,
 which a shell needs as
-.BR \\; .
+.BR \e; .
 It proposes nothing.
 Each command is checked as the cluster would check it, with the flags through
 .BR "create \-\-test" ,
@@ -38697,7 +38700,7 @@ it. Arguments take defaults and names; the polymorphic anyelement, anyarray,
 anynonarray, anyenum and the anycompatible family are bound per call as Postgres
 binds them; a composite argument is a table of its fields, a composite result a
 table by field names or a sequence in their order. A procedure (CREATE PROCEDURE
-... LANGUAGE lua) returns its INOUT and OUT values as a row. In DO, a procedure and
+\&... LANGUAGE lua) returns its INOUT and OUT values as a row. In DO, a procedure and
 an AFTER or statement-level trigger, sql.query(text, params) and sql.exec(text,
 params) run a statement in the caller's transaction, $1 ... from the params
 sequence (nil a NULL), and answer as socketley.sql does: count, command, and for
