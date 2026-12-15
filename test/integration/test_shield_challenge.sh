@@ -93,7 +93,8 @@ out=$("$BIN" create web site -p "$PW" --bind "$H" --root "$T/site" --challenge -
 "$BIN" create web back -p "$PB" --root "$T/site" -s >/dev/null 2>&1
 out=$("$BIN" create proxy gate -p "$PP" --bind "$H" --backend "127.0.0.1:$PB" --challenge -s 2>&1); check "a proxy with --challenge is made" "$out" ""
 "$BIN" create web strict -p "$PN" --bind "$H" --root "$T/site" --challenge no-crawlers -s >/dev/null 2>&1
-has "--challenge takes on, no-crawlers or nothing" "$("$BIN" create web bad -p $((PN + 9)) --root "$T/site" --challenge maybe 2>&1)" "challenge"
+has "--challenge takes no-crawlers, none or nothing" "$("$BIN" create web bad -p $((PN + 9)) --root "$T/site" --challenge maybe 2>&1)" "challenge"
+has "--challenge on is refused, as a switch is the bare word" "$("$BIN" create web bad -p $((PN + 9)) --root "$T/site" --challenge on 2>&1)" "takes no-crawlers or none"
 for p in $PW $PB $PP $PN; do for _ in $(seq 1 50); do ss -ltn "sport = :$p" | grep -q LISTEN && break; sleep 0.1; done; done
 has "ls shows the challenge" "$("$BIN" ls 2>&1 | grep -w site)" "site"
 

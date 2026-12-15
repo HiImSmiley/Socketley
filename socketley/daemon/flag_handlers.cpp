@@ -1286,7 +1286,7 @@ int parse_client_flags(client_instance* cli, const parsed_args& pa, size_t& i,
 static int take_challenge(const parsed_args& pa, size_t& i, std::string& spec)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
-    if (next == "no-crawlers" || next == "none" || next == "on")
+    if (next == "no-crawlers" || next == "none")
     {
         spec = next == "none" ? std::string() : std::string(next);
         ++i;
