@@ -959,6 +959,7 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
         m_pumps = std::make_unique<http::conn_server>(m_loop, this, m_owner, m_pump_hooks,
                                                       m_owner.get_max_connections() ? m_owner.get_max_connections()
                                                                                     : 100000);
+    const bool moved = c->moving;
     c->in.clear();
     c->s.reset();
     c->my.reset();
@@ -974,6 +975,12 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     // The database's shard has the client's bytes and this one no pair to answer by: the connection cannot go on.
     if (c->pump.expired())
         end_client(*c);
+    // A move stopped its reads, and none is armed until it is resumed: what its client sends next goes to the owner.
+    else if (moved)
+    {
+        c->waiting = true;
+        m_resume.push_back(c);
+    }
     return true;
 }
 
