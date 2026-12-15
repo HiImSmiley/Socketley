@@ -46,13 +46,23 @@ mkdir -p "$PKG_DIR/var/lib/socketley/runtimes"
 chmod 750 "$PKG_DIR/var/lib/socketley/runtimes"
 mkdir -p "$PKG_DIR/etc/socketley"
 
+# What is shipped carries no symbols and none of the relocations --pgo=use links in for BOLT, which a package never runs.
+ship_strip() {
+    local rel
+    rel=$(readelf -S -W "$1" | sed -n 's/.*\] \.rela\(\.[^ ]*\) .*/\1/p' | grep -vxE '\.dyn|\.plt' | sed 's/^/--remove-relocations=/')
+    # shellcheck disable=SC2086
+    strip --strip-all $rel "$1"
+}
+
 # Binary
 cp "$BINARY" "$PKG_DIR/usr/bin/socketley"
+ship_strip "$PKG_DIR/usr/bin/socketley"
 chmod 755 "$PKG_DIR/usr/bin/socketley"
 
 # The bash builtin, for `enable -f /usr/lib/socketley/socketley-bash.so socketley`
 mkdir -p "$PKG_DIR/usr/lib/socketley"
 cp "$BIN_DIR/socketley-bash.so" "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
+ship_strip "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
 chmod 644 "$PKG_DIR/usr/lib/socketley/socketley-bash.so"
 
 # Man page
@@ -269,6 +279,7 @@ DEV_DIR="$PROJECT_ROOT/socketley-dev_${VERSION}_${ARCH}"
 rm -rf "$DEV_DIR"
 mkdir -p "$DEV_DIR/DEBIAN" "$DEV_DIR/usr/lib/pkgconfig" "$DEV_DIR/usr/include/socketley" "$DEV_DIR/usr/share/doc/socketley-dev"
 install -m 644 "$BIN_DIR/libsocketley.so" "$DEV_DIR/usr/lib/libsocketley.so"
+ship_strip "$DEV_DIR/usr/lib/libsocketley.so"
 install -m 644 "$PROJECT_ROOT/sdk/include/linux/socketley/capi.h" "$DEV_DIR/usr/include/socketley/capi.h"
 install -m 644 "$PROJECT_ROOT/LICENSE" "$DEV_DIR/usr/share/doc/socketley-dev/copyright"
 cat > "$DEV_DIR/usr/lib/pkgconfig/socketley.pc" << EOF
