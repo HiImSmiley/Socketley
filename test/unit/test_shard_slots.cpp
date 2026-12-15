@@ -389,7 +389,10 @@ TEST_CASE("an asker sleeps until its own question is answered, not at every batc
     const long switches = n->switches.load(), questions = 4 * askers;
     INFO("switches ", switches, " for ", questions, " questions in ", n->batches.load(), " batches");
     CHECK(n->batches.load() >= 8);
+#ifndef __SANITIZE_ADDRESS__
+    // ASan's allocator and thread hooks sleep on locks of their own, which getrusage counts beside the asker's.
     CHECK(switches < 2 * questions);
+#endif
     ::munmap(n, sizeof(tally));
     ::munmap(b, sizeof(*b));
 }
