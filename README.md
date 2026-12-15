@@ -1,145 +1,120 @@
 # Socketley
 
-A Linux daemon and CLI that runs network services as runtimes, in a Docker-like style: servers, clients, proxies,
-Redis-compatible caches, websites with Lua pages and PHP, S3 storage, DNS, sign-in, documents, MQTT, mail, tunnels,
-private WireGuard networks, metrics and MCP servers. Each runtime is one command away, runs in a supervised worker
-process of its own on an io_uring event loop, can be scripted in Lua, and comes back after a reboot.
+**One binary. Twenty network services. Each one command away.**
 
-**[Documentation](https://hiimsmiley.github.io/Socketley/)** — every runtime, [flag](https://hiimsmiley.github.io/Socketley/#/flags), [Lua function](https://hiimsmiley.github.io/Socketley/#/lua) and
-[benchmark](https://hiimsmiley.github.io/Socketley/#/bench).
+A Linux daemon whose runtimes are a Redis-compatible cache, a Postgres-compatible SQL database, a Kafka-compatible
+event log, S3 storage, search, mail, sign-in, DNS, MQTT, a WireGuard mesh, proxies, websites, metrics and MCP servers.
+Each one runs in a supervised process of its own on an io_uring event loop, spreads over
+every core with `--shards`, takes its logic in Lua, and comes back after a reboot.
+
+No new client to learn: `redis-cli`, `psql`, `kcat`, `aws s3`, `mosquitto_pub`, `dig`, Thunderbird and Tailscale talk
+to it as to the real thing.
+
+<a href="https://hiimsmiley.github.io/Socketley/#/bench"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/bench-dark.svg">
+  <img alt="socketley against the server each runtime replaces, geometric mean over every benchmark row" src="docs/img/bench-light.svg">
+</picture></a>
+
+Each tile: the geometric mean over every benchmark row of that runtime, at one core and at four, each row against the
+strongest competitor in it. Same machine, same cores, same clients, same durability.
+
+**[Docs](https://hiimsmiley.github.io/Socketley/)** · [Benchmarks](https://hiimsmiley.github.io/Socketley/#/bench) ·
+[Flags](https://hiimsmiley.github.io/Socketley/#/flags) · [Lua](https://hiimsmiley.github.io/Socketley/#/lua) ·
+[Changelog](CHANGELOG.md)
 
 ```bash
-socketley create server chat -p 9000 -s      # a TCP/WebSocket server, started
-socketley create cache kv -p 6379 --resp -s  # speaks Redis's protocol
+socketley create cache kv -p 6379 --resp -s                     # redis-cli -p 6379
+socketley create sql pg --users pg.users -s                     # psql -h localhost -U alice
+socketley create stream events -p 9092 --users stream.users -s  # kcat -b localhost:9092
 socketley create web site -p 8080 --root /srv/site --lua-pages -s
+socketley create proxy edge -p 443 --acme example.com --backend 127.0.0.1:8080 -s   # certificates included
 socketley ls
 ```
 
 ## Install
 
-On Debian or Ubuntu, the newest release:
-
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HiImSmiley/Socketley/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/HiImSmiley/Socketley/main/install.sh | sudo sh   # Debian, Ubuntu
+sudo socketley update                                                                          # later releases
 ```
 
-It asks before installing each missing dependency and stops, changing nothing, where the package does not fit the
-machine. Later releases come with `sudo socketley update` (`--check` only looks).
+From source (Linux 5.19+, GCC 12+): `bash scripts/install-from-source.sh`. Packages for amd64 and arm64.
 
-From a clone, on any distribution with a 5.19+ kernel and GCC 12+:
+## What it replaces
 
-```bash
-git clone https://github.com/HiImSmiley/Socketley
-cd Socketley
-bash scripts/install-from-source.sh  # builds and installs; --dry-run shows each step first
-bash scripts/update.sh               # later: the newest commit, built and swapped in
-```
+| Runtime | What it is | Instead of |
+|---|---|---|
+| [`cache`](https://hiimsmiley.github.io/Socketley/#/rt/cache) | Redis protocol: all data types, streams, pub/sub, JSON, search, time series, vector sets, replication | Redis, Valkey |
+| [`sql`](https://hiimsmiley.github.io/Socketley/#/rt/sql) | SQL database for Postgres and MySQL clients, drivers and ORMs | PostgreSQL |
+| [`stream`](https://hiimsmiley.github.io/Socketley/#/rt/stream) | Durable event log on the Kafka protocol: groups, transactions, a cluster, tiered storage | Kafka, Redpanda |
+| [`storage`](https://hiimsmiley.github.io/Socketley/#/rt/storage) | S3 with versioning, replication, a web drive, a media library and git | MinIO |
+| [`search`](https://hiimsmiley.github.io/Socketley/#/rt/search) | Full-text, faceted, geo and vector search: Meilisearch, Elasticsearch and Typesense APIs | Meilisearch, Elasticsearch |
+| [`db`](https://hiimsmiley.github.io/Socketley/#/rt/db) | JSON documents over HTTP with indexes, queries, replicas and backups | MongoDB, PocketBase |
+| [`web`](https://hiimsmiley.github.io/Socketley/#/rt/web) | Static sites, `.lua` pages, PHP through php-fpm | nginx |
+| [`proxy`](https://hiimsmiley.github.io/Socketley/#/rt/proxy) | HTTP and TCP reverse proxy, TLS and HTTP/2 entrance with ACME | HAProxy, nginx |
+| [`server`](https://hiimsmiley.github.io/Socketley/#/rt/server) | TCP, UDP, WebSocket and HTTP on one port, answered by Lua | Node.js, Go |
+| [`client`](https://hiimsmiley.github.io/Socketley/#/rt/client) | Outbound connections that reconnect, for consumers, load and bridges | socat, tcpkali |
+| [`mail`](https://hiimsmiley.github.io/Socketley/#/rt/mail) | SMTP, IMAP, POP3, JMAP and webmail | Postfix + Dovecot |
+| [`idp`](https://hiimsmiley.github.io/Socketley/#/rt/idp) | OpenID Connect with passkeys, 2FA, app passwords and SSH certificates | Keycloak |
+| [`dns`](https://hiimsmiley.github.io/Socketley/#/rt/dns) | Authoritative and resolver: DNSSEC, blocklists, DoT, DoH | NSD, Knot |
+| [`mqtt`](https://hiimsmiley.github.io/Socketley/#/rt/mqtt) | MQTT 3.1 to 5.0 on TCP, TLS and WebSocket | Mosquitto |
+| [`mesh`](https://hiimsmiley.github.io/Socketley/#/rt/mesh) | WireGuard network through NAT; Tailscale clients join it | Tailscale, Headscale |
+| [`tunnel`](https://hiimsmiley.github.io/Socketley/#/rt/tunnel) | Reach a machine without a public address through an edge | frp |
+| [`sync`](https://hiimsmiley.github.io/Socketley/#/rt/sync) | A directory to and from a storage, one way or both | rclone, mc |
+| [`metrics`](https://hiimsmiley.github.io/Socketley/#/rt/metrics) | Prometheus API and PromQL, alert rules, logs | Prometheus, VictoriaMetrics |
+| [`shield`](https://hiimsmiley.github.io/Socketley/#/rt/shield) | One ban list for the host: XDP, block lists, traps, proof-of-work challenges | fail2ban, CrowdSec |
+| [`mcp`](https://hiimsmiley.github.io/Socketley/#/rt/mcp) | MCP server whose tools are Lua functions | the MCP SDKs |
 
-The daemon then runs as the systemd service `socketley`. Root and members of the `socketley` group reach it:
-`sudo usermod -aG socketley $USER`, then log in again.
+They are built to work together: the mail runtime keeps its mailboxes in a storage and signs users in through an idp,
+the proxy gets certificates for every `--domain` and the dns runtime answers for them, the dashboard draws from a
+metrics runtime.
 
-## Runtimes
+## Pages that come with it
 
-| Type | What it is |
-|---|---|
-| [`server`](https://hiimsmiley.github.io/Socketley/#/rt/server) | TCP, UDP and WebSocket on one port, with `--http` for the page that talks to it |
-| [`client`](https://hiimsmiley.github.io/Socketley/#/rt/client) | Outbound connections that reconnect, for consumers, load and bridges |
-| [`proxy`](https://hiimsmiley.github.io/Socketley/#/rt/proxy) | HTTP and TCP reverse proxy, and the entrance that ends TLS and HTTP/2 for every `--domain` |
-| [`cache`](https://hiimsmiley.github.io/Socketley/#/rt/cache) | In-memory store with Redis's protocol, streams, pub/sub, persistence, replication and sharding |
-| [`web`](https://hiimsmiley.github.io/Socketley/#/rt/web) | A site of files, its `.lua` pages with `--lua-pages`, and its `.php` files through php-fpm |
-| `stream` | A durable event log that Kafka clients and tools (kcat, librdkafka, Java, franz-go, kafka-python) speak to unchanged |
-| [`storage`](https://hiimsmiley.github.io/Socketley/#/rt/storage) | S3 for unmodified clients, with a web interface for files, links, media and git |
-| [`sync`](https://hiimsmiley.github.io/Socketley/#/rt/sync) | A directory carried to a storage, out, in or both ways |
-| [`idp`](https://hiimsmiley.github.io/Socketley/#/rt/idp) | OpenID Connect sign-in for everything else here |
-| [`db`](https://hiimsmiley.github.io/Socketley/#/rt/db) | JSON documents with indexed queries, transactions and a change stream |
-| [`dns`](https://hiimsmiley.github.io/Socketley/#/rt/dns) | Authoritative DNS for zone files and for the runtimes' names |
-| [`mqtt`](https://hiimsmiley.github.io/Socketley/#/rt/mqtt) | MQTT 3.1 to 5.0 on TCP, TLS and WebSocket |
-| [`mail`](https://hiimsmiley.github.io/Socketley/#/rt/mail) | SMTP, IMAP, POP3 and JMAP, with webmail |
-| [`tunnel`](https://hiimsmiley.github.io/Socketley/#/rt/tunnel) | A machine with no address of its own reached through an edge |
-| [`mesh`](https://hiimsmiley.github.io/Socketley/#/rt/mesh) | A private WireGuard network of your machines, phones and routers, through NAT, with rules and routes; Tailscale clients join it |
-| [`metrics`](https://hiimsmiley.github.io/Socketley/#/rt/metrics) | Prometheus-compatible collection and storage |
-| [`mcp`](https://hiimsmiley.github.io/Socketley/#/rt/mcp) | An MCP server whose tools are Lua functions |
+- **Dashboard** (`socketley dashboard`): every runtime live, its connections, throughput, logs and alerts
+- **Drive and media library** over storage: thumbnails, films by season that remember where you stopped, share links,
+  git, WebDAV
+- **Webmail**: conversations, search, scheduled and undoable sending, Sieve filters
+- **Sign-in and account**: passwords, passkeys, the second step, app passwords
 
-`socketley --help` and `man socketley` cover the same ground as the documentation, offline.
-
-## Built in: the pages people use
-
-The runtimes bring their own web applications, served from the same binary, with nothing else to install:
-
-- **Dashboard** (`socketley dashboard`): every runtime live, with its connections, throughput and logs, history and
-  alerts from a metrics runtime, and a Domains view of every certificate, every entrance route and the DNS zones, whose
-  records it edits.
-- **Storage**: a media library over the S3 buckets, with thumbnails, films grouped by season that play on and remember
-  where they stopped, pictures by month, share links, git repositories, and a WebDAV drive for file managers and phones.
-- **Webmail**: a mail client in the browser for the `mail` runtime, with conversations, search, attachments, drafts,
-  sending that can be undone or scheduled, signatures, an out-of-office answer and Sieve filters.
-- **Sign-in and account** (`idp`): the sign-in every other page uses, and an account page for passwords, the second
-  step and app passwords for mail apps.
+Offline docs: `socketley --help`, `man socketley`.
 
 ## In your own program
 
-Every runtime also runs inside an application, with no daemon ([reference](https://hiimsmiley.github.io/Socketley/#/man/sdk)): the `socketley-dev` package carries `libsocketley.so`,
-the C header `socketley/capi.h` and a pkg-config file, and [sdk/rust](sdk/rust) and [sdk/node](sdk/node) wrap it for
-Rust and Node. A program with its own website, API, cache and MCP tools for a model:
+Every runtime also runs inside your process, without the daemon: `libsocketley.so` with a C API, and
+[Rust](sdk/rust) and [Node](sdk/node) bindings ([reference](https://hiimsmiley.github.io/Socketley/#/man/sdk)).
+A web app with its own cache, in one thread:
 
 ```js
 const { Engine } = require('socketley');
-
-const engine = new Engine();  // one thread and one io_uring ring for all of its runtimes
+const engine = new Engine();                       // one thread, one io_uring ring
 const kv = engine.runtime('cache', 'kv', '-p 8081').start();
-
 const site = engine.runtime('web', 'site', '-p 8080 --root /srv/site');
 site.handle('/api/count', () => kv.command('incr count'));
 site.start();
-
-const tools = engine.runtime('mcp', 'tools', '-p 9600 --anonymous');
-tools.tool('count', { description: 'How often /api/count was asked.' }, () => kv.command('get count'));
-tools.start();
 ```
 
-A runtime takes the same flags as `socketley create`, and a C program builds with
-`cc app.c $(pkg-config --cflags --libs socketley)`.
+## Under the hood
 
-## A research project
+- one io_uring event loop per process, owned by one thread: requests batched into one submission, no thread hand-offs
+- one worker process per runtime: a crash takes down that runtime, never the daemon, and it is restarted
+- `--shards N`: N loops on N cores sharing one socket, with a mesh between them for what another shard owns
+- hot paths read as machine code: instructions, cache lines, syscalls and copies per request, against what the work
+  needs at least
+- release packages built with profile-guided optimization, trained on every runtime the way its clients drive it
 
-Socketley is about the technology more than about a product. It asks how far a handful of ideas carry when they are
-followed all the way through: one io_uring event loop per process, owned by a single thread, every service a
-runtime of the same binary, and each runtime a worker process of its own on such a loop.
+## Tested
 
-## How it is tested
-
-Most of the work on Socketley is proving it. Nothing that touches the engine lands on `main` before the whole suite has
-passed on that exact tree, in two builds, and that has happened hundreds of times:
-
-- **765 test files and more than 13,000 checks per run.** 687 integration tests start a real daemon and drive it over
-  real sockets with real clients; beside them run 64 unit test programs and 28 fuzz targets over a corpus of more than
-  a thousand inputs.
-- **Every run twice.** Once as the optimised release build, and once under AddressSanitizer and
-  UndefinedBehaviorSanitizer with recovery off, where a single report fails the run. Both builds compile with zero
-  warnings.
-- **A test counts once it has failed.** A new test is put against the defect it is about before it is trusted; a test
-  that passes with the bug still in measures nothing.
-- **Benchmarks against the established tool for each job**, such as Redis for the cache, measured A/B and interleaved
-  on a quiet machine, with the CPU spent beside the latency.
-- **Every release in clean Ubuntu and Debian containers**, where it creates all 15 runtimes, comes back from a restart
-  with its runtimes intact, and serves apps in C, Rust and Node built against the SDK while they are under load.
-
-## About Me and the Project
-
-Hi, I'm Smiley. This project was born out of a university module called Networked Systems, where I spent a lot of time working with Docker, proxies, sockets, caches, and the protocols that tie them all together. While reading into virtual threads, I stumbled upon Linux's io_uring interface and was immediately hooked.
-
-What bothered me was how many moving parts you need to set up a proper networked system - separate tools for servers, proxies, caches, each with their own config and lifecycle. My goal with Socketley was to combine all of that into something simpler and more unified, at least in my opinion and hope.
-
-I've been programming for over a decade, but this project pushed me into entirely new territory: io_uring internals, protocol design, benchmarking methodology, hot-path optimization, and rapid prototyping. It's also been my first deep dive into AI-assisted development with Claude Code, which has been a genuinely exciting experiment in seeing how far that workflow can go.
-
-It's been an amazing journey so far, and I hope others see the same potential in this project that I do. I'll keep building with the same mindset and love I started with.
-
-## More
-
-- [CHANGELOG.md](CHANGELOG.md) — what changed, release by release
-- [examples/](examples/) — ready-to-run setups, from an echo server to a cluster
+- 1,500+ integration tests against a real daemon, driven by the real clients
+- 40,000+ assertions
+- 140 fuzz targets, 10,000+ corpus inputs
+- every run twice: release, and ASan + UBSan with recovery off
+- zero compiler warnings
+- every test seen failing on its bug before it counts
+- every release installed and exercised on Ubuntu 22.04 to 26.10 and Debian 12 and 13, amd64 and arm64
+- benchmarks on the same cores with the same clients and durability as the tool they replace, 1 core against 1 and
+  4 against 4
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE). The components socketley vendors or links, all under permissive licences, are
-listed with their licence texts in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Apache 2.0, see [LICENSE](LICENSE). Third-party components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

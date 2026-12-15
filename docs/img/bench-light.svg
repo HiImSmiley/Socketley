@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="836" height="568" viewBox="0 0 836 568" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<rect x="0.5" y="0.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="16" y="26" font-size="14" font-weight="650" fill="#16161d">cache</text>
+<text x="16" y="58" font-size="28" font-weight="800" fill="#059669">2.6×</text>
+<text x="16" y="78" font-size="12.5" fill="#5d5d6e">vs Redis, Valkey +1</text>
+<text x="16" y="94" font-size="11.5" fill="#5d5d6e">ahead in 33 of 33 rows</text>
+<rect x="212.5" y="0.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="228" y="26" font-size="14" font-weight="650" fill="#16161d">client</text>
+<text x="228" y="58" font-size="28" font-weight="800" fill="#059669">1.4×</text>
+<text x="228" y="78" font-size="12.5" fill="#5d5d6e">vs Go, Node.js +5</text>
+<text x="228" y="94" font-size="11.5" fill="#5d5d6e">ahead in 23 of 25 rows</text>
+<rect x="424.5" y="0.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="440" y="26" font-size="14" font-weight="650" fill="#16161d">db</text>
+<text x="440" y="58" font-size="28" font-weight="800" fill="#059669">6.5×</text>
+<text x="440" y="78" font-size="12.5" fill="#5d5d6e">vs MongoDB, PocketBase</text>
+<text x="440" y="94" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="636.5" y="0.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="652" y="26" font-size="14" font-weight="650" fill="#16161d">dns</text>
+<text x="652" y="58" font-size="28" font-weight="800" fill="#059669">2.0×</text>
+<text x="652" y="78" font-size="12.5" fill="#5d5d6e">vs NSD, Knot</text>
+<text x="652" y="94" font-size="11.5" fill="#5d5d6e">ahead in 3 of 4 rows</text>
+<rect x="0.5" y="116.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="16" y="142" font-size="14" font-weight="650" fill="#16161d">idp</text>
+<text x="16" y="174" font-size="28" font-weight="800" fill="#059669">13.2×</text>
+<text x="16" y="194" font-size="12.5" fill="#5d5d6e">vs Keycloak</text>
+<text x="16" y="210" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="212.5" y="116.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="228" y="142" font-size="14" font-weight="650" fill="#16161d">mail</text>
+<text x="228" y="174" font-size="28" font-weight="800" fill="#059669">2.8×</text>
+<text x="228" y="194" font-size="12.5" fill="#5d5d6e">vs Postfix + Dovecot</text>
+<text x="228" y="210" font-size="11.5" fill="#5d5d6e">ahead in 10 of 12 rows</text>
+<rect x="424.5" y="116.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="440" y="142" font-size="14" font-weight="650" fill="#16161d">mcp</text>
+<text x="440" y="174" font-size="28" font-weight="800" fill="#059669">18.2×</text>
+<text x="440" y="194" font-size="12.5" fill="#5d5d6e">vs MCP Python SDK +1</text>
+<text x="440" y="210" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="636.5" y="116.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="652" y="142" font-size="14" font-weight="650" fill="#16161d">mesh</text>
+<text x="652" y="174" font-size="28" font-weight="800" fill="#059669">1.6×</text>
+<text x="652" y="194" font-size="12.5" fill="#5d5d6e">vs Tailscale, WireGuard</text>
+<text x="652" y="210" font-size="11.5" fill="#5d5d6e">ahead in 4 of 4 rows</text>
+<rect x="0.5" y="232.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="16" y="258" font-size="14" font-weight="650" fill="#16161d">metrics</text>
+<text x="16" y="290" font-size="28" font-weight="800" fill="#059669">2.8×</text>
+<text x="16" y="310" font-size="12.5" fill="#5d5d6e">vs Prometheus +1</text>
+<text x="16" y="326" font-size="11.5" fill="#5d5d6e">ahead in 6 of 6 rows</text>
+<rect x="212.5" y="232.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="228" y="258" font-size="14" font-weight="650" fill="#16161d">mqtt</text>
+<text x="228" y="290" font-size="28" font-weight="800" fill="#059669">21.6×</text>
+<text x="228" y="310" font-size="12.5" fill="#5d5d6e">vs Mosquitto, NanoMQ</text>
+<text x="228" y="326" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="424.5" y="232.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="440" y="258" font-size="14" font-weight="650" fill="#16161d">proxy</text>
+<text x="440" y="290" font-size="28" font-weight="800" fill="#059669">1.6×</text>
+<text x="440" y="310" font-size="12.5" fill="#5d5d6e">vs HAProxy, nginx</text>
+<text x="440" y="326" font-size="11.5" fill="#5d5d6e">ahead in 10 of 10 rows</text>
+<rect x="636.5" y="232.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="652" y="258" font-size="14" font-weight="650" fill="#16161d">search</text>
+<text x="652" y="290" font-size="28" font-weight="800" fill="#059669">4.8×</text>
+<text x="652" y="310" font-size="12.5" fill="#5d5d6e">vs Meilisearch</text>
+<text x="652" y="326" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="0.5" y="348.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="16" y="374" font-size="14" font-weight="650" fill="#16161d">server</text>
+<text x="16" y="406" font-size="28" font-weight="800" fill="#059669">1.9×</text>
+<text x="16" y="426" font-size="12.5" fill="#5d5d6e">vs ws, uWebSockets.js +4</text>
+<text x="16" y="442" font-size="11.5" fill="#5d5d6e">ahead in 15 of 15 rows</text>
+<rect x="212.5" y="348.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="228" y="374" font-size="14" font-weight="650" fill="#16161d">sql</text>
+<text x="228" y="406" font-size="28" font-weight="800" fill="#059669">2.9×</text>
+<text x="228" y="426" font-size="12.5" fill="#5d5d6e">vs PostgreSQL</text>
+<text x="228" y="442" font-size="11.5" fill="#5d5d6e">ahead in 7 of 8 rows</text>
+<rect x="424.5" y="348.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="440" y="374" font-size="14" font-weight="650" fill="#16161d">storage</text>
+<text x="440" y="406" font-size="28" font-weight="800" fill="#059669">12.3×</text>
+<text x="440" y="426" font-size="12.5" fill="#5d5d6e">vs MinIO</text>
+<text x="440" y="442" font-size="11.5" fill="#5d5d6e">ahead in 12 of 12 rows</text>
+<rect x="636.5" y="348.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="652" y="374" font-size="14" font-weight="650" fill="#16161d">stream</text>
+<text x="652" y="406" font-size="28" font-weight="800" fill="#059669">1.6×</text>
+<text x="652" y="426" font-size="12.5" fill="#5d5d6e">vs Kafka, Redpanda</text>
+<text x="652" y="442" font-size="11.5" fill="#5d5d6e">ahead in 8 of 8 rows</text>
+<rect x="0.5" y="464.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="16" y="490" font-size="14" font-weight="650" fill="#16161d">sync</text>
+<text x="16" y="522" font-size="28" font-weight="800" fill="#059669">3.5×</text>
+<text x="16" y="542" font-size="12.5" fill="#5d5d6e">vs rclone, mc</text>
+<text x="16" y="558" font-size="11.5" fill="#5d5d6e">ahead in 24 of 24 rows</text>
+<rect x="212.5" y="464.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="228" y="490" font-size="14" font-weight="650" fill="#16161d">tunnel</text>
+<text x="228" y="522" font-size="28" font-weight="800" fill="#059669">2.6×</text>
+<text x="228" y="542" font-size="12.5" fill="#5d5d6e">vs frp</text>
+<text x="228" y="558" font-size="11.5" fill="#5d5d6e">ahead in 4 of 4 rows</text>
+<rect x="424.5" y="464.5" width="199" height="103" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="440" y="490" font-size="14" font-weight="650" fill="#16161d">web</text>
+<text x="440" y="522" font-size="28" font-weight="800" fill="#059669">4.1×</text>
+<text x="440" y="542" font-size="12.5" fill="#5d5d6e">vs nginx, nginx + php-fpm</text>
+<text x="440" y="558" font-size="11.5" fill="#5d5d6e">ahead in 24 of 25 rows</text>
+</svg>

@@ -97,11 +97,14 @@ Every flag a sql runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **TLS**
 
@@ -117,7 +120,7 @@ Every flag a sql runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
 | `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
 | `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
@@ -187,7 +190,33 @@ Every flag a sql runtime takes, by group.
 
 ## Benchmarks
 
-No benchmark. 
+A ratio (×) is how many times better socketley did: more per second, or less time, memory or CPU; above 1× socketley is ahead. The range in brackets is the lowest and highest ratio across the passes.
+
+### PostgreSQL clients, pgbench
+
+PostgreSQL 19.0, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | PostgreSQL | socketley vs PostgreSQL |
+|---|---|---|---|
+| point select (pgbench -S), prepared, 64 clients | 207 K tps (0.99 cores) | 24 K tps (0.90 cores) | 8.76× (8.70–8.84) |
+| point select (pgbench -S), simple protocol, 64 clients | 186 K tps (0.99 cores) | 14 K tps (0.91 cores) | 13.10× (12.79–13.17) |
+| TPC-B-like (pgbench default), prepared, 16 clients | 8.1 K tps (1.00 cores) | 3.5 K tps (0.18 cores) | 2.32× (2.30–2.37) |
+| point select, one client, prepared | 22 K tps (0.66 cores) | 19 K tps (0.70 cores) | 1.14× (1.13–1.16) |
+
+How it was measured: pgbench (PostgreSQL 19.0), 8 s a run, scale 10, data on tmpfs; socketley and PostgreSQL on the same one core, pgbench on 20 others. The same pgbench against both, over TCP with SCRAM-SHA-256. Both durable the same way: socketley with --fsync always, PostgreSQL with fsync and synchronous_commit on, its defaults. The data of both on tmpfs, as in the db set, so a sync costs nothing and the servers' own work is compared. pgbench's own database at scale 10 (a million accounts); PostgreSQL with shared_buffers 1GB and max_wal_size 8GB, socketley with --cache 1G.
+
+### PostgreSQL clients, pgbench, four cores
+
+PostgreSQL 19.0, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | PostgreSQL | socketley vs PostgreSQL |
+|---|---|---|---|
+| point select (pgbench -S), prepared, 64 clients | 448 K tps (3.97 cores) | 107 K tps (3.89 cores) | 4.19× (4.13–4.22) |
+| point select (pgbench -S), simple protocol, 64 clients | 405 K tps (3.97 cores) | 61 K tps (1.60 cores) | 6.66× (6.57–6.66) |
+| TPC-B-like (pgbench default), prepared, 16 clients | 8.1 K tps (1.00 cores) | 16 K tps (1.97 cores) | 0.49× (0.49–0.50) |
+| point select, one client, prepared | 22 K tps (0.67 cores) | 19 K tps (0.70 cores) | 1.14× (1.14–1.15) |
+
+How it was measured: pgbench (PostgreSQL 19.0), 8 s a run, scale 10, data on tmpfs; socketley and PostgreSQL on the same four cores, socketley as four shards, pgbench on 20 others. The same pgbench against both, over TCP with SCRAM-SHA-256. Both durable the same way: socketley with --fsync always, PostgreSQL with fsync and synchronous_commit on, its defaults. The data of both on tmpfs, as in the db set, so a sync costs nothing and the servers' own work is compared. pgbench's own database at scale 10 (a million accounts); PostgreSQL with shared_buffers 1GB and max_wal_size 8GB, socketley with --cache 1G.
 
 ## In the manual
 

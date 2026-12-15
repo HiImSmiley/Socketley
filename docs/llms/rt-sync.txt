@@ -62,42 +62,81 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### Carrying a directory to a storage and back
 
-rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-11-10, socketley 0174a7a1.
+rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | rclone | mc | socketley vs rclone | socketley vs mc |
 |---|---|---|---|---|---|
-| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 8.9 K files/s (0.21 cores) | 4.3 K files/s (1.76 cores) | 2.8 K files/s (1.18 cores) | 2.07× (2.06–2.11) | 3.18× (3.15–3.25) |
-| 1000 files changed after it | 6.6 K files/s (0.40 cores) | 3.5 K files/s (1.56 cores) | 2.7 K files/s (1.19 cores) | 1.86× (1.86–1.88) | 2.46× (2.44–2.49) |
-| first copy, 20,000 files of 4 KiB | 24 K files/s (0.52 cores) | 7.1 K files/s (1.66 cores) | 4.3 K files/s (1.37 cores) | 3.43× (3.30–3.44) | 5.72× (5.71–5.76) |
-| first copy, 8 files of 256 MiB | 2.9 K MiB/s (0.08 cores) | 618.0 MiB/s (1.47 cores) | 2.0 K MiB/s (1.36 cores) | 4.68× (4.49–4.81) | 1.43× (1.42–1.43) |
-| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 22 K files/s (0.57 cores) | 6.8 K files/s (1.69 cores) | 4.1 K files/s (1.34 cores) | 3.27× (3.24–3.27) | 5.49× (5.39–5.58) |
-| checked again, 1 of 20,000 files deleted since: time | 73.9 ms (0.27 cores) | 219 ms (1.25 cores) | 270 ms (1.25 cores) | 2.93× (2.92–3.00) | 3.65× (3.57–3.67) |
-| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.37 cores) | 21.0 requests (1.23 cores) | 22.0 requests (1.26 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
-| 1,000 files deleted | 41 K files/s (0.82 cores) | 11 K files/s (1.29 cores) | 7.0 K files/s (1.27 cores) | 3.70× (3.55–3.74) | 5.83× (5.76–6.08) |
-| a directory of 1,000 files renamed | 7.7 K files/s (0.31 cores) | 3.4 K files/s (1.66 cores) | 2.0 K files/s (1.22 cores) | 2.27× (2.22–2.35) | 3.68× (3.67–3.82) |
-| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 21 K files/s (0.90 cores) | 6.7 K files/s (1.82 cores) | 4.1 K files/s (1.37 cores) | 3.03× (3.03–3.06) | 5.05× (4.95–5.11) |
+| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 9.1 K files/s (0.22 cores) | 2.1 K files/s (1.00 cores) | 2.3 K files/s (0.70 cores) | 4.29× (4.25–4.36) | 3.95× (3.94–4.03) |
+| 1000 files changed after it | 6.3 K files/s (0.38 cores) | 2.1 K files/s (1.00 cores) | 2.2 K files/s (0.72 cores) | 3.02× (2.97–3.06) | 2.81× (2.76–2.82) |
+| first copy, 20,000 files of 4 KiB | 37 K files/s (0.69 cores) | 3.4 K files/s (1.00 cores) | 4.5 K files/s (0.98 cores) | 10.89× (10.84–11.35) | 8.31× (8.25–8.50) |
+| first copy, 8 files of 256 MiB | 3.2 K MiB/s (0.11 cores) | 374.0 MiB/s (0.90 cores) | 1.5 K MiB/s (0.97 cores) | 8.48× (8.38–8.57) | 2.08× (2.06–2.12) |
+| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 32 K files/s (0.69 cores) | 3.3 K files/s (1.00 cores) | 4.4 K files/s (0.96 cores) | 9.53× (9.36–9.72) | 7.21× (7.09–7.53) |
+| checked again, 1 of 20,000 files deleted since: time | 73.7 ms (0.27 cores) | 260 ms (0.98 cores) | 291 ms (0.99 cores) | 3.52× (3.51–3.57) | 3.96× (3.95–3.99) |
+| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.41 cores) | 21.0 requests (0.98 cores) | 22.0 requests (0.99 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
+| 1,000 files deleted | 42 K files/s (0.44 cores) | 6.6 K files/s (0.99 cores) | 4.6 K files/s (0.88 cores) | 6.40× (6.16–6.66) | 9.14× (8.76–9.56) |
+| a directory of 1,000 files renamed | 8.2 K files/s (0.33 cores) | 1.8 K files/s (1.00 cores) | 1.6 K files/s (0.77 cores) | 4.66× (4.64–4.71) | 5.07× (5.04–5.08) |
+| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 20 K files/s (0.88 cores) | 3.6 K files/s (1.00 cores) | 3.7 K files/s (0.87 cores) | 5.45× (5.34–5.59) | 5.30× (5.17–5.37) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on two cores, the target storage runtime in a daemon of its own on four others. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
 
 ### A change noticed while running
 
-mc 2025-08-13, 3 passes, 2026-11-10, socketley 0174a7a1.
+mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | mc | socketley vs mc |
 |---|---|---|---|
-| a 64 KiB file written, until it is in the storage | 0.87 ms (0.00 cores) | 1.57 ms (0.03 cores) | 1.83× (1.73–2.15) |
+| a 64 KiB file written, until it is in the storage | 0.81 ms (0.00 cores) | 1.38 ms (0.02 cores) | 1.65× (1.60–1.74) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carrier on two cores, the storage on four others. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
 
 ### Both ways at once
 
-rclone v1.75.2, 3 passes, 2026-11-10, socketley 0174a7a1.
+rclone v1.75.2, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | rclone | socketley vs rclone |
 |---|---|---|---|
-| both ways: 500 files changed here and 500 in the storage | 12 K files/s (0.36 cores) | 2.3 K files/s (1.55 cores) | 5.30× (5.28–5.44) |
+| both ways: 500 files changed here and 500 in the storage | 12 K files/s (0.44 cores) | 1.4 K files/s (1.00 cores) | 7.93× (7.63–8.18) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carrier on two cores, the storage on four others. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
+
+### Carrying a directory to a storage and back, four cores
+
+rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | rclone | mc | socketley vs rclone | socketley vs mc |
+|---|---|---|---|---|---|
+| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 9.2 K files/s (0.18 cores) | 6.0 K files/s (2.98 cores) | 3.7 K files/s (1.99 cores) | 1.51× (1.49–1.57) | 2.51× (2.45–2.52) |
+| 1000 files changed after it | 6.3 K files/s (0.32 cores) | 5.0 K files/s (2.64 cores) | 3.4 K files/s (2.00 cores) | 1.27× (1.22–1.30) | 1.86× (1.86–1.87) |
+| first copy, 20,000 files of 4 KiB | 37 K files/s (0.68 cores) | 13 K files/s (3.60 cores) | 5.0 K files/s (2.21 cores) | 2.80× (2.80–2.82) | 7.35× (7.25–7.38) |
+| first copy, 8 files of 256 MiB | 3.2 K MiB/s (0.11 cores) | 1.0 K MiB/s (2.54 cores) | 2.1 K MiB/s (1.58 cores) | 3.12× (3.07–3.23) | 1.50× (1.48–1.50) |
+| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 31 K files/s (0.65 cores) | 12 K files/s (3.49 cores) | 4.9 K files/s (2.21 cores) | 2.59× (2.57–2.62) | 6.32× (6.09–6.41) |
+| checked again, 1 of 20,000 files deleted since: time | 73.1 ms (0.41 cores) | 212 ms (1.48 cores) | 281 ms (1.48 cores) | 2.88× (2.86–2.89) | 3.84× (3.79–3.84) |
+| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.40 cores) | 21.0 requests (1.47 cores) | 22.0 requests (1.48 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
+| 1,000 files deleted | 43 K files/s (0.81 cores) | 15 K files/s (2.10 cores) | 12 K files/s (2.49 cores) | 2.81× (2.77–2.91) | 3.53× (3.38–3.67) |
+| a directory of 1,000 files renamed | 8.2 K files/s (0.33 cores) | 4.9 K files/s (2.83 cores) | 3.0 K files/s (2.22 cores) | 1.70× (1.68–1.73) | 2.76× (2.73–2.77) |
+| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 19 K files/s (0.94 cores) | 11 K files/s (3.23 cores) | 4.8 K files/s (2.27 cores) | 1.79× (1.76–1.85) | 4.00× (3.95–4.09) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
+
+### A change noticed while running, four cores
+
+mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | mc | socketley vs mc |
+|---|---|---|---|
+| a 64 KiB file written, until it is in the storage | 0.92 ms (0.00 cores) | 1.46 ms (0.03 cores) | 1.59× (1.58–2.44) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
+
+### Both ways at once, four cores
+
+rclone v1.75.2, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | rclone | socketley vs rclone |
+|---|---|---|---|
+| both ways: 500 files changed here and 500 in the storage | 11 K files/s (0.44 cores) | 3.3 K files/s (2.57 cores) | 3.40× (3.21–3.58) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
 
 ## In the manual
 

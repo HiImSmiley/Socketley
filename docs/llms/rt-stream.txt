@@ -108,10 +108,13 @@ Every flag a stream runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **TLS**
 
@@ -190,7 +193,33 @@ Every flag a stream runtime takes, by group.
 
 ## Benchmarks
 
-No benchmark. 
+A ratio (×) is how many times better socketley did: more per second, or less time, memory or CPU; above 1× socketley is ahead. The range in brackets is the lowest and highest ratio across the passes.
+
+### Kafka protocol: producing and consuming
+
+Kafka 4.4.0, Redpanda 26.2.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Kafka | Redpanda | socketley vs Kafka | socketley vs Redpanda |
+|---|---|---|---|---|---|
+| produce 1 KiB records, 16 a request, acks=all, 64 connections | 896 K records/s (0.97 cores) | 583 K records/s (0.69 cores) | 568 K records/s (0.95 cores) | 1.52× (1.39–1.94) | 1.59× (1.56–1.60) |
+| produce 100 B records, 100 a request, acks=1, 16 connections | 5.73 M records/s (0.98 cores) | 3.31 M records/s (1.00 cores) | 4.39 M records/s (0.96 cores) | 1.72× (1.72–1.80) | 1.30× (1.30–1.33) |
+| consume 1,000,000 1 KiB records from the start, one consumer | 3.78 M records/s (0.22 cores) | 1.99 M records/s (0.50 cores) | 2.82 M records/s (0.48 cores) | 1.89× (1.66–2.02) | 1.33× (1.32–1.35) |
+| produce round trip, one 1 KiB record at 1,000/s, acks=all (p50 µs) | 75.0 µs (0.05 cores) | 105 µs (0.12 cores) | 118 µs (0.09 cores) | 1.40× (1.38–1.41) | 1.55× (1.28–1.59) |
+
+How it was measured: kload (Produce v7) and kcat (librdkafka), 2 s a throughput run, 5 s the round trip, 8 partitions, data on tmpfs; socketley, Kafka and Redpanda on the same one core, the clients on 20 others. The same clients for all three: kload (C, Produce v7, one request in flight per connection) to produce, kcat (librdkafka) to consume, eight partitions. Each broker at its default durability (socketley and Redpanda sync every acks=all batch, Kafka leaves it to the page cache), all on tmpfs, where a sync costs nothing, so the brokers' work is compared and not the disk. Kafka in KRaft with its stock heap; Redpanda with --overprovisioned, the mode its docs give for cores it shares, since every arm is up at once.
+
+### Kafka protocol: producing and consuming, four cores
+
+Kafka 4.4.0, Redpanda 26.2.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Kafka | Redpanda | socketley vs Kafka | socketley vs Redpanda |
+|---|---|---|---|---|---|
+| produce 1 KiB records, 16 a request, acks=all, 64 connections | 3.96 M records/s (3.87 cores) | 2.41 M records/s (3.66 cores) | 1.81 M records/s (3.75 cores) | 1.63× (1.58–1.69) | 2.08× (2.08–2.23) |
+| produce 100 B records, 100 a request, acks=1, 16 connections | 22.64 M records/s (3.90 cores) | 10.31 M records/s (3.43 cores) | 11.43 M records/s (3.86 cores) | 2.19× (2.19–2.22) | 1.98× (1.93–2.03) |
+| consume 1,000,000 1 KiB records from the start, one consumer | 6.00 M records/s (0.49 cores) | 2.23 M records/s (0.53 cores) | 2.16 M records/s (1.14 cores) | 2.69× (2.63–2.86) | 2.78× (2.77–2.80) |
+| produce round trip, one 1 KiB record at 1,000/s, acks=all (p50 µs) | 76.0 µs (0.05 cores) | 125 µs (0.16 cores) | 162 µs (0.19 cores) | 1.65× (1.63–1.70) | 2.13× (1.51–2.15) |
+
+How it was measured: kload (Produce v7) and kcat (librdkafka), 1 s a throughput run, 5 s the round trip, 8 partitions, data on tmpfs; socketley, Kafka and Redpanda on the same four cores, socketley as four shards, the clients on 20 others. The same clients for all three: kload (C, Produce v7, one request in flight per connection) to produce, kcat (librdkafka) to consume, eight partitions. Each broker at its default durability (socketley and Redpanda sync every acks=all batch, Kafka leaves it to the page cache), all on tmpfs, where a sync costs nothing, so the brokers' work is compared and not the disk. Kafka in KRaft with its stock heap; Redpanda with --overprovisioned, the mode its docs give for cores it shares, since every arm is up at once.
 
 ## In the manual
 

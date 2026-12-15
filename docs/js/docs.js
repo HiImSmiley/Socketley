@@ -51,6 +51,7 @@ const RT = [
   ['sync', 'One job that carries a directory to a storage, from it, or both ways', 'rclone, mc'],
   ['tunnel', 'Makes a machine without an address of its own reachable through an edge it dials', 'frp'],
   ['web', 'Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in', 'nginx'],
+  ['shield', 'A shield runtime is one ban list for the host.', ''],
 ];
 const RTI = Object.fromEntries(RT.map(r => [r[0], r]));
 // The guide page of a benchmark set that is about no runtime type.
@@ -464,22 +465,19 @@ async function place(root) {
     for (const tr of [...t.querySelectorAll('tr')].slice(1)) [...tr.children].forEach((c, i) => c.dataset.l = head[i] || '');
   }
 }
-// One row of each runtime's benchmarks, the one its set names as its headline, chosen before the numbers were in.
+// One tile a runtime: the geometric mean over every row of its sets, one core and four, each row against the strongest
+// other server in it, so no row is picked and no weaker competitor flatters the number.
 function glance(caption = true) {
-  const tiles = el('div', { class: 'tiles' }), shown = new Set();
-  for (const s of [...(BENCH?.sets || [])].sort((x, y) => x.runtime.localeCompare(y.runtime))) {
-    // One tile a runtime, and only against another server: socketley against itself is no headline.
-    if (s.headline == null || shown.has(s.runtime) || /^socketley/.test(s.arms[1] || '')) continue;
-    shown.add(s.runtime);
-    const r = s.rows[s.headline], q = r?.r?.[0];
-    if (!q) continue;
-    tiles.append(el('a', { class: 'tile', href: '#/rt/' + s.runtime + '/benchmarks', title: r.name + (s.caveat ? ' — ' + s.caveat : '') },
-      el('div', { class: 'k' }, s.runtime, s.caveat ? el('span', { class: 'warn', text: '⚠' }) : null),
-      el('div', { class: 'v ' + (q[1] > 1 ? 'ok2' : q[2] < 1 ? 'bad2' : 'eq2') }, q[0].toFixed(1) + '×'),
-      el('div', { class: 's', text: 'vs ' + short(s.arms[1]) })));
+  const tiles = el('div', { class: 'tiles' });
+  for (const g of BENCH?.glance || []) {
+    tiles.append(el('a', { class: 'tile', href: '#/rt/' + g.runtime + '/benchmarks', title: g.vs.join(', ') },
+      el('div', { class: 'k' }, g.runtime),
+      el('div', { class: 'v ' + (g.x > 1.02 ? 'ok2' : g.x < 0.98 ? 'bad2' : 'eq2') }, g.x.toFixed(1) + '×'),
+      el('div', { class: 's', text: g.line }),
+      el('div', { class: 's', text: 'ahead in ' + g.ahead + ' of ' + g.rows + ' rows' })));
   }
   if (!tiles.children.length) return el('p', { class: 'mut', text: 'Benchmarks are being measured.' });
-  return caption ? el('div', {}, tiles, el('p', { class: 'src', text: '× is how many times better socketley did than the server named; ⚠ marks a result with a caveat in its notes.' })) : tiles;
+  return caption ? el('div', {}, tiles, el('p', { class: 'src', text: '× is the geometric mean over every row of a runtime\'s benchmarks, at one core and at four, each row against the strongest other server in it.' })) : tiles;
 }
 function rtCards() {
   return el('div', { class: 'cards' }, RT.map(([id, d, vs]) => el('a', { class: 'tcard', href: '#/rt/' + id },

@@ -7,29 +7,33 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
-| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, stream, search, mesh, sql. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, dns, sync, idp, db, mqtt, mail, tunnel, metrics, mcp, stream, search, mesh, sql, shield. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage, sql. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh, sql. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh, sql. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh, sql. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh, sql. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--challenge` | text | Bot challenge: A browser opening a page works a moment (a proof of work) for a pass kept 7 days; APIs, feeds and programs pass. no-crawlers asks verified search engines too; none turns it off. Types: proxy, web. |
 
 **TLS**
 
 | flag | value | what it does |
 |---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
-| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
-| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream, sql. |
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql, metrics. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql, metrics, shield. |
+| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql, metrics, shield. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream, sql, metrics. |
 | `--acme` | list | ACME names: Names to get a Let's Encrypt certificate for, renewed by itself. Types: server, proxy, cache, storage. |
 | `--acme-email` | text | ACME e-mail: The address the CA writes to about the certificate. Types: server, proxy, cache, storage. |
 
@@ -38,7 +42,7 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh, sql. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search, sql. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search, sql. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. Types: server, proxy, cache, web, idp, db, metrics, mcp, search. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
@@ -53,7 +57,7 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, shield. |
 | `-w` | path | Message file: A file every received message is written to. Types: server, client. |
 | `-b` |  | Print messages: Print every received message. Types: server, client. |
 | `-bp` |  | …with name: Print them with the runtime's name before each. Types: server, client. |
@@ -277,6 +281,8 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. Types: idp. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. Types: idp. |
+| `--user-verification` |  | User verification: Every passkey sign-in and new passkey must verify the person (a PIN, fingerprint or face), not only see them present. Off unless given: verification is preferred, and required only where the account has a second step. Types: idp. |
+| `--providers` | list | Sign in with: The providers a person may sign in through or register with: google, outlook, apple, github, discord, steam, email (a code by mail) or oidc:<name>. Each is set up with socketley <idp> provider add, which keeps its secret. Types: idp. |
 | `--kerberos` | int | Kerberos KDC: Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords. Types: idp. |
 
 **Database**
@@ -515,6 +521,7 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `--receive` |  | Take remote_write: Store what a Prometheus or agent sends to /api/v1/write, with a key or an admin's token when guarded. Types: metrics. |
+| `--statsd` | int | StatsD port: StatsD and DogStatsD lines on this UDP port, added up as statsd_exporter does and stored at every --every. Types: metrics. |
 
 **Archive**
 
@@ -578,6 +585,15 @@ Every flag of every runtime type, with the types that take it.
 | flag | value | what it does |
 |---|---|---|
 | `--fsync` | one of always, interval, never | Sync to disk: always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones. Types: sql. |
+
+**Shield**
+
+| flag | value | what it does |
+|---|---|---|
+| `--interface` | list | Interfaces: The interfaces its XDP program drops banned addresses on, before the kernel's stack; none unless given, which leaves the bans to each runtime's accept. Types: shield. |
+| `--blocklist` | list | Block lists: Files and https:// addresses of networks it bans: Spamhaus DROP, the Tor exit list, ipdeny zones or one CIDR a line; fetched again daily. Types: shield. |
+| `--allowlist` | list | Allow lists: Files and https:// addresses of networks it never bans, whatever a report or a list says. Types: shield. |
+| `--nodes` | path | Shield nodes: A file of the other shields it shares bans with: self, node <name> <host:port> <node host:port> [ca=] and key lines. Types: shield. |
 
 **MQTT**
 

@@ -38,6 +38,7 @@ Put routes behind it with a [proxy](rt-proxy.txt)'s `--auth idp:`. A [db](rt-db.
 `<name>` is the runtime's name; `socketley <name> help` lists the same.
 
 - `socketley <name> user add|set|del|list|show|reset ...`: Manages the provider's accounts: add, change, disable, delete, list, show, or make a one-time reset link.
+- `socketley <name> provider ls|add [provider]|update|remove|enable|disable <provider>|export|import|export-to <idp,...>`: Sets up the providers a person signs in through (google, outlook, apple, github, discord, steam, email, oidc:<name>), turns them on and off, and copies them, secrets with them, to another idp.
 - `socketley <name> ssh-ca`: Prints the public key of the provider's SSH certificate authority, for sshd's TrustedUserCAKeys.
 - `socketley <name> login [--client <id>]`: Signs you in at this provider with a code you approve in a browser (the device grant), for the commands that need you.
 - `socketley <name> logout`: Signs you out of this provider on this machine and forgets the kept login.
@@ -60,17 +61,20 @@ Every flag a idp runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **Limits**
 
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -85,6 +89,8 @@ Every flag a idp runtime takes, by group.
 | `--cookie-domain` | text | Cookie domain: The domain whose names share one sign-in, for a proxy's --auth idp:. |
 | `--resources` | list | Resource servers: Resource servers an access token may be issued for, by their https address. With any set, an application may also sign in by the URL of its metadata document. |
 | `--ssh-ca` | int | SSH certificates: Sign SSH certificates for signed-in users, valid for this many hours; off unless given. |
+| `--user-verification` |  | User verification: Every passkey sign-in and new passkey must verify the person (a PIN, fingerprint or face), not only see them present. Off unless given: verification is preferred, and required only where the account has a second step. |
+| `--providers` | list | Sign in with: The providers a person may sign in through or register with: google, outlook, apple, github, discord, steam, email (a code by mail) or oidc:<name>. Each is set up with socketley <idp> provider add, which keeps its secret. |
 | `--kerberos` | int | Kerberos KDC: Be the Kerberos KDC of the realm of the first --domain in capitals, over UDP and TCP on this port; users sign in with their drive passwords. |
 
 **Mail**
@@ -100,16 +106,29 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### OpenID Connect provider
 
-Keycloak 26.8.1, 3 passes, 2026-11-10, socketley 0174a7a1.
+Keycloak 26.8.1, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Keycloak | socketley vs Keycloak |
 |---|---|---|---|
-| sign-in: authorization code with a password, 16 clients | 265.0 req/s (3.95 cores) | 223.0 req/s (3.90 cores) | 1.19× (1.18–1.24) |
-| refresh token, 256 clients | 59 K req/s (2.91 cores) | 2.4 K req/s (3.86 cores) | 24.85× (24.10–25.84) |
-| userinfo, 512 clients | 513 K req/s (3.75 cores) | 21 K req/s (3.83 cores) | 24.87× (24.11–26.34) |
-| JWKS, 256 connections (wrk) | 510 K req/s (3.99 cores) | 29 K req/s (3.91 cores) | 17.30× (15.83–17.73) |
+| sign-in: authorization code with a password, 16 clients | 353.0 req/s (3.97 cores) | 221.0 req/s (3.90 cores) | 1.60× (1.56–1.60) |
+| refresh token, 256 clients | 56 K req/s (2.86 cores) | 2.4 K req/s (3.86 cores) | 23.77× (22.08–25.47) |
+| userinfo, 512 clients | 466 K req/s (3.67 cores) | 21 K req/s (3.81 cores) | 21.91× (21.47–22.03) |
+| JWKS, 256 connections (wrk) | 494 K req/s (3.98 cores) | 28 K req/s (3.91 cores) | 17.33× (16.82–18.00) |
 
 How it was measured: idpgen, 4s a run, 200 accounts; both on the same four cores (socketley as four shards; Keycloak with its PostgreSQL), idpgen and wrk on 20 others. 200 accounts. A sign-in is the authorization code flow with PKCE and a password, so it also compares the password hashes each uses by default: scrypt here, PBKDF2 in Keycloak. Keycloak's CPU includes PostgreSQL's. Refresh and userinfo come from four idpgen processes and JWKS from wrk, with as many clients as fill socketley's four cores; refresh stays near the same rate from 256 to 512 clients, bound by the durable write of each rotated token family through shard 0. Sign-ins come four at a time from each of four addresses: socketley refuses a fifth from one address while four are being checked, and four connections alone may land on two of its four shards, which would measure where the kernel put them. Both are warmed with sign-ins before the passes until a 5 s run gains under 3% on the best before it: Keycloak's JIT compiles the flow over its first half minute, from about 100 to 190 sign-ins a second.
+
+### OpenID Connect provider, one core
+
+Keycloak 26.8.1, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Keycloak | socketley vs Keycloak |
+|---|---|---|---|
+| sign-in: authorization code with a password, 16 clients | 131.0 req/s (0.99 cores) | 45.0 req/s (1.00 cores) | 2.88× (2.85–2.94) |
+| refresh token, 256 clients | 28 K req/s (1.00 cores) | 805.0 req/s (1.00 cores) | 35.83× (34.08–42.34) |
+| userinfo, 512 clients | 155 K req/s (0.99 cores) | 6.6 K req/s (1.00 cores) | 23.32× (19.10–24.15) |
+| JWKS, 256 connections (wrk) | 240 K req/s (1.00 cores) | 9.0 K req/s (1.00 cores) | 27.14× (25.44–29.50) |
+
+How it was measured: idpgen, 4s a run, 200 accounts; both on the same one core (Keycloak with its PostgreSQL), idpgen and wrk on 20 others. The same rows as the four-core set, with every arm on one core and socketley unsharded.
 
 ## In the manual
 

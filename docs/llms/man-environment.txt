@@ -186,6 +186,12 @@ The first upload of 256 KiB or more (or of unknown length) starts the threads, a
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_STORAGE_SEG_MAX`
+
+A test aid: the largest body, in bytes, that is a record of its bucket's segment log; a larger one is a file of its own. 0 makes every body a file of its own. The range is 0 to 1048576. Default: 65536.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_STORAGE_LIFECYCLE_DAY_SECS`
 
 A test aid that sets how many seconds a bucket lifecycle rule counts as one day. The range is 1 to 86400. Only the lifecycle sweep reads it, and the sweep then also runs as often as every second. Unset, a day is a day. Because it changes when objects expire, never set it for a runtime holding data anyone wants (see Bucket lifecycle).
@@ -291,6 +297,24 @@ Inherited by worker processes, which have no command line of their own.
 ### `SOCKETLEY_DNS_LIST_REFRESH`
 
 A test aid: how many seconds a dns runtime keeps a list it fetched from a URL before it asks for it again. Default: 86400 (see **--blocklist**).
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_SHIELD_LIST_REFRESH`
+
+A test aid: how many seconds a shield keeps a list it fetched from a URL before it asks for it again. Default: 86400.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_SHIELD_LIST_CA`
+
+A test aid: the CA file a shield checks the certificates of its lists' servers against, in place of the system's roots.
+
+Inherited by worker processes, which have no command line of their own.
+
+### `SOCKETLEY_SHIELD_TRAPS`
+
+A test aid: the ports a shield traps, comma-separated, in place of its own list (23, 2323, 1433, 3389, 5900, 5555, 6379, 7547, 8291, 37215).
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -672,7 +696,7 @@ Inherited by worker processes, which have no command line of their own.
 
 ### `SOCKETLEY_CACHE_TTL_SWEEP_MS`
 
-Sets the interval in milliseconds between periodic sweeps for expired cache keys. Default: **500**. This never affects correctness: an expired key is not served no matter when the sweep runs, because every read path checks the expiry itself. The interval controls only how quickly keys that are never accessed again release their memory.
+Sets the interval in milliseconds between periodic sweeps for expired cache keys. Default: **100**, as Redis's hz 10; CONFIG SET hz changes it while the cache runs. This never affects correctness: an expired key is not served no matter when the sweep runs, because every read path checks the expiry itself. The interval controls only how quickly keys that are never accessed again release their memory.
 
 ### `SOCKETLEY_CACHE_DUMP_STALL_MS`
 

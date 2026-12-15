@@ -6,13 +6,13 @@ These flags work with all runtime types:
 
 ### `-p port`
 
-Sets the listener port of a server, proxy, cache, storage or dns runtime, or the target port of a client. The form **-p** *address***:***port* also sets **--bind**.
+Sets the listener port of a server, proxy, cache, storage or dns runtime, or the target port of a client. The form **-p** *address***:***port* also sets **--bind**; an IPv6 address goes in brackets there, as in **-p [2001:db8::1]:8080**.
 
 ### `--bind address`
 
-The IPv4 address that the listener port binds to. Default: every address, which **0.0.0.0** also means. For example, **127.0.0.1** limits a runtime to clients on the same host, such as a reverse proxy there. The address can be changed while the runtime is stopped, with **edit** or with the **bind** field of **import**, and **ls --json** shows it. A value that is not an IPv4 address is refused when it is given. An address the host does not have makes the start fail.
+The IPv4 or IPv6 address that the listener port binds to, on every runtime type that listens. Default: every address, which **0.0.0.0** and **::** also mean. For example, **127.0.0.1** or **::1** limits a runtime to clients on the same host, such as a reverse proxy there, and counts as loopback wherever a runtime asks for one, as a metrics runtime without **--keys** does. An IPv6 address may be written in brackets, and is bound on an IPv6 socket of its own, so the runtime answers there and not on any IPv4 address. Its UDP and QUIC ports (a dns runtime's, a server's **--udp**, HTTP/3 of a proxy or storage runtime, a metrics runtime's **--statsd**) bind the same address as its TCP port. A metrics or sql runtime, which listens on loopback alone without it, keeps **0.0.0.0** or **::** as given, for every address of both families. The address can be changed while the runtime is stopped, with **edit** or with the **bind** field of **import**, and **ls --json** shows it. A value that is not an IP address is refused when it is given. An address the host does not have makes the start fail.
 
-Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP services, listen on every IPv6 address as well, on a socket of their own; a web or metrics runtime and a tunnel edge's front, which listen on 127.0.0.1 unless given an address, listen on ::1 beside it. A host without IPv6 is served over IPv4 alone, with a warning in the log. Given an address, a runtime listens on that one alone.
+Without it, an mcp, idp, db or stream runtime, and a tunnel edge's TCP services, listen on every IPv6 address as well, on a socket of their own; a web or metrics runtime and a tunnel edge's front, which listen on 127.0.0.1 unless given an address, listen on ::1 beside it. A server, cache, proxy, storage or mqtt runtime listens on every IPv4 address alone, and a mail runtime on one socket for both families. A host without IPv6 is served over IPv4 alone, with a warning in the log. Given an address, a runtime listens on that one alone.
 
 ### `-s`
 
@@ -195,6 +195,14 @@ loss   cubic              bbr
 
 The kernel decides which algorithms may be chosen. A process without CAP_NET_ADMIN may choose only one that **net.ipv4.tcp_allowed_congestion_control** lists and that is already loaded (**modprobe tcp_bbr**). If the kernel refuses the name, the start fails and the log says why. The runtime never falls back to the default silently. A tunnel agent, which has no listener, says a refusal once in the log and keeps its link on the default.
 
+### `--shield name`
+
+The **shield** runtime of this daemon this one reports to and whose bans it keeps: an address the shield banned is closed at accept, before a byte is read and without a word, and an address that fails to sign in as often as the runtime's own bar allows (a wrong password, key, token or signature) is reported to it, which bans it at every runtime that names it, and with **--interface** before the kernel. Any runtime others connect to takes it: a client, a sync and a shield refuse it. Behind the entrance or another hop on this machine the client reported is the one the hop names last in **X-Forwarded-For**; a visitor of a tunnel's TCP service reaches the origin from 127.0.0.2 and is never reported there, so its ban comes from the edge's shield through **--nodes**. The bans are read from a file the shield writes, looked at once in 100 ms, so a ban is in force at every runtime within a tenth of a second; while the shield does not run, nothing is refused, and **ls** says so. Live on a running runtime: **socketley edit** *runtime* **--shield** *name* moves it to another shield, and **--no-shield** to none.
+
+### `--no-shield`
+
+Report to no shield and refuse no address one banned.
+
 ### `--drain`
 
 Enables graceful shutdown. On stop, the runtime closes its listener but flushes all pending write queues before it closes connections.
@@ -224,6 +232,8 @@ The setting is persisted with the runtime, and the same check runs again when a 
 **All runtime types.** Encrypts this runtime's transport with TLS. What that means depends on whether the runtime listens or dials.
 
 On a **server**, **proxy** or **cache**, TLS terminates on the runtime's own listening port. There, **--tls** requires both **--cert** *file* (a PEM certificate, chain allowed) and **--key** *file* (its PEM private key), because a listener needs something to terminate TLS with.
+
+On a **metrics** runtime, its API port speaks HTTPS, and the **syslog+tls://** lines of its **--scrape** file present the same certificate; **--ca** *file* asks every client of both for a certificate that CA signed.
 
 A **cache** terminates TLS exactly as a server does, and everything above the record layer is unchanged. RESP is still auto-detected from the first byte of the *decrypted* stream, so a Redis client speaks the same protocol with TLS switched on, and the line protocol works on the same port. This lets a cache be reached across a network it does not trust.
 
@@ -264,6 +274,14 @@ socketley create proxy plain -p 80 --backend 127.0.0.1:8080 -s
 ### `--domain [name[,name...]]`
 
 The DNS names the runtime is reached by. With no name, the flag uses the runtime's own name (**create server chat --domain** is reached as **chat**). A **dns** runtime with **--publish** answers for these names with this machine's addresses. A name without a dot is placed under each zone the dns runtime serves (**chat** becomes **chat.example.com** for **example.com**). A name with a dot is used as written, and *.*name* covers every name beneath it. When a runtime is removed, its names go with it. On a **storage** runtime the flag is the storage's own, and it also names the virtual hosts of its buckets (see **STORAGE FLAGS**); those are published through the wildcard beneath the name. The names given to **--acme** are published too.
+
+### `--no-name-check` / `--name-check`
+
+A runtime with names answers only a client that asks for one of them. Over TLS the server name of the client's hello (SNI) is checked before any certificate is sent: a hello with no server name, with an address as its name (which RFC 6066 does not allow), or with a name that is none of the runtime's is answered with the **unrecognized_name** alert, and the connection ends. HTTP/3 and DNS over QUIC are checked the same way. Over HTTP without TLS the request's **Host** is checked, and a request that names another host, an address, or no host is closed without an answer, as nginx's **return 444** closes it. The names are those of **--domain**, of **--acme**, an idp's **--issuer**, and a storage runtime's **--website-domain** and bucket names; a resolver's DoT and DoQ names cover the device label in front of them too. *.*name* covers one label or more in front of *name*; a name without a dot covers itself and itself under any zone. Names are compared in lower case, without a trailing dot, with each label outside ASCII as its A-label (**xn--**). An entrance, a proxy without **--backend**, answers the names of its routes. A CA validating a name (TLS-ALPN-01, HTTP-01) asks by that name and is answered. **--redirect-https** on a proxy without names of its own redirects a request that names a host and closes one that names an address. A runtime without names answers every client, as before; so do a storage runtime without **--domain**, whose S3 API has no name, and an idp whose **--issuer** names an address, since both are reached by their address. A mail runtime checks the ports that speak TLS from the first byte (**--imaps**, **--pop3s**, **--submissions**, **--jmap** and **--mta-sts-port**), which mail programs and senders fetching the MTA-STS policy reach by name (**mta-sts.***domain*), against its **--hostname** and its mail domains with every name under them; port 25 and the ports that begin in the clear and upgrade by STARTTLS answer every client, since other servers' senders and old clients often name no server.
+
+**--no-name-check** answers every client again, whatever it names: for clients that send no server name, such as a monitor that checks the address. **--name-check** takes it back. Both are kept, and **edit** applies them to a running runtime at once. Each client turned away is counted, not logged, as **unknown_name** in **stats** and as **socketley_runtime_unknown_name_total** in the metrics.
+
+What a scanner that knows only the address sees of a runtime with names: a port that takes the connection and closes it, after a TLS alert or nothing at all. No certificate, page, redirect, **Server** field or error text names the runtime. What it still learns: that the port is open, and what DNS says of the address, since the A, AAAA, MX and NS records (and a dns runtime's **--publish**) point names at it anyway. A mail runtime greets on port 25 with its host name, as SMTP requires (RFC 5321), and its MX record names the address; its IMAP and POP3 greetings name no host, and IMAPS, POP3S, submissions, JMAP and MTA-STS show its certificate only to a client that names it, but STARTTLS shows it to anyone, since it serves senders that ask for no name. An SFTP server's SSH host certificate names its principals to any SSH client, since SSH asks for no server name. To keep the address itself out of sight, serve through a **tunnel** runtime with **--mode edge** on another machine: the origin then has no open port at all.
 
 ### `-g name` / `--group name`
 

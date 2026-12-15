@@ -1,0 +1,71 @@
+# Shield flags
+
+From the manual page socketley(1).
+
+A **shield** runtime is one ban list for the host. The runtimes that name it with **--shield** report the addresses that fail to sign in to it and refuse the ones it banned at accept; with **--interface** its XDP program drops their packets in the network driver, before the kernel makes a connection of them, on every port. It also bans what knocks on a trap port, what its block lists name, and what the shields of **--nodes** banned.
+
+```
+socketley create shield guard --interface eth0 \
+    --blocklist https://www.spamhaus.org/drop/drop.txt \
+    --allowlist /etc/socketley/never-ban -s
+socketley create proxy web -p 443 --tls ... --shield guard --challenge -s
+socketley edit auth --shield guard
+socketley guard bans
+socketley guard why 203.0.113.7
+socketley guard unban 203.0.113.7
+socketley guard ban 198.51.100.0/24 1d
+```
+
+A ban is of an IPv4 address or an IPv6 /64, which one holder is given whole, or of the network given by hand or by a list. The first ban of an address lasts 10 minutes, each one more within a day of the last twice as long, at most 7 days; a day without one starts it short again. A ban by hand without a duration lasts until it is lifted. Past a million bans the one with the least time left goes first. Bans are kept in the state directory's **shield/***name***/state** with what is left of them, so a restart keeps them.
+
+Never banned, whatever reports or lists say: the **--allowlist** networks, 127.0.0.0/8 and ::1, this machine's own addresses and the addresses of the **--nodes** hosts. **why** names the rule. A runtime behind a hop on this machine (the entrance, a proxy) reports the last address the hop names in X-Forwarded-For; a load balancer on another machine is a client like any other, and its addresses belong in **--allowlist**, or the failed sign-ins it passes on ban it.
+
+What is banned for: a runtime's failed sign-ins (**auth**), three TLS handshakes in ten minutes that name no name the runtime has (**tls_name**), a completed handshake to a trap port (**trap**), a network that leaves challenges unsolved (**challenge**), a script's word (**scan**), a hand (**manual**), a list (**list**), another shield (**node**).
+
+Trap ports: 23, 2323, 1433, 3389, 5555, 5900, 6379, 7547, 8291 and 37215, which scanners knock on, less each that something on this machine listens on when the shield starts and each a runtime of this daemon is given, so a trap never takes a service's port. The address is banned once its handshake is complete, so a forged SYN bans nobody. With XDP, a datagram to a trap port is dropped and bans nobody. The connection of an address it bans is held open and never answered (a tarpit): the scanner waits on it until its own timeout, as the ban drops what it sends next. A shield holds at most 1024 for ten minutes each, fewer when its worker has fewer than four times as many descriptors, and lets the oldest go with a reset when full; **stats** counts them as **tarpitted** and **tarpit_held**. **SOCKETLEY_SHIELD_TRAPS** names other ports.
+
+The XDP program is socketley's own, built when the shield starts and loaded without clang or libbpf; it is held by the shield's worker through a bpf_link, so a shield that stops or dies takes it off the interface, and nothing is pinned. A shield that stops also removes its ban file, so its runtimes accept everyone again until it starts; its bans wait in its state. Each packet's source is looked up in the never-banned networks (passed) and the bans (dropped, counted by the ban's reason); then its packets in a second are counted against 50,000 a second for one source on one CPU, and dropped past that, never banned, since a source address can be forged. VLAN tags are read; IPv6 extension headers and IPv4 header options are not, so a datagram behind either is not seen as one to a trap port. It goes into the driver where the driver takes it (native), else into the kernel's generic hook; **stats** says which. An interface that holds another program keeps it: the shield names that program and bans at accept alone there. The one exception is libxdp's dispatcher, which runs several programs in turn: where one holds the interface (as after **xdp-loader load**), the shield opens libxdp, which is not needed otherwise, and adds its program to the others, ahead of them (priority 10); **stats** shows the mode with **(libxdp)**. libxdp keeps such programs in bpffs, which needs root, and they outlive the process that added them, so the shield's program there filters only while its shield renews a five-second lease each second: one whose shield died passes every packet, and the next shield to join takes it off. A dispatcher can only take programs in when it is there first; to share an interface, load the others through libxdp before the shield starts.
+
+On Linux 6.0 and later the program also answers SYN floods. A SYN to a port a runtime of this daemon listens on goes to the kernel up to 10,000 a second for that port on one CPU; past that the program answers it itself with a SYN-ACK whose sequence is the kernel's own SYN cookie, so the kernel holds nothing for it and takes the connection when its ACK comes. Such a SYN-ACK offers the MSS of the interface and no other option, so a connection made through it has no window scaling, SACK or timestamps. The kernel takes a cookie it did not send only while **net.ipv4.tcp_syncookies** is 2, so the program answers nothing at any other value, and **stats** says so in a note. A SYN with an IPv4 header option, behind an IPv6 extension header, or with data (TCP Fast Open) always goes to the kernel. **stats** counts the answered ones as **syn_cookies**. For this stage the program declares the license "Dual MIT/GPL", as the kernel's cookie helpers are for GPL-compatible programs only; without the stage it declares "Apache-2.0".
+
+XDP needs CAP_BPF and CAP_NET_ADMIN. The packaged service gives the daemon both, and the daemon keeps them out of effect and hands them to the shield workers alone, as it hands CAP_NET_ADMIN and CAP_NET_RAW to the mesh nodes. A daemon run from a binary of its own gets them with **sudo setcap cap_net_admin,cap_net_raw,cap_bpf,cap_setpcap+p** the binary**.** Without them a shield bans at each runtime's accept, and **ls** says XDP is off and why.
+
+### `--interface name[,name...]`
+
+The interfaces its XDP program drops banned packets on, comma-separated, such as **eth0**. None unless given, which leaves the bans to the runtimes' accept.
+
+### `--blocklist source[,source...]`
+
+Networks it bans: absolute paths and https:// addresses, at most 64. A line is a network or an address, with # and ; comments, as Spamhaus DROP, the Tor exit list, ipdeny's country zones and a plain CIDR file write them; Spamhaus' JSON lines are read by their **cidr** field. A file is read again when it changes, an address fetched again daily (**SOCKETLEY_SHIELD_LIST_REFRESH**), with If-None-Match, into the state directory; a source that cannot be read or names nothing keeps what it named before.
+
+### `--allowlist source[,source...]`
+
+Networks it never bans, in the form **--blocklist** reads; a ban that names one is refused.
+
+### `--nodes path`
+
+A nodes file of the other shields it shares bans with, in the form **--nodes** of a stream or sql runtime reads (self, node and key lines; with ca= on TLS by **--cert** and **--key**). A ban this shield makes goes to the others, and an unban too; one another node made is kept as **node** and not sent on. After a link was down the two send each other every ban still running. A node sends at most 10,000 bans a minute; the rest of the minute's are dropped. The nodes' addresses are never banned.
+
+### `--lua script`
+
+A script whose **on_report(address, reason, runtime, ja4)** hears each report that would ban, before it does, with the JA4 fingerprint of the TLS hello behind it where there was one and nil elsewhere: nil or true bans for as long as the history says, false bans nothing, a number of seconds or a duration such as **"1d"** bans that long. **self.ban(prefix [, duration])** and **self.unban(prefix)** write bans, **self.rate(packets)** sets the packets a second one source may send each CPU. A script writes bans alone and loads no code into the kernel.
+
+The verbs:
+
+### `bans [--json]`
+
+The bans, newest first: prefix, reason, time left and where each came from; then each block list's size.
+
+### `ban prefix [duration]`
+
+A ban by hand, until it is lifted or for a duration such as 1d.
+
+### `unban prefix`
+
+The ban of exactly that prefix lifted and its history forgotten, at the other nodes too; a list's ban stays until the list changes.
+
+### `why address`
+
+What holds for one address now: never banned and by which rule, banned and by what, or free.
+
+**stats** gives the bans, the reports, the bans by reason (**banned_**reason**),** the packets dropped by reason (**dropped_**reason**),** the XDP mode of each interface, the trap ports, each list with its size and state, and each node with its state.

@@ -65,11 +65,15 @@ Every flag a proxy runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
+| `--challenge` | text | Bot challenge: A browser opening a page works a moment (a proof of work) for a pass kept 7 days; APIs, feeds and programs pass. no-crawlers asks verified search engines too; none turns it off. |
 
 **TLS**
 
@@ -87,7 +91,7 @@ Every flag a proxy runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -156,29 +160,29 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### Reverse proxy, HTTP and TCP
 
-HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | HAProxy | nginx | socketley vs HAProxy | socketley vs nginx |
 |---|---|---|---|---|---|
-| HTTP, 1 KiB, keep-alive, 32 connections | 52 K req/s (1.00 cores) | 41 K req/s (1.00 cores) | 29 K req/s (1.00 cores) | 1.26× (1.24–1.28) | 1.75× (1.74–1.76) |
-| HTTP, 1 KiB, keep-alive, 256 connections | 71 K req/s (1.00 cores) | 36 K req/s (1.00 cores) | 31 K req/s (0.99 cores) | 2.01× (1.85–2.04) | 2.30× (2.19–2.34) |
-| HTTP, 64 KiB, keep-alive, 256 connections | 30 K req/s (0.99 cores) | 22 K req/s (1.00 cores) | 16 K req/s (1.00 cores) | 1.37× (1.34–1.39) | 1.89× (1.86–1.91) |
-| HTTP, 1 KiB, a connection per request, 64 at once | 44 K req/s (1.00 cores) | 28 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.57× (1.57–1.65) | 2.06× (2.04–2.10) |
-| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 95 K req/s (1.00 cores) | 43 K req/s (1.00 cores) | 65 K req/s (1.00 cores) | 2.15× (2.15–2.33) | 1.43× (1.36–1.53) |
+| HTTP, 1 KiB, keep-alive, 32 connections | 57 K req/s (1.00 cores) | 40 K req/s (1.00 cores) | 29 K req/s (1.00 cores) | 1.44× (1.42–1.46) | 1.94× (1.91–2.02) |
+| HTTP, 1 KiB, keep-alive, 256 connections | 81 K req/s (1.00 cores) | 36 K req/s (1.00 cores) | 32 K req/s (1.00 cores) | 2.25× (2.12–2.28) | 2.44× (2.44–2.58) |
+| HTTP, 64 KiB, keep-alive, 256 connections | 37 K req/s (0.99 cores) | 20 K req/s (1.00 cores) | 15 K req/s (1.00 cores) | 1.81× (1.79–1.82) | 2.41× (2.39–2.44) |
+| HTTP, 1 KiB, a connection per request, 64 at once | 47 K req/s (1.00 cores) | 26 K req/s (1.00 cores) | 20 K req/s (1.00 cores) | 1.78× (1.77–1.87) | 2.31× (2.25–2.33) |
+| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 92 K req/s (1.00 cores) | 42 K req/s (1.00 cores) | 63 K req/s (1.00 cores) | 2.15× (2.10–2.31) | 1.53× (1.46–1.54) |
 
 How it was measured: wrk 8 threads, 4 s a run; each proxy on one core, the nginx backend on four, wrk on 20. All three forward /px/… with the prefix stripped to one nginx backend with four workers, each proxy saturating its core. HAProxy runs one thread with http-reuse always; nginx keeps 256 idle backend connections (keepalive 256); socketley keeps as many backend connections as were busy at once. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ### Reverse proxy on four cores
 
-HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | HAProxy | nginx | socketley vs HAProxy | socketley vs nginx |
 |---|---|---|---|---|---|
-| HTTP, 1 KiB, keep-alive, 32 connections | 151 K req/s (3.99 cores) | 109 K req/s (4.00 cores) | 102 K req/s (3.73 cores) | 1.36× (1.35–1.39) | 1.48× (1.41–1.50) |
-| HTTP, 1 KiB, keep-alive, 256 connections | 166 K req/s (3.99 cores) | 128 K req/s (4.00 cores) | 116 K req/s (4.00 cores) | 1.30× (1.29–1.32) | 1.43× (1.41–1.45) |
-| HTTP, 64 KiB, keep-alive, 256 connections | 93 K req/s (3.99 cores) | 75 K req/s (3.99 cores) | 56 K req/s (3.99 cores) | 1.24× (1.22–1.25) | 1.68× (1.65–1.68) |
-| HTTP, 1 KiB, a connection per request, 64 at once | 105 K req/s (3.96 cores) | 82 K req/s (3.98 cores) | 74 K req/s (3.83 cores) | 1.28× (1.25–1.29) | 1.42× (1.42–1.42) |
-| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 206 K req/s (3.99 cores) | 171 K req/s (4.00 cores) | 180 K req/s (4.00 cores) | 1.20× (1.18–1.20) | 1.14× (1.13–1.15) |
+| HTTP, 1 KiB, keep-alive, 32 connections | 152 K req/s (3.99 cores) | 104 K req/s (4.00 cores) | 97 K req/s (3.70 cores) | 1.46× (1.45–1.49) | 1.60× (1.55–1.64) |
+| HTTP, 1 KiB, keep-alive, 256 connections | 171 K req/s (3.99 cores) | 124 K req/s (4.00 cores) | 112 K req/s (4.00 cores) | 1.39× (1.38–1.40) | 1.52× (1.51–1.54) |
+| HTTP, 64 KiB, keep-alive, 256 connections | 111 K req/s (3.99 cores) | 72 K req/s (4.00 cores) | 55 K req/s (3.99 cores) | 1.54× (1.54–1.57) | 2.00× (2.00–2.00) |
+| HTTP, 1 KiB, a connection per request, 64 at once | 108 K req/s (3.94 cores) | 79 K req/s (3.98 cores) | 70 K req/s (3.82 cores) | 1.37× (1.34–1.38) | 1.54× (1.54–1.57) |
+| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 201 K req/s (4.00 cores) | 162 K req/s (4.00 cores) | 172 K req/s (4.00 cores) | 1.24× (1.22–1.25) | 1.17× (1.15–1.19) |
 
 How it was measured: wrk 16 threads, 4 s a run; socketley as four shards, HAProxy with four threads and nginx with four workers, each pinned to one of the same four cores; the nginx backend (eight workers) on eight others, wrk (16 threads) on 14. The same rows as the one-core set, the same wrk for every arm; the backend is not what the proxies run into. As in the server set, each wrk thread holds connections on all four of socketley's shards, so part of every arm's CPU is waking the co-located client across cores. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 

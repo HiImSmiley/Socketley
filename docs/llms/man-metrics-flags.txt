@@ -15,7 +15,7 @@ Every sample is stamped with the time its tick was due. So the samples of a seri
 
 ### `-p, --port port`
 
-The port of the API. Default: 9090. It listens on 127.0.0.1 unless **--bind** names another address, and only a runtime guarded by **--keys** or **--idp** may do that. From outside the machine, the API is reached through the entrance with **--domain**, like any HTTP runtime.
+The port of the API. Default: 9090. It listens on 127.0.0.1 and ::1 unless **--bind** names one address, and an address other than these two only a runtime guarded by **--keys** or **--idp** may name. From outside the machine, the API is reached through the entrance with **--domain**, like any HTTP runtime.
 
 ### `--keys file`
 
@@ -55,6 +55,27 @@ my mysql://monitor@10.0.0.6:3306 credentials=/etc/socketley/my.creds query=/etc/
 ```
 
 Each scrape is one round of queries on a connection kept between them, and answers the series of postgres_exporter or mysqld_exporter's default collectors with their names, labels and help (**pg_up**, **pg_stat_database_***, **pg_settings_***, **pg_locks_count**, **pg_stat_activity_count**, **pg_replication_lag_seconds**; **mysql_up**, **mysql_global_status_***, **mysql_global_variables_***, **mysql_slave_status_***), so their Grafana dashboards read them unchanged. **instance** is the server's host and port. **credentials=** names a file, readable by its owner alone, whose first line is the password; **query=** a file of **name SQL** lines, whose numeric columns become gauges *name***_***column* and whose other columns their labels. The url takes **?sslmode=disable|prefer|require|verify-full**, prefer by default, and **?host=/run/postgresql** for a unix socket. A server that does not answer writes **pg_up** or **mysql_up** 0, and the reason is shown by **targets**. MySQL is asked in its text protocol, so a query= line holds its values written into it.
+
+A line may also name a source of log lines, which the runtime collects into **--logs** itself, so a server needs no promtail, Alloy, Vector or Fluent Bit beside it:
+
+```
+system journal: priority=info
+nginx  journal: unit=nginx,php-fpm
+host   journal:/var/log/journal
+web    file:/var/log/nginx/*.log site=home
+lan    syslog://0.0.0.0:1514 rate-limit=500
+dmz    syslog+tls://[::]:6514
+```
+
+**journal:** reads this machine's systemd journal, or the journal files of a directory named after the colon, such as a container's. Each line is labelled **unit** (the **_SYSTEMD_UNIT**), **priority** (**emerg** ... **debug**), **level**, **hostname**, **comm** (**_COMM**), **syslog_identifier** and **container_name**, where the entry has them. **unit=** takes those units alone, a comma between each, a name without a type being a service; and **priority=** takes that priority and the more urgent ones, as **journalctl -p** does. The journal's files are read as they lie on disk, without libsystemd, and inotify says when they grow. A first start takes the last 7 hours, as promtail and Alloy do.
+
+**file:** follows the files a glob names, each line labelled **filename** with the file's path. A file rotated by renaming is read to its end, and its successor from its start; one cut back in place (copytruncate) is read again from its start. A file found new is read from its start.
+
+Where each journal file and each log file stands is saved with the lines it brought, in the same write, so a restart, or a kill of the runtime, neither loses a line nor collects one twice. The journal is read by the groups **systemd-journal** and **adm**, and most of **/var/log** by **adm**: a file the daemon's user may not read is said in the log, naming the group to add it to, and a source that may read none of its files refuses to start.
+
+**syslog://** takes RFC 5424 and RFC 3164 messages, from a router, a NAS or rsyslog, over UDP and TCP on that port, the address before it the one bound; none, **0.0.0.0** or **::** binds every address of both families, an IPv4 and an IPv6 socket, as the API's port and **--statsd** bind them. **syslog+udp://** or **syslog+tcp://** takes one of the two, and **syslog+tls://** takes TCP in TLS (RFC 5425, port 6514 by custom) under the runtime's **--tls**, **--cert** and **--key**; with **--ca** a sender must present a certificate that CA signed (rsyslog's **StreamDriverAuthMode="x509/certvalid"**). A TCP or TLS stream is framed by a length before each message (RFC 6587 and RFC 5425) or by line ends, as rsyslog sends by default. Each line is labelled **hostname**, **syslog_identifier**, **priority**, **facility** and **level**, and stamped with the time it came, as a device's own clock is often wrong. Anyone who reaches the port can send, so a message is at most 64 KiB (a longer TCP frame ends its connection), and **rate-limit=** lines a second are taken from one sender (an IPv4 address, an IPv6 /64), 1000 by default, twice that in a burst; the rest are counted in **stats**. A port under 1024 needs root or **CAP_NET_BIND_SERVICE**.
+
+Every line of a source is also labelled **job** with the line's name and has the line's own labels. A source needs **--logs**. A changed file starts, stops and replaces sources at the next tick; one whose line did not change goes on as it was. **stats** counts what each source collected and says what is wrong with it.
 
 ### `--every duration`
 
@@ -105,11 +126,26 @@ Where alert notices go: **webhook**, **mail** and **events**, comma-separated. T
 
 Accepts Prometheus remote_write at **POST /api/v1/write**. Each request is a Snappy-compressed WriteRequest of up to 16 MiB. Its samples are stored as they come, and the refused ones are counted in **stats**. With **--keys** or **--idp**, a write needs a key, or the access token of an admin of the idp; a browser's cookie never writes (403). A series is taken only as a scraped line would be: at most 64 labels, a name of at most 256 bytes, and 64 KiB of names and values in all; a larger series' samples are counted as refused. A Prometheus, a Grafana Agent or another metrics runtime behind a firewall can then send what it has, instead of being scraped.
 
+With **--logs** too, Loki's push is taken at **POST /loki/api/v1/push**: a Snappy-compressed PushRequest, which promtail, Alloy, Vector and Fluent Bit send, or its JSON. A stream keeps its own labels, at most 64 of them in 4 KiB, or its lines are counted as refused; and so is a line older than **--logs-keep** or more than ten minutes ahead. It needs a key or an admin's token as remote_write does.
+
+With **--logs** too, a systemd journal is taken at **POST /upload**, as **systemd-journal-remote** takes it: **systemd-journal-upload --url=http://host:port** on another machine sends its journal there, and **journalctl -o export | curl --data-binary @- -H 'Content-Type: application/vnd.fdo.journal'** does as well. The body is read as it comes, so a backlog of any size is taken. Each entry is labelled **job=journal-upload**, and as a **journal:** source labels its entries (**unit**, **priority**, **level**, **hostname**, **comm**, **syslog_identifier** and **container_name**); its time is the entry's own, and an entry older than **--logs-keep** or more than ten minutes ahead is counted as refused. With **--keys** a key goes in the URL, its name and secret, **https://name:secret@host:port**, which the uploader sends as Basic authorization; with **--tls** and **--ca**, the uploader's **--key** and **--cert** are what the handshake asks for. **stats** counts **log_uploaded** and **log_upload_refused**.
+
+### `--statsd port`
+
+Takes StatsD and DogStatsD lines on this UDP port where the API listens: on 127.0.0.1 and ::1, a socket each, or on the one address of **--bind**, IPv4 or IPv6. It reads them as statsd_exporter and Telegraf's statsd input do: **name:***value***|***type*[**|@***rate*][**|#***tag***:***value***,**...], several to a datagram, a newline between. What comes is added up in memory and stored at every **--every**, with the time of that tick:
+
+- **c** a counter: its running total, a sample rate **@0.1** counting each as ten.
+- **g** a gauge: its value, which **+5** or **-5** changes rather than sets.
+- **ms**, **h** and **d** (timer, histogram, DogStatsD's distribution): a Prometheus histogram, *name***_bucket{le}**, *name***_sum** and *name***_count** over Prometheus's default buckets, 5ms to 10s; **ms** in seconds, as statsd_exporter writes them. **name:1:2:3|ms** is three values.
+- **s** a set: how many distinct values the last interval saw.
+
+Names and tag names are made Prometheus names as statsd_exporter makes them (**api.requests** becomes **api_requests**). DogStatsD's tags **|#k:v,k2:v2** become labels, and **|c:id** the label **container_id**; a tag without a value is dropped. A line that is no StatsD, a value that is no number, a negative count or a type other than the series already has is dropped and counted (**statsd_refused** in **stats**), never more than that line. **--rate-limit** holds each sender to that many datagrams a second. A series not sent for an hour ends. **socketley create metrics m --statsd 8125 -s** then takes **echo 'api.hits:1|c|#route:/a' | nc -u -w0 127.0.0.1 8125**.
+
 ### `--logs, --no-logs`
 
 Also keeps every line the daemon and its runtimes write, and answers queries for them with LogQL over Loki's API. Off by default.
 
-The lines are collected with the series at each tick, into one file per day in **logs/** of the runtime's directory. Grafana's Loki data source reads the runtime as it reads a Loki. Each line is labelled **job="socketley"**, **instance** (the daemon), **level** (**debug**, **info**, **warn**, **error**) and **name**. **name** is the runtime the line is about: the one that wrote it, or the one that a daemon line names. A start never collects a line twice. The query logs of this machine's resolvers are read beside them, where each resolver keeps them and for as long as its **--logs-keep** says, labelled **job="socketley-dns"** and the resolver's **name**: a question a line, so **{job="socketley-dns",name="home"} |= blocked** and **sum by (name) (count_over_time({job="socketley-dns"}[5m]))** work in Grafana. Whoever holds a key of the metrics runtime reads what a household asks; a group logged with **log=hash** or **log=none** is so there too. **socketley_log_lines_total** counts the lines by **name** and **level**, for a rule such as **increase(socketley_log_lines_total{level="error"}[5m]) > 0**.
+The lines are collected with the series at each tick, into one file per day in **logs/** of the runtime's directory. Grafana's Loki data source reads the runtime as it reads a Loki. Each line is labelled **job="socketley"**, **instance** (the daemon), **level** (**debug**, **info**, **warn**, **error**) and **name**. **name** is the runtime the line is about: the one that wrote it, or the one that a daemon line names. A start never collects a line twice. The query logs of this machine's resolvers are read beside them, where each resolver keeps them and for as long as its **--logs-keep** says, labelled **job="socketley-dns"** and the resolver's **name**: a question a line, so **{job="socketley-dns",name="home"} |= blocked** and **sum by (name) (count_over_time({job="socketley-dns"}[5m]))** work in Grafana. Whoever holds a key of the metrics runtime reads what a household asks; a group logged with **log=hash** or **log=none** is so there too. Lines collected by a **--scrape** source or pushed keep the labels their stream brought instead, and this daemon as their **instance** unless they name another. **socketley_log_lines_total** counts the lines by **name** and **level**, for a rule such as **increase(socketley_log_lines_total{level="error"}[5m]) > 0**.
 
 The supported LogQL is a selector with **=**, **!=**, **=~**, **!~**, and the line filters **|= "text"**, **!= "text"**, **|~ "regex"** and **!~ "regex"**, which match anywhere in the line: at most 16 filters in a query of at most 64 KiB, whose regexes may cost about two seconds of the loop (bytes read times their programs) before it fails with 422. Over these, it supports **count_over_time**, **rate**, **bytes_over_time** and **bytes_rate**, with **sum**, **count**, **min**, **max**, **avg** by or without labels. A query without a selector is PromQL.
 

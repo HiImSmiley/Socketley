@@ -58,17 +58,20 @@ Every flag a db runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **Limits**
 
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -107,16 +110,29 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### JSON documents over HTTP
 
-MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-11-10, socketley 0174a7a1.
+MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | MongoDB | PocketBase | socketley vs MongoDB | socketley vs PocketBase |
 |---|---|---|---|---|---|
-| read one document by id, 64 clients | 689 K req/s (3.46 cores) | 153 K req/s (3.87 cores) | 36 K req/s (3.86 cores) | 4.42× (4.36–11.45) | 19.23× (18.89–20.06) |
-| replace one document, 64 clients | 133 K req/s (3.11 cores) | 105 K req/s (3.94 cores) | 12 K req/s (2.72 cores) | 1.26× (1.26–1.27) | 11.37× (10.82–11.82) |
-| query on an indexed field, 64 clients | 494 K req/s (3.54 cores) | 82 K req/s (3.89 cores) | 22 K req/s (3.80 cores) | 6.01× (5.71–6.10) | 22.21× (21.74–22.78) |
-| mixed: 90% reads, 10% writes, 64 clients | 339 K req/s (3.62 cores) | 134 K req/s (3.90 cores) | 39 K req/s (3.62 cores) | 2.48× (2.44–2.65) | 8.90× (8.41–9.48) |
+| read one document by id, 64 clients | 748 K req/s (3.47 cores) | 133 K req/s (3.89 cores) | 34 K req/s (3.86 cores) | 5.52× (5.42–5.65) | 22.24× (22.07–22.34) |
+| replace one document, 64 clients | 174 K req/s (2.60 cores) | 89 K req/s (3.95 cores) | 11 K req/s (2.73 cores) | 1.93× (1.84–2.02) | 15.62× (15.61–15.71) |
+| query on an indexed field, 64 clients | 522 K req/s (3.47 cores) | 75 K req/s (3.91 cores) | 21 K req/s (3.76 cores) | 6.88× (6.84–7.01) | 24.48× (23.75–24.74) |
+| mixed: 90% reads, 10% writes, 64 clients | 468 K req/s (3.50 cores) | 116 K req/s (3.92 cores) | 38 K req/s (3.58 cores) | 4.06× (3.87–4.43) | 12.90× (12.46–13.07) |
 
 How it was measured: loadgen, 4s a run, 100,000 documents, data on tmpfs; all three on the same four cores (socketley as four shards), loadgen on 20 others. 100,000 documents, data on tmpfs. MongoDB through its wire protocol with journaled writes, PocketBase over its REST API with request logs off, socketley over its HTTP API with a key. A sharded socketley db hands every write to shard 0, so its writes are at most what one shard takes, at more cores; reads and queries spread over all four.
+
+### JSON documents over HTTP, one core
+
+MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | MongoDB | PocketBase | socketley vs MongoDB | socketley vs PocketBase |
+|---|---|---|---|---|---|
+| read one document by id, 64 clients | 267 K req/s (0.97 cores) | 28 K req/s (0.99 cores) | 9.2 K req/s (0.99 cores) | 9.41× (9.37–21.76) | 28.95× (28.82–29.41) |
+| replace one document, 64 clients | 161 K req/s (0.98 cores) | 15 K req/s (1.00 cores) | 4.7 K req/s (0.99 cores) | 10.48× (10.39–10.68) | 33.93× (33.44–34.44) |
+| query on an indexed field, 64 clients | 204 K req/s (0.98 cores) | 19 K req/s (1.00 cores) | 5.9 K req/s (0.99 cores) | 10.56× (10.43–10.63) | 34.87× (33.77–35.02) |
+| mixed: 90% reads, 10% writes, 64 clients | 224 K req/s (0.97 cores) | 23 K req/s (1.00 cores) | 8.1 K req/s (0.99 cores) | 9.61× (9.54–9.68) | 27.50× (26.75–27.62) |
+
+How it was measured: loadgen, 4s a run, 100,000 documents, data on tmpfs; all three on the same one core, loadgen on 20 others. The same rows as the four-core set, with every arm on one core and socketley unsharded.
 
 ## In the manual
 

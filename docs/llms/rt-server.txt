@@ -73,11 +73,14 @@ Every flag a server runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **TLS**
 
@@ -95,7 +98,7 @@ Every flag a server runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -139,61 +142,61 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### WebSocket: echo and a chat room's fan-out
 
-socketley, Lua script, ws 8.22.0 (Node 24.22.1), uWebSockets.js 20.71.0 (Node 24.22.1), 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, ws 8.22.0 (Node 24.22.1), uWebSockets.js 20.71.0 (Node 24.22.1), 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | ws 8.22.0 (Node 24.22.1) | uWebSockets.js 20.71.0 (Node 24.22.1) | socketley vs socketley, Lua script | socketley vs ws 8.22.0 (Node 24.22.1) | socketley vs uWebSockets.js 20.71.0 (Node 24.22.1) |
 |---|---|---|---|---|---|---|---|
-| echo, 64 B messages, 256 connections, one in flight each | 320 K msg/s (1.00 cores) | 303 K msg/s (1.00 cores) | 151 K msg/s (1.00 cores) | 232 K msg/s (1.00 cores) | 1.05× (1.05–1.07) | 2.09× (2.08–2.17) | 1.38× (1.34–1.41) |
-| room fan-out: 1 sender to 100 receivers, 64 B | 6.15 M msg/s (1.00 cores) | 6.13 M msg/s (1.00 cores) | 305 K msg/s (1.00 cores) | 5.40 M msg/s (1.00 cores) | 1.01× (1.00–1.01) | 20.27× (20.10–20.44) | 1.14× (1.13–1.15) |
-| room fan-out: 1 sender to 1,000 receivers, 64 B | 6.25 M msg/s (1.00 cores) | 6.26 M msg/s (1.00 cores) | 293 K msg/s (1.00 cores) | 5.73 M msg/s (1.00 cores) | 1.00× (0.97–1.01) | 21.28× (21.19–22.75) | 1.09× (1.09–1.10) |
+| echo, 64 B messages, 256 connections, one in flight each | 325 K msg/s (1.00 cores) | 308 K msg/s (1.00 cores) | 172 K msg/s (1.00 cores) | 198 K msg/s (1.00 cores) | 1.05× (1.05–1.07) | 1.88× (1.84–1.94) | 1.64× (1.64–1.64) |
+| room fan-out: 1 sender to 100 receivers, 64 B | 6.01 M msg/s (1.00 cores) | 5.96 M msg/s (0.99 cores) | 273 K msg/s (1.00 cores) | 4.76 M msg/s (1.00 cores) | 1.01× (1.00–1.02) | 22.14× (22.04–22.66) | 1.26× (1.25–1.30) |
+| room fan-out: 1 sender to 1,000 receivers, 64 B | 6.08 M msg/s (1.00 cores) | 6.10 M msg/s (1.00 cores) | 262 K msg/s (1.00 cores) | 4.97 M msg/s (1.00 cores) | 1.00× (0.98–1.01) | 23.15× (22.74–23.59) | 1.22× (1.20–1.24) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core (ws and uWebSockets.js under Node 24), srvgen on 20 others. The same logic in each: an echo, and a room that a receiver enters by sending "join", with one sender's messages counted at every receiver. socketley runs it on its built-in relay, and as "socketley, Lua script" in Lua (join_group/group_send); ws loops over the room with send(), uWebSockets.js publishes to a topic. Both socketley and uWebSockets.js build a room's frame once; socketley writes each receiver's share of a turn in one send, and uWebSockets.js corks its writes.
 
 ### TCP line protocol, answered by a handler
 
-socketley, Lua script, Node 24.22.1 net, Go 1.24.6 net, 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, Node 24.22.1 net, Go 1.24.6 net, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | Node 24.22.1 net | Go 1.24.6 net | socketley vs socketley, Lua script | socketley vs Node 24.22.1 net | socketley vs Go 1.24.6 net |
 |---|---|---|---|---|---|---|---|
-| line echo, 64 B, 256 connections, one in flight each | 329 K msg/s (1.00 cores) | 313 K msg/s (1.00 cores) | 199 K msg/s (1.00 cores) | 227 K msg/s (1.00 cores) | 1.05× (1.05–1.05) | 1.65× (1.64–1.68) | 1.46× (1.44–1.46) |
-| line echo, 64 B, 64 connections, 16 pipelined each | 4.63 M msg/s (1.00 cores) | 4.48 M msg/s (1.00 cores) | 2.32 M msg/s (1.00 cores) | 3.24 M msg/s (1.00 cores) | 1.04× (1.03–1.05) | 2.00× (1.99–2.05) | 1.43× (1.42–1.46) |
+| line echo, 64 B, 256 connections, one in flight each | 330 K msg/s (1.00 cores) | 306 K msg/s (1.00 cores) | 168 K msg/s (1.00 cores) | 187 K msg/s (1.00 cores) | 1.07× (1.07–1.08) | 1.96× (1.95–1.98) | 1.77× (1.75–1.77) |
+| line echo, 64 B, 64 connections, 16 pipelined each | 4.69 M msg/s (1.00 cores) | 4.39 M msg/s (0.99 cores) | 2.12 M msg/s (1.00 cores) | 2.68 M msg/s (1.00 cores) | 1.06× (1.05–1.07) | 2.22× (2.17–2.23) | 1.75× (1.74–1.75) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core, srvgen on 20 others. Every line is answered with itself by a handler: socketley's built-in echo, and as "socketley, Lua script" a Lua on_client_messages, handed a read's lines in one call and answering them with one self.send; on Node's net a function over the read's lines, written with one write a read; in Go a goroutine with bufio. With one line in flight the kernel's per-message cost dominates; 16 pipelined lines show each server's own per-line work, where a script with on_client_message, a call and a string a line, makes about 3.2 million a second.
 
 ### UDP datagrams answered
 
-socketley, Lua script, Node 24.22.1 dgram, Go 1.24.6 net, 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, Node 24.22.1 dgram, Go 1.24.6 net, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | Node 24.22.1 dgram | Go 1.24.6 net | socketley vs socketley, Lua script | socketley vs Node 24.22.1 dgram | socketley vs Go 1.24.6 net |
 |---|---|---|---|---|---|---|---|
-| datagram echo, 64 B, 128 sockets, one in flight each | 523 K datagrams/s (1.00 cores) | 447 K datagrams/s (1.00 cores) | 162 K datagrams/s (1.00 cores) | 430 K datagrams/s (1.00 cores) | 1.16× (1.15–1.17) | 3.22× (3.12–3.22) | 1.20× (1.19–1.22) |
-| datagram echo, 1 KiB, 128 sockets, one in flight each | 497 K datagrams/s (1.00 cores) | 404 K datagrams/s (1.00 cores) | 191 K datagrams/s (1.00 cores) | 413 K datagrams/s (1.00 cores) | 1.23× (1.23–1.24) | 2.60× (2.58–2.66) | 1.20× (1.20–1.22) |
+| datagram echo, 64 B, 128 sockets, one in flight each | 392 K datagrams/s (1.00 cores) | 352 K datagrams/s (1.00 cores) | 187 K datagrams/s (1.00 cores) | 337 K datagrams/s (1.00 cores) | 1.12× (1.11–1.12) | 2.10× (2.08–2.13) | 1.17× (1.16–1.17) |
+| datagram echo, 1 KiB, 128 sockets, one in flight each | 381 K datagrams/s (1.00 cores) | 322 K datagrams/s (1.00 cores) | 187 K datagrams/s (1.00 cores) | 325 K datagrams/s (1.00 cores) | 1.18× (1.18–1.20) | 2.04× (2.02–2.06) | 1.17× (1.17–1.19) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core, srvgen (128 sockets) on 20 others. Node and Go are given the 1 MiB receive buffer socketley sets; at the kernel's default they lost datagrams at 1 KiB. No arm lost any.
 
 ### HTTP: static files and a fixed answer
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| 1 KiB file, keep-alive, 256 connections | 271 K req/s (1.00 cores) | 50 K req/s (0.99 cores) | 5.46× (5.42–5.51) |
-| 64 KiB file, keep-alive, 256 connections | 93 K req/s (1.00 cores) | 47 K req/s (0.99 cores) | 2.00× (1.98–2.16) |
-| 1 KiB file, a connection per request, 64 at once | 83 K req/s (0.99 cores) | 35 K req/s (1.00 cores) | 2.36× (2.33–2.48) |
-| fixed answer (Lua handler / nginx return), keep-alive | 246 K req/s (1.00 cores) | 77 K req/s (0.99 cores) | 3.22× (3.08–3.54) |
+| 1 KiB file, keep-alive, 256 connections | 269 K req/s (0.99 cores) | 46 K req/s (1.00 cores) | 5.76× (5.76–5.85) |
+| 64 KiB file, keep-alive, 256 connections | 93 K req/s (0.99 cores) | 41 K req/s (1.00 cores) | 2.26× (2.12–2.29) |
+| 1 KiB file, a connection per request, 64 at once | 92 K req/s (0.99 cores) | 33 K req/s (1.00 cores) | 2.79× (2.63–3.03) |
+| fixed answer (Lua handler / nginx return), keep-alive | 264 K req/s (0.99 cores) | 67 K req/s (1.00 cores) | 3.95× (3.83–4.16) |
 
-How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk on 20 others. socketley --http dir --http-cache against nginx with one worker, sendfile, open_file_cache and access logs off. Files are .txt: socketley adds a WebSocket script to every .html it serves, by design. The fixed answer is a Lua on_http_request on socketley and a return 200 on nginx, which runs no script at all. Read the 1 KiB keep-alive row with this machine in mind: nginx answers each request with its own write and wakeup, and on this VM waking a halted vCPU costs an exit, which costs a server that does that more than one that batches. A single unpublished pass on another VM (16 cores) read 1.85× for the same row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk on 20 others. socketley --http dir --http-cache against nginx with one worker, sendfile, open_file_cache and access logs off. Files are .txt: socketley adds a WebSocket script to every .html it serves, by design. The fixed answer is a Lua on_http_request on socketley and a return 200 on nginx, which runs no script at all. Read the 1 KiB keep-alive row with this machine in mind: nginx answers each request with its own write and wakeup, and on this VM waking a halted vCPU costs an exit, which costs a server that does that more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ### HTTP on four cores
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| 1 KiB file, keep-alive, 256 connections | 500 K req/s (3.99 cores) | 230 K req/s (3.99 cores) | 2.17× (2.15–2.25) |
-| 64 KiB file, keep-alive, 256 connections | 229 K req/s (3.98 cores) | 166 K req/s (3.99 cores) | 1.38× (1.36–1.40) |
-| 1 KiB file, a connection per request, 64 at once | 158 K req/s (3.94 cores) | 131 K req/s (3.90 cores) | 1.21× (1.21–1.21) |
-| fixed answer (Lua handler / nginx return), keep-alive | 451 K req/s (3.99 cores) | 297 K req/s (3.98 cores) | 1.52× (1.46–1.54) |
+| 1 KiB file, keep-alive, 256 connections | 524 K req/s (3.99 cores) | 216 K req/s (3.99 cores) | 2.43× (2.41–2.45) |
+| 64 KiB file, keep-alive, 256 connections | 246 K req/s (3.99 cores) | 159 K req/s (3.99 cores) | 1.54× (1.53–1.55) |
+| 1 KiB file, a connection per request, 64 at once | 232 K req/s (3.96 cores) | 121 K req/s (3.87 cores) | 1.91× (1.89–1.92) |
+| fixed answer (Lua handler / nginx return), keep-alive | 484 K req/s (3.98 cores) | 293 K req/s (3.99 cores) | 1.65× (1.64–1.66) |
 
 How it was measured: wrk 16 threads, 4 s a run; socketley as four shards and nginx with four workers, each pinned to one of the same four cores; wrk (16 threads) on 20 others. The same rows as the one-core set, the same wrk for both. socketley spends about twice the CPU a request here that it does on one core, and most of that is the client, not the shards: wrk's threads each hold connections on all four shards, and waking a thread from another core is an interrupt the server's core pays for on loopback, a VM exit on this VM. With one wrk per quarter of the connections, four shards cost about 15% more a request than four separate one-core servers. A client on another machine costs neither. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 

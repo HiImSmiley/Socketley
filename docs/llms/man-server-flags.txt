@@ -26,7 +26,7 @@ The recipients do not overlap, so they combine: **--send-to sender,others** reac
 
 When the flag is not set, each mode keeps its usual behaviour: **inout** sends to **others**, and **master** drops what a non-master says.
 
-In **--mode master**, the flag decides what happens to a NON-master's message. The master's own message still reaches everyone else, which is what the mode means. **--send-to master** forwards the message with a prefix: the sender's descriptor stays in front of the line, so the master can tell two clients apart. **--send-to others,master** makes a moderated room that the master reads along with.
+In **--mode master**, the flag decides what happens to a NON-master's message. The master's own message still reaches everyone else, which is what the mode means. **--send-to master** forwards the message with a prefix: the sender's descriptor stays in front of the line, so the master can tell two clients apart. With **--shards**, the prefix is the shard and the descriptor, **[shard:fd]**, since descriptors repeat across shards; one login makes its client the master of every shard, and relayed messages reach the clients of every shard. **--send-to others,master** makes a moderated room that the master reads along with.
 
 Invalid recipients are refused rather than accepted and ignored. Modes **in** and **out** answer nobody at all, so they refuse the flag. The **master** recipient names a connection that no other mode has, so only master mode accepts it.
 

@@ -37,6 +37,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)
 - [tunnel](rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials (compared with frp)
 - [web](rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in (compared with nginx)
+- [shield](rt-shield.txt): A shield runtime is one ban list for the host.
 
 ## Built in: the pages people use
 
@@ -57,21 +58,25 @@ Every runtime also runs inside an application of your own, with no daemon. The `
 
 Each runtime's headline result against the server people run instead; method and every set are on the [benchmarks](bench.txt) page.
 
-- cache: 3.9× against Redis (GET)
-- server: 5.5× against nginx (1 KiB file, keep-alive, 256 connections)
-- proxy: 2.0× against HAProxy (HTTP, 1 KiB, keep-alive, 256 connections)
-- web: 4.9× against nginx (page 4 KiB, keep-alive, 256 connections)
-- dns: 1.2× against NSD (A queries over UDP)
-- mqtt: 21.6× against Mosquitto (fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B)
-- storage: 18.2× against MinIO (GET 4 KiB, 64 connections)
-- db: 2.5× against MongoDB (mixed: 90% reads, 10% writes, 64 clients)
-- tunnel: 2.3× against frp (throughput, 512 MiB echoed through the tunnel)
-- metrics: 2.5× against Prometheus (CPU per sample ingested)
-- sync: 2.1× against rclone (first copy, 2000 files of 64 KiB and 50 of 1 MiB)
-- idp: 24.9× against Keycloak (refresh token, 256 clients)
-- mail: 4.4× against Postfix 3.10.6 + Dovecot (SMTP in, 4 KiB messages, 64 connections, 10 a connection)
-- mcp: 31.9× against MCP Python SDK 2.3.0 (uvicorn 0.54.0) (tools/call add(a, b), 64 sessions)
+- cache: 5.2× against Redis (GET)
+- server: 5.8× against nginx (1 KiB file, keep-alive, 256 connections)
+- proxy: 2.2× against HAProxy (HTTP, 1 KiB, keep-alive, 256 connections)
+- web: 5.3× against nginx (page 4 KiB, keep-alive, 256 connections)
+- dns: 1.4× against NSD (A queries over UDP)
+- mqtt: 35.2× against Mosquitto (fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B)
+- storage: 20.0× against MinIO (GET 4 KiB, 64 connections)
+- db: 4.1× against MongoDB (mixed: 90% reads, 10% writes, 64 clients)
+- tunnel: 3.0× against frp (throughput, 512 MiB echoed through the tunnel)
+- metrics: 4.8× against Prometheus (CPU per sample ingested)
+- sync: 4.3× against rclone (first copy, 2000 files of 64 KiB and 50 of 1 MiB)
+- idp: 23.8× against Keycloak (refresh token, 256 clients)
+- mail: 8.0× against Postfix 3.10.6 + Dovecot (SMTP in, 4 KiB messages, 64 connections, 10 a connection)
+- mcp: 36.5× against MCP Python SDK 2.3.0 (uvicorn 0.54.0) (tools/call add(a, b), 64 sessions)
 - client: 1.1× against Go (request-answer: 1 connection, 64 B each way)
+- sql: 8.8× against PostgreSQL (point select (pgbench -S), prepared, 64 clients)
+- stream: 1.5× against Kafka (produce 1 KiB records, 16 a request, acks=all, 64 connections)
+- search: 5.0× against Meilisearch (search, 16 connections)
+- mesh: 1.2× against Tailscale 1.104.7 (userspace WireGuard) (TCP, one stream)
 
 ## Where to go next
 

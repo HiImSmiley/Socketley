@@ -18,436 +18,701 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ## Redis protocol, one command per round trip
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 289 K /s (1.00 cores) | 165 K /s (1.00 cores) | 172 K /s (1.00 cores) | 1.78× (1.72–1.79) | 1.66× (1.55–1.86) |
-| GET | 283 K /s (1.00 cores) | 167 K /s (1.00 cores) | 174 K /s (1.00 cores) | 1.63× (1.57–1.71) | 1.64× (1.49–1.76) |
-| LPUSH | 272 K /s (1.00 cores) | 191 K /s (1.00 cores) | 169 K /s (1.00 cores) | 1.42× (1.42–1.44) | 1.70× (1.49–1.75) |
-| LPOP | 275 K /s (1.00 cores) | 187 K /s (1.00 cores) | 174 K /s (1.00 cores) | 1.47× (1.43–1.72) | 1.60× (1.48–1.63) |
-| SADD | 274 K /s (1.00 cores) | 178 K /s (1.00 cores) | 180 K /s (1.00 cores) | 1.58× (1.51–1.66) | 1.57× (1.52–1.84) |
-| HSET | 282 K /s (1.00 cores) | 175 K /s (1.00 cores) | 164 K /s (1.00 cores) | 1.61× (1.36–1.72) | 1.73× (1.53–1.75) |
-| ZADD | 196 K /s (1.00 cores) | 164 K /s (1.00 cores) | 163 K /s (1.00 cores) | 1.17× (1.13–1.26) | 1.19× (1.14–1.43) |
+| SET | 250 K /s (1.00 cores) | 190 K /s (1.00 cores) | 187 K /s (1.00 cores) | 1.36× (1.29–1.36) | 1.33× (1.26–1.34) |
+| GET | 262 K /s (1.00 cores) | 191 K /s (1.00 cores) | 178 K /s (1.00 cores) | 1.35× (1.32–1.51) | 1.46× (1.40–1.53) |
+| LPUSH | 240 K /s (1.00 cores) | 190 K /s (1.00 cores) | 177 K /s (1.00 cores) | 1.26× (1.25–1.47) | 1.41× (1.34–1.43) |
+| LPOP | 248 K /s (1.00 cores) | 210 K /s (1.00 cores) | 186 K /s (1.00 cores) | 1.19× (1.11–1.29) | 1.35× (1.33–1.42) |
+| SADD | 259 K /s (1.00 cores) | 204 K /s (1.00 cores) | 201 K /s (1.00 cores) | 1.25× (1.24–1.33) | 1.28× (1.21–1.38) |
+| HSET | 258 K /s (0.99 cores) | 200 K /s (1.00 cores) | 193 K /s (1.00 cores) | 1.30× (1.26–1.30) | 1.35× (1.34–1.38) |
+| ZADD | 226 K /s (1.00 cores) | 151 K /s (1.00 cores) | 146 K /s (1.00 cores) | 1.50× (1.45–1.55) | 1.52× (1.42–1.54) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. Each server on one pinned core, every row at a full core: the rate is one core divided by the cost of an operation. SET and GET draw their keys at random from about a million, as a cache's clients spread them. At depth 1 that cost is mostly the kernel's per-message price, which all three pay alike, so the differences are small and the ranges wide; this VM halts idle vCPUs and every wakeup of a client costs the server a VM exit, which moves a server that answers each command with its own write more than one that batches.
 
 ## Redis protocol, 100 commands per message (pipelined)
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 9.69 M /s (1.00 cores) | 2.31 M /s (1.00 cores) | 2.68 M /s (1.00 cores) | 4.18× (4.17–4.19) | 3.62× (3.60–3.63) |
-| GET | 9.87 M /s (0.99 cores) | 2.52 M /s (1.00 cores) | 3.80 M /s (1.00 cores) | 3.91× (3.90–3.93) | 2.60× (2.57–2.61) |
-| SADD | 5.76 M /s (1.00 cores) | 2.91 M /s (1.00 cores) | 2.55 M /s (1.00 cores) | 2.00× (1.96–2.04) | 2.23× (2.23–2.28) |
-| HSET | 4.64 M /s (1.00 cores) | 2.33 M /s (1.00 cores) | 2.11 M /s (1.00 cores) | 1.99× (1.98–2.00) | 2.18× (2.18–2.21) |
-| ZADD | 610 K /s (1.00 cores) | 473 K /s (1.00 cores) | 481 K /s (1.00 cores) | 1.29× (1.27–1.30) | 1.27× (1.25–1.28) |
+| SET | 8.41 M /s (0.99 cores) | 2.12 M /s (1.00 cores) | 2.56 M /s (1.00 cores) | 3.94× (3.93–4.00) | 3.28× (3.26–3.30) |
+| GET | 11.85 M /s (0.99 cores) | 2.27 M /s (1.00 cores) | 3.66 M /s (1.00 cores) | 5.21× (5.17–5.32) | 3.23× (3.23–3.27) |
+| SADD | 5.67 M /s (1.00 cores) | 2.72 M /s (1.00 cores) | 2.38 M /s (1.00 cores) | 2.02× (2.01–2.09) | 2.38× (2.31–2.40) |
+| HSET | 4.73 M /s (1.00 cores) | 2.16 M /s (1.00 cores) | 1.97 M /s (1.00 cores) | 2.19× (2.17–2.21) | 2.41× (2.37–2.41) |
+| ZADD | 1.32 M /s (1.00 cores) | 405 K /s (1.00 cores) | 439 K /s (1.00 cores) | 3.14× (3.09–3.30) | 3.03× (2.95–3.04) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. The per-message price divided by a hundred: what remains is parsing and executing commands, where the servers differ. SET and GET draw their keys at random from about a million, more than a core's caches hold, so each lookup waits on memory; SADD, HSET and ZADD put random members into one big collection each.
 
 ## Pipelined, one key
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 14.39 M /s (1.00 cores) | 5.25 M /s (1.00 cores) | 2.94 M /s (1.00 cores) | 2.74× (2.72–2.75) | 4.88× (4.86–4.92) |
-| GET | 14.78 M /s (1.00 cores) | 6.29 M /s (1.00 cores) | 4.31 M /s (1.00 cores) | 2.35× (2.33–2.36) | 3.43× (3.43–3.45) |
-| LPUSH | 11.21 M /s (0.99 cores) | 4.99 M /s (0.99 cores) | 3.16 M /s (1.00 cores) | 2.25× (2.24–2.25) | 3.55× (3.54–3.55) |
-| LPOP | 13.06 M /s (0.99 cores) | 4.27 M /s (1.00 cores) | 2.83 M /s (1.00 cores) | 3.06× (3.06–3.06) | 4.63× (4.61–4.64) |
-| SADD | 13.84 M /s (0.99 cores) | 5.66 M /s (1.00 cores) | 3.74 M /s (1.00 cores) | 2.44× (2.44–2.45) | 3.69× (3.68–3.71) |
-| HSET | 10.43 M /s (1.00 cores) | 4.36 M /s (1.00 cores) | 2.84 M /s (1.00 cores) | 2.39× (2.39–2.40) | 3.68× (3.67–3.68) |
-| ZADD | 11.20 M /s (0.99 cores) | 4.29 M /s (1.00 cores) | 3.06 M /s (1.00 cores) | 2.61× (2.60–2.63) | 3.67× (3.60–3.69) |
+| SET | 26.39 M /s (0.99 cores) | 5.55 M /s (0.99 cores) | 2.92 M /s (1.00 cores) | 4.75× (4.75–4.84) | 9.15× (9.03–9.18) |
+| GET | 29.12 M /s (1.00 cores) | 6.29 M /s (1.00 cores) | 4.21 M /s (1.00 cores) | 4.63× (4.46–4.65) | 6.89× (6.68–6.96) |
+| LPUSH | 13.91 M /s (0.98 cores) | 4.59 M /s (1.00 cores) | 3.18 M /s (1.00 cores) | 3.06× (3.02–3.07) | 4.38× (4.38–4.42) |
+| LPOP | 15.56 M /s (0.99 cores) | 3.86 M /s (1.00 cores) | 2.78 M /s (1.00 cores) | 4.01× (4.00–4.04) | 5.60× (5.56–5.65) |
+| SADD | 16.67 M /s (0.99 cores) | 5.64 M /s (1.00 cores) | 3.66 M /s (1.00 cores) | 2.94× (2.90–2.97) | 4.55× (4.51–4.58) |
+| HSET | 12.74 M /s (1.00 cores) | 4.37 M /s (1.00 cores) | 2.78 M /s (1.00 cores) | 2.92× (2.91–2.92) | 4.58× (4.57–4.59) |
+| ZADD | 12.96 M /s (1.00 cores) | 3.81 M /s (1.00 cores) | 3.01 M /s (1.00 cores) | 3.40× (3.38–3.41) | 4.30× (4.28–4.35) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. The same commands on one key, which stays in the core's cache: the easy case for every cache, kept to show parsing and executing alone.
 
 ## Four cores, a cluster-aware client
 
-Redis Cluster 8.0.5, 4 masters, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis Cluster 8.0.5, 4 masters, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis Cluster 8.0.5, 4 masters | socketley vs Redis Cluster 8.0.5, 4 masters |
 |---|---|---|---|
-| SET | 24.96 M /s (3.25 cores) | 12.70 M /s (3.95 cores) | 1.97× (1.89–2.05) |
-| GET | 27.23 M /s (3.35 cores) | 13.97 M /s (3.86 cores) | 1.95× (1.79–2.04) |
-| LPUSH | 27.92 M /s (3.47 cores) | 13.97 M /s (3.91 cores) | 2.00× (2.00–2.00) |
-| LPOP | 25.40 M /s (2.99 cores) | 12.15 M /s (3.92 cores) | 2.09× (2.09–2.09) |
-| SADD | 28.53 M /s (3.17 cores) | 17.46 M /s (3.93 cores) | 1.63× (1.56–1.81) |
-| HSET | 28.53 M /s (3.39 cores) | 13.97 M /s (3.93 cores) | 2.04× (1.95–2.04) |
-| ZADD | 28.52 M /s (3.54 cores) | 12.70 M /s (3.85 cores) | 2.25× (2.25–2.25) |
+| SET | 24.96 M /s (3.08 cores) | 12.14 M /s (3.88 cores) | 2.06× (2.05–2.24) |
+| GET | 26.04 M /s (3.01 cores) | 13.30 M /s (3.86 cores) | 1.96× (1.96–1.96) |
+| LPUSH | 27.90 M /s (3.06 cores) | 12.70 M /s (3.85 cores) | 2.20× (2.00–2.20) |
+| LPOP | 25.39 M /s (2.81 cores) | 11.64 M /s (3.89 cores) | 2.18× (2.18–2.40) |
+| SADD | 29.94 M /s (2.81 cores) | 16.43 M /s (3.82 cores) | 1.82× (1.66–1.82) |
+| HSET | 28.51 M /s (3.02 cores) | 13.30 M /s (3.90 cores) | 2.14× (2.05–2.14) |
+| ZADD | 27.23 M /s (2.99 cores) | 12.70 M /s (3.92 cores) | 2.15× (2.14–2.25) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections, 100 commands a message; socketley as four shards and Redis Cluster as four masters, each shard or master pinned to one of the same four cores; five redis-benchmark --cluster processes on 20 others. SET and GET draw their keys at random from 1,048,576, 64 behind each of the 16,384 slot tags, preloaded so every GET finds its key (the hit rate is counted every pass). Every shard's mesh counters are read around every timed run: no command crossed between shards in any pass, so the client sent each to its owner. redis-benchmark --cluster's threads spin while they wait, so its client cores are no reading of headroom.
 
 ## Four cores, a plain client at one address
 
-Valkey 9.0.4, --io-threads 4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Valkey 9.0.4, --io-threads 4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Valkey 9.0.4, --io-threads | socketley vs Valkey 9.0.4, --io-threads |
 |---|---|---|---|
-| SET | 12.55 M /s (3.97 cores) | 3.49 M /s (3.99 cores) | 3.59× (3.54–3.63) |
-| GET | 13.17 M /s (3.97 cores) | 5.05 M /s (3.99 cores) | 2.61× (2.60–2.64) |
-| LPUSH | 9.76 M /s (1.00 cores) | 4.63 M /s (3.99 cores) | 2.11× (2.11–2.12) |
-| LPOP | 11.67 M /s (1.00 cores) | 3.50 M /s (3.99 cores) | 3.35× (3.33–3.40) |
-| SADD | 12.03 M /s (1.00 cores) | 6.17 M /s (3.99 cores) | 1.95× (1.94–1.97) |
-| HSET | 10.35 M /s (1.00 cores) | 4.88 M /s (3.99 cores) | 2.12× (2.11–2.13) |
-| ZADD | 9.92 M /s (1.00 cores) | 4.70 M /s (3.99 cores) | 2.12× (2.09–2.14) |
+| SET | 19.65 M /s (3.86 cores) | 3.41 M /s (3.99 cores) | 5.76× (5.74–5.89) |
+| GET | 20.56 M /s (3.89 cores) | 5.06 M /s (3.99 cores) | 4.07× (4.06–4.15) |
+| LPUSH | 19.77 M /s (2.48 cores) | 4.79 M /s (3.99 cores) | 4.11× (1.88–4.38) |
+| LPOP | 24.39 M /s (3.10 cores) | 3.42 M /s (3.99 cores) | 7.13× (5.54–7.21) |
+| SADD | 26.40 M /s (2.94 cores) | 6.03 M /s (3.99 cores) | 4.38× (4.34–4.62) |
+| HSET | 22.63 M /s (3.08 cores) | 4.83 M /s (3.99 cores) | 4.69× (4.64–4.77) |
+| ZADD | 21.63 M /s (3.05 cores) | 4.61 M /s (3.99 cores) | 4.71× (4.47–4.72) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections, 100 commands a message; socketley as four shards on one port and Valkey with four I/O threads, on the same four cores; five redis-benchmark processes on 20 others. SET and GET draw their keys at random from 1,048,576, three in four of them owned by another shard than the one a connection landed on: socketley carries those over its shard mesh, many commands a frame. LPUSH to ZADD name one key, which one shard owns, so socketley runs those on one of its four cores (see the cores column) and Valkey on its four I/O threads.
 
 ## WebSocket: echo and a chat room's fan-out
 
-socketley, Lua script, ws 8.22.0 (Node 24.22.1), uWebSockets.js 20.71.0 (Node 24.22.1), 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, ws 8.22.0 (Node 24.22.1), uWebSockets.js 20.71.0 (Node 24.22.1), 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | ws 8.22.0 (Node 24.22.1) | uWebSockets.js 20.71.0 (Node 24.22.1) | socketley vs socketley, Lua script | socketley vs ws 8.22.0 (Node 24.22.1) | socketley vs uWebSockets.js 20.71.0 (Node 24.22.1) |
 |---|---|---|---|---|---|---|---|
-| echo, 64 B messages, 256 connections, one in flight each | 320 K msg/s (1.00 cores) | 303 K msg/s (1.00 cores) | 151 K msg/s (1.00 cores) | 232 K msg/s (1.00 cores) | 1.05× (1.05–1.07) | 2.09× (2.08–2.17) | 1.38× (1.34–1.41) |
-| room fan-out: 1 sender to 100 receivers, 64 B | 6.15 M msg/s (1.00 cores) | 6.13 M msg/s (1.00 cores) | 305 K msg/s (1.00 cores) | 5.40 M msg/s (1.00 cores) | 1.01× (1.00–1.01) | 20.27× (20.10–20.44) | 1.14× (1.13–1.15) |
-| room fan-out: 1 sender to 1,000 receivers, 64 B | 6.25 M msg/s (1.00 cores) | 6.26 M msg/s (1.00 cores) | 293 K msg/s (1.00 cores) | 5.73 M msg/s (1.00 cores) | 1.00× (0.97–1.01) | 21.28× (21.19–22.75) | 1.09× (1.09–1.10) |
+| echo, 64 B messages, 256 connections, one in flight each | 325 K msg/s (1.00 cores) | 308 K msg/s (1.00 cores) | 172 K msg/s (1.00 cores) | 198 K msg/s (1.00 cores) | 1.05× (1.05–1.07) | 1.88× (1.84–1.94) | 1.64× (1.64–1.64) |
+| room fan-out: 1 sender to 100 receivers, 64 B | 6.01 M msg/s (1.00 cores) | 5.96 M msg/s (0.99 cores) | 273 K msg/s (1.00 cores) | 4.76 M msg/s (1.00 cores) | 1.01× (1.00–1.02) | 22.14× (22.04–22.66) | 1.26× (1.25–1.30) |
+| room fan-out: 1 sender to 1,000 receivers, 64 B | 6.08 M msg/s (1.00 cores) | 6.10 M msg/s (1.00 cores) | 262 K msg/s (1.00 cores) | 4.97 M msg/s (1.00 cores) | 1.00× (0.98–1.01) | 23.15× (22.74–23.59) | 1.22× (1.20–1.24) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core (ws and uWebSockets.js under Node 24), srvgen on 20 others. The same logic in each: an echo, and a room that a receiver enters by sending "join", with one sender's messages counted at every receiver. socketley runs it on its built-in relay, and as "socketley, Lua script" in Lua (join_group/group_send); ws loops over the room with send(), uWebSockets.js publishes to a topic. Both socketley and uWebSockets.js build a room's frame once; socketley writes each receiver's share of a turn in one send, and uWebSockets.js corks its writes.
 
 ## TCP line protocol, answered by a handler
 
-socketley, Lua script, Node 24.22.1 net, Go 1.24.6 net, 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, Node 24.22.1 net, Go 1.24.6 net, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | Node 24.22.1 net | Go 1.24.6 net | socketley vs socketley, Lua script | socketley vs Node 24.22.1 net | socketley vs Go 1.24.6 net |
 |---|---|---|---|---|---|---|---|
-| line echo, 64 B, 256 connections, one in flight each | 329 K msg/s (1.00 cores) | 313 K msg/s (1.00 cores) | 199 K msg/s (1.00 cores) | 227 K msg/s (1.00 cores) | 1.05× (1.05–1.05) | 1.65× (1.64–1.68) | 1.46× (1.44–1.46) |
-| line echo, 64 B, 64 connections, 16 pipelined each | 4.63 M msg/s (1.00 cores) | 4.48 M msg/s (1.00 cores) | 2.32 M msg/s (1.00 cores) | 3.24 M msg/s (1.00 cores) | 1.04× (1.03–1.05) | 2.00× (1.99–2.05) | 1.43× (1.42–1.46) |
+| line echo, 64 B, 256 connections, one in flight each | 330 K msg/s (1.00 cores) | 306 K msg/s (1.00 cores) | 168 K msg/s (1.00 cores) | 187 K msg/s (1.00 cores) | 1.07× (1.07–1.08) | 1.96× (1.95–1.98) | 1.77× (1.75–1.77) |
+| line echo, 64 B, 64 connections, 16 pipelined each | 4.69 M msg/s (1.00 cores) | 4.39 M msg/s (0.99 cores) | 2.12 M msg/s (1.00 cores) | 2.68 M msg/s (1.00 cores) | 1.06× (1.05–1.07) | 2.22× (2.17–2.23) | 1.75× (1.74–1.75) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core, srvgen on 20 others. Every line is answered with itself by a handler: socketley's built-in echo, and as "socketley, Lua script" a Lua on_client_messages, handed a read's lines in one call and answering them with one self.send; on Node's net a function over the read's lines, written with one write a read; in Go a goroutine with bufio. With one line in flight the kernel's per-message cost dominates; 16 pipelined lines show each server's own per-line work, where a script with on_client_message, a call and a string a line, makes about 3.2 million a second.
 
 ## UDP datagrams answered
 
-socketley, Lua script, Node 24.22.1 dgram, Go 1.24.6 net, 3 passes, 2026-11-10, socketley 81ffa51e.
+socketley, Lua script, Node 24.22.1 dgram, Go 1.24.6 net, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socketley, Lua script | Node 24.22.1 dgram | Go 1.24.6 net | socketley vs socketley, Lua script | socketley vs Node 24.22.1 dgram | socketley vs Go 1.24.6 net |
 |---|---|---|---|---|---|---|---|
-| datagram echo, 64 B, 128 sockets, one in flight each | 523 K datagrams/s (1.00 cores) | 447 K datagrams/s (1.00 cores) | 162 K datagrams/s (1.00 cores) | 430 K datagrams/s (1.00 cores) | 1.16× (1.15–1.17) | 3.22× (3.12–3.22) | 1.20× (1.19–1.22) |
-| datagram echo, 1 KiB, 128 sockets, one in flight each | 497 K datagrams/s (1.00 cores) | 404 K datagrams/s (1.00 cores) | 191 K datagrams/s (1.00 cores) | 413 K datagrams/s (1.00 cores) | 1.23× (1.23–1.24) | 2.60× (2.58–2.66) | 1.20× (1.20–1.22) |
+| datagram echo, 64 B, 128 sockets, one in flight each | 392 K datagrams/s (1.00 cores) | 352 K datagrams/s (1.00 cores) | 187 K datagrams/s (1.00 cores) | 337 K datagrams/s (1.00 cores) | 1.12× (1.11–1.12) | 2.10× (2.08–2.13) | 1.17× (1.16–1.17) |
+| datagram echo, 1 KiB, 128 sockets, one in flight each | 381 K datagrams/s (1.00 cores) | 322 K datagrams/s (1.00 cores) | 187 K datagrams/s (1.00 cores) | 325 K datagrams/s (1.00 cores) | 1.18× (1.18–1.20) | 2.04× (2.02–2.06) | 1.17× (1.17–1.19) |
 
 How it was measured: srvgen (Go), 4 s a run, every answer checked; each server on one core, srvgen (128 sockets) on 20 others. Node and Go are given the 1 MiB receive buffer socketley sets; at the kernel's default they lost datagrams at 1 KiB. No arm lost any.
 
 ## HTTP: static files and a fixed answer
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| 1 KiB file, keep-alive, 256 connections | 271 K req/s (1.00 cores) | 50 K req/s (0.99 cores) | 5.46× (5.42–5.51) |
-| 64 KiB file, keep-alive, 256 connections | 93 K req/s (1.00 cores) | 47 K req/s (0.99 cores) | 2.00× (1.98–2.16) |
-| 1 KiB file, a connection per request, 64 at once | 83 K req/s (0.99 cores) | 35 K req/s (1.00 cores) | 2.36× (2.33–2.48) |
-| fixed answer (Lua handler / nginx return), keep-alive | 246 K req/s (1.00 cores) | 77 K req/s (0.99 cores) | 3.22× (3.08–3.54) |
+| 1 KiB file, keep-alive, 256 connections | 269 K req/s (0.99 cores) | 46 K req/s (1.00 cores) | 5.76× (5.76–5.85) |
+| 64 KiB file, keep-alive, 256 connections | 93 K req/s (0.99 cores) | 41 K req/s (1.00 cores) | 2.26× (2.12–2.29) |
+| 1 KiB file, a connection per request, 64 at once | 92 K req/s (0.99 cores) | 33 K req/s (1.00 cores) | 2.79× (2.63–3.03) |
+| fixed answer (Lua handler / nginx return), keep-alive | 264 K req/s (0.99 cores) | 67 K req/s (1.00 cores) | 3.95× (3.83–4.16) |
 
-How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk on 20 others. socketley --http dir --http-cache against nginx with one worker, sendfile, open_file_cache and access logs off. Files are .txt: socketley adds a WebSocket script to every .html it serves, by design. The fixed answer is a Lua on_http_request on socketley and a return 200 on nginx, which runs no script at all. Read the 1 KiB keep-alive row with this machine in mind: nginx answers each request with its own write and wakeup, and on this VM waking a halted vCPU costs an exit, which costs a server that does that more than one that batches. A single unpublished pass on another VM (16 cores) read 1.85× for the same row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk on 20 others. socketley --http dir --http-cache against nginx with one worker, sendfile, open_file_cache and access logs off. Files are .txt: socketley adds a WebSocket script to every .html it serves, by design. The fixed answer is a Lua on_http_request on socketley and a return 200 on nginx, which runs no script at all. Read the 1 KiB keep-alive row with this machine in mind: nginx answers each request with its own write and wakeup, and on this VM waking a halted vCPU costs an exit, which costs a server that does that more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ## HTTP on four cores
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| 1 KiB file, keep-alive, 256 connections | 500 K req/s (3.99 cores) | 230 K req/s (3.99 cores) | 2.17× (2.15–2.25) |
-| 64 KiB file, keep-alive, 256 connections | 229 K req/s (3.98 cores) | 166 K req/s (3.99 cores) | 1.38× (1.36–1.40) |
-| 1 KiB file, a connection per request, 64 at once | 158 K req/s (3.94 cores) | 131 K req/s (3.90 cores) | 1.21× (1.21–1.21) |
-| fixed answer (Lua handler / nginx return), keep-alive | 451 K req/s (3.99 cores) | 297 K req/s (3.98 cores) | 1.52× (1.46–1.54) |
+| 1 KiB file, keep-alive, 256 connections | 524 K req/s (3.99 cores) | 216 K req/s (3.99 cores) | 2.43× (2.41–2.45) |
+| 64 KiB file, keep-alive, 256 connections | 246 K req/s (3.99 cores) | 159 K req/s (3.99 cores) | 1.54× (1.53–1.55) |
+| 1 KiB file, a connection per request, 64 at once | 232 K req/s (3.96 cores) | 121 K req/s (3.87 cores) | 1.91× (1.89–1.92) |
+| fixed answer (Lua handler / nginx return), keep-alive | 484 K req/s (3.98 cores) | 293 K req/s (3.99 cores) | 1.65× (1.64–1.66) |
 
 How it was measured: wrk 16 threads, 4 s a run; socketley as four shards and nginx with four workers, each pinned to one of the same four cores; wrk (16 threads) on 20 others. The same rows as the one-core set, the same wrk for both. socketley spends about twice the CPU a request here that it does on one core, and most of that is the client, not the shards: wrk's threads each hold connections on all four shards, and waking a thread from another core is an interrupt the server's core pays for on loopback, a VM exit on this VM. With one wrk per quarter of the connections, four shards cost about 15% more a request than four separate one-core servers. A client on another machine costs neither. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ## Reverse proxy, HTTP and TCP
 
-HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | HAProxy | nginx | socketley vs HAProxy | socketley vs nginx |
 |---|---|---|---|---|---|
-| HTTP, 1 KiB, keep-alive, 32 connections | 52 K req/s (1.00 cores) | 41 K req/s (1.00 cores) | 29 K req/s (1.00 cores) | 1.26× (1.24–1.28) | 1.75× (1.74–1.76) |
-| HTTP, 1 KiB, keep-alive, 256 connections | 71 K req/s (1.00 cores) | 36 K req/s (1.00 cores) | 31 K req/s (0.99 cores) | 2.01× (1.85–2.04) | 2.30× (2.19–2.34) |
-| HTTP, 64 KiB, keep-alive, 256 connections | 30 K req/s (0.99 cores) | 22 K req/s (1.00 cores) | 16 K req/s (1.00 cores) | 1.37× (1.34–1.39) | 1.89× (1.86–1.91) |
-| HTTP, 1 KiB, a connection per request, 64 at once | 44 K req/s (1.00 cores) | 28 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.57× (1.57–1.65) | 2.06× (2.04–2.10) |
-| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 95 K req/s (1.00 cores) | 43 K req/s (1.00 cores) | 65 K req/s (1.00 cores) | 2.15× (2.15–2.33) | 1.43× (1.36–1.53) |
+| HTTP, 1 KiB, keep-alive, 32 connections | 57 K req/s (1.00 cores) | 40 K req/s (1.00 cores) | 29 K req/s (1.00 cores) | 1.44× (1.42–1.46) | 1.94× (1.91–2.02) |
+| HTTP, 1 KiB, keep-alive, 256 connections | 81 K req/s (1.00 cores) | 36 K req/s (1.00 cores) | 32 K req/s (1.00 cores) | 2.25× (2.12–2.28) | 2.44× (2.44–2.58) |
+| HTTP, 64 KiB, keep-alive, 256 connections | 37 K req/s (0.99 cores) | 20 K req/s (1.00 cores) | 15 K req/s (1.00 cores) | 1.81× (1.79–1.82) | 2.41× (2.39–2.44) |
+| HTTP, 1 KiB, a connection per request, 64 at once | 47 K req/s (1.00 cores) | 26 K req/s (1.00 cores) | 20 K req/s (1.00 cores) | 1.78× (1.77–1.87) | 2.31× (2.25–2.33) |
+| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 92 K req/s (1.00 cores) | 42 K req/s (1.00 cores) | 63 K req/s (1.00 cores) | 2.15× (2.10–2.31) | 1.53× (1.46–1.54) |
 
 How it was measured: wrk 8 threads, 4 s a run; each proxy on one core, the nginx backend on four, wrk on 20. All three forward /px/… with the prefix stripped to one nginx backend with four workers, each proxy saturating its core. HAProxy runs one thread with http-reuse always; nginx keeps 256 idle backend connections (keepalive 256); socketley keeps as many backend connections as were busy at once. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ## Reverse proxy on four cores
 
-HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+HAProxy 3.2.25, nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | HAProxy | nginx | socketley vs HAProxy | socketley vs nginx |
 |---|---|---|---|---|---|
-| HTTP, 1 KiB, keep-alive, 32 connections | 151 K req/s (3.99 cores) | 109 K req/s (4.00 cores) | 102 K req/s (3.73 cores) | 1.36× (1.35–1.39) | 1.48× (1.41–1.50) |
-| HTTP, 1 KiB, keep-alive, 256 connections | 166 K req/s (3.99 cores) | 128 K req/s (4.00 cores) | 116 K req/s (4.00 cores) | 1.30× (1.29–1.32) | 1.43× (1.41–1.45) |
-| HTTP, 64 KiB, keep-alive, 256 connections | 93 K req/s (3.99 cores) | 75 K req/s (3.99 cores) | 56 K req/s (3.99 cores) | 1.24× (1.22–1.25) | 1.68× (1.65–1.68) |
-| HTTP, 1 KiB, a connection per request, 64 at once | 105 K req/s (3.96 cores) | 82 K req/s (3.98 cores) | 74 K req/s (3.83 cores) | 1.28× (1.25–1.29) | 1.42× (1.42–1.42) |
-| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 206 K req/s (3.99 cores) | 171 K req/s (4.00 cores) | 180 K req/s (4.00 cores) | 1.20× (1.18–1.20) | 1.14× (1.13–1.15) |
+| HTTP, 1 KiB, keep-alive, 32 connections | 152 K req/s (3.99 cores) | 104 K req/s (4.00 cores) | 97 K req/s (3.70 cores) | 1.46× (1.45–1.49) | 1.60× (1.55–1.64) |
+| HTTP, 1 KiB, keep-alive, 256 connections | 171 K req/s (3.99 cores) | 124 K req/s (4.00 cores) | 112 K req/s (4.00 cores) | 1.39× (1.38–1.40) | 1.52× (1.51–1.54) |
+| HTTP, 64 KiB, keep-alive, 256 connections | 111 K req/s (3.99 cores) | 72 K req/s (4.00 cores) | 55 K req/s (3.99 cores) | 1.54× (1.54–1.57) | 2.00× (2.00–2.00) |
+| HTTP, 1 KiB, a connection per request, 64 at once | 108 K req/s (3.94 cores) | 79 K req/s (3.98 cores) | 70 K req/s (3.82 cores) | 1.37× (1.34–1.38) | 1.54× (1.54–1.57) |
+| TCP relay, 1 KiB over HTTP keep-alive, 256 connections | 201 K req/s (4.00 cores) | 162 K req/s (4.00 cores) | 172 K req/s (4.00 cores) | 1.24× (1.22–1.25) | 1.17× (1.15–1.19) |
 
 How it was measured: wrk 16 threads, 4 s a run; socketley as four shards, HAProxy with four threads and nginx with four workers, each pinned to one of the same four cores; the nginx backend (eight workers) on eight others, wrk (16 threads) on 14. The same rows as the one-core set, the same wrk for every arm; the backend is not what the proxies run into. As in the server set, each wrk thread holds connections on all four of socketley's shards, so part of every arm's CPU is waking the co-located client across cores. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ## Static site: pages, assets, compression, revalidation
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| page 4 KiB, keep-alive, 256 connections | 237 K req/s (1.00 cores) | 48 K req/s (1.00 cores) | 4.94× (4.68–4.97) |
-| page 4 KiB, a connection per request, 64 at once | 80 K req/s (1.00 cores) | 32 K req/s (1.00 cores) | 2.50× (2.46–2.74) |
-| asset 64 KiB (hashed name), keep-alive, 256 connections | 81 K req/s (0.99 cores) | 42 K req/s (1.00 cores) | 1.89× (1.73–2.24) |
-| file 1 MiB, keep-alive, 64 connections | 25 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.22× (1.16–1.24) |
-| page 4 KiB as gzip, the .gz beside it | 272 K req/s (1.00 cores) | 48 K req/s (1.00 cores) | 5.66× (5.26–5.99) |
-| page 4 KiB as brotli, the .br beside it | 277 K req/s (1.00 cores) | 47 K req/s (1.00 cores) | 5.99× (5.83–6.07) |
-| page 4 KiB as gzip, no .gz on disk | 275 K req/s (1.00 cores) | 25 K req/s (1.00 cores) | 10.95× (10.69–11.06) |
-| revalidation: If-None-Match, 304 | 283 K req/s (1.00 cores) | 59 K req/s (1.00 cores) | 4.73× (4.66–4.84) |
-| missing file: the site's 404.html | 248 K req/s (1.00 cores) | 40 K req/s (1.00 cores) | 6.14× (6.13–6.25) |
-| 10,000 pages of 4 KiB at random | 237 K req/s (1.00 cores) | 52 K req/s (1.00 cores) | 4.58× (4.57–4.85) |
+| page 4 KiB, keep-alive, 256 connections | 238 K req/s (0.99 cores) | 45 K req/s (0.99 cores) | 5.31× (5.17–5.57) |
+| page 4 KiB, a connection per request, 64 at once | 81 K req/s (0.99 cores) | 31 K req/s (1.00 cores) | 2.55× (2.53–2.72) |
+| asset 64 KiB (hashed name), keep-alive, 256 connections | 93 K req/s (1.00 cores) | 40 K req/s (0.99 cores) | 2.28× (2.16–2.75) |
+| file 1 MiB, keep-alive, 64 connections | 31 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.46× (1.46–1.48) |
+| page 4 KiB as gzip, the .gz beside it | 262 K req/s (0.99 cores) | 45 K req/s (1.00 cores) | 5.77× (5.70–5.81) |
+| page 4 KiB as brotli, the .br beside it | 260 K req/s (1.00 cores) | 46 K req/s (0.99 cores) | 5.68× (5.65–5.93) |
+| page 4 KiB as gzip, no .gz on disk | 269 K req/s (1.00 cores) | 25 K req/s (1.00 cores) | 10.91× (10.15–10.95) |
+| revalidation: If-None-Match, 304 | 280 K req/s (0.99 cores) | 56 K req/s (1.00 cores) | 4.92× (4.45–5.01) |
+| missing file: the site's 404.html | 260 K req/s (1.00 cores) | 37 K req/s (1.00 cores) | 6.91× (6.74–7.40) |
+| 10,000 pages of 4 KiB at random | 224 K req/s (1.00 cores) | 49 K req/s (1.00 cores) | 4.71× (4.44–4.73) |
 
-How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk (8 threads) on 20 others. socketley create web --root with its defaults against nginx with one worker, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches: a single unpublished pass on another VM (16 cores) read 1.72x for the headline row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk (8 threads) on 20 others. socketley create web --root with its defaults against nginx with one worker, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+
+## Static site: pages, assets, compression, revalidation, four cores
+
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | nginx | socketley vs nginx |
+|---|---|---|---|
+| page 4 KiB, keep-alive, 256 connections | 794 K req/s (3.93 cores) | 229 K req/s (3.98 cores) | 3.47× (3.45–3.51) |
+| page 4 KiB, a connection per request, 64 at once | 203 K req/s (3.87 cores) | 194 K req/s (3.88 cores) | 1.05× (1.03–1.06) |
+| asset 64 KiB (hashed name), keep-alive, 256 connections | 409 K req/s (3.96 cores) | 210 K req/s (3.98 cores) | 1.95× (1.91–2.10) |
+| file 1 MiB, keep-alive, 64 connections | 35 K req/s (3.99 cores) | 35 K req/s (3.99 cores) | 0.99× (0.98–1.00) |
+| page 4 KiB as gzip, the .gz beside it | 925 K req/s (3.97 cores) | 233 K req/s (3.97 cores) | 3.97× (3.85–4.05) |
+| page 4 KiB as brotli, the .br beside it | 929 K req/s (3.97 cores) | 237 K req/s (3.97 cores) | 3.91× (3.87–3.95) |
+| page 4 KiB as gzip, no .gz on disk | 942 K req/s (3.97 cores) | 102 K req/s (3.98 cores) | 9.23× (8.63–9.27) |
+| revalidation: If-None-Match, 304 | 966 K req/s (3.96 cores) | 337 K req/s (3.97 cores) | 2.88× (2.84–2.89) |
+| missing file: the site's 404.html | 899 K req/s (3.92 cores) | 178 K req/s (3.94 cores) | 5.06× (4.96–5.18) |
+| 10,000 pages of 4 KiB at random | 700 K req/s (3.97 cores) | 220 K req/s (3.98 cores) | 3.18× (3.14–3.21) |
+
+How it was measured: wrk 8 threads, 4 s a run; each server on the same four cores (socketley as four shards, nginx with four workers), wrk (8 threads) on 20 others. The same rows as the one-core set, on four cores. socketley create web --root with its defaults against nginx with four workers, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ## Authoritative DNS, one zone of 10,000 names
 
-NSD 4.14.0, Knot 3.5.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+NSD 4.14.0, Knot 3.5.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | NSD | Knot | socketley vs NSD | socketley vs Knot |
 |---|---|---|---|---|---|
-| A queries over UDP | 475 K q per core·s (1.00 cores) | 392 K q per core·s (0.83 cores) | 305 K q per core·s (0.86 cores) | 1.21× (1.17–1.33) | 1.55× (1.50–1.62) |
-| A queries over TCP, 128 connections | 193 K q per core·s (0.99 cores) | 59 K q per core·s (0.87 cores) | 60 K q per core·s (0.98 cores) | 3.29× (3.21–3.36) | 3.22× (2.89–3.23) |
+| A queries over UDP | 449 K q per core·s (1.00 cores) | 332 K q per core·s (0.85 cores) | 327 K q per core·s (0.82 cores) | 1.40× (1.35–1.46) | 1.43× (1.34–1.48) |
+| A queries over TCP, 128 connections | 180 K q per core·s (0.99 cores) | 55 K q per core·s (0.87 cores) | 58 K q per core·s (0.98 cores) | 3.23× (3.17–3.29) | 3.04× (2.98–3.14) |
 
 How it was measured: dnsperf 8 threads, 32 sockets, 4 s a run, zone of 10000 names; each server one worker on one core, dnsperf on 20 others. Queries answered per second of server CPU (rate ÷ cores), because NSD and Knot do not fill their cores at a window of 500 outstanding queries, and with more they drop UDP from their default socket buffers and dnsperf waits out each loss. socketley runs with --rrl 0 --proxy none: its response rate limit, on by default, would throttle one client host, and NSD and Knot have none by default. 90% of queries find a name, 10% are NXDOMAIN.
 
+## Authoritative DNS, one zone of 10,000 names, four cores
+
+NSD 4.14.0, Knot 3.5.3, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | NSD | Knot | socketley vs NSD | socketley vs Knot |
+|---|---|---|---|---|---|
+| A queries over UDP | 199 K q per core·s (3.91 cores) | 148 K q per core·s (3.01 cores) | 203 K q per core·s (3.17 cores) | 1.34× (1.12–1.35) | 0.99× (0.94–1.41) |
+| A queries over TCP, 128 connections | 289 K q per core·s (3.95 cores) | 82 K q per core·s (2.53 cores) | 57 K q per core·s (1.15 cores) | 3.53× (3.47–3.58) | 5.15× (4.56–5.34) |
+
+How it was measured: dnsperf 8 threads, 32 sockets, 4 s a run, zone of 10000 names; each server on the same four cores (socketley as four shards, NSD with four servers and reuseport, Knot with four UDP and four TCP workers), dnsperf on 20 others. The same rows as the one-core set, on four cores. Queries answered per second of server CPU (rate ÷ cores), because NSD and Knot do not fill their cores at a window of 500 outstanding queries, and with more they drop UDP from their default socket buffers and dnsperf waits out each loss. socketley runs with --rrl 0 --proxy none: its response rate limit, on by default, would throttle one client host, and NSD and Knot have none by default. 90% of queries find a name, 10% are NXDOMAIN.
+
 ## MQTT broker, deliveries per second
 
-Mosquitto 2.0.22, 3 passes, 2026-11-10, socketley 0174a7a1.
+Mosquitto 2.0.22, NanoMQ 0.25.7, 3 passes, 2026-12-15, socketley a791ccd1.
 
-| case | socketley | Mosquitto | socketley vs Mosquitto |
-|---|---|---|---|
-| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 7.23 M msg/s (0.95 cores) | 799 K msg/s (0.99 cores) | 9.06× (9.03–9.18) |
-| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 11.80 M msg/s (1.00 cores) | 576 K msg/s (0.99 cores) | 20.50× (20.43–20.68) |
-| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 1.50 M msg/s (1.00 cores) | 69 K msg/s (1.00 cores) | 21.64× (21.54–21.76) |
-| round trip, QoS 1 publish to own delivery | 26.6 µs (0.91 cores) | 42.7 µs (0.67 cores) | 1.60× (1.59–1.60) |
+| case | socketley | Mosquitto | NanoMQ | socketley vs Mosquitto | socketley vs NanoMQ |
+|---|---|---|---|---|---|
+| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 13.70 M msg/s (0.82 cores) | 370 K msg/s (0.99 cores) | 24 K msg/s (0.87 cores) | 36.49× (27.33–281.81) | 522.93× (429.22–563.18) |
+| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 26.08 M msg/s (0.99 cores) | 374 K msg/s (1.00 cores) | 64 K msg/s (1.00 cores) | 69.61× (69.32–376.10) | 405.10× (404.60–406.31) |
+| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 2.18 M msg/s (1.00 cores) | 62 K msg/s (1.00 cores) | 51 K msg/s (1.00 cores) | 35.16× (34.90–35.93) | 43.29× (42.89–44.10) |
+| round trip, QoS 1 publish to own delivery | 43.2 µs (0.63 cores) | 46.1 µs (0.72 cores) | 82.0 µs (0.99 cores) | 1.06× (1.06–1.07) | 1.90× (1.90–1.90) |
 
-How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on one core, mqbench on 20 others. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, socketley --anonymous --session-queue 100000. A QoS 0 fan-out delivery costs Mosquitto about 2 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
+How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on one core, mqbench on 20 others. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, NanoMQ 0.25.7 with one task thread a core and a queue of 100,000, socketley --anonymous --session-queue 100000. At QoS 1 NanoMQ delivers about 1% of messages twice, which at-least-once allows and its number includes. A QoS 0 fan-out delivery costs Mosquitto about 2.7 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
+
+## MQTT broker, deliveries per second, four cores
+
+Mosquitto 2.0.22, NanoMQ 0.25.7, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Mosquitto | NanoMQ | socketley vs Mosquitto | socketley vs NanoMQ |
+|---|---|---|---|---|---|
+| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 12.52 M msg/s (1.36 cores) | 372 K msg/s (1.00 cores) | 17 K msg/s (2.16 cores) | 33.70× (33.62–33.78) | 750.34× (745.98–759.34) |
+| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 75.00 M msg/s (3.10 cores) | 379 K msg/s (1.00 cores) | 164 K msg/s (3.18 cores) | 196.29× (158.07–231.89) | 453.69× (365.48–538.26) |
+| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 8.31 M msg/s (3.77 cores) | 62 K msg/s (1.00 cores) | 118 K msg/s (3.42 cores) | 133.96× (127.80–145.94) | 70.25× (67.54–76.79) |
+| round trip, QoS 1 publish to own delivery | 43.5 µs (0.64 cores) | 46.7 µs (0.72 cores) | 96.5 µs (1.26 cores) | 1.07× (1.07–1.08) | 2.22× (2.22–2.23) |
+
+How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on the same four cores (socketley as four shards; Mosquitto is one thread at any core count, its only mode; NanoMQ with four task threads), mqbench on 20 others. The same rows as the one-core set, on four cores. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, NanoMQ 0.25.7 with one task thread a core and a queue of 100,000, socketley --anonymous --session-queue 100000. At QoS 1 NanoMQ delivers about 1% of messages twice, which at-least-once allows and its number includes. A QoS 0 fan-out delivery costs Mosquitto about 2.7 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
 
 ## S3 over HTTP, SigV4
 
-MinIO 2025-09-07, 3 passes, 2026-11-10, socketley 0174a7a1.
+MinIO 2025-09-07, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | MinIO | socketley vs MinIO |
 |---|---|---|---|
-| GET 4 KiB, 1 connection | 21 K obj/s (0.63 cores) | 3.9 K obj/s (1.28 cores) | 5.29× (5.22–5.31) |
-| GET 4 KiB, 64 connections | 451 K obj/s (3.78 cores) | 25 K obj/s (3.99 cores) | 18.17× (17.98–18.73) |
-| GET 4 KiB, 128 connections | 557 K obj/s (3.92 cores) | 24 K obj/s (3.99 cores) | 23.11× (22.69–23.75) |
-| GET 4 KiB, 64 connections, from 50,000 objects | 251 K obj/s (3.96 cores) | 24 K obj/s (3.99 cores) | 10.42× (10.10–10.51) |
-| GET 1 MiB, 64 connections | 42 K obj/s (3.95 cores) | 6.0 K obj/s (3.96 cores) | 7.05× (6.97–7.12) |
-| PUT 4 KiB, 64 connections, into an empty store | 79 K obj/s (3.75 cores) | 15 K obj/s (3.98 cores) | 5.11× (4.92–5.31) |
+| GET 4 KiB, 1 connection | 22 K obj/s (0.58 cores) | 3.8 K obj/s (1.28 cores) | 5.69× (5.69–5.92) |
+| GET 4 KiB, 64 connections | 464 K obj/s (3.66 cores) | 23 K obj/s (3.98 cores) | 19.97× (19.70–20.32) |
+| GET 4 KiB, 128 connections | 589 K obj/s (3.89 cores) | 23 K obj/s (3.99 cores) | 25.65× (25.16–25.77) |
+| GET 4 KiB, 64 connections, from 50,000 objects | 276 K obj/s (3.92 cores) | 23 K obj/s (3.98 cores) | 12.17× (11.67–13.46) |
+| GET 1 MiB, 64 connections | 38 K obj/s (3.95 cores) | 5.8 K obj/s (3.95 cores) | 6.57× (6.52–6.68) |
+| PUT 4 KiB, 64 connections, into an empty store | 74 K obj/s (3.58 cores) | 15 K obj/s (3.98 cores) | 5.04× (5.03–5.10) |
 
 How it was measured: s3gen (Go, one process, a request in flight per connection), 4s a run, SigV4 over plain HTTP, PUT bodies aws-chunked and signed; both servers on the same four cores (socketley as four shards), s3gen on 20 others. MinIO single node, single drive; both on tmpfs, so the comparison is the servers' work and not a disk. MinIO is a Go server that limits itself on one core, hence four for both. s3gen signs every request with SigV4 as warp does (PUTs as signed aws-chunked bodies) and checks every answer's status, length and ETag; from 64 connections both servers fill their four cores. The 4 KiB rows read 2,500 objects, which socketley keeps as in-memory copies; the 50,000-object row reads past them, where every GET opens its file as MinIO's always do. The PUT row starts both servers afresh on empty storage for every pass, because MinIO reclaims deleted objects in the background and its puts slow while it does.
 
+## S3 over HTTP, SigV4, one core
+
+MinIO 2025-09-07, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | MinIO | socketley vs MinIO |
+|---|---|---|---|
+| GET 4 KiB, 1 connection | 22 K obj/s (0.57 cores) | 4.2 K obj/s (0.98 cores) | 5.15× (5.14–5.40) |
+| GET 4 KiB, 64 connections | 171 K obj/s (0.96 cores) | 5.3 K obj/s (1.00 cores) | 32.25× (31.71–32.27) |
+| GET 4 KiB, 128 connections | 168 K obj/s (0.96 cores) | 5.1 K obj/s (1.00 cores) | 33.08× (31.90–33.20) |
+| GET 4 KiB, 64 connections, from 50,000 objects | 89 K obj/s (0.96 cores) | 5.3 K obj/s (1.00 cores) | 16.95× (16.77–17.02) |
+| GET 1 MiB, 64 connections | 14 K obj/s (0.96 cores) | 1.5 K obj/s (1.00 cores) | 8.89× (8.40–9.25) |
+| PUT 4 KiB, 64 connections, into an empty store | 44 K obj/s (1.00 cores) | 3.6 K obj/s (1.00 cores) | 12.01× (11.51–12.15) |
+
+How it was measured: s3gen (Go, one process, a request in flight per connection), 4s a run, SigV4 over plain HTTP, PUT bodies aws-chunked and signed; both servers on the same one core, s3gen on 20 others. The same rows as the four-core set, with every arm on one core and socketley unsharded.
+
 ## JSON documents over HTTP
 
-MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-11-10, socketley 0174a7a1.
+MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | MongoDB | PocketBase | socketley vs MongoDB | socketley vs PocketBase |
 |---|---|---|---|---|---|
-| read one document by id, 64 clients | 689 K req/s (3.46 cores) | 153 K req/s (3.87 cores) | 36 K req/s (3.86 cores) | 4.42× (4.36–11.45) | 19.23× (18.89–20.06) |
-| replace one document, 64 clients | 133 K req/s (3.11 cores) | 105 K req/s (3.94 cores) | 12 K req/s (2.72 cores) | 1.26× (1.26–1.27) | 11.37× (10.82–11.82) |
-| query on an indexed field, 64 clients | 494 K req/s (3.54 cores) | 82 K req/s (3.89 cores) | 22 K req/s (3.80 cores) | 6.01× (5.71–6.10) | 22.21× (21.74–22.78) |
-| mixed: 90% reads, 10% writes, 64 clients | 339 K req/s (3.62 cores) | 134 K req/s (3.90 cores) | 39 K req/s (3.62 cores) | 2.48× (2.44–2.65) | 8.90× (8.41–9.48) |
+| read one document by id, 64 clients | 748 K req/s (3.47 cores) | 133 K req/s (3.89 cores) | 34 K req/s (3.86 cores) | 5.52× (5.42–5.65) | 22.24× (22.07–22.34) |
+| replace one document, 64 clients | 174 K req/s (2.60 cores) | 89 K req/s (3.95 cores) | 11 K req/s (2.73 cores) | 1.93× (1.84–2.02) | 15.62× (15.61–15.71) |
+| query on an indexed field, 64 clients | 522 K req/s (3.47 cores) | 75 K req/s (3.91 cores) | 21 K req/s (3.76 cores) | 6.88× (6.84–7.01) | 24.48× (23.75–24.74) |
+| mixed: 90% reads, 10% writes, 64 clients | 468 K req/s (3.50 cores) | 116 K req/s (3.92 cores) | 38 K req/s (3.58 cores) | 4.06× (3.87–4.43) | 12.90× (12.46–13.07) |
 
 How it was measured: loadgen, 4s a run, 100,000 documents, data on tmpfs; all three on the same four cores (socketley as four shards), loadgen on 20 others. 100,000 documents, data on tmpfs. MongoDB through its wire protocol with journaled writes, PocketBase over its REST API with request logs off, socketley over its HTTP API with a key. A sharded socketley db hands every write to shard 0, so its writes are at most what one shard takes, at more cores; reads and queries spread over all four.
 
+## JSON documents over HTTP, one core
+
+MongoDB 9.0.4, PocketBase 0.40.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | MongoDB | PocketBase | socketley vs MongoDB | socketley vs PocketBase |
+|---|---|---|---|---|---|
+| read one document by id, 64 clients | 267 K req/s (0.97 cores) | 28 K req/s (0.99 cores) | 9.2 K req/s (0.99 cores) | 9.41× (9.37–21.76) | 28.95× (28.82–29.41) |
+| replace one document, 64 clients | 161 K req/s (0.98 cores) | 15 K req/s (1.00 cores) | 4.7 K req/s (0.99 cores) | 10.48× (10.39–10.68) | 33.93× (33.44–34.44) |
+| query on an indexed field, 64 clients | 204 K req/s (0.98 cores) | 19 K req/s (1.00 cores) | 5.9 K req/s (0.99 cores) | 10.56× (10.43–10.63) | 34.87× (33.77–35.02) |
+| mixed: 90% reads, 10% writes, 64 clients | 224 K req/s (0.97 cores) | 23 K req/s (1.00 cores) | 8.1 K req/s (0.99 cores) | 9.61× (9.54–9.68) | 27.50× (26.75–27.62) |
+
+How it was measured: loadgen, 4s a run, 100,000 documents, data on tmpfs; all three on the same one core, loadgen on 20 others. The same rows as the four-core set, with every arm on one core and socketley unsharded.
+
 ## A TCP service behind an edge
 
-frp 0.71.1, 3 passes, 2026-11-10, socketley 0174a7a1.
+frp 0.71.1, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | frp | socketley vs frp |
 |---|---|---|---|
-| round trip through the tunnel, 64 B echo | 90.0 µs (0.83 cores) | 167 µs (1.34 cores) | 1.86× (1.85–1.90) |
-| throughput, 512 MiB echoed through the tunnel | 2.0 K MiB/s (1.91 cores) | 872.0 MiB/s (1.82 cores) | 2.27× (2.25–2.35) |
+| round trip through the tunnel, 64 B echo | 78.9 µs (0.70 cores) | 148 µs (0.95 cores) | 1.89× (1.84–1.89) |
+| throughput, 512 MiB echoed through the tunnel | 1.6 K MiB/s (0.97 cores) | 522.0 MiB/s (1.00 cores) | 2.99× (2.74–3.23) |
 
-How it was measured: tb_client, one connection; agent and edge (frpc and frps) on the same two cores, the echo service on a third. socketley agent and edge against frpc and frps, the service an echo server, one connection. socketley answers a round trip in about half frp's time and moves bulk data at more than twice its rate.
+How it was measured: tb_client, one connection; agent and edge (frpc and frps) on the same one core, the echo service on another. socketley agent and edge against frpc and frps, the service an echo server, one connection. socketley answers a round trip in about half frp's time and moves bulk data at three times its rate on one core, four times on four.
+
+## A TCP service behind an edge, four cores
+
+frp 0.71.1, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | frp | socketley vs frp |
+|---|---|---|---|
+| round trip through the tunnel, 64 B echo | 93.0 µs (0.79 cores) | 179 µs (1.53 cores) | 1.93× (1.92–1.97) |
+| throughput, 512 MiB echoed through the tunnel | 2.4 K MiB/s (1.91 cores) | 532.0 MiB/s (2.68 cores) | 4.41× (4.23–5.09) |
+
+How it was measured: tb_client, one connection; agent and edge (frpc and frps) on the same four cores, the echo service on another; a tunnel is one process, frp's Go runtime takes the four. The same rows as the one-core set, on four cores. socketley agent and edge against frpc and frps, the service an echo server, one connection. socketley answers a round trip in about half frp's time and moves bulk data at three times its rate on one core, four times on four.
 
 ## Scraping 100,000 series a second
 
-Prometheus 2.53.5, VictoriaMetrics 1.112, 3 passes, 2026-11-10, socketley 0174a7a1.
+Prometheus 2.53.5, VictoriaMetrics 1.112, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Prometheus | VictoriaMetrics | socketley vs Prometheus | socketley vs VictoriaMetrics |
 |---|---|---|---|---|---|
-| CPU per sample ingested | 0.29 µs (0.03 cores) | 0.74 µs (0.07 cores) | 0.99 µs (0.10 cores) | 2.55× (2.53–2.58) | 3.47× (3.35–3.49) |
-| resident memory | 91.0 MB | 387 MB | 127 MB | 4.25× (3.95–4.87) | 1.40× (1.27–1.40) |
-| range query, 5 min of every path | 38.0 ms | 359 ms | 133 ms | 9.84× (4.46–11.87) | 3.51× (1.66–4.45) |
+| CPU per sample ingested | 0.13 µs (0.01 cores) | 0.62 µs (0.06 cores) | 0.94 µs (0.09 cores) | 4.84× (4.83–4.87) | 7.42× (7.29–7.52) |
+| resident memory | 91.0 MB | 388 MB | 114 MB | 4.26× (4.09–4.34) | 1.25× (1.22–1.33) |
+| range query, 5 min of every path | 91.8 ms | 459 ms | 228 ms | 4.98× (3.13–6.42) | 2.39× (1.52–4.00) |
 
-How it was measured: 50 targets × 2000 series, scraped every 1 s by all three at once; all three at once on the same two cores, the targets on four others; each pass a 60 s window. 50 targets of 2,000 series whose values change every second, scraped every second by all three at the same time, data on tmpfs. socketley's CPU includes its daemon's process. The range query asks five minutes of every path's request rate by status code at a 15 s step, the order of the three rotated.
+How it was measured: 50 targets × 2000 series, scraped every 1 s by all three at once; all three at once on the same one core, the targets on four others; each pass a 60 s window. 50 targets of 2,000 series whose values change every second, scraped every second by all three at the same time, data on tmpfs. socketley's CPU includes its daemon's process. The range query asks five minutes of every path's request rate by status code at a 15 s step, the order of the three rotated.
+
+## Scraping 100,000 series a second, four cores
+
+Prometheus 2.53.5, VictoriaMetrics 1.112, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Prometheus | VictoriaMetrics | socketley vs Prometheus | socketley vs VictoriaMetrics |
+|---|---|---|---|---|---|
+| CPU per sample ingested | 0.14 µs (0.01 cores) | 0.76 µs (0.07 cores) | 1.08 µs (0.11 cores) | 5.59× (5.49–5.59) | 8.01× (7.94–8.35) |
+| resident memory | 97.2 MB | 372 MB | 134 MB | 3.83× (3.53–3.84) | 1.38× (1.38–1.61) |
+| range query, 5 min of every path | 28.6 ms | 417 ms | 119 ms | 14.56× (7.72–15.53) | 4.19× (2.23–4.68) |
+
+How it was measured: 50 targets × 2000 series, scraped every 1 s by all three at once; all three at once on the same four cores, the targets on four others; each pass a 60 s window; a metrics runtime is one process, Prometheus and VictoriaMetrics take the four. The same rows as the one-core set, on four cores. 50 targets of 2,000 series whose values change every second, scraped every second by all three at the same time, data on tmpfs. socketley's CPU includes its daemon's process. The range query asks five minutes of every path's request rate by status code at a 15 s step, the order of the three rotated.
 
 ## Carrying a directory to a storage and back
 
-rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-11-10, socketley 0174a7a1.
+rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | rclone | mc | socketley vs rclone | socketley vs mc |
 |---|---|---|---|---|---|
-| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 8.9 K files/s (0.21 cores) | 4.3 K files/s (1.76 cores) | 2.8 K files/s (1.18 cores) | 2.07× (2.06–2.11) | 3.18× (3.15–3.25) |
-| 1000 files changed after it | 6.6 K files/s (0.40 cores) | 3.5 K files/s (1.56 cores) | 2.7 K files/s (1.19 cores) | 1.86× (1.86–1.88) | 2.46× (2.44–2.49) |
-| first copy, 20,000 files of 4 KiB | 24 K files/s (0.52 cores) | 7.1 K files/s (1.66 cores) | 4.3 K files/s (1.37 cores) | 3.43× (3.30–3.44) | 5.72× (5.71–5.76) |
-| first copy, 8 files of 256 MiB | 2.9 K MiB/s (0.08 cores) | 618.0 MiB/s (1.47 cores) | 2.0 K MiB/s (1.36 cores) | 4.68× (4.49–4.81) | 1.43× (1.42–1.43) |
-| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 22 K files/s (0.57 cores) | 6.8 K files/s (1.69 cores) | 4.1 K files/s (1.34 cores) | 3.27× (3.24–3.27) | 5.49× (5.39–5.58) |
-| checked again, 1 of 20,000 files deleted since: time | 73.9 ms (0.27 cores) | 219 ms (1.25 cores) | 270 ms (1.25 cores) | 2.93× (2.92–3.00) | 3.65× (3.57–3.67) |
-| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.37 cores) | 21.0 requests (1.23 cores) | 22.0 requests (1.26 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
-| 1,000 files deleted | 41 K files/s (0.82 cores) | 11 K files/s (1.29 cores) | 7.0 K files/s (1.27 cores) | 3.70× (3.55–3.74) | 5.83× (5.76–6.08) |
-| a directory of 1,000 files renamed | 7.7 K files/s (0.31 cores) | 3.4 K files/s (1.66 cores) | 2.0 K files/s (1.22 cores) | 2.27× (2.22–2.35) | 3.68× (3.67–3.82) |
-| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 21 K files/s (0.90 cores) | 6.7 K files/s (1.82 cores) | 4.1 K files/s (1.37 cores) | 3.03× (3.03–3.06) | 5.05× (4.95–5.11) |
+| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 9.1 K files/s (0.22 cores) | 2.1 K files/s (1.00 cores) | 2.3 K files/s (0.70 cores) | 4.29× (4.25–4.36) | 3.95× (3.94–4.03) |
+| 1000 files changed after it | 6.3 K files/s (0.38 cores) | 2.1 K files/s (1.00 cores) | 2.2 K files/s (0.72 cores) | 3.02× (2.97–3.06) | 2.81× (2.76–2.82) |
+| first copy, 20,000 files of 4 KiB | 37 K files/s (0.69 cores) | 3.4 K files/s (1.00 cores) | 4.5 K files/s (0.98 cores) | 10.89× (10.84–11.35) | 8.31× (8.25–8.50) |
+| first copy, 8 files of 256 MiB | 3.2 K MiB/s (0.11 cores) | 374.0 MiB/s (0.90 cores) | 1.5 K MiB/s (0.97 cores) | 8.48× (8.38–8.57) | 2.08× (2.06–2.12) |
+| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 32 K files/s (0.69 cores) | 3.3 K files/s (1.00 cores) | 4.4 K files/s (0.96 cores) | 9.53× (9.36–9.72) | 7.21× (7.09–7.53) |
+| checked again, 1 of 20,000 files deleted since: time | 73.7 ms (0.27 cores) | 260 ms (0.98 cores) | 291 ms (0.99 cores) | 3.52× (3.51–3.57) | 3.96× (3.95–3.99) |
+| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.41 cores) | 21.0 requests (0.98 cores) | 22.0 requests (0.99 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
+| 1,000 files deleted | 42 K files/s (0.44 cores) | 6.6 K files/s (0.99 cores) | 4.6 K files/s (0.88 cores) | 6.40× (6.16–6.66) | 9.14× (8.76–9.56) |
+| a directory of 1,000 files renamed | 8.2 K files/s (0.33 cores) | 1.8 K files/s (1.00 cores) | 1.6 K files/s (0.77 cores) | 4.66× (4.64–4.71) | 5.07× (5.04–5.08) |
+| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 20 K files/s (0.88 cores) | 3.6 K files/s (1.00 cores) | 3.7 K files/s (0.87 cores) | 5.45× (5.34–5.59) | 5.30× (5.17–5.37) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on two cores, the target storage runtime in a daemon of its own on four others. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
 
 ## A change noticed while running
 
-mc 2025-08-13, 3 passes, 2026-11-10, socketley 0174a7a1.
+mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | mc | socketley vs mc |
 |---|---|---|---|
-| a 64 KiB file written, until it is in the storage | 0.87 ms (0.00 cores) | 1.57 ms (0.03 cores) | 1.83× (1.73–2.15) |
+| a 64 KiB file written, until it is in the storage | 0.81 ms (0.00 cores) | 1.38 ms (0.02 cores) | 1.65× (1.60–1.74) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carrier on two cores, the storage on four others. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
 
 ## Both ways at once
 
-rclone v1.75.2, 3 passes, 2026-11-10, socketley 0174a7a1.
+rclone v1.75.2, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | rclone | socketley vs rclone |
 |---|---|---|---|
-| both ways: 500 files changed here and 500 in the storage | 12 K files/s (0.36 cores) | 2.3 K files/s (1.55 cores) | 5.30× (5.28–5.44) |
+| both ways: 500 files changed here and 500 in the storage | 12 K files/s (0.44 cores) | 1.4 K files/s (1.00 cores) | 7.93× (7.63–8.18) |
 
-How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carrier on two cores, the storage on four others. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on one core, the target storage runtime in a daemon of its own on four others. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
+
+## Carrying a directory to a storage and back, four cores
+
+rclone v1.75.2, mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | rclone | mc | socketley vs rclone | socketley vs mc |
+|---|---|---|---|---|---|
+| first copy, 2000 files of 64 KiB and 50 of 1 MiB | 9.2 K files/s (0.18 cores) | 6.0 K files/s (2.98 cores) | 3.7 K files/s (1.99 cores) | 1.51× (1.49–1.57) | 2.51× (2.45–2.52) |
+| 1000 files changed after it | 6.3 K files/s (0.32 cores) | 5.0 K files/s (2.64 cores) | 3.4 K files/s (2.00 cores) | 1.27× (1.22–1.30) | 1.86× (1.86–1.87) |
+| first copy, 20,000 files of 4 KiB | 37 K files/s (0.68 cores) | 13 K files/s (3.60 cores) | 5.0 K files/s (2.21 cores) | 2.80× (2.80–2.82) | 7.35× (7.25–7.38) |
+| first copy, 8 files of 256 MiB | 3.2 K MiB/s (0.11 cores) | 1.0 K MiB/s (2.54 cores) | 2.1 K MiB/s (1.58 cores) | 3.12× (3.07–3.23) | 1.50× (1.48–1.50) |
+| first copy, a tree 12 directories deep: 8,190 files of 4 KiB in 4,095 directories | 31 K files/s (0.65 cores) | 12 K files/s (3.49 cores) | 4.9 K files/s (2.21 cores) | 2.59× (2.57–2.62) | 6.32× (6.09–6.41) |
+| checked again, 1 of 20,000 files deleted since: time | 73.1 ms (0.41 cores) | 212 ms (1.48 cores) | 281 ms (1.48 cores) | 2.88× (2.86–2.89) | 3.84× (3.79–3.84) |
+| checked again, 1 of 20,000 files deleted since: requests sent | 1.0 requests (0.40 cores) | 21.0 requests (1.47 cores) | 22.0 requests (1.48 cores) | 21.00× (21.00–21.00) | 22.00× (22.00–22.00) |
+| 1,000 files deleted | 43 K files/s (0.81 cores) | 15 K files/s (2.10 cores) | 12 K files/s (2.49 cores) | 2.81× (2.77–2.91) | 3.53× (3.38–3.67) |
+| a directory of 1,000 files renamed | 8.2 K files/s (0.33 cores) | 4.9 K files/s (2.83 cores) | 3.0 K files/s (2.22 cores) | 1.70× (1.68–1.73) | 2.76× (2.73–2.77) |
+| pulled into an empty directory, 2000 files of 64 KiB and 50 of 1 MiB | 19 K files/s (0.94 cores) | 11 K files/s (3.23 cores) | 4.8 K files/s (2.27 cores) | 1.79× (1.76–1.85) | 4.00× (3.95–4.09) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. One socketley storage runtime on tmpfs is the target for all three, a fresh bucket a run, every run checked key for key and byte for byte. rclone 1.75.2 runs as its S3 docs advise (--transfers 8 --checkers 16 --fast-list --update --use-server-modtime), mc mirror with --overwrite --remove and eight workers. A socketley job walks once at start and then follows inotify, where the others walk both sides again; it checks a whole tree only when it starts, so the re-check row is a stop and a start, with one file deleted so its end can be seen.
+
+## A change noticed while running, four cores
+
+mc 2025-08-13, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | mc | socketley vs mc |
+|---|---|---|---|
+| a 64 KiB file written, until it is in the storage | 0.92 ms (0.00 cores) | 1.46 ms (0.03 cores) | 1.59× (1.58–2.44) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. Each file is timed from its write until a HEAD of its key answers with its MD5, one write at a time. rclone has no watch mode; mc mirror --watch is the nearest tool.
+
+## Both ways at once, four cores
+
+rclone v1.75.2, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | rclone | socketley vs rclone |
+|---|---|---|---|
+| both ways: 500 files changed here and 500 in the storage | 11 K files/s (0.44 cores) | 3.3 K files/s (2.57 cores) | 3.40× (3.21–3.58) |
+
+How it was measured: the carriers themselves; the storage target is one socketley storage runtime on other cores; the carriers on the same four cores (a sync job is one process; rclone and mc take the four), the target storage runtime in a daemon of its own on four others. The same rows as the one-core set, on four cores. A tree and a bucket in step, then 500 files rewritten here and 500 others replaced in the storage, then one run: socketley --mode inout against rclone bisync. mc mirror carries one way only.
 
 ## OpenID Connect provider
 
-Keycloak 26.8.1, 3 passes, 2026-11-10, socketley 0174a7a1.
+Keycloak 26.8.1, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Keycloak | socketley vs Keycloak |
 |---|---|---|---|
-| sign-in: authorization code with a password, 16 clients | 265.0 req/s (3.95 cores) | 223.0 req/s (3.90 cores) | 1.19× (1.18–1.24) |
-| refresh token, 256 clients | 59 K req/s (2.91 cores) | 2.4 K req/s (3.86 cores) | 24.85× (24.10–25.84) |
-| userinfo, 512 clients | 513 K req/s (3.75 cores) | 21 K req/s (3.83 cores) | 24.87× (24.11–26.34) |
-| JWKS, 256 connections (wrk) | 510 K req/s (3.99 cores) | 29 K req/s (3.91 cores) | 17.30× (15.83–17.73) |
+| sign-in: authorization code with a password, 16 clients | 353.0 req/s (3.97 cores) | 221.0 req/s (3.90 cores) | 1.60× (1.56–1.60) |
+| refresh token, 256 clients | 56 K req/s (2.86 cores) | 2.4 K req/s (3.86 cores) | 23.77× (22.08–25.47) |
+| userinfo, 512 clients | 466 K req/s (3.67 cores) | 21 K req/s (3.81 cores) | 21.91× (21.47–22.03) |
+| JWKS, 256 connections (wrk) | 494 K req/s (3.98 cores) | 28 K req/s (3.91 cores) | 17.33× (16.82–18.00) |
 
 How it was measured: idpgen, 4s a run, 200 accounts; both on the same four cores (socketley as four shards; Keycloak with its PostgreSQL), idpgen and wrk on 20 others. 200 accounts. A sign-in is the authorization code flow with PKCE and a password, so it also compares the password hashes each uses by default: scrypt here, PBKDF2 in Keycloak. Keycloak's CPU includes PostgreSQL's. Refresh and userinfo come from four idpgen processes and JWKS from wrk, with as many clients as fill socketley's four cores; refresh stays near the same rate from 256 to 512 clients, bound by the durable write of each rotated token family through shard 0. Sign-ins come four at a time from each of four addresses: socketley refuses a fifth from one address while four are being checked, and four connections alone may land on two of its four shards, which would measure where the kernel put them. Both are warmed with sign-ins before the passes until a 5 s run gains under 3% on the best before it: Keycloak's JIT compiles the flow over its first half minute, from about 100 to 190 sign-ins a second.
 
+## OpenID Connect provider, one core
+
+Keycloak 26.8.1, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Keycloak | socketley vs Keycloak |
+|---|---|---|---|
+| sign-in: authorization code with a password, 16 clients | 131.0 req/s (0.99 cores) | 45.0 req/s (1.00 cores) | 2.88× (2.85–2.94) |
+| refresh token, 256 clients | 28 K req/s (1.00 cores) | 805.0 req/s (1.00 cores) | 35.83× (34.08–42.34) |
+| userinfo, 512 clients | 155 K req/s (0.99 cores) | 6.6 K req/s (1.00 cores) | 23.32× (19.10–24.15) |
+| JWKS, 256 connections (wrk) | 240 K req/s (1.00 cores) | 9.0 K req/s (1.00 cores) | 27.14× (25.44–29.50) |
+
+How it was measured: idpgen, 4s a run, 200 accounts; both on the same one core (Keycloak with its PostgreSQL), idpgen and wrk on 20 others. The same rows as the four-core set, with every arm on one core and socketley unsharded.
+
 ## Mail: delivery in, IMAP and POP3 out
 
-Postfix 3.10.6 + Dovecot 2.4.2, 3 passes, 2026-11-10, socketley 0174a7a1.
+Postfix 3.10.6 + Dovecot 2.4.2, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Postfix 3.10.6 + Dovecot | socketley vs Postfix 3.10.6 + Dovecot |
 |---|---|---|---|
-| SMTP in, 4 KiB messages, 64 connections, 10 a connection | 569.0 msg/s (0.14 cores) | 129.0 msg/s (0.30 cores) | 4.43× (3.88–4.43) |
-| SMTP in, 64 KiB messages, 64 connections, 10 a connection | 345.0 msg/s (0.23 cores) | 75.5 msg/s (0.21 cores) | 4.62× (3.98–5.25) |
-| IMAP: LOGIN and LOGOUT, 8 clients | 127.0 sign-ins/s (0.99 cores) | 65.2 sign-ins/s (0.99 cores) | 1.94× (1.94–1.95) |
-| IMAP: LOGIN, SELECT, FETCH every header of 10,000, 8 clients | 484 K msg/s (0.99 cores) | 125 K msg/s (0.99 cores) | 3.88× (3.87–3.94) |
-| IMAP: LOGIN, SELECT, FETCH 1,000 whole 64 KiB messages, 8 clients | 21 K msg/s (0.99 cores) | 14 K msg/s (0.99 cores) | 1.51× (1.43–1.56) |
-| POP3: USER, PASS, RETR 1,000 64 KiB messages one by one, 8 clients | 13 K msg/s (0.99 cores) | 7.0 K msg/s (0.99 cores) | 1.82× (1.82–1.88) |
+| SMTP in, 4 KiB messages, 64 connections, 10 a connection | 847.0 msg/s (0.14 cores) | 114.0 msg/s (0.29 cores) | 7.96× (7.42–8.50) |
+| SMTP in, 64 KiB messages, 64 connections, 10 a connection | 366.0 msg/s (0.18 cores) | 78.2 msg/s (0.24 cores) | 4.71× (4.39–4.74) |
+| IMAP: LOGIN and LOGOUT, 8 clients | 130.0 sign-ins/s (0.99 cores) | 58.5 sign-ins/s (0.99 cores) | 2.22× (2.22–2.22) |
+| IMAP: LOGIN, SELECT, FETCH every header of 10,000, 8 clients | 654 K msg/s (0.99 cores) | 108 K msg/s (0.99 cores) | 6.03× (5.93–6.15) |
+| IMAP: LOGIN, SELECT, FETCH 1,000 whole 64 KiB messages, 8 clients | 20 K msg/s (0.99 cores) | 12 K msg/s (0.99 cores) | 1.65× (1.61–1.74) |
+| POP3: USER, PASS, RETR 1,000 64 KiB messages one by one, 8 clients | 13 K msg/s (0.99 cores) | 6.6 K msg/s (0.99 cores) | 1.98× (1.93–2.07) |
 
 How it was measured: smtp-source (64 processes x 1 connections); mailload.py (8 asyncio processes x 1 connection), 4 s a run; every process of each on the same one core (socketley's daemon, idp, storage and mail; Postfix and Dovecot); smtp-source and mailload on 20 others; data on the VM's ext4 disk. Postfix hands each message over LMTP to Dovecot's Maildir and index; socketley's mail runtime writes it into its storage runtime. Both sync to disk (about 4 ms a sync here) before a message counts, so the SMTP rows are bound by syncs, not cores, and are timed until the last message is in its mailbox. Every sign-in hashes the password: scrypt in socketley, yescrypt in Dovecot. Dovecot 2.4's lmtp_user_concurrency_limit is set to unlimited, 2.3's default, since 10 made Postfix wait out five-minute retries.
 
+## Mail: delivery in, IMAP and POP3 out, four cores
+
+Postfix 3.10.6 + Dovecot 2.4.2, 3 passes, 2026-12-15, socketley ba58d8cc.
+
+| case | socketley | Postfix 3.10.6 + Dovecot | socketley vs Postfix 3.10.6 + Dovecot |
+|---|---|---|---|
+| SMTP in, 4 KiB messages, 64 connections, 10 a connection | 1.0 K msg/s (0.23 cores) | 145.0 msg/s (0.46 cores) | 6.89× (5.83–8.62) |
+| SMTP in, 64 KiB messages, 64 connections, 10 a connection | 388.0 msg/s (0.22 cores) | 79.3 msg/s (0.29 cores) | 4.79× (4.76–4.91) |
+| IMAP: LOGIN and LOGOUT, 8 clients | 212.0 sign-ins/s (3.92 cores) | 99.3 sign-ins/s (1.73 cores) | 2.14× (2.12–2.15) |
+| IMAP: LOGIN, SELECT, FETCH every header of 10,000, 8 clients | 1.28 M msg/s (3.67 cores) | 391 K msg/s (3.85 cores) | 3.21× (3.19–3.27) |
+| IMAP: LOGIN, SELECT, FETCH 1,000 whole 64 KiB messages, 8 clients | 37 K msg/s (2.67 cores) | 42 K msg/s (3.83 cores) | 0.87× (0.87–0.88) |
+| POP3: USER, PASS, RETR 1,000 64 KiB messages one by one, 8 clients | 19 K msg/s (2.33 cores) | 24 K msg/s (3.82 cores) | 0.80× (0.80–0.82) |
+
+How it was measured: smtp-source (64 processes x 1 connections); mailload.py (8 asyncio processes x 1 connection), 4 s a run; every process of each on the same four cores (socketley's idp, storage and mail as four shards each; Postfix and Dovecot start their processes as they need them); smtp-source and mailload on 20 others; data on the VM's ext4 disk. The same rows as the one-core set, on four cores. Postfix hands each message over LMTP to Dovecot's Maildir and index; socketley's mail runtime writes it into its storage runtime. Both sync to disk (about 4 ms a sync here) before a message counts, so the SMTP rows are bound by syncs, not cores, and are timed until the last message is in its mailbox. Every sign-in hashes the password: scrypt in socketley, yescrypt in Dovecot. Dovecot 2.4's lmtp_user_concurrency_limit is set to unlimited, 2.3's default, since 10 made Postfix wait out five-minute retries.
+
 ## MCP server over Streamable HTTP
 
-MCP Python SDK 2.3.0 (uvicorn 0.54.0), MCP TypeScript SDK 1.32.2 (Node 24.22.1), 3 passes, 2026-11-11, socketley 2b8768a1.
+MCP Python SDK 2.3.0 (uvicorn 0.54.0), MCP TypeScript SDK 1.32.2 (Node 24.22.1), 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | MCP Python SDK 2.3.0 (uvicorn 0.54.0) | MCP TypeScript SDK 1.32.2 (Node 24.22.1) | socketley vs MCP Python SDK 2.3.0 (uvicorn 0.54.0) | socketley vs MCP TypeScript SDK 1.32.2 (Node 24.22.1) |
 |---|---|---|---|---|---|
-| initialize + tools/list, a new session each, 64 at once | 74 K req/s (0.97 cores) | 1.2 K req/s (1.00 cores) | 1.7 K req/s (0.99 cores) | 63.31× (63.29–65.03) | 44.12× (43.96–47.73) |
-| tools/call add(a, b), 64 sessions | 159 K req/s (0.98 cores) | 5.0 K req/s (1.00 cores) | 7.2 K req/s (1.00 cores) | 31.93× (31.09–32.22) | 22.22× (21.84–22.47) |
-| tools/call returning 16 KiB of text, 64 sessions | 55 K req/s (0.90 cores) | 5.4 K req/s (1.00 cores) | 6.7 K req/s (1.00 cores) | 10.19× (10.04–10.41) | 8.26× (8.19–8.30) |
-| resources/read, 1 KiB of text, 64 sessions | 166 K req/s (0.95 cores) | 5.5 K req/s (1.00 cores) | 7.5 K req/s (1.00 cores) | 30.22× (27.64–32.14) | 21.96× (21.60–22.19) |
+| initialize + tools/list, a new session each, 64 at once | 85 K req/s (0.94 cores) | 1.1 K req/s (1.00 cores) | 1.6 K req/s (0.99 cores) | 75.58× (74.66–75.83) | 53.00× (52.09–55.78) |
+| tools/call add(a, b), 64 sessions | 186 K req/s (0.96 cores) | 5.1 K req/s (1.00 cores) | 7.0 K req/s (1.00 cores) | 36.53× (34.44–36.68) | 26.50× (26.44–26.64) |
+| tools/call returning 16 KiB of text, 64 sessions | 68 K req/s (0.67 cores) | 5.2 K req/s (1.00 cores) | 6.6 K req/s (1.00 cores) | 13.07× (12.96–13.07) | 10.34× (10.28–10.60) |
+| resources/read, 1 KiB of text, 64 sessions | 183 K req/s (0.91 cores) | 5.4 K req/s (1.00 cores) | 7.3 K req/s (1.00 cores) | 33.80× (32.53–36.23) | 25.41× (24.79–25.62) |
 
 How it was measured: mcpgen (Streamable HTTP, 2025-11-25), 64 sessions, 4s a run; each server on one core, mcpgen on 20 others. Against the official MCP SDKs' own servers: the Python SDK under uvicorn with one worker, and the TypeScript SDK on Node as its JSON-response example. All three are driven on revision 2025-11-25 with the initialize handshake, every answer checked. socketley is stateless and issues no session id, so its new session is three requests to the SDKs' four.
 
+## MCP server over Streamable HTTP, four cores
+
+MCP Python SDK 2.3.0 (uvicorn 0.54.0), MCP TypeScript SDK 1.32.2 (Node 24.22.1), 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | MCP Python SDK 2.3.0 (uvicorn 0.54.0) | MCP TypeScript SDK 1.32.2 (Node 24.22.1) | socketley vs MCP Python SDK 2.3.0 (uvicorn 0.54.0) | socketley vs MCP TypeScript SDK 1.32.2 (Node 24.22.1) |
+|---|---|---|---|---|---|
+| initialize + tools/list, a new session each, 64 at once | 166 K req/s (2.87 cores) | 4.7 K req/s (3.98 cores) | 1.8 K req/s (1.13 cores) | 35.23× (34.81–36.60) | 94.60× (94.60–98.25) |
+| tools/call add(a, b), 64 sessions | 344 K req/s (2.95 cores) | 19 K req/s (3.98 cores) | 7.5 K req/s (1.09 cores) | 18.00× (17.58–18.05) | 45.95× (45.03–46.07) |
+| tools/call returning 16 KiB of text, 64 sessions | 65 K req/s (1.42 cores) | 18 K req/s (3.98 cores) | 7.2 K req/s (1.15 cores) | 3.58× (3.53–3.75) | 9.00× (8.95–9.01) |
+| resources/read, 1 KiB of text, 64 sessions | 288 K req/s (2.50 cores) | 20 K req/s (3.99 cores) | 7.8 K req/s (1.09 cores) | 14.66× (14.47–14.70) | 37.06× (36.49–37.55) |
+
+How it was measured: mcpgen (Streamable HTTP, 2025-11-25), 64 sessions, 4s a run; each server on the same four cores (socketley as four shards, uvicorn with four workers, Node one process, its default), mcpgen on 20 others. The same rows as the one-core set, on four cores. Against the official MCP SDKs' own servers: the Python SDK under uvicorn with four workers, and the TypeScript SDK on Node as its JSON-response example. All three are driven on revision 2025-11-25 with the initialize handshake, every answer checked. socketley is stateless and issues no session id, so its new session is three requests to the SDKs' four.
+
 ## A client in an application: consuming, asking, holding, dialling
 
-Go 1.24.6, Node.js 24.22.1, Python asyncio 3.14.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Go 1.24.6, Node.js 24.22.1, Python asyncio 3.14.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Go | Node.js | Python asyncio | socketley vs Go | socketley vs Node.js | socketley vs Python asyncio |
 |---|---|---|---|---|---|---|---|
-| consume: a firehose of 64 B lines, TCP | 201.22 M lines/s (1.00 cores) | 129.29 M lines/s (1.00 cores) | 18.15 M lines/s (1.00 cores) | 15.56 M lines/s (1.00 cores) | 1.55× (1.55–1.56) | 11.09× (10.96–11.41) | 12.93× (12.53–13.14) |
-| consume: a firehose of 64 B lines, unix socket | 170.18 M lines/s (1.00 cores) | 121.86 M lines/s (0.99 cores) | 18.16 M lines/s (1.00 cores) | 20.16 M lines/s (1.00 cores) | 1.39× (1.38–1.41) | 9.38× (9.31–9.40) | 8.46× (8.27–8.49) |
-| consume: a firehose of 4 KiB lines, TCP | 3.05 M lines/s (1.00 cores) | 2.60 M lines/s (1.00 cores) | 1.55 M lines/s (1.00 cores) | 691 K lines/s (1.00 cores) | 1.17× (1.16–1.18) | 1.98× (1.97–1.98) | 4.38× (4.36–4.54) |
-| consume: a firehose of 64 B lines, TLS 1.3 | 28.95 M lines/s (0.80 cores) | 62.29 M lines/s (1.00 cores) | 16.39 M lines/s (1.00 cores) | 14.10 M lines/s (1.00 cores) | 0.47× (0.46–0.48) | 1.77× (1.73–1.84) | 2.05× (2.04–2.14) |
-| request-answer: 1 connection, 64 B each way | 31 K req/s (0.55 cores) | 28 K req/s (0.67 cores) | 28 K req/s (0.71 cores) | 17 K req/s (0.82 cores) | 1.11× (1.11–1.11) | 1.12× (1.12–1.12) | 1.83× (1.82–1.84) |
-| request-answer: 1 connection, 64 B each way, round trip p50 | 30.6 µs (0.55 cores) | 33.5 µs (0.67 cores) | 34.6 µs (0.71 cores) | 58.1 µs (0.82 cores) | 1.10× (1.10–1.10) | 1.13× (1.12–1.13) | 1.90× (1.88–1.90) |
-| request-answer: 1 connection, 64 B each way, round trip p99 | 43.8 µs (0.55 cores) | 52.5 µs (0.67 cores) | 47.9 µs (0.71 cores) | 76.3 µs (0.82 cores) | 1.20× (1.20–1.22) | 1.09× (1.09–1.10) | 1.74× (1.74–1.74) |
-| request-answer: 64 connections held, 64 B each way | 576 K req/s (1.00 cores) | 403 K req/s (1.00 cores) | 248 K req/s (1.00 cores) | 83 K req/s (1.00 cores) | 1.43× (1.42–1.43) | 2.32× (2.24–2.37) | 6.95× (6.81–7.15) |
-| request-answer: 64 connections held, 64 B each way, round trip p50 | 114 µs (1.00 cores) | 151 µs (1.00 cores) | 249 µs (1.00 cores) | 766 µs (1.00 cores) | 1.32× (1.31–1.33) | 2.18× (2.12–2.25) | 6.77× (6.57–6.93) |
-| request-answer: 64 connections held, 64 B each way, round trip p99 | 165 µs (1.00 cores) | 305 µs (1.00 cores) | 494 µs (1.00 cores) | 1004 µs (1.00 cores) | 1.85× (1.85–1.87) | 3.03× (2.97–3.07) | 6.09× (6.06–6.14) |
-| request-answer over UDP: 1 socket, 64 B datagrams | 34 K req/s (0.54 cores) | 31 K req/s (0.66 cores) | 27 K req/s (0.73 cores) | 23 K req/s (0.79 cores) | 1.10× (1.09–1.11) | 1.25× (1.25–1.27) | 1.50× (1.48–1.54) |
-| request-answer over UDP: 1 socket, 64 B datagrams, round trip p50 | 28.5 µs (0.54 cores) | 32.1 µs (0.66 cores) | 35.6 µs (0.73 cores) | 42.8 µs (0.79 cores) | 1.13× (1.12–1.14) | 1.25× (1.25–1.26) | 1.50× (1.48–1.53) |
-| request-answer over UDP: 1 socket, 64 B datagrams, round trip p99 | 41.2 µs (0.54 cores) | 46.3 µs (0.66 cores) | 50.4 µs (0.73 cores) | 59.1 µs (0.79 cores) | 1.12× (1.12–1.12) | 1.22× (1.21–1.24) | 1.44× (1.42–1.46) |
-| connect: 200 connections dialled and held | 38 K conn/s (1.90 cores) | 7.0 K conn/s (0.37 cores) | 5.5 K conn/s (0.46 cores) | 9.0 K conn/s (0.98 cores) | 5.52× (3.92–6.08) | 6.35× (5.74–7.03) | 4.38× (3.13–4.47) |
-| connect: 200 TLS connections, each a full verified handshake | 5.6 K conn/s (2.02 cores) | 2.7 K conn/s (1.28 cores) | 2.1 K conn/s (1.96 cores) | 2.5 K conn/s (2.27 cores) | 2.14× (1.97–2.14) | 2.61× (2.56–2.65) | 2.26× (2.21–2.40) |
-| held: 200 idle connections, memory per connection | 62.8 KiB (0.00 cores) | 23.9 KiB (0.00 cores) | 269.0 KiB (0.00 cores) | 78.6 KiB (0.00 cores) | 0.38× (0.37–0.43) | 4.28× (4.14–4.81) | 1.25× (1.21–1.41) |
-| held: 10,000 idle connections, memory per connection | 2.3 KiB (0.00 cores) | 9.6 KiB (0.00 cores) | 9.6 KiB (0.00 cores) | 9.5 KiB (0.00 cores) | 4.14× (4.06–4.17) | 4.17× (4.15–4.17) | 4.12× (4.04–4.14) |
+| consume: a firehose of 64 B lines, TCP | 174.99 M lines/s (1.00 cores) | 125.19 M lines/s (1.00 cores) | 17.71 M lines/s (1.00 cores) | 14.88 M lines/s (1.00 cores) | 1.40× (1.34–1.41) | 9.83× (9.56–10.07) | 11.49× (8.55–11.98) |
+| consume: a firehose of 64 B lines, unix socket | 161.48 M lines/s (1.00 cores) | 119.78 M lines/s (0.98 cores) | 17.83 M lines/s (1.00 cores) | 20.20 M lines/s (1.00 cores) | 1.33× (1.25–1.37) | 9.03× (8.34–9.28) | 7.99× (7.43–8.10) |
+| consume: a firehose of 4 KiB lines, TCP | 2.88 M lines/s (1.00 cores) | 2.48 M lines/s (1.00 cores) | 1.45 M lines/s (1.00 cores) | 565 K lines/s (1.00 cores) | 1.17× (1.16–1.18) | 1.99× (1.93–2.04) | 5.08× (4.20–5.29) |
+| consume: a firehose of 64 B lines, TLS 1.3 | 23.92 M lines/s (0.76 cores) | 61.53 M lines/s (1.00 cores) | 16.04 M lines/s (1.00 cores) | 12.93 M lines/s (1.00 cores) | 0.39× (0.39–0.40) | 1.49× (1.48–1.51) | 1.86× (1.83–1.89) |
+| request-answer: 1 connection, 64 B each way | 30 K req/s (0.54 cores) | 28 K req/s (0.69 cores) | 26 K req/s (0.71 cores) | 16 K req/s (0.82 cores) | 1.08× (1.07–1.08) | 1.14× (1.13–1.14) | 1.88× (1.87–2.00) |
+| request-answer: 1 connection, 64 B each way, round trip p50 | 32.1 µs (0.54 cores) | 33.0 µs (0.69 cores) | 36.6 µs (0.71 cores) | 62.2 µs (0.82 cores) | 1.03× (1.02–1.03) | 1.15× (1.12–1.16) | 1.94× (1.94–2.06) |
+| request-answer: 1 connection, 64 B each way, round trip p99 | 44.8 µs (0.54 cores) | 53.5 µs (0.69 cores) | 50.9 µs (0.71 cores) | 80.4 µs (0.82 cores) | 1.19× (1.17–1.21) | 1.14× (1.11–1.15) | 1.79× (1.77–1.98) |
+| request-answer: 64 connections held, 64 B each way | 598 K req/s (1.00 cores) | 310 K req/s (1.00 cores) | 253 K req/s (1.00 cores) | 96 K req/s (1.00 cores) | 1.93× (1.93–1.94) | 2.35× (2.34–2.39) | 6.26× (6.25–6.29) |
+| request-answer: 64 connections held, 64 B each way, round trip p50 | 102 µs (1.00 cores) | 200 µs (1.00 cores) | 237 µs (1.00 cores) | 668 µs (1.00 cores) | 1.98× (1.96–1.98) | 2.35× (2.32–2.36) | 6.62× (6.55–6.63) |
+| request-answer: 64 connections held, 64 B each way, round trip p99 | 181 µs (1.00 cores) | 408 µs (1.00 cores) | 506 µs (1.00 cores) | 782 µs (1.00 cores) | 2.27× (2.23–2.30) | 2.79× (2.75–2.90) | 4.42× (4.04–4.45) |
+| request-answer over UDP: 1 socket, 64 B datagrams | 33 K req/s (0.52 cores) | 29 K req/s (0.67 cores) | 26 K req/s (0.74 cores) | 21 K req/s (0.78 cores) | 1.13× (1.11–1.13) | 1.27× (1.25–1.28) | 1.59× (1.56–1.59) |
+| request-answer over UDP: 1 socket, 64 B datagrams, round trip p50 | 29.3 µs (0.52 cores) | 32.6 µs (0.67 cores) | 37.1 µs (0.74 cores) | 47.9 µs (0.78 cores) | 1.11× (1.10–1.11) | 1.27× (1.27–1.27) | 1.63× (1.63–1.64) |
+| request-answer over UDP: 1 socket, 64 B datagrams, round trip p99 | 43.3 µs (0.52 cores) | 50.4 µs (0.67 cores) | 53.0 µs (0.74 cores) | 64.3 µs (0.78 cores) | 1.17× (1.15–1.18) | 1.23× (1.20–1.24) | 1.49× (1.46–1.51) |
+| connect: 200 connections dialled and held | 32 K conn/s (2.14 cores) | 6.9 K conn/s (0.38 cores) | 6.4 K conn/s (0.56 cores) | 8.6 K conn/s (1.02 cores) | 5.12× (4.62–5.36) | 4.99× (4.71–5.98) | 3.69× (3.53–4.47) |
+| connect: 200 TLS connections, each a full verified handshake | 5.5 K conn/s (2.04 cores) | 2.6 K conn/s (1.33 cores) | 2.1 K conn/s (1.98 cores) | 2.4 K conn/s (2.36 cores) | 2.19× (2.07–2.42) | 2.58× (2.57–2.94) | 2.26× (2.21–2.57) |
+| held: 200 idle connections, memory per connection | 46.0 KiB (0.00 cores) | 25.6 KiB (0.00 cores) | 271.0 KiB (0.00 cores) | 82.7 KiB (0.00 cores) | 0.56× (0.55–0.57) | 5.89× (5.81–6.01) | 1.80× (1.77–1.84) |
+| held: 10,000 idle connections, memory per connection | 1.4 KiB (0.00 cores) | 9.6 KiB (0.00 cores) | 9.6 KiB (0.00 cores) | 9.6 KiB (0.00 cores) | 6.69× (6.63–6.80) | 6.70× (6.63–6.85) | 6.71× (6.64–6.80) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; every client arm on one core, the Go target (clientgen) on four others. Every client on the same one core, the target (a Go program) on four others with headroom: every row records the target's cores, and none used all four. socketley is one client runtime holding every connection (--connections N) with its Lua on_message as the handler; the others are one process with the same logic. Every count is taken at the target: a consumer's count must equal the lines sent, every request's size is checked, and a round trip is the interval between one connection's requests as the target sees them. The firehose rows are bound by the client's core, and every line differs (each carries its index). socketley's script reads them with on_read, walking a view of the read buffer with view:lines(), which makes no string, as Go's ReadSlice hands out a slice of its buffer; Node and Python make a string or a bytes object per line. Written with on_message instead, a Lua string per line, the 64 B row makes about 12.7 million lines a second, and with on_messages, one string per read, about 52 million. Over TLS the 64 B row is bound by the target, whose one goroutine encrypting the stream uses a whole core while socketley's runtime decrypts at about four fifths of its own; the target's cores beside the row say so. Connecting is that one runtime dialling all of them, as the others dial from one process; the memory row is socketley's daemon and the runtime's process together, by proportional set size, divided by the connections, so at 200 it is mostly the two processes' fixed cost. One runtime per connection instead, each made with socketley create ... -s from a shell loop, is a process each: 386 created and connected a second, 243 with TLS, and 1,546 KiB each held.
 
 ## Generating load: lines as fast as the connection takes them
 
-tcpkali 1.1.1, Go 1.24.6, 3 passes, 2026-11-10, socketley 0174a7a1.
+tcpkali 1.1.1, Go 1.24.6, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | tcpkali | Go | socketley vs tcpkali | socketley vs Go |
 |---|---|---|---|---|---|
-| send: 64 B lines as fast as the connection takes them, TCP | 126.03 M lines/s (1.00 cores) | 102.03 M lines/s (1.00 cores) | 67.64 M lines/s (1.00 cores) | 1.15× (1.07–1.27) | 1.86× (1.63–1.86) |
-| send: 4 KiB lines, TCP | 2.45 M lines/s (1.00 cores) | 1.62 M lines/s (1.00 cores) | 1.35 M lines/s (1.00 cores) | 1.48× (1.45–1.57) | 1.94× (1.74–2.83) |
+| send: 64 B lines as fast as the connection takes them, TCP | 126.42 M lines/s (1.00 cores) | 99.47 M lines/s (1.00 cores) | 72.97 M lines/s (1.00 cores) | 1.32× (1.17–1.32) | 1.75× (1.59–1.92) |
+| send: 4 KiB lines, TCP | 2.68 M lines/s (1.00 cores) | 1.69 M lines/s (1.00 cores) | 1.51 M lines/s (1.00 cores) | 1.58× (1.48–1.91) | 1.78× (1.56–2.08) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; every sender on one core, the Go sink on four others. Sending as fast as the connection takes it, counted at a sink on other cores. socketley paces with self.pending() and on_writable and sends one line per self.send call; tcpkali repeats its message into large writes; Go makes one buffered write call per line. All are bound by the client's core.
 
 ## Generating load over a unix socket and TLS
 
-Go 1.24.6, 3 passes, 2026-11-10, socketley 0174a7a1.
+Go 1.24.6, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Go | socketley vs Go |
 |---|---|---|---|
-| send: 64 B lines, unix socket | 132.08 M lines/s (1.00 cores) | 157.63 M lines/s (1.00 cores) | 0.83× (0.81–0.96) |
-| send: 64 B lines, TLS 1.3 | 45.06 M lines/s (1.00 cores) | 20.08 M lines/s (1.00 cores) | 2.24× (2.19–2.30) |
+| send: 64 B lines, unix socket | 192.10 M lines/s (1.00 cores) | 158.16 M lines/s (1.00 cores) | 1.22× (1.13–1.45) |
+| send: 64 B lines, TLS 1.3 | 60.46 M lines/s (1.00 cores) | 27.60 M lines/s (1.00 cores) | 2.16× (1.66–2.23) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; every sender on one core, the Go sink on four others. The same over a unix socket and over TLS 1.3, which tcpkali does not speak. Over TLS Go's rate takes one of two levels from pass to pass in every run, about 18-21 or 33-38 million lines a second, while socketley's stays within a few per cent of its median; the ratio falls on whichever level most of Go's passes took.
 
 ## Driving a Redis-protocol server
 
-redis-benchmark 8.0.5, 3 passes, 2026-11-10, socketley 0174a7a1.
+redis-benchmark 8.0.5, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | redis-benchmark | socketley vs redis-benchmark |
 |---|---|---|---|
-| pipelined INCR to a socketley cache, depth 32, 1 connection | 966 K /s (0.57 cores) | 916 K /s (0.62 cores) | 1.06× (1.05–1.06) |
-| pipelined INCR to a socketley cache, depth 32, 4 connections | 5.91 M /s (0.84 cores) | 6.89 M /s (0.99 cores) | 0.86× (0.81–0.86) |
+| pipelined INCR to a socketley cache, depth 32, 1 connection | 967 K /s (0.56 cores) | 880 K /s (0.65 cores) | 1.10× (1.09–1.10) |
+| pipelined INCR to a socketley cache, depth 32, 4 connections | 5.15 M /s (0.85 cores) | 3.48 M /s (1.00 cores) | 1.48× (1.43–1.51) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; each client on one core, the socketley cache on another. A socketley client runtime sending 32 INCR commands as one message and the next 32 on the 32nd reply, the replies counted with on_read and view:lines() as redis-benchmark counts them in C, against redis-benchmark -P 32 with one thread, both to the same socketley cache on its own core, counted by the cache's own counter. At one connection both wait on the round trip; at four, socketley's runtime holds four connections, as redis-benchmark's one thread does, and the cache is the bound under socketley's client at a whole core, where redis-benchmark is at its own. The work per batch is the same with both clients, while on this VM the cache spends more kernel time per command under socketley's, 105 ns against 72; on a second VM the four-connection row reads 1.08 to 1.13x.
 
 ## A line from a shell script
 
-socketley, socat 1.8.1.1, bash /dev/tcp, 3 passes, 2026-11-10, socketley 0174a7a1.
+socketley, socat 1.8.1.1, bash /dev/tcp, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley, bash builtin | socketley | socat | bash /dev/tcp | socketley vs socketley | socketley vs socat | socketley vs bash /dev/tcp |
 |---|---|---|---|---|---|---|---|
-| one line from the shell, 1,000 in a row | 27 K lines/s (0.99 cores) | 1.4 K lines/s (1.00 cores) | 1.2 K lines/s (1.00 cores) | 28 K lines/s (0.98 cores) | 19.76× (19.33–20.14) | 23.54× (22.94–23.55) | 0.97× (0.79–1.05) |
+| one line from the shell, 1,000 in a row | 26 K lines/s (0.99 cores) | 938.0 lines/s (1.00 cores) | 989.0 lines/s (1.00 cores) | 26 K lines/s (0.98 cores) | 27.05× (26.93–27.26) | 25.70× (25.55–25.88) | 1.00× (0.91–1.08) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; the shell loop on one core, the Go sink on four others. One line per command from a shell loop, until the sink has the last one. socketley send writes onto the connection a client runtime holds, a program started a line; with the bash builtin (enable -f socketley-bash.so socketley) the same command is a request to the daemon from the shell itself over one connection it keeps; socat opens a connection per line (nodelay); bash's /dev/tcp is a builtin with no process to start, bound by the connection set-up alone.
 
 ## A line from a shell script to a TLS service
 
-socat 1.8.1.1, 3 passes, 2026-11-10, socketley 0174a7a1.
+socat 1.8.1.1, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | socat | socketley vs socat |
 |---|---|---|---|
-| one line from the shell to a TLS service, 1,000 in a row | 1.3 K lines/s (1.00 cores) | 358.0 lines/s (0.96 cores) | 3.72× (3.70–3.76) |
+| one line from the shell to a TLS service, 1,000 in a row | 937.0 lines/s (1.00 cores) | 329.0 lines/s (0.96 cores) | 2.84× (2.81–2.85) |
 
 How it was measured: clientgen target (Go) on 2-5, every client arm on core 8, 3 s windows; the shell loop on one core, the Go sink on four others. As above, to a TLS service: socketley's connection is held and verified once, socat makes a verified handshake per line (nodelay; without it every line waited 40 ms).
 
 ## Dynamic pages: the same page in Lua and in PHP
 
-nginx + php-fpm, socketley + php-fpm, 5 passes, 2026-11-11, socketley 2b8768a1.
+nginx + php-fpm, socketley + php-fpm, 5 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley pages | nginx + php-fpm | socketley + php-fpm | socketley vs nginx + php-fpm | socketley vs socketley + php-fpm |
 |---|---|---|---|---|---|
-| hello: a tiny page from the query, keep-alive, 64 connections | 129 K req/s (1.00 cores) | 14 K req/s (1.00 cores) | 30 K req/s (1.00 cores) | 9.53× (8.81–10.13) | 4.25× (4.01–4.52) |
-| a template of 50 items, 4 KiB, keep-alive, 64 connections | 47 K req/s (1.00 cores) | 9.2 K req/s (0.97 cores) | 20 K req/s (1.00 cores) | 4.83× (4.38–5.46) | 2.24× (2.09–2.41) |
-| JSON of 20 fields, keep-alive, 64 connections | 97 K req/s (1.00 cores) | 12 K req/s (0.96 cores) | 28 K req/s (1.00 cores) | 7.62× (6.67–8.19) | 3.44× (3.15–3.56) |
-| a form POST of 10 fields, keep-alive, 64 connections | 102 K req/s (1.00 cores) | 12 K req/s (0.97 cores) | 27 K req/s (1.00 cores) | 8.00× (7.10–9.01) | 3.71× (3.35–4.02) |
-| hello, a connection per request, 32 at once | 41 K req/s (1.00 cores) | 12 K req/s (0.98 cores) | 14 K req/s (0.99 cores) | 3.58× (3.19–3.81) | 2.92× (2.90–3.10) |
+| hello: a tiny page from the query, keep-alive, 64 connections | 143 K req/s (1.00 cores) | 12 K req/s (0.99 cores) | 24 K req/s (1.00 cores) | 11.98× (10.51–12.40) | 5.96× (5.26–6.16) |
+| a template of 50 items, 4 KiB, keep-alive, 64 connections | 47 K req/s (1.00 cores) | 8.3 K req/s (0.98 cores) | 18 K req/s (1.00 cores) | 5.44× (4.97–5.98) | 2.65× (2.50–2.85) |
+| JSON of 20 fields, keep-alive, 64 connections | 101 K req/s (1.00 cores) | 11 K req/s (0.97 cores) | 23 K req/s (1.00 cores) | 8.52× (7.62–9.53) | 4.35× (3.98–4.71) |
+| a form POST of 10 fields, keep-alive, 64 connections | 106 K req/s (1.00 cores) | 11 K req/s (0.97 cores) | 22 K req/s (1.00 cores) | 9.20× (8.41–10.47) | 4.74× (4.38–5.07) |
+| hello, a connection per request, 32 at once | 44 K req/s (1.00 cores) | 10 K req/s (0.98 cores) | 13 K req/s (1.00 cores) | 4.10× (3.90–4.71) | 3.38× (3.24–3.48) |
 
 How it was measured: wrk 8 threads, 6 s a run; every process of each arm on the same one core (php-fpm's workers too), wrk (8 threads) on 20 others. socketley create web --lua-pages runs each page as a .lua file in its own LuaJIT; nginx (one worker) hands the same page as a .php file to php-fpm (pm static, 8 workers, OPcache on as PHP ships it, JIT off) over a unix socket; the third arm is the same php-fpm behind socketley create web --backend fastcgi://. Every page answers the same bytes in each language, checked before each row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+
+## PostgreSQL clients, pgbench
+
+PostgreSQL 19.0, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | PostgreSQL | socketley vs PostgreSQL |
+|---|---|---|---|
+| point select (pgbench -S), prepared, 64 clients | 207 K tps (0.99 cores) | 24 K tps (0.90 cores) | 8.76× (8.70–8.84) |
+| point select (pgbench -S), simple protocol, 64 clients | 186 K tps (0.99 cores) | 14 K tps (0.91 cores) | 13.10× (12.79–13.17) |
+| TPC-B-like (pgbench default), prepared, 16 clients | 8.1 K tps (1.00 cores) | 3.5 K tps (0.18 cores) | 2.32× (2.30–2.37) |
+| point select, one client, prepared | 22 K tps (0.66 cores) | 19 K tps (0.70 cores) | 1.14× (1.13–1.16) |
+
+How it was measured: pgbench (PostgreSQL 19.0), 8 s a run, scale 10, data on tmpfs; socketley and PostgreSQL on the same one core, pgbench on 20 others. The same pgbench against both, over TCP with SCRAM-SHA-256. Both durable the same way: socketley with --fsync always, PostgreSQL with fsync and synchronous_commit on, its defaults. The data of both on tmpfs, as in the db set, so a sync costs nothing and the servers' own work is compared. pgbench's own database at scale 10 (a million accounts); PostgreSQL with shared_buffers 1GB and max_wal_size 8GB, socketley with --cache 1G.
+
+## PostgreSQL clients, pgbench, four cores
+
+PostgreSQL 19.0, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | PostgreSQL | socketley vs PostgreSQL |
+|---|---|---|---|
+| point select (pgbench -S), prepared, 64 clients | 448 K tps (3.97 cores) | 107 K tps (3.89 cores) | 4.19× (4.13–4.22) |
+| point select (pgbench -S), simple protocol, 64 clients | 405 K tps (3.97 cores) | 61 K tps (1.60 cores) | 6.66× (6.57–6.66) |
+| TPC-B-like (pgbench default), prepared, 16 clients | 8.1 K tps (1.00 cores) | 16 K tps (1.97 cores) | 0.49× (0.49–0.50) |
+| point select, one client, prepared | 22 K tps (0.67 cores) | 19 K tps (0.70 cores) | 1.14× (1.14–1.15) |
+
+How it was measured: pgbench (PostgreSQL 19.0), 8 s a run, scale 10, data on tmpfs; socketley and PostgreSQL on the same four cores, socketley as four shards, pgbench on 20 others. The same pgbench against both, over TCP with SCRAM-SHA-256. Both durable the same way: socketley with --fsync always, PostgreSQL with fsync and synchronous_commit on, its defaults. The data of both on tmpfs, as in the db set, so a sync costs nothing and the servers' own work is compared. pgbench's own database at scale 10 (a million accounts); PostgreSQL with shared_buffers 1GB and max_wal_size 8GB, socketley with --cache 1G.
+
+## Kafka protocol: producing and consuming
+
+Kafka 4.4.0, Redpanda 26.2.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Kafka | Redpanda | socketley vs Kafka | socketley vs Redpanda |
+|---|---|---|---|---|---|
+| produce 1 KiB records, 16 a request, acks=all, 64 connections | 896 K records/s (0.97 cores) | 583 K records/s (0.69 cores) | 568 K records/s (0.95 cores) | 1.52× (1.39–1.94) | 1.59× (1.56–1.60) |
+| produce 100 B records, 100 a request, acks=1, 16 connections | 5.73 M records/s (0.98 cores) | 3.31 M records/s (1.00 cores) | 4.39 M records/s (0.96 cores) | 1.72× (1.72–1.80) | 1.30× (1.30–1.33) |
+| consume 1,000,000 1 KiB records from the start, one consumer | 3.78 M records/s (0.22 cores) | 1.99 M records/s (0.50 cores) | 2.82 M records/s (0.48 cores) | 1.89× (1.66–2.02) | 1.33× (1.32–1.35) |
+| produce round trip, one 1 KiB record at 1,000/s, acks=all (p50 µs) | 75.0 µs (0.05 cores) | 105 µs (0.12 cores) | 118 µs (0.09 cores) | 1.40× (1.38–1.41) | 1.55× (1.28–1.59) |
+
+How it was measured: kload (Produce v7) and kcat (librdkafka), 2 s a throughput run, 5 s the round trip, 8 partitions, data on tmpfs; socketley, Kafka and Redpanda on the same one core, the clients on 20 others. The same clients for all three: kload (C, Produce v7, one request in flight per connection) to produce, kcat (librdkafka) to consume, eight partitions. Each broker at its default durability (socketley and Redpanda sync every acks=all batch, Kafka leaves it to the page cache), all on tmpfs, where a sync costs nothing, so the brokers' work is compared and not the disk. Kafka in KRaft with its stock heap; Redpanda with --overprovisioned, the mode its docs give for cores it shares, since every arm is up at once.
+
+## Kafka protocol: producing and consuming, four cores
+
+Kafka 4.4.0, Redpanda 26.2.5, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Kafka | Redpanda | socketley vs Kafka | socketley vs Redpanda |
+|---|---|---|---|---|---|
+| produce 1 KiB records, 16 a request, acks=all, 64 connections | 3.96 M records/s (3.87 cores) | 2.41 M records/s (3.66 cores) | 1.81 M records/s (3.75 cores) | 1.63× (1.58–1.69) | 2.08× (2.08–2.23) |
+| produce 100 B records, 100 a request, acks=1, 16 connections | 22.64 M records/s (3.90 cores) | 10.31 M records/s (3.43 cores) | 11.43 M records/s (3.86 cores) | 2.19× (2.19–2.22) | 1.98× (1.93–2.03) |
+| consume 1,000,000 1 KiB records from the start, one consumer | 6.00 M records/s (0.49 cores) | 2.23 M records/s (0.53 cores) | 2.16 M records/s (1.14 cores) | 2.69× (2.63–2.86) | 2.78× (2.77–2.80) |
+| produce round trip, one 1 KiB record at 1,000/s, acks=all (p50 µs) | 76.0 µs (0.05 cores) | 125 µs (0.16 cores) | 162 µs (0.19 cores) | 1.65× (1.63–1.70) | 2.13× (1.51–2.15) |
+
+How it was measured: kload (Produce v7) and kcat (librdkafka), 1 s a throughput run, 5 s the round trip, 8 partitions, data on tmpfs; socketley, Kafka and Redpanda on the same four cores, socketley as four shards, the clients on 20 others. The same clients for all three: kload (C, Produce v7, one request in flight per connection) to produce, kcat (librdkafka) to consume, eight partitions. Each broker at its default durability (socketley and Redpanda sync every acks=all batch, Kafka leaves it to the page cache), all on tmpfs, where a sync costs nothing, so the brokers' work is compared and not the disk. Kafka in KRaft with its stock heap; Redpanda with --overprovisioned, the mode its docs give for cores it shares, since every arm is up at once.
+
+## Full-text search over the Meilisearch API
+
+Meilisearch 1.56.2, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Meilisearch | socketley vs Meilisearch |
+|---|---|---|---|
+| index 127,776 films, one request | 44 K docs/s (1.00 cores) | 7.2 K docs/s (1.00 cores) | 6.08× (5.66–6.44) |
+| search, 16 connections | 7.3 K queries/s (1.00 cores) | 1.5 K queries/s (1.00 cores) | 4.97× (4.89–5.00) |
+| search, one connection | 6.6 K queries/s (0.93 cores) | 1.4 K queries/s (0.99 cores) | 4.70× (4.63–4.73) |
+| search latency, one connection (p50 µs) | 136 µs (0.95 cores) | 637 µs (0.99 cores) | 4.67× (4.62–4.70) |
+
+How it was measured: Python for indexing, qload (C, HTTP/1.1 keep-alive) for queries; index files on tmpfs; socketley and Meilisearch on the same one core, the clients on 20 others. Both spoken to over Meilisearch's own API. The movies set of Meilisearch's tutorials loaded four times over (127,776 documents), searchable on title, overview and genres; 2,000 queries of one to three words, typos and prefixes, every tenth with a genre filter and its facet counts, 20 hits each, the same file for both. The hits each arm finds are recorded beside the rates. Meilisearch in production mode with its own thread counts.
+
+## Full-text search over the Meilisearch API, four cores
+
+Meilisearch 1.56.2, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Meilisearch | socketley vs Meilisearch |
+|---|---|---|---|
+| index 127,776 films, one request | 51 K docs/s (1.55 cores) | 16 K docs/s (2.15 cores) | 3.25× (3.19–3.54) |
+| search, 16 connections | 28 K queries/s (3.98 cores) | 4.1 K queries/s (3.06 cores) | 6.78× (6.77–6.86) |
+| search, one connection | 5.9 K queries/s (0.92 cores) | 1.3 K queries/s (1.00 cores) | 4.38× (4.30–4.46) |
+| search latency, one connection (p50 µs) | 152 µs (0.92 cores) | 667 µs (1.00 cores) | 4.40× (4.33–4.51) |
+
+How it was measured: Python for indexing, qload (C, HTTP/1.1 keep-alive) for queries; index files on tmpfs; socketley and Meilisearch on the same four cores, socketley as four shards, the clients on 20 others. Both spoken to over Meilisearch's own API. The movies set of Meilisearch's tutorials loaded four times over (127,776 documents), searchable on title, overview and genres; 2,000 queries of one to three words, typos and prefixes, every tenth with a genre filter and its facet counts, 20 hits each, the same file for both. The hits each arm finds are recorded beside the rates. Meilisearch in production mode with its own thread counts.
+
+## The data plane between two machines of a mesh
+
+Tailscale 1.104.7 (userspace WireGuard), WireGuard (kernel 7.0.0), set up by hand, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Tailscale 1.104.7 (userspace WireGuard) | WireGuard (kernel 7.0.0), set up by hand | socketley vs Tailscale 1.104.7 (userspace WireGuard) | socketley vs WireGuard (kernel 7.0.0), set up by hand |
+|---|---|---|---|---|---|
+| TCP, one stream | 14.0 Gbit/s (2.78 cores) | 11.9 Gbit/s (6.68 cores) | 1.3 Gbit/s (4.04 cores) | 1.17× (1.16–1.18) | 10.56× (10.42–10.68) |
+| TCP, 8 streams | 15.7 Gbit/s (3.89 cores) | 12.5 Gbit/s (6.67 cores) | 1.3 Gbit/s (4.10 cores) | 1.25× (1.25–1.28) | 11.76× (11.62–12.02) |
+| UDP, 1,360 B datagrams | 490 K datagrams/s (4.40 cores) | 145 K datagrams/s (5.31 cores) | 172 K datagrams/s (4.61 cores) | 3.38× (3.19–3.47) | 2.68× (2.62–3.38) |
+| round trip, ping (p50 µs) | 194 µs (0.03 cores) | 342 µs (0.01 cores) | 307 µs (0.02 cores) | 1.76× (1.51–1.84) | 1.56× (1.35–1.69) |
+
+How it was measured: iperf3 and ping between network namespaces over a veth, 5 s a run, tunnel MTU 1420; each pair of machines two network namespaces joined by a veth; the CPU is the whole machine's. Two socketley mesh nodes with socketley's own WireGuard, its default: it takes whole TCP segments through the tunnel device's offloads and seals them on several cores; two tailscaled (userspace WireGuard with its segmentation offloads) joined to a socketley coordination; and kernel WireGuard set up by hand as wg-quick does, which seals and sends each packet on its own. Tunnel MTU 1420 on all three, every pair on its own veth. iperf3 over TCP and UDP, and ping 100 times a second; CPU in cores of the whole machine, since the kernel encrypts outside any process.
 
 ## A node or the leader lost
 

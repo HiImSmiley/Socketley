@@ -67,11 +67,14 @@ Every flag a cache runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **TLS**
 
@@ -89,7 +92,7 @@ Every flag a cache runtime takes, by group.
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -126,79 +129,79 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### Redis protocol, one command per round trip
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 289 K /s (1.00 cores) | 165 K /s (1.00 cores) | 172 K /s (1.00 cores) | 1.78× (1.72–1.79) | 1.66× (1.55–1.86) |
-| GET | 283 K /s (1.00 cores) | 167 K /s (1.00 cores) | 174 K /s (1.00 cores) | 1.63× (1.57–1.71) | 1.64× (1.49–1.76) |
-| LPUSH | 272 K /s (1.00 cores) | 191 K /s (1.00 cores) | 169 K /s (1.00 cores) | 1.42× (1.42–1.44) | 1.70× (1.49–1.75) |
-| LPOP | 275 K /s (1.00 cores) | 187 K /s (1.00 cores) | 174 K /s (1.00 cores) | 1.47× (1.43–1.72) | 1.60× (1.48–1.63) |
-| SADD | 274 K /s (1.00 cores) | 178 K /s (1.00 cores) | 180 K /s (1.00 cores) | 1.58× (1.51–1.66) | 1.57× (1.52–1.84) |
-| HSET | 282 K /s (1.00 cores) | 175 K /s (1.00 cores) | 164 K /s (1.00 cores) | 1.61× (1.36–1.72) | 1.73× (1.53–1.75) |
-| ZADD | 196 K /s (1.00 cores) | 164 K /s (1.00 cores) | 163 K /s (1.00 cores) | 1.17× (1.13–1.26) | 1.19× (1.14–1.43) |
+| SET | 250 K /s (1.00 cores) | 190 K /s (1.00 cores) | 187 K /s (1.00 cores) | 1.36× (1.29–1.36) | 1.33× (1.26–1.34) |
+| GET | 262 K /s (1.00 cores) | 191 K /s (1.00 cores) | 178 K /s (1.00 cores) | 1.35× (1.32–1.51) | 1.46× (1.40–1.53) |
+| LPUSH | 240 K /s (1.00 cores) | 190 K /s (1.00 cores) | 177 K /s (1.00 cores) | 1.26× (1.25–1.47) | 1.41× (1.34–1.43) |
+| LPOP | 248 K /s (1.00 cores) | 210 K /s (1.00 cores) | 186 K /s (1.00 cores) | 1.19× (1.11–1.29) | 1.35× (1.33–1.42) |
+| SADD | 259 K /s (1.00 cores) | 204 K /s (1.00 cores) | 201 K /s (1.00 cores) | 1.25× (1.24–1.33) | 1.28× (1.21–1.38) |
+| HSET | 258 K /s (0.99 cores) | 200 K /s (1.00 cores) | 193 K /s (1.00 cores) | 1.30× (1.26–1.30) | 1.35× (1.34–1.38) |
+| ZADD | 226 K /s (1.00 cores) | 151 K /s (1.00 cores) | 146 K /s (1.00 cores) | 1.50× (1.45–1.55) | 1.52× (1.42–1.54) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. Each server on one pinned core, every row at a full core: the rate is one core divided by the cost of an operation. SET and GET draw their keys at random from about a million, as a cache's clients spread them. At depth 1 that cost is mostly the kernel's per-message price, which all three pay alike, so the differences are small and the ranges wide; this VM halts idle vCPUs and every wakeup of a client costs the server a VM exit, which moves a server that answers each command with its own write more than one that batches.
 
 ### Redis protocol, 100 commands per message (pipelined)
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 9.69 M /s (1.00 cores) | 2.31 M /s (1.00 cores) | 2.68 M /s (1.00 cores) | 4.18× (4.17–4.19) | 3.62× (3.60–3.63) |
-| GET | 9.87 M /s (0.99 cores) | 2.52 M /s (1.00 cores) | 3.80 M /s (1.00 cores) | 3.91× (3.90–3.93) | 2.60× (2.57–2.61) |
-| SADD | 5.76 M /s (1.00 cores) | 2.91 M /s (1.00 cores) | 2.55 M /s (1.00 cores) | 2.00× (1.96–2.04) | 2.23× (2.23–2.28) |
-| HSET | 4.64 M /s (1.00 cores) | 2.33 M /s (1.00 cores) | 2.11 M /s (1.00 cores) | 1.99× (1.98–2.00) | 2.18× (2.18–2.21) |
-| ZADD | 610 K /s (1.00 cores) | 473 K /s (1.00 cores) | 481 K /s (1.00 cores) | 1.29× (1.27–1.30) | 1.27× (1.25–1.28) |
+| SET | 8.41 M /s (0.99 cores) | 2.12 M /s (1.00 cores) | 2.56 M /s (1.00 cores) | 3.94× (3.93–4.00) | 3.28× (3.26–3.30) |
+| GET | 11.85 M /s (0.99 cores) | 2.27 M /s (1.00 cores) | 3.66 M /s (1.00 cores) | 5.21× (5.17–5.32) | 3.23× (3.23–3.27) |
+| SADD | 5.67 M /s (1.00 cores) | 2.72 M /s (1.00 cores) | 2.38 M /s (1.00 cores) | 2.02× (2.01–2.09) | 2.38× (2.31–2.40) |
+| HSET | 4.73 M /s (1.00 cores) | 2.16 M /s (1.00 cores) | 1.97 M /s (1.00 cores) | 2.19× (2.17–2.21) | 2.41× (2.37–2.41) |
+| ZADD | 1.32 M /s (1.00 cores) | 405 K /s (1.00 cores) | 439 K /s (1.00 cores) | 3.14× (3.09–3.30) | 3.03× (2.95–3.04) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. The per-message price divided by a hundred: what remains is parsing and executing commands, where the servers differ. SET and GET draw their keys at random from about a million, more than a core's caches hold, so each lookup waits on memory; SADD, HSET and ZADD put random members into one big collection each.
 
 ### Pipelined, one key
 
-Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis 8.0.5, Valkey 9.0.4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis | Valkey | socketley vs Redis | socketley vs Valkey |
 |---|---|---|---|---|---|
-| SET | 14.39 M /s (1.00 cores) | 5.25 M /s (1.00 cores) | 2.94 M /s (1.00 cores) | 2.74× (2.72–2.75) | 4.88× (4.86–4.92) |
-| GET | 14.78 M /s (1.00 cores) | 6.29 M /s (1.00 cores) | 4.31 M /s (1.00 cores) | 2.35× (2.33–2.36) | 3.43× (3.43–3.45) |
-| LPUSH | 11.21 M /s (0.99 cores) | 4.99 M /s (0.99 cores) | 3.16 M /s (1.00 cores) | 2.25× (2.24–2.25) | 3.55× (3.54–3.55) |
-| LPOP | 13.06 M /s (0.99 cores) | 4.27 M /s (1.00 cores) | 2.83 M /s (1.00 cores) | 3.06× (3.06–3.06) | 4.63× (4.61–4.64) |
-| SADD | 13.84 M /s (0.99 cores) | 5.66 M /s (1.00 cores) | 3.74 M /s (1.00 cores) | 2.44× (2.44–2.45) | 3.69× (3.68–3.71) |
-| HSET | 10.43 M /s (1.00 cores) | 4.36 M /s (1.00 cores) | 2.84 M /s (1.00 cores) | 2.39× (2.39–2.40) | 3.68× (3.67–3.68) |
-| ZADD | 11.20 M /s (0.99 cores) | 4.29 M /s (1.00 cores) | 3.06 M /s (1.00 cores) | 2.61× (2.60–2.63) | 3.67× (3.60–3.69) |
+| SET | 26.39 M /s (0.99 cores) | 5.55 M /s (0.99 cores) | 2.92 M /s (1.00 cores) | 4.75× (4.75–4.84) | 9.15× (9.03–9.18) |
+| GET | 29.12 M /s (1.00 cores) | 6.29 M /s (1.00 cores) | 4.21 M /s (1.00 cores) | 4.63× (4.46–4.65) | 6.89× (6.68–6.96) |
+| LPUSH | 13.91 M /s (0.98 cores) | 4.59 M /s (1.00 cores) | 3.18 M /s (1.00 cores) | 3.06× (3.02–3.07) | 4.38× (4.38–4.42) |
+| LPOP | 15.56 M /s (0.99 cores) | 3.86 M /s (1.00 cores) | 2.78 M /s (1.00 cores) | 4.01× (4.00–4.04) | 5.60× (5.56–5.65) |
+| SADD | 16.67 M /s (0.99 cores) | 5.64 M /s (1.00 cores) | 3.66 M /s (1.00 cores) | 2.94× (2.90–2.97) | 4.55× (4.51–4.58) |
+| HSET | 12.74 M /s (1.00 cores) | 4.37 M /s (1.00 cores) | 2.78 M /s (1.00 cores) | 2.92× (2.91–2.92) | 4.58× (4.57–4.59) |
+| ZADD | 12.96 M /s (1.00 cores) | 3.81 M /s (1.00 cores) | 3.01 M /s (1.00 cores) | 3.40× (3.38–3.41) | 4.30× (4.28–4.35) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections; servers on one core, clients on 20 others. The same commands on one key, which stays in the core's cache: the easy case for every cache, kept to show parsing and executing alone.
 
 ### Four cores, a cluster-aware client
 
-Redis Cluster 8.0.5, 4 masters, 3 passes, 2026-11-10, socketley 0174a7a1.
+Redis Cluster 8.0.5, 4 masters, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Redis Cluster 8.0.5, 4 masters | socketley vs Redis Cluster 8.0.5, 4 masters |
 |---|---|---|---|
-| SET | 24.96 M /s (3.25 cores) | 12.70 M /s (3.95 cores) | 1.97× (1.89–2.05) |
-| GET | 27.23 M /s (3.35 cores) | 13.97 M /s (3.86 cores) | 1.95× (1.79–2.04) |
-| LPUSH | 27.92 M /s (3.47 cores) | 13.97 M /s (3.91 cores) | 2.00× (2.00–2.00) |
-| LPOP | 25.40 M /s (2.99 cores) | 12.15 M /s (3.92 cores) | 2.09× (2.09–2.09) |
-| SADD | 28.53 M /s (3.17 cores) | 17.46 M /s (3.93 cores) | 1.63× (1.56–1.81) |
-| HSET | 28.53 M /s (3.39 cores) | 13.97 M /s (3.93 cores) | 2.04× (1.95–2.04) |
-| ZADD | 28.52 M /s (3.54 cores) | 12.70 M /s (3.85 cores) | 2.25× (2.25–2.25) |
+| SET | 24.96 M /s (3.08 cores) | 12.14 M /s (3.88 cores) | 2.06× (2.05–2.24) |
+| GET | 26.04 M /s (3.01 cores) | 13.30 M /s (3.86 cores) | 1.96× (1.96–1.96) |
+| LPUSH | 27.90 M /s (3.06 cores) | 12.70 M /s (3.85 cores) | 2.20× (2.00–2.20) |
+| LPOP | 25.39 M /s (2.81 cores) | 11.64 M /s (3.89 cores) | 2.18× (2.18–2.40) |
+| SADD | 29.94 M /s (2.81 cores) | 16.43 M /s (3.82 cores) | 1.82× (1.66–1.82) |
+| HSET | 28.51 M /s (3.02 cores) | 13.30 M /s (3.90 cores) | 2.14× (2.05–2.14) |
+| ZADD | 27.23 M /s (2.99 cores) | 12.70 M /s (3.92 cores) | 2.15× (2.14–2.25) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections, 100 commands a message; socketley as four shards and Redis Cluster as four masters, each shard or master pinned to one of the same four cores; five redis-benchmark --cluster processes on 20 others. SET and GET draw their keys at random from 1,048,576, 64 behind each of the 16,384 slot tags, preloaded so every GET finds its key (the hit rate is counted every pass). Every shard's mesh counters are read around every timed run: no command crossed between shards in any pass, so the client sent each to its owner. redis-benchmark --cluster's threads spin while they wait, so its client cores are no reading of headroom.
 
 ### Four cores, a plain client at one address
 
-Valkey 9.0.4, --io-threads 4, 3 passes, 2026-11-10, socketley 0174a7a1.
+Valkey 9.0.4, --io-threads 4, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | Valkey 9.0.4, --io-threads | socketley vs Valkey 9.0.4, --io-threads |
 |---|---|---|---|
-| SET | 12.55 M /s (3.97 cores) | 3.49 M /s (3.99 cores) | 3.59× (3.54–3.63) |
-| GET | 13.17 M /s (3.97 cores) | 5.05 M /s (3.99 cores) | 2.61× (2.60–2.64) |
-| LPUSH | 9.76 M /s (1.00 cores) | 4.63 M /s (3.99 cores) | 2.11× (2.11–2.12) |
-| LPOP | 11.67 M /s (1.00 cores) | 3.50 M /s (3.99 cores) | 3.35× (3.33–3.40) |
-| SADD | 12.03 M /s (1.00 cores) | 6.17 M /s (3.99 cores) | 1.95× (1.94–1.97) |
-| HSET | 10.35 M /s (1.00 cores) | 4.88 M /s (3.99 cores) | 2.12× (2.11–2.13) |
-| ZADD | 9.92 M /s (1.00 cores) | 4.70 M /s (3.99 cores) | 2.12× (2.09–2.14) |
+| SET | 19.65 M /s (3.86 cores) | 3.41 M /s (3.99 cores) | 5.76× (5.74–5.89) |
+| GET | 20.56 M /s (3.89 cores) | 5.06 M /s (3.99 cores) | 4.07× (4.06–4.15) |
+| LPUSH | 19.77 M /s (2.48 cores) | 4.79 M /s (3.99 cores) | 4.11× (1.88–4.38) |
+| LPOP | 24.39 M /s (3.10 cores) | 3.42 M /s (3.99 cores) | 7.13× (5.54–7.21) |
+| SADD | 26.40 M /s (2.94 cores) | 6.03 M /s (3.99 cores) | 4.38× (4.34–4.62) |
+| HSET | 22.63 M /s (3.08 cores) | 4.83 M /s (3.99 cores) | 4.69× (4.64–4.77) |
+| ZADD | 21.63 M /s (3.05 cores) | 4.61 M /s (3.99 cores) | 4.71× (4.47–4.72) |
 
 How it was measured: 3 redis-benchmark processes × 50 connections, 100 commands a message; socketley as four shards on one port and Valkey with four I/O threads, on the same four cores; five redis-benchmark processes on 20 others. SET and GET draw their keys at random from 1,048,576, three in four of them owned by another shard than the one a connection landed on: socketley carries those over its shard mesh, many commands a frame. LPUSH to ZADD name one key, which one shard owns, so socketley runs those on one of its four cores (see the cores column) and Valkey on its four I/O threads.
 

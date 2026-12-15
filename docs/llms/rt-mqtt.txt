@@ -65,9 +65,11 @@ Every flag a mqtt runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
 
 **TLS**
 
@@ -133,16 +135,29 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### MQTT broker, deliveries per second
 
-Mosquitto 2.0.22, 3 passes, 2026-11-10, socketley 0174a7a1.
+Mosquitto 2.0.22, NanoMQ 0.25.7, 3 passes, 2026-12-15, socketley a791ccd1.
 
-| case | socketley | Mosquitto | socketley vs Mosquitto |
-|---|---|---|---|
-| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 7.23 M msg/s (0.95 cores) | 799 K msg/s (0.99 cores) | 9.06× (9.03–9.18) |
-| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 11.80 M msg/s (1.00 cores) | 576 K msg/s (0.99 cores) | 20.50× (20.43–20.68) |
-| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 1.50 M msg/s (1.00 cores) | 69 K msg/s (1.00 cores) | 21.64× (21.54–21.76) |
-| round trip, QoS 1 publish to own delivery | 26.6 µs (0.91 cores) | 42.7 µs (0.67 cores) | 1.60× (1.59–1.60) |
+| case | socketley | Mosquitto | NanoMQ | socketley vs Mosquitto | socketley vs NanoMQ |
+|---|---|---|---|---|---|
+| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 13.70 M msg/s (0.82 cores) | 370 K msg/s (0.99 cores) | 24 K msg/s (0.87 cores) | 36.49× (27.33–281.81) | 522.93× (429.22–563.18) |
+| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 26.08 M msg/s (0.99 cores) | 374 K msg/s (1.00 cores) | 64 K msg/s (1.00 cores) | 69.61× (69.32–376.10) | 405.10× (404.60–406.31) |
+| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 2.18 M msg/s (1.00 cores) | 62 K msg/s (1.00 cores) | 51 K msg/s (1.00 cores) | 35.16× (34.90–35.93) | 43.29× (42.89–44.10) |
+| round trip, QoS 1 publish to own delivery | 43.2 µs (0.63 cores) | 46.1 µs (0.72 cores) | 82.0 µs (0.99 cores) | 1.06× (1.06–1.07) | 1.90× (1.90–1.90) |
 
-How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on one core, mqbench on 20 others. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, socketley --anonymous --session-queue 100000. A QoS 0 fan-out delivery costs Mosquitto about 2 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
+How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on one core, mqbench on 20 others. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, NanoMQ 0.25.7 with one task thread a core and a queue of 100,000, socketley --anonymous --session-queue 100000. At QoS 1 NanoMQ delivers about 1% of messages twice, which at-least-once allows and its number includes. A QoS 0 fan-out delivery costs Mosquitto about 2.7 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
+
+### MQTT broker, deliveries per second, four cores
+
+Mosquitto 2.0.22, NanoMQ 0.25.7, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | Mosquitto | NanoMQ | socketley vs Mosquitto | socketley vs NanoMQ |
+|---|---|---|---|---|---|
+| fan-in: 16 publishers to 1 subscriber, QoS 0, 64 B | 12.52 M msg/s (1.36 cores) | 372 K msg/s (1.00 cores) | 17 K msg/s (2.16 cores) | 33.70× (33.62–33.78) | 750.34× (745.98–759.34) |
+| fan-out: 1 publisher to 100 subscribers, QoS 0, 64 B | 75.00 M msg/s (3.10 cores) | 379 K msg/s (1.00 cores) | 164 K msg/s (3.18 cores) | 196.29× (158.07–231.89) | 453.69× (365.48–538.26) |
+| fan-out: 1 publisher to 50 subscribers, QoS 1, 64 B | 8.31 M msg/s (3.77 cores) | 62 K msg/s (1.00 cores) | 118 K msg/s (3.42 cores) | 133.96× (127.80–145.94) | 70.25× (67.54–76.79) |
+| round trip, QoS 1 publish to own delivery | 43.5 µs (0.64 cores) | 46.7 µs (0.72 cores) | 96.5 µs (1.26 cores) | 1.07× (1.07–1.08) | 2.22× (2.22–2.23) |
+
+How it was measured: mqbench (MQTT 3.1.1), 4 s a run; each broker on the same four cores (socketley as four shards; Mosquitto is one thread at any core count, its only mode; NanoMQ with four task threads), mqbench on 20 others. The same rows as the one-core set, on four cores. MQTT 3.1.1, 64-byte payloads; Mosquitto with persistence off and unbounded queues, NanoMQ 0.25.7 with one task thread a core and a queue of 100,000, socketley --anonymous --session-queue 100000. At QoS 1 NanoMQ delivers about 1% of messages twice, which at-least-once allows and its number includes. A QoS 0 fan-out delivery costs Mosquitto about 2.7 µs of CPU, one write each; socketley coalesces the writes to a subscriber, which is the whole of the fan-out difference. The round trip is a QoS 1 publish to the publisher's own subscription.
 
 ## In the manual
 

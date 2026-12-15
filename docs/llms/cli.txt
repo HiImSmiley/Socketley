@@ -330,7 +330,7 @@ The metrics endpoint exports the same figures as **socketley_fast_lo_info{mode}*
 socketley daemon stats
 ```
 
-#### `idp user add user [--password pw|-] [--name name] [--email addr] [--groups a,b] [--set field=value]... [--reset]` / `idp-user idp passwd user --password pw|- [--reset]` / `idp-user idp set user field=value...` / `idp-user idp disable|enable|logout|remove|show user` / `idp-user idp list|import storage` / `idp-user idp totp user on|off` / `idp-user idp app-password user add label|remove label|list` / `idp-user idp drive-password user add label|revoke label|list`
+#### `idp user add user [--password pw|-] [--name name] [--email addr] [--groups a,b] [--set field=value]... [--reset]` / `idp-user idp passwd user --password pw|- [--reset]` / `idp-user idp set user field=value...` / `idp-user idp disable|enable|logout|remove|show user` / `idp-user idp list|import storage` / `idp-user idp totp user on|off` / `idp-user idp passkey user list|remove name|remove-all` / `idp-user idp app-password user add label|remove label|list` / `idp-user idp drive-password user add label|revoke label|list`
 
 Manage the accounts an **idp** runtime keeps. The changes are made in the idp's own process. **add** creates an account under a new fixed id and prints the id. Every token identifies the account by this id, so the account stays the same if its username is changed later. **--password -** reads the password from the first line of stdin, which keeps it off the command line where others can read it. **--reset** makes the user set the password again at the next sign-in.
 
@@ -340,6 +340,8 @@ Manage the accounts an **idp** runtime keeps. The changes are made in the idp's 
 
 **app-password add** creates a password for one mail app: four groups of four letters, printed once. It signs in over SMTP, IMAP, POP3 and JMAP, and **remove** revokes it on its own, without affecting anything else. With the second step on, mail apps can sign in only with these passwords, since they have no code to give. A user can do all of this on their own account page, **/account**. There, the second step is turned on only after a code proves that the app has the key.
 
+**passkey list** prints the passkeys a user added on their account page: the name, the algorithm, whether it syncs, when it was made and last used. **remove** takes one away by its name, as for a lost phone; **remove-all** takes every one, and the passkey as second step with them. A disabled account loses its passkeys.
+
 **drive-password add** creates a password for one device's network drives, 24 letters and digits in groups of four (about 120 bits), printed once. Only its NT hash is kept, and it never leaves the idp: a storage runtime whose **--idp** names this one sends an SMB client's NTLMv2 proof here, and is told only whether a device's password made it, with the session key and the device's id. The client is the storage's user of the account's name. A device's failures count against the account, as a mail app's do. **revoke** ends the device's open SMB sessions within seconds, wherever they are, and its password signs in no more; **list** names each device, when it was made and when it last signed in (to the hour). **show** says how many devices an account has, never a hash.
 
 **import** copies a storage runtime's users, each with the password it has there. An account here with the same name is kept as it is. A storage admin is not an admin here, since an admin here is root through an SSH certificate. The output names each such user, so that **set** *user* **groups=admins** can make them one. A refusal makes the command exit 1.
@@ -348,6 +350,21 @@ Manage the accounts an **idp** runtime keeps. The changes are made in the idp's 
 socketley auth user add smiley --password - --groups admins
 socketley auth user set smiley picture=https://storage.example.com/me.png
 socketley auth user import ui
+```
+
+#### `idp provider [ls]` / `idp provider add [provider] [--client-id id] [--secret-file file] [--issuer url] [--tenant t] [--team-id id] [--key-id id] [--key-file file.p8] [--mail mail] [--from addr] [no-signup|signup]` / `idp provider update provider [the same flags]` / `idp provider remove|enable|disable provider...` / `idp provider export [provider...]` / `idp provider import` / `idp provider export-to idp[,idp...] [provider...]`
+
+The providers a person may sign in through, or get an account by: **google**, **outlook** (Microsoft), **apple**, **github**, **discord**, **steam**, **email** (a code mailed through a **mail** runtime) and **oidc:***name* for any OpenID Connect provider, found by its discovery document.
+
+**add** without a provider offers a choice. It prints the redirect URL to register at the provider, **https://***domain***/callback/***provider* for the issuer's address, and then asks for what the provider needs: the client id and the secret (not shown as it is typed), Apple's team id, key id and **.p8** key, the issuer of an **oidc:** provider, the mail runtime of **email**. The last question is whether a person new here gets an account by signing in there; no makes it **no-signup**, sign-in only. Every question has its flag. A value the flags leave out is read a line at a time from a pipe, and only a terminal is asked. **update** asks the same, Enter keeping what is set. **add** turns the provider on; **enable** and **disable** only change **--providers**, the secrets staying. **ls** shows each provider, whether it is on, whether it makes new accounts, and its redirect URL.
+
+The secrets are kept in the idp's state folder, readable by the daemon's user only, as its signing key is; they are never in its configuration, in **ls**, or in a log. **export** writes the providers with their secrets in the format **import** reads, to a pipe or a file only: to a terminal it is refused. **import** reads it from stdin, puts the providers in or replaces them, turns them on, and prints the redirect URLs this idp has at each. **export-to** does the same for other idp runtimes of this daemon.
+
+```
+socketley auth provider add google
+socketley auth provider add github --client-id Iv1.8a --secret-file gh.secret no-signup
+socketley auth provider export | ssh host socketley auth provider import
+socketley auth provider export-to auth2,auth3 google
 ```
 
 #### `login idp [--client id]` / `logout idp`

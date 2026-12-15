@@ -56,17 +56,21 @@ Every flag a web runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--bind` | text | Bind address: Bind the port to this IPv4 or IPv6 address only, such as 127.0.0.1 or ::1 when only a proxy on this machine should reach it. |
 | `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
 | `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--no-name-check` |  | Any name: Answer a client that names none of --domain's names, or only the address: its certificate and pages are then shown to a scanner. |
 | `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+| `--shield` | text | Shield: The shield runtime it reports failed sign-ins to and whose bans it refuses at accept. |
+| `--no-shield` |  | No shield: Report to no shield and refuse no address one banned. |
+| `--challenge` | text | Bot challenge: A browser opening a page works a moment (a proof of work) for a pass kept 7 days; APIs, feeds and programs pass. no-crawlers asks verified search engines too; none turns it off. |
 
 **Limits**
 
 | flag | value | what it does |
 |---|---|---|
 | `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429; a metrics runtime's StatsD datagrams a second per sender. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. |
@@ -95,34 +99,53 @@ A ratio (×) is how many times better socketley did: more per second, or less ti
 
 ### Static site: pages, assets, compression, revalidation
 
-nginx 1.28.3, 3 passes, 2026-11-10, socketley 0174a7a1.
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley | nginx | socketley vs nginx |
 |---|---|---|---|
-| page 4 KiB, keep-alive, 256 connections | 237 K req/s (1.00 cores) | 48 K req/s (1.00 cores) | 4.94× (4.68–4.97) |
-| page 4 KiB, a connection per request, 64 at once | 80 K req/s (1.00 cores) | 32 K req/s (1.00 cores) | 2.50× (2.46–2.74) |
-| asset 64 KiB (hashed name), keep-alive, 256 connections | 81 K req/s (0.99 cores) | 42 K req/s (1.00 cores) | 1.89× (1.73–2.24) |
-| file 1 MiB, keep-alive, 64 connections | 25 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.22× (1.16–1.24) |
-| page 4 KiB as gzip, the .gz beside it | 272 K req/s (1.00 cores) | 48 K req/s (1.00 cores) | 5.66× (5.26–5.99) |
-| page 4 KiB as brotli, the .br beside it | 277 K req/s (1.00 cores) | 47 K req/s (1.00 cores) | 5.99× (5.83–6.07) |
-| page 4 KiB as gzip, no .gz on disk | 275 K req/s (1.00 cores) | 25 K req/s (1.00 cores) | 10.95× (10.69–11.06) |
-| revalidation: If-None-Match, 304 | 283 K req/s (1.00 cores) | 59 K req/s (1.00 cores) | 4.73× (4.66–4.84) |
-| missing file: the site's 404.html | 248 K req/s (1.00 cores) | 40 K req/s (1.00 cores) | 6.14× (6.13–6.25) |
-| 10,000 pages of 4 KiB at random | 237 K req/s (1.00 cores) | 52 K req/s (1.00 cores) | 4.58× (4.57–4.85) |
+| page 4 KiB, keep-alive, 256 connections | 238 K req/s (0.99 cores) | 45 K req/s (0.99 cores) | 5.31× (5.17–5.57) |
+| page 4 KiB, a connection per request, 64 at once | 81 K req/s (0.99 cores) | 31 K req/s (1.00 cores) | 2.55× (2.53–2.72) |
+| asset 64 KiB (hashed name), keep-alive, 256 connections | 93 K req/s (1.00 cores) | 40 K req/s (0.99 cores) | 2.28× (2.16–2.75) |
+| file 1 MiB, keep-alive, 64 connections | 31 K req/s (1.00 cores) | 21 K req/s (1.00 cores) | 1.46× (1.46–1.48) |
+| page 4 KiB as gzip, the .gz beside it | 262 K req/s (0.99 cores) | 45 K req/s (1.00 cores) | 5.77× (5.70–5.81) |
+| page 4 KiB as brotli, the .br beside it | 260 K req/s (1.00 cores) | 46 K req/s (0.99 cores) | 5.68× (5.65–5.93) |
+| page 4 KiB as gzip, no .gz on disk | 269 K req/s (1.00 cores) | 25 K req/s (1.00 cores) | 10.91× (10.15–10.95) |
+| revalidation: If-None-Match, 304 | 280 K req/s (0.99 cores) | 56 K req/s (1.00 cores) | 4.92× (4.45–5.01) |
+| missing file: the site's 404.html | 260 K req/s (1.00 cores) | 37 K req/s (1.00 cores) | 6.91× (6.74–7.40) |
+| 10,000 pages of 4 KiB at random | 224 K req/s (1.00 cores) | 49 K req/s (1.00 cores) | 4.71× (4.44–4.73) |
 
-How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk (8 threads) on 20 others. socketley create web --root with its defaults against nginx with one worker, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches: a single unpublished pass on another VM (16 cores) read 1.72x for the headline row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+How it was measured: wrk 8 threads, 4 s a run; each server on one core, wrk (8 threads) on 20 others. socketley create web --root with its defaults against nginx with one worker, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+
+### Static site: pages, assets, compression, revalidation, four cores
+
+nginx 1.28.3, 3 passes, 2026-12-15, socketley a791ccd1.
+
+| case | socketley | nginx | socketley vs nginx |
+|---|---|---|---|
+| page 4 KiB, keep-alive, 256 connections | 794 K req/s (3.93 cores) | 229 K req/s (3.98 cores) | 3.47× (3.45–3.51) |
+| page 4 KiB, a connection per request, 64 at once | 203 K req/s (3.87 cores) | 194 K req/s (3.88 cores) | 1.05× (1.03–1.06) |
+| asset 64 KiB (hashed name), keep-alive, 256 connections | 409 K req/s (3.96 cores) | 210 K req/s (3.98 cores) | 1.95× (1.91–2.10) |
+| file 1 MiB, keep-alive, 64 connections | 35 K req/s (3.99 cores) | 35 K req/s (3.99 cores) | 0.99× (0.98–1.00) |
+| page 4 KiB as gzip, the .gz beside it | 925 K req/s (3.97 cores) | 233 K req/s (3.97 cores) | 3.97× (3.85–4.05) |
+| page 4 KiB as brotli, the .br beside it | 929 K req/s (3.97 cores) | 237 K req/s (3.97 cores) | 3.91× (3.87–3.95) |
+| page 4 KiB as gzip, no .gz on disk | 942 K req/s (3.97 cores) | 102 K req/s (3.98 cores) | 9.23× (8.63–9.27) |
+| revalidation: If-None-Match, 304 | 966 K req/s (3.96 cores) | 337 K req/s (3.97 cores) | 2.88× (2.84–2.89) |
+| missing file: the site's 404.html | 899 K req/s (3.92 cores) | 178 K req/s (3.94 cores) | 5.06× (4.96–5.18) |
+| 10,000 pages of 4 KiB at random | 700 K req/s (3.97 cores) | 220 K req/s (3.98 cores) | 3.18× (3.14–3.21) |
+
+How it was measured: wrk 8 threads, 4 s a run; each server on the same four cores (socketley as four shards, nginx with four workers), wrk (8 threads) on 20 others. The same rows as the one-core set, on four cores. socketley create web --root with its defaults against nginx with four workers, sendfile, open_file_cache, gzip_static and brotli_static, both sending the same headers on plain HTTP (TLS and HTTP/2 are the entrance proxy's). The compressed rows send the same .gz and .br bytes; in the row with no .gz on disk socketley sends a copy it made once and nginx compresses every answer, so that row shows what each does with a site deployed without copies rather than a like-for-like speed. This VM halts idle vCPUs, which costs a server that writes each answer on its own more than one that batches. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
 ### Dynamic pages: the same page in Lua and in PHP
 
-nginx + php-fpm, socketley + php-fpm, 5 passes, 2026-11-11, socketley 2b8768a1.
+nginx + php-fpm, socketley + php-fpm, 5 passes, 2026-12-15, socketley a791ccd1.
 
 | case | socketley pages | nginx + php-fpm | socketley + php-fpm | socketley vs nginx + php-fpm | socketley vs socketley + php-fpm |
 |---|---|---|---|---|---|
-| hello: a tiny page from the query, keep-alive, 64 connections | 129 K req/s (1.00 cores) | 14 K req/s (1.00 cores) | 30 K req/s (1.00 cores) | 9.53× (8.81–10.13) | 4.25× (4.01–4.52) |
-| a template of 50 items, 4 KiB, keep-alive, 64 connections | 47 K req/s (1.00 cores) | 9.2 K req/s (0.97 cores) | 20 K req/s (1.00 cores) | 4.83× (4.38–5.46) | 2.24× (2.09–2.41) |
-| JSON of 20 fields, keep-alive, 64 connections | 97 K req/s (1.00 cores) | 12 K req/s (0.96 cores) | 28 K req/s (1.00 cores) | 7.62× (6.67–8.19) | 3.44× (3.15–3.56) |
-| a form POST of 10 fields, keep-alive, 64 connections | 102 K req/s (1.00 cores) | 12 K req/s (0.97 cores) | 27 K req/s (1.00 cores) | 8.00× (7.10–9.01) | 3.71× (3.35–4.02) |
-| hello, a connection per request, 32 at once | 41 K req/s (1.00 cores) | 12 K req/s (0.98 cores) | 14 K req/s (0.99 cores) | 3.58× (3.19–3.81) | 2.92× (2.90–3.10) |
+| hello: a tiny page from the query, keep-alive, 64 connections | 143 K req/s (1.00 cores) | 12 K req/s (0.99 cores) | 24 K req/s (1.00 cores) | 11.98× (10.51–12.40) | 5.96× (5.26–6.16) |
+| a template of 50 items, 4 KiB, keep-alive, 64 connections | 47 K req/s (1.00 cores) | 8.3 K req/s (0.98 cores) | 18 K req/s (1.00 cores) | 5.44× (4.97–5.98) | 2.65× (2.50–2.85) |
+| JSON of 20 fields, keep-alive, 64 connections | 101 K req/s (1.00 cores) | 11 K req/s (0.97 cores) | 23 K req/s (1.00 cores) | 8.52× (7.62–9.53) | 4.35× (3.98–4.71) |
+| a form POST of 10 fields, keep-alive, 64 connections | 106 K req/s (1.00 cores) | 11 K req/s (0.97 cores) | 22 K req/s (1.00 cores) | 9.20× (8.41–10.47) | 4.74× (4.38–5.07) |
+| hello, a connection per request, 32 at once | 44 K req/s (1.00 cores) | 10 K req/s (0.98 cores) | 13 K req/s (1.00 cores) | 4.10× (3.90–4.71) | 3.38× (3.24–3.48) |
 
 How it was measured: wrk 8 threads, 6 s a run; every process of each arm on the same one core (php-fpm's workers too), wrk (8 threads) on 20 others. socketley create web --lua-pages runs each page as a .lua file in its own LuaJIT; nginx (one worker) hands the same page as a .php file to php-fpm (pm static, 8 workers, OPcache on as PHP ships it, JIT off) over a unix socket; the third arm is the same php-fpm behind socketley create web --backend fastcgi://. Every page answers the same bytes in each language, checked before each row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
 
