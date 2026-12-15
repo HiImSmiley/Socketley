@@ -1380,9 +1380,9 @@ private:
     // Runs one command for a script and hands back its reply, which is
     // redis.call's only way into the cache.
     void script_command(client_connection* conn, std::span<std::string_view> args, std::string& reply);
-    // Scripts running now, counting one that redis.call started inside another.
-    uint32_t m_script_depth{0};
 #endif
+    // Scripts running now, counting one that redis.call started inside another (FLUSHALL reads it in every build).
+    uint32_t m_script_depth{0};
 
     // ─── BLPOP / BRPOP ──────────────────────────────────────────────────────
     //

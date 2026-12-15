@@ -33,6 +33,7 @@ const char* reason_text(reason r)
     case reason::global_rate: return "too many requests";
     case reason::queue:       return "too busy";
     case reason::pressure:    return "out of memory";
+    case reason::banned:      return "refused";
     }
     return "too many connections";
 }
