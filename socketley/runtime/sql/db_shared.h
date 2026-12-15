@@ -2,10 +2,12 @@
 // The pages of a database that its other shards read (plan sqldb_P61 8.3a, 13.x): the owner's frames, a table from page
 // number to frame and the published root, in one memfd that only the owner writes, but for each reading shard's slot.
 // A page published is never changed in its frame; a frame is reused only once no shard reads at an older epoch.
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -84,9 +86,22 @@ public:
     void be_shard(uint32_t s)
     {
         m_self = s;
+        take_slot(s);
         m_head->slots[s].part_readers.store(0, std::memory_order_seq_cst);
         m_head->slots[s].part_commits.store(0, std::memory_order_seq_cst);
     }
+
+    // Shard `s` writes its slot from now on: the owner's scans, which stop past the highest slot taken, see it.
+    void take_slot(uint32_t s)
+    {
+        for (uint32_t n = m_head->slots_used.load(std::memory_order_seq_cst);
+             n <= s && !m_head->slots_used.compare_exchange_weak(n, s + 1, std::memory_order_seq_cst);)
+        {
+        }
+    }
+
+    // The slots the owner's scans read: one past the highest shard that took one.
+    uint32_t slots_used() const { return static_cast<uint32_t>(used_slots().size()); }
 
     // ── another shard ────────────────────────────────────────────────────────
     published read_root() const;
@@ -136,16 +151,21 @@ private:
         std::atomic<uint64_t> seq;
         std::atomic<uint64_t> catalog_page, commit_ts, lsn, version, catalog_gen, schema_gen;
         std::atomic<uint64_t> epoch;
+        std::atomic<uint32_t> slots_used;   // one past the highest shard that took a slot: the scans stop there
         slot slots[max_shards];
     };
+    std::span<const slot> used_slots() const
+    {
+        return {m_head->slots, std::min<uint32_t>(m_head->slots_used.load(std::memory_order_seq_cst), max_shards)};
+    }
     uint32_t part_sum(std::atomic<uint32_t> slot::*f) const
     {
         uint32_t n = 0;
-        for (const slot& s : m_head->slots)
+        for (const slot& s : used_slots())
             n += (s.*f).load(std::memory_order_seq_cst);
         return n;
     }
-    static constexpr uint64_t magic_v1 = 0x33474150534c4b53ull;   // "SKLSPAG3"
+    static constexpr uint64_t magic_v1 = 0x34474150534c4b53ull;   // "SKLSPAG4"
     static constexpr size_t head_bytes = 64u << 10;
     static size_t bytes_for(uint32_t frames)
     {
@@ -169,7 +189,10 @@ class shared_reader final : public page_source
 {
 public:
     // `data_fd` is the page file, which this takes.
-    shared_reader(shared_pages& sh, int data_fd, uint32_t shard) : m_sh(sh), m_fd(data_fd), m_shard(shard) {}
+    shared_reader(shared_pages& sh, int data_fd, uint32_t shard) : m_sh(sh), m_fd(data_fd), m_shard(shard)
+    {
+        m_sh.take_slot(shard);
+    }
     ~shared_reader() override;
     shared_reader(const shared_reader&) = delete;
     shared_reader& operator=(const shared_reader&) = delete;

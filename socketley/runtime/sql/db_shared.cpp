@@ -79,7 +79,7 @@ bool shared_pages::attach(int fd, std::string& why)
 
 bool shared_pages::quiet_since(uint64_t tag) const
 {
-    for (const auto& s : m_head->slots)
+    for (const auto& s : used_slots())
     {
         const uint64_t a = s.active.load(std::memory_order_seq_cst);
         if (a != 0 && a < tag)
@@ -105,7 +105,7 @@ void shared_pages::publish(const root& r, uint64_t version, uint64_t catalog_gen
 uint64_t shared_pages::oldest_pin() const
 {
     uint64_t oldest = 0;
-    for (const auto& s : m_head->slots)
+    for (const auto& s : used_slots())
     {
         const uint64_t v = s.pinned.load(std::memory_order_seq_cst);
         if (v != 0 && (oldest == 0 || v < oldest))

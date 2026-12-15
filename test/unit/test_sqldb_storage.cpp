@@ -1351,6 +1351,40 @@ TEST_CASE("a proposal whose index the log holds with another leader's entry is r
     CHECK(got_b == 1);
 }
 
+TEST_CASE("the owner's scans of the shards' slots read only the slots taken, and see a shard that starts reading later")
+{
+    db::shared_pages sh;
+    std::string why;
+    REQUIRE(sh.create(16, why));
+    sh.be_shard(0);
+    CHECK(sh.slots_used() == 1);
+    sh.publish(db::root{}, 1, 0, 0);
+    CHECK(sh.oldest_pin() == 0);
+    const uint64_t tag = sh.retire();
+    CHECK(sh.quiet_since(tag));
+    {
+        // A reader of a high shard, the first to take a slot past the owner's.
+        db::shared_reader far(sh, ::open("/dev/null", O_RDONLY | O_CLOEXEC), 5);
+        CHECK(sh.slots_used() == 6);
+        db::shared_pages::published v;
+        REQUIRE(far.take(v));
+        CHECK(sh.oldest_pin() == 1);
+        // Its epoch is the one after the retire: the frame retired before it is free, one retired after it is not.
+        CHECK(sh.quiet_since(tag));
+        const uint64_t later = sh.retire();
+        CHECK_FALSE(sh.quiet_since(later));
+        // A lower shard after it leaves the scans where they are.
+        db::shared_reader near(sh, ::open("/dev/null", O_RDONLY | O_CLOEXEC), 2);
+        CHECK(sh.slots_used() == 6);
+        far.give_back(1);
+        CHECK(sh.oldest_pin() == 0);
+        CHECK(sh.quiet_since(later));
+    }
+    // An owner restarted on the region keeps the count its readers raised.
+    sh.be_shard(0);
+    CHECK(sh.slots_used() == 6);
+}
+
 TEST_CASE("a mirror takes an older version at another shard's word and keeps its frames from its oldest pin's epoch")
 {
     db::shared_pages sh;
