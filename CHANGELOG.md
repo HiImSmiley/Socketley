@@ -5,9 +5,9 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.2] - 2026-12-15
 
-Thirty-one refusals are new, and a setup that relied on what they refuse needs a change:
+Thirty-seven refusals are new, and a setup that relied on what they refuse needs a change:
 
 - a proxy answers `502` where a backend's answer has a head no two readers frame alike (a `Content-Length` beside a
   `Transfer-Encoding`, two lengths that differ, `Content-Length: +5`, a folded field, a field name that is not a token,
@@ -111,7 +111,35 @@ Thirty-one refusals are new, and a setup that relied on what they refuse needs a
 - a sql runtime's `CREATE INDEX` checks the btree operator class it names: one no class has is `42704`, another
   type's is `42804`, where any name was taken before;
 - a sql runtime's `CREATE DOMAIN` and `CREATE TYPE ... AS ENUM` refuse a name a shell or base type or a domain
-  already holds (`42710`), as Postgres' one list of type names does; two such types of one name could be made before.
+  already holds (`42710`), as Postgres' one list of type names does; two such types of one name could be made before;
+- a runtime with names (`--domain`, `--acme`, a storage's buckets and `--website-domain`, an idp's issuer, a
+  resolver's device label) answers only a client that asks for one of them: a TLS hello with no server name, with an
+  address as its name or with another name is answered `unrecognized_name` before any certificate is sent (HTTP/3 and
+  DNS over QUIC alike), and a request over plain HTTP that names another host, an address or no host is closed
+  without an answer, as nginx's 444. A health check or client that reaches such a runtime by its address needs to
+  send the name, or the runtime `--no-name-check`; a runtime without names, a storage without `--domain` and an idp
+  whose issuer is an address are unchanged;
+- a mail runtime's IMAPS, POP3S, submissions, JMAP and MTA-STS ports answer only a TLS hello that names the mail host
+  (`--hostname`, a mail domain or a name below one, `mta-sts.<domain>`): a mail program set up with the server's
+  address is told `unrecognized_name`, and an MTA-STS policy asked for another domain is refused in the handshake,
+  where it was a `404`. Port 25 and the ports that upgrade by STARTTLS take any hello, and `--no-name-check` answers
+  everyone again;
+- an idp's `--issuer` takes `http://` only for `localhost`, `127.0.0.1` and `[::1]` as the whole host: any issuer
+  that began with `http://127.0.0.1` was taken, `http://127.0.0.1.example.com` among them;
+- a cache refuses what Redis 8.12.2 refuses, in its words: a command with the wrong number of arguments by Redis's
+  command table, before it runs and inside `MULTI` too (`INCR a x` incremented and `GET a b` answered); an unknown
+  command inside `MULTI`, which dooms the `EXEC` (`EXECABORT`) where it was queued; `SAVE`, `SHUTDOWN`, `SYNC` and
+  `PSYNC` inside `MULTI`, and a command that may grow memory queued past `maxmemory`; `EXPIRE`, `PEXPIRE`,
+  `EXPIREAT` and `PEXPIREAT` of a non-integer or of a time milliseconds cannot hold, which answered 1; `CONFIG SET`
+  of an immutable or protected parameter; `SMISMEMBER`, `HMGET`, `HEXISTS`, `HSTRLEN`, `HKEYS`, `HVALS` and
+  `HSCAN`/`SSCAN`/`ZSCAN` on a key of another type (`WRONGTYPE`); and a request whose header or inline line runs
+  past 64 KiB;
+- a cache's `AUTH <password>` is refused while its default user has no password (`ERR AUTH <password> called without
+  any password configured for the default user`), as Redis 8 refuses it, where the default user took any password: a
+  client that sends a password to a cache without one leaves it out. `CONFIG SET requirepass` sets the default user's
+  password, where it was kept and never asked for, so clients sign in with it after;
+- a cache script's `_G` is the sealed table of globals, as in Redis: a write through it, `setmetatable` and
+  `table.insert`, `table.remove` or `table.sort` on it fail with `Attempt to modify a readonly table`.
 
 One default changed, and a setup can trip on it: a mail or storage runtime keeps its search index only
 with `--search-builtin` now, where it kept one unless `--search off` was given. A mail runtime started as before
@@ -154,6 +182,9 @@ file holding one keeps the lines read before it, as any refused file does.
   scale, remove and drain into a plan, checks it with `cluster plan` and applies it command by command. `/api/fleet`
   names each node's zone and address and each runtime's flags, spread, near and replica range, with the values of
   `--master-pw`, `--secret-key`, `--join` and a relay's password shown as `***`.
+- dashboard: the overview's Memory tile draws the daemon's own memory beside the total of the daemon and its
+  workers, and names both under its figure; `/api/history` answers it as the series `dmem` and `/api/overview` as
+  `daemon_memory_bytes`.
 - db: `/_ui`, a page that browses the database in a browser: its collections with their access, indexes and expiry,
   each collection's documents in a grid with a filter (`level >= 3 and name ^= A`, or JSON), a sort and pages, a
   document read, changed, made or deleted in a JSON editor that writes at the version it read, and a collection's
@@ -165,6 +196,62 @@ file holding one keeps the lines read before it, as any refused file does.
   sign out everywhere, disable, enable, delete; the groups; the clients of `--clients`, read-only. Each change is the
   `idp-user` command of that name, made by shard 0, and waits on the admin confirming their password or code within
   ten minutes. An admin cannot lock themselves out there.
+- idp: passkeys (WebAuthn Level 3, ES256, EdDSA and RS256). A signed-in person adds them on `/account` after giving
+  the password or code again, and names, renames or removes them; the sign-in page offers them in the user field's
+  suggestions, by a button, for a name given with an empty password, or after the password as the second step. Every
+  runtime that signs in through the idp takes such a sign-in. `--user-verification` requires the authenticator to
+  verify its user; `idp-user <idp> passkey <user> list|remove <name>|remove-all` serves the admin. A counter that goes
+  back is refused and logged, failures count in the idp's attempt limits, the last way into an account is never
+  removed and a disabled account loses its passkeys.
+- idp: signing in through other providers, `--providers` naming what the sign-in page offers: `google`, `outlook`
+  (Microsoft, by tenant), `apple`, `github`, `discord`, `steam` (OpenID 2.0), `oidc:<name>` (any OpenID provider by
+  discovery) and `email` (a six-digit code sent through a mail runtime). `socketley <idp> provider
+  ls|add|update|remove|enable|disable|export|import|export-to` sets them up: `add` shows the redirect address
+  `https://<first domain>/callback/<provider>` and asks field by field, every question has a flag, and the secrets
+  live in the idp's state folder (0600), never in the state JSON, `ls`, `show` or a log. A sign-in is bound to the
+  browser, checked by state, nonce and PKCE, and the ID token by the provider's keys. A new person gets an account
+  unless the provider is `no-signup`; one is linked to an account that exists by address only where the provider
+  vouches for the address and the account confirmed it (never Microsoft's, never Steam's). Accounts without a
+  password prove themselves again by a fresh sign-in at a linked provider, and `/account` links and unlinks them.
+- metrics: `--statsd <port>` takes StatsD and DogStatsD lines over UDP (`name:value|type[|@rate][|#tags]`, several to
+  a datagram) and stores them at every `--every` as Prometheus series, added up as statsd_exporter does: counters,
+  gauges (a leading `+` or `-` changes one), timers and histograms over Prometheus' default buckets, sets as the
+  count of distinct values, DogStatsD tags as labels. A broken line is dropped and counted
+  (`socketley_metrics_statsd_refused_total`) and never takes its datagram with it; `--max-series` and `--rate-limit`
+  (datagrams a second per sender) hold a sender.
+- metrics: a `--scrape` line may name a log source, as promtail's scrape configs do: `journal:` (read from the
+  journal's files, labelled by unit, priority, hostname and the rest), `file:<glob>` (rotation by rename and
+  copytruncate followed) and `syslog://` (RFC 5424 and 3164 over UDP and TCP, `rate-limit=` a sender), and with
+  `--receive` the runtime takes Loki's push (`POST /loki/api/v1/push`, Snappy protobuf or JSON) from promtail,
+  Alloy, Vector and Fluent Bit. Positions are kept, so a restart or a kill neither loses a line nor collects one
+  twice; a source the daemon's user may not read is said with the group it needs.
+- metrics: syslog over TLS (`syslog+tls://`, RFC 5425) under the new `--tls --cert --key [--ca]` of a metrics runtime,
+  which also serve its API over HTTPS; and `POST /upload` under `--receive --logs` takes what systemd-journal-upload
+  sends, entries kept as a `journal:` source keeps them under `job="journal-upload"`.
+- A `shield` runtime: one ban list for the host. The runtimes that name it with `--shield` (every type) report the
+  addresses that fail to sign in, that send three TLS hellos naming none of their names, that knock on a trap port or
+  leave challenges unsolved, and refuse the banned ones at accept; with `--interface` its own XDP program drops their
+  packets in the driver on every port, answers SYN floods with the kernel's cookies (Linux 6.0) and joins a libxdp
+  dispatcher already on the interface. Bans grow from 10 minutes to 7 days with repeats, are kept over a restart,
+  come from `--blocklist` sources (Spamhaus DROP and other CIDR lists, files or `https://`) and go to the shields of
+  `--nodes`; `--allowlist`, this machine and the nodes are never banned. A trapped connection is held open with its
+  window shut for ten minutes. Its `on_report` hears each report with the JA4 fingerprint of the TLS hello behind it.
+  Verbs `bans`, `why`, `ban` and `unban`; `--no-shield` takes a runtime off it.
+- `--challenge` on a proxy and a web runtime: a browser that opens a page without a pass works a moment first (12
+  leading zero bits of SHA-256 at rest, about a fifth of a second on a phone, rising by at most 4 bits under load, by
+  up to 8 more for one network and 4 more for one TLS fingerprint that leave tasks unsolved) and gets a cookie good
+  for 7 days from its network. APIs, WebDAV, S3, feeds and programs that name themselves are never asked;
+  Googlebot, Bingbot, DuckDuckBot, Applebot and YandexBot pass by their reverse names, and `no-crawlers` asks them
+  too. Its figures are `socketley_challenge_pages_total`, `socketley_challenge_answers_total{result}` and the gauges
+  of the networks and fingerprints asked more.
+- Every runtime that listens takes an IPv6 address in `--bind`, `-p [addr]:port` and an import's `bind`, and binds
+  that address alone, over TCP and over its UDP and QUIC ports (a server's UDP peers of either family, dns, the
+  StatsD and syslog ports, the idp's Kerberos port, HTTP/3); an IPv6 address with a port is written in brackets.
+  `::1` counts as this machine beside `127.0.0.1`, and a metrics or sql runtime given `0.0.0.0` or `::` binds both
+  families, where a metrics runtime's `0.0.0.0` bound IPv4 alone. A cache bound to IPv6 names its address in `MOVED`.
+- `--no-name-check` and `--name-check` on every runtime with names (see the refusals above); a client turned away is
+  counted, not logged, as `unknown_name` in `stats` and `socketley_runtime_unknown_name_total`, and a runtime's
+  `--shield` hears it as `tls_name`.
 - `socketley <name> help` says what each of a runtime's commands does, in a sentence under its usage, and lists the
   commands of its type that need no runtime (`sql passwd`, `stream dump`, `mesh join`, `tunnel share`, ...). The
   docs' runtime pages show the same as a CLI tab, read from the same tables.
@@ -415,6 +502,12 @@ Three more come with the fleet:
 - **A server's upstream that nothing listens on is dialled at 1, 2, 4, 8 and then every 16 seconds**, as the manual
   says: the dial itself ended the backoff, so a refused port was dialled every second. `on_upstream_disconnect` runs
   only for an upstream `on_upstream_connect` ran for; it ran once for every dial that reached nothing.
+- **A server's relay reaches every shard**: with `--shards` and no script, inout (`--send-to others`) and master mode
+  relayed a client's message to the clients of its own shard alone, about a quarter of them on four shards. Each
+  shard took a master of its own, and `--send-to master` reached only one on the sender's shard; a runtime now has
+  one master, and a line forwarded to it is prefixed `[shard:fd]` on a sharded runtime, since descriptors repeat
+  across shards. A script's `self.group_send()` reaches a group's members on every shard and counts them all, where
+  it reached and counted those of the sending shard.
 - **An entrance's HTTP/2 and HTTP/3 clients get an answer whole or are told it was cut**: a stream ended with
   END_STREAM once everything queued for it was framed, whether or not the backend's answer had reached its end. A
   chunked answer its backend cut after 65,636 of 131,072 bytes arrived as a complete `200` (curl exit 0), where
@@ -425,6 +518,12 @@ Three more come with the fleet:
   connected held the stream open behind its whole answer; a `204` that carried a `Content-Length`, a field value
   with a control character or a status that is not three digits ended the client's whole HTTP/2 connection, and is
   now left out or answered `502`.
+- **An entrance holds what its slow HTTP/2 readers have not taken, not what they were sent**: a stream's unsent body
+  was one string emptied only when the stream ended, so a video played from a storage through the entrance held
+  every byte sent until the player stopped (480-540 MB). A piece is let go once framed, and a stream's backend is
+  read only as far as the smaller of its client's windows and the session's queue (on HTTP/3, QUIC's congestion
+  window and the peer's credit), so the backend goes at the reader's pace: 147 MB at its peak before, 18-20 MB now,
+  at the same rate.
 - **A cache's `FT.*` index is built behind the answers**: the first `FT.*` command on an index read, indexed and
   merged every hash before it answered, on the loop, and so did the next one after `FLUSHALL`, `FT.ALTER` or
   `FT.SYNUPDATE`: 150,000 small hashes held every client of the cache for 1.7 s. A command now works at its index
@@ -474,6 +573,47 @@ Three more come with the fleet:
 - The cluster directory no longer grows for good: the file of a node that wrote none for an hour and what its crashes
   left are removed, and a file there is read to 4 MiB at most.
 - An idp's account snapshot takes its name only after the journal that holds its latest changes is on the disk.
+- A runtime sheds new connections on memory pressure only when the cgroup it reads is its own (the daemon's
+  `rt-<name>` or its shard's): without a delegated cgroup tree it read the daemon's or the login session's, so a
+  compiler stalling on memory beside it made a runtime refuse every new connection.
+- A runtime whose port is still held when it starts waits up to 3 seconds for it: one the daemon started again
+  right after `kill -9` found its listener still held by the killed process's ring, failed with "Address already in
+  use" and stayed down. A running runtime's later binds (FTP's passive ports, a tunnel's listeners) are answered at
+  once as before.
+- A TLS client whose last records come with its close_notify has them served by the runtimes built on the shared
+  connection server (db, idp, mcp, metrics, search, sql, stream, tunnel, web and the rest): they were dropped, so
+  what `printf ... | openssl s_client` sent was never taken.
+- A request on a kept connection the host closed unread goes again once on a fresh one when it is held whole and its
+  method is idempotent, as curl and Go do: it ended with status 0, "the host closed before a whole answer"
+  (`socketley.http()`, a sync runtime, metrics' scrapes, a storage's replication and tiering).
+- A shard set made after other runtimes' sets were removed takes the CPUs they left, where it wrapped onto the CPUs of
+  a runtime still running while others stood empty.
+- A mesh node that runs WireGuard in its own process no longer spins a core: its TUN device was read with a socket
+  receive, which failed at once and was asked again.
+- A sharded mqtt broker sends a SUBACK before the messages its subscription brings, as MQTT 3.8.4 asks: up to 64,210
+  PUBLISHes went out ahead of it on four shards under load, which a client that reads the SUBACK as the next packet
+  failed on.
+- A mail runtime of four shards no longer loses shard 0 to a crash while another shard folds the journal of a user
+  it delivers to; and a search the index decides alone no longer leaves out a message the folder's map of the index
+  does not list (`SEARCH RECENT SUBJECT` came back empty where each key alone found the message).
+- A storage answers `DeleteBucket` right after the `DELETE` of the bucket's last object, where a loaded machine
+  answered `409 OperationAborted`; and a shard of a sharded runtime asks for a bucket as its runtime, so the bucket's
+  owner tag is the runtime's (`m#0` was written, which the other shards could not parse, and a mail runtime's other
+  shards were not the bucket's runtime).
+- A search runtime's `--schema` line is in force before the index it makes is made, so its `partitions=` holds: a
+  line that asked for 3 on 4 shards got 4.
+- A stream's fetch read from the disk whose piece ended 16 to 29 bytes past a 1 MiB read no longer sends bytes after
+  its frame, which the client read as its next answer, in a build by g++ 12, the release packages' compiler.
+- storage: a held `,` or `.` in the web interface's player steps frame after frame, back or forward, at the film's
+  rate up to 30 frames a second, where the picture stood still until the key was let go (each repeat broke off the
+  seek before it); a single press still moves one frame.
+- sql: PL/pgSQL `RAISE` writes its arguments through their types' output functions (a boolean as `t`, a `regclass[]`
+  by name), a `reg*` variable reads back as its OID, a negative `int4` reaches a `LANGUAGE lua` function as itself and
+  not as 2^32 plus it, a sub-select inside an aggregate binds as a query level of its own, and a cast of `macaddr8` to
+  `macaddr` reads no byte past a short value. A quota or a filesystem out of inodes refuses commits as a full disk
+  (`53100`) and takes them again once there is room, where the database called its files damaged (`58030`) for good.
+  A session that a write moves from a mirror to its database's shard without kernel TLS is read again there, where
+  `COPY FROM STDIN`, `pgbench -i` and any second statement hung.
 - **`WATCH` sees every writer**: `EXEC` committed over a key written through the line protocol (`socketley send`, a
   server with `--cache`, another runtime, a follower's stream), by the cache's own script, or taken by its TTL or
   the memory limit, because only a RESP command marked a watched key; two line-protocol clients never aborted each
@@ -490,6 +630,22 @@ Three more come with the fleet:
   than its length and shifted every later reply, and a rest beginning with `-` left the read untracked.
 - `SRANDMEMBER key <count>` with a count past 2^64 / 3 answers the whole set, where it answered "value is out of
   range".
+- A sharded cache's `MGET` answers nil for a key of another type, as one shard does, where the owner's `WRONGTYPE`
+  came back as an element; a connection handed to the shard that owns its keys keeps RESP3; and `maxmemory-policy`
+  `volatile-lru`, `volatile-random` and `volatile-ttl` evict only keys with a deadline, where they evicted as their
+  `allkeys-` kin.
+- A cache answers as Redis 8.12.2 where it answered otherwise: `INCRBYFLOAT` sums in long double and writes
+  seventeen decimals (`0.1 + 0.2` is `0.3`) and says `WRONGTYPE` before it reads the increment; `GETRANGE` clamps an
+  end before the string's start; `LPOP` and `RPOP` with a count answer a null array for a missing key; `EXPIRETIME`
+  rounds to the nearest second; a deadline past 2262 is kept to the millisecond through `TTL`, `RENAME`, `COPY` and
+  the dumps, where it saturated and a dump that held one lost its key; an unknown command's error names its
+  arguments; `FLUSHALL` and `FLUSHDB` abort only the `WATCH`es of keys that were there; `XGROUP ... ENTRIESREAD` is
+  capped at what the stream took and an untouched stream's lag is counted as Redis counts it; `XCLAIM` and
+  `XAUTOCLAIM` make their consumer even when they claim nothing; `CONFIG SET stream-node-max-entries` and
+  `stream-node-max-bytes` take effect; `PING` in RESP2 subscribe mode answers `pong` as an array; `CLIENT LIST`'s
+  `idle` is the time since the client's last read; `EXEC` and a script judge every deadline at their start; and
+  client tracking invalidates a key that expired on a read, invalidates inside `EXEC` per command after the reply,
+  and empties its table once its last tracker leaves.
 - A change an idp or a search runtime refused because its journal could not be written (a full disk) stays refused:
   its records stayed behind in the journal's buffer, were written with the next change that could be, and were there
   after a restart -- an account refused was made, a deletion refused had happened.
@@ -1336,6 +1492,14 @@ Three more come with the fleet:
   loop that serves every other connection of the shard, for each first sign-in
   and each wrong password. It runs on a digest thread, as a drive's sign-in over
   FTP and SFTP does.
+- **A scanner that knows only the address learns no name** (see the refusals above): a TLS hello without the
+  runtime's name was handed its certificate, and with it the domain, of every runtime with TLS and `--domain`; a
+  plain HTTP request with any Host was answered or redirected. IMAP and POP3 greetings no longer name the host either
+  (SMTP's must). The manual says what a scanner still learns.
+- **An idp's issuer over plain http is this machine's alone** (see the refusals above): `--issuer` took any address
+  that began with `http://127.0.0.1`, a host of another domain included.
+- **A cache's glob runs in bounded time**: a pattern with more than 1000 runs of `*` matches nothing, Redis's nesting
+  limit, where one client's pattern ran in time exponential in them.
 
 ### Added
 
@@ -1461,6 +1625,73 @@ Three more come with the fleet:
 
 - A cache answers `ZADD ... INCR`, `CLIENT INFO` and `CLIENT LIST`, and `CLIENT SETNAME` keeps
   the name `CLIENT GETNAME` then answers.
+
+- A cache speaks the strings, lists and generic commands of Redis 8.12.2, checked reply for reply against
+  redis-server 8.12.2: `SET` with `EXAT`, `PXAT`, `IFEQ`, `IFNE`, `IFDEQ` and `IFDNE` and over a key of another type;
+  `GETEX`, `LCS`, `DELEX`, `DIGEST`, `INCREX`, `MSETEX` and `MSETNX`; `LPOS`, `LPUSHX`, `RPUSHX`, `LMPOP`, `LMOVEM`
+  and the blocking `BLMPOP`, `BLMOVE`, `BRPOPLPUSH` and `BLMOVEM`; `SORT` and `SORT_RO`; `COPY ... DB`, `MIGRATE`,
+  `BLESS` and `FLUSHALL`/`FLUSHDB ASYNC|SYNC`; bitmaps, HyperLogLog and GEO (`GEOADD` to `GEOSEARCHSTORE`); and
+  keyspace notifications (`notify-keyspace-events`) for every command in Redis's order, with Redis 8.12's subkey
+  channels for hash and set fields. Under `--shards` a `SORT ... STORE` across slots is refused, as Redis Cluster
+  refuses it.
+
+- A cache's sorted sets, streams and shard pub/sub answer as Redis 8.12 does: `BZMOVE`, `BZMPOP`, `ZDIFF`, `ZINTER`
+  and `ZUNION` with their `STORE` forms, `ZINTERCARD`, `ZMPOP`, `ZMSCORE`, `ZRANDMEMBER`, the `BYLEX` commands,
+  `ZRANGESTORE`, `ZRANK ... WITHSCORE` and the rest; `XDELEX`, `XACKDEL`, trimming with `KEEPREF`, `DELREF` and
+  `ACKED`, `XNACK`, `XREADGROUP ... CLAIM`, and `XADD IDMP|IDMPAUTO` with `XCFGSET` (a producer's ids kept for
+  `idmp-duration`, replicated and kept over a restart); `SSUBSCRIBE`, `SUNSUBSCRIBE` and `SPUBLISH`, and `PUBSUB`
+  gathered across shards.
+
+- A cache's server commands as Redis 8.12.2 has them: `COMMAND` (`INFO`, `LIST`, `GETKEYS` and
+  `GETKEYSANDFLAGS`) from its command table, `CONFIG` with Redis's parameters (`proto-max-bulk-len` and
+  `client-query-buffer-limit` read and set `--read-buffer`), `OBJECT ENCODING` with Redis's forms, limits and one-way
+  conversions, `DEBUG` with Redis's test hooks, `MEMORY`, `SLOWLOG` (with each entry's argument count and Redis's
+  entry limits), `LATENCY`, `MONITOR`, `MODULE`, and `INFO` with Redis 8.12's sections and fields, `errorstats`,
+  `keysizes` and `rdb_changes_since_last_save`, summed over the shards on the shared port. A command takes up to
+  1024 * 1024 arguments, as Redis does.
+
+- A cache's `CLIENT` (every subcommand: `KILL` with all filters, `PAUSE`/`UNPAUSE`, `NO-EVICT`, `NO-TOUCH`,
+  `UNBLOCK`, `SETINFO`, `REPLY`), `ACL` (users, passwords, commands, categories, key and channel patterns and
+  selectors, enforced on every command and a script's calls, with `ACL LOG` and `DRYRUN`), `FUNCTION` and
+  `FCALL`/`FCALL_RO` (libraries on the cache's Lua, kept with the dump and sent to followers), `EVAL_RO`,
+  `EVALSHA_RO`, `SCRIPT`, `HOTKEYS`, `BACKUP` and the read-only `CLUSTER` subcommands, as Redis 8.12 answers them,
+  on `--shards` too. A cache with only the default user pays nothing for them. Scripts find `cjson`, `cmsgpack` and
+  `struct` beside `bit`, as Redis's Lua carries them.
+
+- A cache's hash fields and set members carry deadlines of their own: `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+  `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`, `HGETDEL`, `HGETEX`, `HSETEX` and
+  `HIMPORT`; `SADDEX`, `SEXPIRE` and their kin for set members; and `SINTERCARD`, `SDIFFCARD` and `SUNIONCARD`. The
+  deadlines travel through `RENAME`, `COPY`, `SMOVE`, `DUMP`/`RESTORE`, snapshots, the journal and followers; a key
+  without them pays one flag test.
+
+- A cache answers `JSON.*` as Redis 8.12.2 (ReJSON) does: all 25 commands with both path syntaxes, filters,
+  functions and typed arrays, kept in the dump, replicated, admitted against `--maxmemory` and on `--shards`.
+
+- A cache's `FT.*` answers as Redis 8.12.2 does, over hashes and JSON documents: aliases, suggestions, spellcheck,
+  cursors, `FT.HYBRID`, `FT.PROFILE`, `FT.CONFIG` and the `search-*` parameters, the legacy verbs, all four query
+  dialects, `PHONETIC` (Double Metaphone) and Redis's error texts and reply shapes. Under `--shards` every shard
+  holds its part of each index and a search is scored by the whole index, as one shard scores it; each shard keeps
+  its own definitions file, so a first `FT.CREATE` on a persistent sharded cache no longer answers "Index already
+  exists".
+
+- A cache's Bloom and cuckoo filters, count-min sketches, top-k and t-digests (`BF.*`, `CF.*`, `CMS.*`, `TOPK.*` and
+  `TDIGEST.*`) as Redis 8.12's module answers them, with the same numbers from `BF.DEBUG`, `CF.SCANDUMP`,
+  `TOPK.LIST` and the quantiles, kept in the dump, carried by `DUMP`/`RESTORE` and the same on followers.
+
+- A cache's time series (`TS.*`) as Redis 8.12 answers them: compressed or plain chunks, retention, duplicate
+  policies, labels, compaction rules with every aggregator, `TS.MRANGE` and the other filters gathered from every
+  shard, kept in the snapshot and followed by replicas.
+
+- A cache's vector sets (`VADD`, `VSIM` and the rest of the `V*` commands, with `FILTER` expressions) as Redis 8.12
+  answers them, on an HNSW graph of its own whose scores agree with Redis's and which a follower, a restart and
+  `DUMP`/`RESTORE` hold the same; and the array type (`AR*` commands, sliced sparse and dense, with
+  `array-slice-size`, `array-sparse-kmax` and `array-sparse-kmin` per runtime).
+
+- A cache's `DUMP` and `RESTORE` speak Redis's RDB object format, so a payload moves both ways between it and Redis 8:
+  `RESTORE` reads every form RDB 1 to 17 has had and checks a payload as Redis does with `sanitize-dump-payload`.
+  `SYNC` and `PSYNC` make a link a Redis replica: an RDB snapshot and then every write's effect as Redis 8.12
+  propagates it, so a redis-server 8.12 made a replica of a cache loads it and follows. A sharded cache, a follower,
+  and a dataset with streams or module types refuse it with the reason.
 
 - **A search runtime keeps Meilisearch's dynamic search rules** (`/dynamic-search-rules`, with the experimental
   `dynamicSearchRules` on): rules made, changed, listed, deleted and cleared as Meilisearch's tasks `dsrUpdate`
@@ -2032,10 +2263,15 @@ Three more come with the fleet:
   `distinctAttribute` from the field's column instead of building a table of the whole index per search, looks for
   open tasks from the first unfinished one, and copies and parses a document write's body once.
 
-- A cache's `HELLO` and `INFO` name the Redis dialect they speak, 8.0.0, as their version, where
-  `HELLO` named socketley's own (INFO's `socketley_version` still does); and `AUTH` answers as a
-  Redis 8 without a password: the user `default` takes any password, another user is
-  `WRONGPASS`.
+- A cache's `HELLO`, `INFO` and a script's `redis.REDIS_VERSION` name the Redis dialect they speak, 8.12.2, as their
+  version, and `HELLO` names the server `redis`, so clients that choose by them (redis-py's client-side cache,
+  `XGROUP`'s lag) take Redis 8's paths; `HELLO` named socketley's own version before (INFO's `socketley_version`
+  still does). `AUTH` signs in a user of `ACL` and refuses a password the default user does not have (see the
+  refusals above); another user's wrong password is `WRONGPASS`.
+- A cache reads RESP requests as Redis reads them: an empty or negative array is nothing, an inline line ends at a
+  bare newline and decodes its quotes and escapes (`SET k "a b"` sets `a b`), and each protocol error is named in
+  Redis's words. Expired keys are swept every 100 ms, as Redis's `hz` does, and `DEBUG SET-ACTIVE-EXPIRE 0` leaves
+  them to expire when they are looked up.
 
 - A cache's stream commands answer as Redis 8.0 does, where they answered as 7.0:
   `XINFO CONSUMERS` names each consumer's `inactive` time and `XINFO STREAM FULL`
@@ -2105,6 +2341,29 @@ Three more come with the fleet:
   `--forward` is refused on a public address: make two runtimes, the resolver on a private one.
 - A dns runtime's TCP connections now inherit keepalive (60/10/3) from their listener, so a client that vanished is
   reaped instead of holding a connection until the idle sweep.
+
+- A search runtime keeps a new index in one partition, which every shard reads, unless a `--schema` line's
+  `partitions=` or `search-repartition` splits it: with `--shards 4` each search walked the words of four partitions,
+  and now answers about three times the searches a second. An index made before keeps its partitions, and
+  `search-repartition <runtime> <index> 1` moves it over at the cost of one rewrite. A document read is answered by
+  the shard that took it, where every one went to shard 0, and `stats` gains `partitions_written`.
+- A storage keeps a small object (a known size up to 64 KiB, neither encrypted nor versioned) as a record in its
+  bucket's segment log, where each was a file of its own written, renamed into place and synced with its folder: a
+  PUT shares one sync with the others waiting and makes no file. A GET reads the record where it lies, a body a drive
+  changes in place moves to a file first, a log is compacted once more than half of it is dead, and a start checks
+  every record. A deleted bucket leaves the disk while the runtime runs, where it waited in `.trash` for the next
+  start.
+- A mail runtime's IMAP and POP3 greetings no longer name the host, and a connection refused under memory pressure is
+  told `421 4.3.0 ... out of memory, try again later`, where it was told `421 4.7.0 ... too many connections from
+  <ip>` and sent its admin looking for a limit that was not there.
+- The daemon and its workers raise their open-file soft limit to the hard one (at most 1,048,576), where they raised
+  it by 8,192: under a soft limit of 2,048 an SMB session holding its 16,384 opens left no descriptor for the next
+  connection, whose NEGOTIATE went unanswered for 120 s. Every program the daemon starts (an `add` runtime, a
+  program a runtime starts, the daemon's own re-exec for an update) gets the old limit back.
+- A runtime's shards are placed one per physical core and L3 group first and on a core's second thread last, as the
+  machine's topology in sysfs says, where they took `SOCKETLEY_CPUS` in its order and two shards could share a core
+  while others stood idle; and no two runtimes' shard 0 share a CPU while one is free (a mail of four shards beside a
+  storage of four takes 1.3 times the messages).
 
 ### Fixed
 
@@ -2259,6 +2518,107 @@ Three more come with the fleet:
 
 A stream is refused without `--users`, `--keys`, `--idp`, `--ca` or `--anonymous`, `--idp` without `--idp-audience`, and
 refuses `--listen` and `--lua`.
+
+### Performance
+
+- The release packages for amd64 are built with profile-guided optimization from the tree's own training
+  (`scripts/pgo/`), which drives every runtime type the way its clients do: instructions per request fall by about
+  15-25 % on storage, search, db and a pipelined cache, 12-19 % on mcp and mqtt, 5-10 % on web, about 29 % on metrics
+  and 1-4 % on mail.
+- The event loop has one rule for spinning in every runtime: a quiet turn watches the kernel's task-work flag in
+  shared memory for at most half a microsecond, only while two spins in three find work, never on a core another
+  thread waits for and never longer than the loop worked. Under an even load on a few connections the loop spent 2.1
+  times the CPU of one that only sleeps (157 ms against 74 ms for 200,000 messages); now the same (77 against 76).
+  Each entry into the ring carries every queued submission and a turn's task work comes in with them: an mqtt QoS 1
+  fan-out 1,090 -> 767 cycles a delivery, a stream's produce on four shards of one core 4.61 -> 0.53 ring entries a
+  request.
+- Disk and file work: a read, poll or timer of the loop takes no allocation (three before); one gate per ring decides
+  by the time the calls take what runs on the loop (creates, renames, short writes, a stream's appends), so a slow
+  disk sends them to the kernel's workers for 100 ms at a time, doubling while it stays slow, where a stream punted
+  every append for ten seconds after one slow write; a socket that sends files stays non-blocking, so sendfile sets
+  no flags around itself (a web asset of 64 KiB 5.02 -> 2.09 syscalls a request); a kept outbound connection is
+  watched for its close instead of asked by a `recv` before each reuse.
+- TLS 1.3 servers prefer AES-128-GCM, where OpenSSL puts AES-256 first, and send one session ticket where it sends
+  two; a client that offers only AES-256 or ChaCha20 is served as before. A full handshake 2.82 M -> 2.34 M
+  instructions, a resumed one 16 % fewer. A record no longer touches OpenSSL's error queue before it is read or
+  written.
+- cache: a plain `GET` or `SET` is served in a lane of its own, eight commands looked ahead with their keys
+  prefetched: 1,049 -> 504 instructions a `GET` and 1,195 -> 625 a `SET` on one shard, 3,054 -> 1,361 and 3,327 ->
+  1,485 summed over four shards. Every other command hashes its name once and reads a bulk length in one pass (`SADD`,
+  `HSET`, `ZADD`, `LPOP` 4-15 % fewer instructions), and a bulk reply is written in one step (`LRANGE` of 100 14,569
+  -> 12,778).
+- cache: a sorted set past its packed form is a B+tree of 64-key nodes counted by subtree, not a skiplist: a `ZADD`
+  into a million members 5,561 -> 4,582 instructions and 6,828 -> 4,345 cycles, a `ZRANK` 45 % and a `ZRANGE` of ten
+  81 % less time, for about 7 bytes a member more. `FT.SEARCH` of 1,000 hits for a page of ten 56.4 -> 31.8 us of
+  CPU.
+- cache with `--shards`: a command for another shard's key reaches its owner as a parsed record, which the owner runs
+  without reading RESP, and a key's slot is found without `memchr`; a shard far busier than its siblings for three
+  ticks hands the connections of its keys to idle ones, which then send it only the commands: 250 connections on one
+  key at `--shards 4` get 1.8 to 2 times the `LPUSH`, `LPOP`, `SADD`, `HSET` and `ZADD` a second.
+- server: a Lua `on_http_request` builds its request and reads its reply through Lua's own API, 18,768 -> 12,683 user
+  instructions a request; a WebSocket echo goes into the write queue without a string made per message. client: a
+  line consumed over TCP 119 -> 112 instructions.
+- storage drives: under `--fsync interval` or `never` an SMB commit, delete-on-close or rename no longer syncs the
+  whole filesystem within 5 ms: an SMB put of 4 KiB files 12.7 M -> 1.95 M instructions a file (65 -> 1,193 files a
+  second); callbacks moved rather than copied, shared metadata and audit lines gathered for 20 ms take a further
+  1.54 M -> 1.20 M instructions and 976 -> 521 allocations a file. A WebDAV `PROPFIND` of 100 files 1.39 M -> 0.61 M
+  instructions and 868 -> 59 allocations, a WebDAV `PUT` 137 k -> 120 k; SFTP's packets are sealed where their bytes
+  lie with cipher contexts keyed once, and its backlog is sent without moving it down per window: a get 10 % fewer
+  instructions and 334 -> 68 allocations a MB. A WebDAV folder `MOVE` renames 512 keys at a time: 10,001 files in
+  3.7 s where they took 30.9 s.
+- storage: a small `PUT` as a record of its bucket's log takes about 204 k instructions, 0.03 syncs and 0.6 syscalls
+  where a file took 1,033 k, 2.06 and 9-10. A `GET` of another shard's object reads it where the owner said it lies,
+  without a 64 KiB buffer cleared each time (4 KiB among 50,000 objects 98.4 k -> 84.2 k instructions); a change is
+  dropped only on the shards that hold its key, so a `PUT` of keys read on other shards at `--shards 4` takes 452 k ->
+  270 k instructions and 21.9 k -> 66.3 k a second.
+- stream: a produce request decodes into the last one's room, parks its wait for durability in a slot and answers in
+  place: 8.79 -> 1.65 allocations a request, 1,142 -> 989 instructions a record in batches of 100; with the disk gate,
+  produce of one record a request 341 k -> 388 k a second on one shard and 996 k -> 1.19 M on four.
+- mqtt: a QoS 0 fan-out to 100 subscribers 1,516 -> 565 instructions a delivery (the bytes built once a message), a
+  QoS 1 fan-out to 50 3,663 -> 2,260 (sessions reach their connections without a lookup, an acknowledgement read into
+  a small head), a fan-in from 16 publishers 3,447 -> 2,367 (a PUBLISH read straight into its message, a connection
+  written once a dispatch); between shards a publisher's run on one topic goes as one frame.
+- mail: SMTP about 9.9 M -> 3.8 M instructions a 64 KiB message and 1.75 M -> 1.26 M a 4 KiB one (the search filter
+  built in one pass, headers read in one pass, the spool's buffers reused), an IMAP `FETCH` of every header of 1,000
+  messages 84.7 k -> 73.0 k. A user's journal is written without lock or stat where one shard is its only writer
+  (13.9-16.6 -> 9.0-9.2 syscalls a message on one shard), and a turn's deliveries to a user share one write: SMTP into
+  four shards 1.46 times the messages a second.
+- idp: the shards of a runtime share four hashing slots, and one hasher a slot answers the password checks of every
+  shard in batches, its answer waited for on the asking loop's own ring: sign-in on four shards 138 -> 184-196 a
+  second, as on one. The attempts in flight are counted in memory the shards share, so a sign-in sends no word to the
+  other shards; scrypt's tables are kept, cleared, for the next hash rather than mapped fresh each time.
+- db: a loop spins between requests only where that pays, 4.39 -> 0.59 syscalls and 34,487 -> 27,713 instructions a
+  read by id; a shard following another's log reads only the indexed fields of a record; with `--shards` the reading
+  shard shapes a single-document write before shard 0 takes it, 1.10 times the writes to one hot document.
+- mcp: a `tools/call` 79,699 -> 60,178 instructions and 32 -> 11 allocations (a tool's schema read once, the request
+  read in place, its arguments pushed into Lua from the parsed JSON); one returning 16 KiB 252,414 -> 83,419 (JSON
+  escaped sixteen bytes at a time), a `resources/read` of 1 KiB 57,546 -> 44,606.
+- web: a gzip copy is made only for a client that takes gzip, 31,809 -> 21,407 instructions a request over 10,000
+  pages of 4 KiB; a path found missing is remembered while the tree is watched, a `404` 25,829 -> 22,213 instructions
+  and 1.03 -> 0.03 syscalls.
+- metrics: a scrape's lines are matched by position to last time's series, decimals read in one multiply and samples'
+  bits written a word at a time: about half the instructions a sample (2,213 -> 1,079).
+- dns: each zone has a flat index of its names, 10-12 % fewer cycles an answer; a TCP answer goes through the ring,
+  0.43 -> 0.004 syscalls.
+- sync: a path is opened beneath the folder in one call and a file of up to 8 KiB sent with its head: a first copy of
+  10,000 files of 4 KiB 182 k -> 129 k instructions and 21.8 -> 13.2 syscalls a file (10,619 -> 16,541 files a
+  second); an outbound answer's head is read once and S3 signing builds no temporaries, 82.4 -> 42.4 allocations a
+  changed file.
+- tunnel: a relayed byte is copied once a hop where it was copied three times, 44 % fewer user cycles and 10 % more
+  throughput; a credit grant reads the link's round trip once a millisecond, not on each grant.
+- mesh: a node's TUN device is polled and read until empty, so TCP through the mesh takes 21.6 M -> 11.1 M
+  instructions and 3,580 -> 133 syscalls a MB; the DERP relay finds a packet's destination by its key's bytes, 2-4 %
+  fewer instructions a packet.
+- search: text of ASCII is cut into words by table, 470 k -> 201 k instructions a document indexed (34 k -> 55 k
+  documents a second); facets are counted from rows of bits and an empty query's page taken off its candidates as a
+  set, 864 k -> 346 k instructions a faceted, filtered search (11.4 k -> 50 k a second). A batch's documents are cut on
+  several threads, a large one built as up to four segments, and merges run on a lane of their own.
+- sql: a range relation against a value no row changes is checked on a row's stored bytes, 6,100 -> 182 instructions
+  a row of a sequential scan; a GiST range entry carries its span, `&&` 6.11 M -> 0.90 M instructions a query; KNN
+  over points starts at the point's cells, 1.25 M -> 0.30 M instructions and 12.4 k -> 37.3 k queries a second;
+  `range_agg` 2,317 -> 966 instructions a row, a `LANGUAGE lua` operator 1,847 -> 819 a call, `pgbench -S` 62,871 ->
+  58,798 a query. A PL/pgSQL loop of integer steps runs over registers, `FOR ... s := s + i` 53,289 -> 108
+  instructions a turn.
 
 ## [0.2.1] - 2026-11-17
 
