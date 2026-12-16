@@ -2872,6 +2872,8 @@ private:
             return;
         }
 
+        // The heap's bounds at the read buffer for every type, as --read-buffer sets them; a runtime may set its own.
+        heap_trim::pin(m_rt->get_read_buffer());
         if (!m_rt->start(m_loop))
         {
             LOG_ERROR("proxy worker: proxy failed to start");

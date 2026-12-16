@@ -4,6 +4,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -31,6 +32,17 @@ inline std::string_view label_value(const label_set& ls, std::string_view name)
         if (l.name == name)
             return l.value;
     return {};
+}
+
+// A buffer a query reuses is kept up to this; past it, it is given back at the query's end, so one month of raw
+// samples read once is not held for good.
+inline constexpr size_t scratch_keep = 1u << 20;
+
+template <class T>
+void shed(std::vector<T>& v)
+{
+    if (v.capacity() * sizeof(T) > scratch_keep)
+        std::vector<T>().swap(v);
 }
 
 struct sample
@@ -126,6 +138,8 @@ public:
     virtual void samples(uint32_t id, int64_t mint, int64_t maxt, std::vector<sample>& out) = 0;
     // Whether samples() may be called from several threads at once, while nothing is appended.
     virtual bool concurrent_samples() const { return false; }
+    // The buffers its reads reuse given back where they grew past scratch_keep, once a query is answered.
+    virtual void shed_scratch() {}
 
     // The step of the coarsest tier no coarser than `resolution` that still holds data back to `mint`; 0 is raw.
     virtual int64_t tier_for(int64_t mint, int64_t resolution) const = 0;

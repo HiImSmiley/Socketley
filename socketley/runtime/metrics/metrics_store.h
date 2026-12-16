@@ -117,6 +117,7 @@ public:
     void samples(uint32_t id, int64_t mint, int64_t maxt, std::vector<sample>& out) override;
     // A read keeps its walk of the head in a buffer of its thread, and blocks are read-only once written.
     bool concurrent_samples() const override { return true; }
+    void shed_scratch() override;
     int64_t tier_for(int64_t mint, int64_t resolution) const override;
     void aggregates(uint32_t id, int64_t step, int64_t mint, int64_t maxt, std::vector<agg_point>& out) override;
     void label_names(std::vector<std::string>& out) const override;

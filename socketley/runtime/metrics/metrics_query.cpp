@@ -18,6 +18,27 @@ struct query_engine::scratch : eval_scratch
 namespace
 {
 
+// The query's buffers and its source's given back where they grew past scratch_keep, however the query ends.
+struct shed_at_end
+{
+    eval_scratch& sc;
+    series_source& src;
+    ~shed_at_end()
+    {
+        shed(sc.samples);
+        shed(sc.points);
+        shed(sc.row);
+        shed(sc.qbuf);
+        shed(sc.resets);
+        src.shed_scratch();
+    }
+};
+
+}   // namespace
+
+namespace
+{
+
 const expr_node& unparen(const expr_node& e)
 {
     const expr_node* n = &e;
@@ -103,6 +124,7 @@ bool query_engine::eval_instant(const prepared_query& query, int64_t t_ms, query
     }
     try
     {
+        const shed_at_end shed_later{*m_scratch, m_source};
         evaluator ev(m_source, m_limits, m_stats, *m_scratch, t_ms, t_ms, 0);
         const expr_node& top = unparen(*e);
         out.t = t_ms;
@@ -193,6 +215,7 @@ bool query_engine::eval_range(std::string_view query, int64_t start_ms, int64_t 
     }
     try
     {
+        const shed_at_end shed_later{*m_scratch, m_source};
         evaluator ev(m_source, m_limits, m_stats, *m_scratch, start_ms, end_ms, step_ms);
         value v = ev.eval(*e);
         out.kind = result_kind::matrix;

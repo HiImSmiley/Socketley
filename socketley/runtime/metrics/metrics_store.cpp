@@ -1807,6 +1807,16 @@ void store::samples(uint32_t id, int64_t mint, int64_t maxt, std::vector<sample>
     m->read_samples(id, mint, maxt, out);
 }
 
+void store::shed_scratch()
+{
+    shed(m->agg_pts);
+    shed(m->fold_raw);
+    for (auto& v : m->fold_tmp)
+        shed(v);
+    for (auto& v : m->fold_finer)
+        shed(v);
+}
+
 int64_t store::tier_for(int64_t mint, int64_t resolution) const
 {
     int64_t best = 0;

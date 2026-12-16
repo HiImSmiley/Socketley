@@ -1,8 +1,10 @@
 #pragma once
 // The heap a burst freed handed back to the kernel, at most once a minute and only where enough of it lies idle, as
 // glibc keeps freed memory below the top of its arenas for the process that freed it.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <malloc.h>
 #include <system_error>
@@ -12,6 +14,20 @@ namespace heap_trim
 {
 
 inline constexpr size_t idle_floor = 4u << 20;
+
+// A block up to `bytes` kept in the heap, one past it mapped and unmapped, and free room past it at an arena's top handed
+// back at the free: glibc would raise both bounds to the largest block freed, and malloc_trim does not shrink the top of
+// another thread's arena, so a worker kept 8 MB its thread had freed (a metrics runtime, 2026-12-16).
+inline void pin(size_t bytes)
+{
+#if defined(__GLIBC__)
+    const int b = static_cast<int>(std::min<size_t>(bytes, INT_MAX));
+    mallopt(M_MMAP_THRESHOLD, b);
+    mallopt(M_TRIM_THRESHOLD, b);
+#else
+    (void)bytes;
+#endif
+}
 
 inline void tick(std::chrono::steady_clock::time_point now)
 {

@@ -26,6 +26,7 @@
 #include "runtime/metrics/metrics_query.h"
 #include "runtime/metrics/metrics_store.h"
 #include "shared/util/build_cost.h"
+#include "shared/util/heap_trim.h"
 
 using namespace socketley::metrics;
 namespace fs = std::filesystem;
@@ -1456,6 +1457,8 @@ TEST_CASE("perf: RAM for 2000 series after a day of 10s samples")
 
 TEST_CASE("perf: 30 days of one series through the 5m tier")
 {
+    // The heap's bounds as a worker sets them, so what a query gives back leaves the process.
+    heap_trim::pin(1u << 20);
     {
         tmpdir d;
         store s;
@@ -1499,6 +1502,7 @@ TEST_CASE("perf: 30 days of one series through the 5m tier")
         // What a 30-day Grafana panel at a one-hour step costs, through the tiers and raw.
         query_engine with(s), without(s);
         without.limits().use_tiers = false;
+        const long anon0 = status_kb("RssAnon");
         for (const char* q : {"one", "avg_over_time(one[1h])", "rate(one[5m])", "rate(one[1h])"})
         {
             double best[2] = {1e30, 1e30};
@@ -1517,6 +1521,13 @@ TEST_CASE("perf: 30 days of one series through the 5m tier")
                         static_cast<long long>(month_days), q, best[0], static_cast<unsigned long long>(read[0]),
                         best[1], static_cast<unsigned long long>(read[1]));
         }
+        // A month of raw samples read is given back once the query is answered, not kept for the next (8 MB in a
+        // metrics worker, 2026-12-16).
+        const long kept_kb = status_kb("RssAnon") - anon0;
+        std::printf("[perf] the queries kept %ld KB\n", kept_kb);
+#ifdef NDEBUG
+        CHECK(kept_kb < 1024);
+#endif
     }
 }
 

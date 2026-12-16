@@ -1,9 +1,9 @@
-#include <malloc.h>
 #include <climits>
 #include "runtime_instance.h"
 #include "process_identity.h"
 #include "stats_text.h"
 #include "../net/bind_address.h"
+#include "../util/heap_trim.h"
 #include "../net/dns_cache_reads.h"
 #include "../net/endpoint.h"
 #include "../net/mesh_whois.h"
@@ -1603,10 +1603,7 @@ void runtime_instance::set_read_buffer(size_t bytes)
     // heap it never reuses.
     if (in_worker_process())
     {
-        const int want = static_cast<int>(
-            std::min<size_t>(m_read_buffer, static_cast<size_t>(INT_MAX)));
-        mallopt(M_MMAP_THRESHOLD, want);
-        mallopt(M_TRIM_THRESHOLD, want);
+        heap_trim::pin(m_read_buffer);
     }
 }
 size_t runtime_instance::get_read_buffer() const { return m_read_buffer; }
