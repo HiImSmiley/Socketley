@@ -606,29 +606,46 @@ struct process_usage
     // memory instead over-reports by the binary's resident size for every shard past the first -- measured on a live
     // daemon of ten runtimes in seventeen processes, 289 MB against the 136 MB the machine was actually holding.
     uint64_t memory_bytes{0};
+    // The files its processes map, by their share: the binary and data files, pages the kernel drops when it needs them.
+    uint64_t mapped_bytes{0};
     uint32_t processes{0};
 };
 
-// The process's share of every page it has resident, from smaps_rollup's Pss, in bytes; 0 where the kernel does not
-// offer it. Reading it walks the page tables, which costs about ten times a read of /proc/<pid>/stat -- measured, 356
-// against 25 microseconds a process -- and is taken at the same cadence as the rest rather than per request.
-static uint64_t proportional_bytes(pid_t pid)
+// The process's share of the pages it holds itself (smaps_rollup's Pss_Anon and Pss_Shmem) and of the files it maps
+// (Pss_File), in bytes; a kernel without the split counts its whole Pss as held. Reading it walks the page tables,
+// which costs about ten times a read of /proc/<pid>/stat -- measured, 356 against 25 microseconds a process -- and is
+// taken at the same cadence as the rest rather than per request.
+struct proportional
+{
+    uint64_t held{0};
+    uint64_t mapped{0};
+};
+
+static proportional proportional_bytes(pid_t pid)
 {
     char path[48];
     std::snprintf(path, sizeof path, "/proc/%d/smaps_rollup", static_cast<int>(pid));
     FILE* f = std::fopen(path, "re");
     if (!f)
-        return 0;
+        return {};
     char line[256];
-    uint64_t kb = 0;
+    uint64_t pss = 0, anon = 0, shmem = 0, file = 0;
+    bool split = false;
+    const auto field = [&](const char* name, size_t n, uint64_t& to) {
+        if (std::strncmp(line, name, n) != 0)
+            return false;
+        to = std::strtoull(line + n, nullptr, 10);
+        return true;
+    };
     while (std::fgets(line, sizeof line, f))
-        if (std::strncmp(line, "Pss:", 4) == 0)
-        {
-            kb = std::strtoull(line + 4, nullptr, 10);
-            break;
-        }
+    {
+        if (field("Pss_Anon:", 9, anon))
+            split = true;
+        else if (!field("Pss:", 4, pss) && !field("Pss_File:", 9, file))
+            field("Pss_Shmem:", 10, shmem);
+    }
     std::fclose(f);
-    return kb * 1024;
+    return split ? proportional{(anon + shmem) * 1024, file * 1024} : proportional{pss * 1024, 0};
 }
 
 // Resident pages from /proc/<pid>/statm, a read a tenth the cost of smaps_rollup's walk; 0 when it cannot be read.
@@ -651,7 +668,7 @@ struct pss_cache
 {
     struct entry
     {
-        uint64_t pss{0};
+        proportional pss;
         uint64_t resident{0};
         std::chrono::steady_clock::time_point read_at;
     };
@@ -666,13 +683,13 @@ static pss_cache& pss()
 }
 
 // A process the last sample did not see, a runtime started since, is read now and kept until the next.
-static uint64_t cached_pss(pid_t pid)
+static proportional cached_pss(pid_t pid)
 {
     auto& c = pss();
     std::lock_guard<std::mutex> lk(c.mu);
     if (const auto it = c.by_pid.find(pid); it != c.by_pid.end())
         return it->second.pss;
-    const uint64_t b = proportional_bytes(pid);
+    const proportional b = proportional_bytes(pid);
     c.by_pid.emplace(pid, pss_cache::entry{b, resident_pages(pid), std::chrono::steady_clock::now()});
     return b;
 }
@@ -717,7 +734,9 @@ static void add_process_usage(pid_t pid, process_usage& u)
     u.cpu_seconds += static_cast<double>(st.utime + st.stime) / static_cast<double>(tick > 0 ? tick : 100);
     u.rss_bytes += st.rss_pages > 0 ? static_cast<uint64_t>(st.rss_pages) * static_cast<uint64_t>(page > 0 ? page : 4096)
                                     : 0;
-    u.memory_bytes += cached_pss(pid);
+    const proportional p = cached_pss(pid);
+    u.memory_bytes += p.held;
+    u.mapped_bytes += p.mapped;
     ++u.processes;
 }
 
@@ -739,6 +758,8 @@ static void append_usage_json(std::string& out, const process_usage& u)
     json_append_uint(out, u.rss_bytes);
     out += ",\"memory_bytes\":";
     json_append_uint(out, u.memory_bytes);
+    out += ",\"mapped_bytes\":";
+    json_append_uint(out, u.mapped_bytes);
     out += ",\"processes\":";
     json_append_uint(out, u.processes);
 }
@@ -1075,7 +1096,7 @@ constexpr family daemon_info{"socketley_daemon_info", kind::gauge, "The daemon t
 constexpr family daemon_cpu{"socketley_daemon_cpu_seconds_total", kind::counter,
                             "CPU time of the daemon's own process, user and system."};
 constexpr family daemon_memory{"socketley_daemon_memory_bytes", kind::gauge,
-                               "What the daemon's own process costs the machine, a shared page counted by its share."};
+                               "What the daemon's own process holds, its files' pages not counted, a shared page by its share."};
 constexpr family runtimes_total{"socketley_runtimes_total", kind::gauge, "Total number of runtimes."};
 constexpr family runtimes_running{"socketley_runtimes_running", kind::gauge, "Number of running runtimes."};
 constexpr family connections_total{"socketley_connections_total", kind::counter, "Total connections accepted."};
@@ -1104,8 +1125,8 @@ constexpr family rt_cpu{"socketley_runtime_cpu_seconds_total", kind::counter,
 constexpr family rt_rss{"socketley_runtime_resident_memory_bytes", kind::gauge,
                         "Resident memory of a runtime's processes, a page shared between shards counted once per shard."};
 constexpr family rt_memory{"socketley_runtime_memory_bytes", kind::gauge,
-                           "What a runtime costs the machine: a page it shares counted by the share it holds of it, so "
-                           "the sum over the runtimes is the memory they hold between them."};
+                           "What a runtime holds, its files' pages not counted: a page it shares counted by the share it "
+                           "holds of it, so the sum over the runtimes is the memory they hold between them."};
 constexpr family rt_cg_memory{"socketley_runtime_cgroup_memory_bytes", kind::gauge,
                               "Memory the kernel charges a runtime's cgroup, its page cache included."};
 constexpr family rt_cg_memory_anon{"socketley_runtime_cgroup_anon_bytes", kind::gauge,
@@ -1383,7 +1404,7 @@ std::string metrics_endpoint::build_json_overview() const
     // The daemon and every runtime's processes, with the CPUs online so that a reader can say what share of the host it is.
     append_usage_json(j, usage_of(pids));
     j += ",\"daemon_memory_bytes\":";
-    json_append_uint(j, cached_pss(::getpid()));
+    json_append_uint(j, cached_pss(::getpid()).held);
     j += ",\"cpus\":";
     json_append_uint(j, static_cast<uint64_t>(std::max(1L, ::sysconf(_SC_NPROCESSORS_ONLN))));
     j += "}";

@@ -732,8 +732,9 @@ function table(list) {
       el('td', { class: 'num', text: count(r.msg_s || 0) + '/s' }),
       el('td', { class: 'num', text: rate(r.in_s || 0) + ' · ' + rate(r.out_s || 0) }),
       el('td', { class: 'num', text: (r.cpu_p || 0).toFixed(1) + ' %' }),
-      // What the runtime costs the machine, every shard of it: a page it shares counted by the share it holds.
-      el('td', { class: 'num', title: r.processes > 1 ? human(r.rss_bytes || 0) + ' resident over ' + r.processes + ' shards' : '',
+      // What the runtime holds, every shard of it, a shared page by its share; the files it maps are only in the hover.
+      el('td', { class: 'num', title: r.state !== 'running' ? '' : [r.mapped_bytes ? '+ ' + human(r.mapped_bytes) + ' of files mapped (the binary, data files), which the kernel drops when it needs the room' : '',
+                 r.processes > 1 ? human(r.rss_bytes || 0) + ' resident over ' + r.processes + ' shards' : ''].filter(Boolean).join('\n'),
                  text: r.state === 'running' ? human(r.memory_bytes || 0) : '—' }),
       el('td', {}, el('div', { class: 'acts', style: 'justify-content:flex-end' }, openLink(r.name, true), ...controls(r, true)))));
   }
@@ -772,7 +773,7 @@ async function detail(full) {
     tile('download', 'In', rate(r.in_s || 0), human(r.bytes_in) + ' since start', line(n, 'in', rate)),
     tile('upload', 'Out', rate(r.out_s || 0), human(r.bytes_out) + ' since start', line(n, 'out', rate)),
     tile('cpu', 'CPU', pct(r.cpu_p || 0), r.processes + ' process' + (r.processes === 1 ? '' : 'es'), line(n, 'cpu', pct)),
-    tile('gauge', 'Memory', human(r.memory_bytes), 'held, every shard', line(n, 'rss', exact, true)));
+    tile('gauge', 'Memory', human(r.memory_bytes), 'held, every shard' + (r.mapped_bytes ? ' · ' + human(r.mapped_bytes) + ' files mapped' : ''), line(n, 'rss', exact, true)));
   if (!full && shown.stamp && Date.now() - shown.stamp > 5000) statsText(r.name);
   tailInto($('#dLog'), shown, r.name, 300);
   if (r.state === 'failed' && why[r.name]) H.append(el('div', { id: 'dWhy', class: 'panel', style: 'border-color:rgba(251,88,118,.4)' }, el('h3', {}, ico('info'), el('span', { text: 'Why it failed' })), el('div', { class: 'kv' }, el('div', { class: 'k', text: new Date(why[r.name].at).toLocaleString() }), el('div', { class: 'v', text: clean(why[r.name].text) }))));

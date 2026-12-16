@@ -204,6 +204,10 @@ print("rss_positive=%s" % (rts["m_one"]["rss_bytes"] > 0 and rts["m_shards"]["rs
 print("memory_held=%s" % (0 < rts["m_one"]["memory_bytes"] <= rts["m_one"]["rss_bytes"]
                           and rts["m_shards"]["memory_bytes"] < rts["m_shards"]["rss_bytes"]
                           and 0 < ov["memory_bytes"] <= ov["rss_bytes"]))
+# The files a runtime maps, its binary first, are counted apart from what it holds, never in it as well.
+one = rts["m_one"]
+print("mapped_apart=%s" % (one.get("mapped_bytes", 0) > 0 and ov.get("mapped_bytes", 0) > 0
+                           and one["memory_bytes"] + one["mapped_bytes"] <= one["rss_bytes"] + (1 << 20)))
 print("overview_processes=%s children=%d" % (ov["processes"], len(kids)))
 total = cpu(daemon) + sum(cpu(k) for k in kids)
 print("overview_cpu_close=%s" % (abs(ov["cpu_seconds"] - total) <= 0.05 + 0.02 * len(kids)))
@@ -215,6 +219,7 @@ case "$USAGE" in *"one_processes=1"*) ok ;; *) bad "a runtime counts its one pro
 case "$USAGE" in *"shards_processes=2"*) ok ;; *) bad "a runtime of two shards counts two processes" "$USAGE" ;; esac
 case "$USAGE" in *"stopped_processes=0"*) ok ;; *) bad "a stopped runtime counts none" "$USAGE" ;; esac
 case "$USAGE" in *"rss_positive=True"*) ok ;; *) bad "a running runtime's resident memory is read" "$USAGE" ;; esac
+case "$USAGE" in *"mapped_apart=True"*) ok ;; *) bad "the files a runtime maps are counted apart from what it holds" "$USAGE" ;; esac
 case "$USAGE" in *"memory_held=True"*) ok ;; *) bad "what a runtime costs the machine counts a shared page once, not once per shard" "$USAGE" ;; esac
 case "$USAGE" in *"overview_processes=4 children=3"*) ok ;; *) bad "the overview counts the daemon and every shard" "$USAGE" ;; esac
 case "$USAGE" in *"overview_cpu_close=True"*) ok ;; *) bad "the overview's CPU time is that of the daemon and its children" "$USAGE" ;; esac

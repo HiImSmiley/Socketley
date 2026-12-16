@@ -67,7 +67,7 @@ Returns a JSON object with high-level daemon statistics:
 }
 ```
 
-**cpu_seconds** is the user and system CPU time of the daemon and of every process its runtimes run in, read from **/proc**. The change between two readings, over the time between them, is the CPU used. **rss_bytes** is the sum of their resident memory, which counts a page shared between shards once per shard. **memory_bytes** is what they cost the machine: each shared page is counted by the share of it that each process holds (the kernel's Pss). So the runtimes' figures add up to the memory they hold between them. **processes** is how many processes there are, and **cpus** is the number of CPUs online.
+**cpu_seconds** is the user and system CPU time of the daemon and of every process its runtimes run in, read from **/proc**. The change between two readings, over the time between them, is the CPU used. **rss_bytes** is the sum of their resident memory, which counts a page shared between shards once per shard. **memory_bytes** is the memory they hold themselves, without the files they map: each shared page is counted by the share of it that each process holds (the kernel's Pss_Anon and Pss_Shmem). So the runtimes' figures add up to the memory they hold between them. **mapped_bytes** is their share of the files they map (Pss_File): the binary, and a runtime's data files read through mmap, pages the kernel drops when it needs the room. **processes** is how many processes there are, and **cpus** is the number of CPUs online.
 
 ### `GET /api/runtimes`
 

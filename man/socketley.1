@@ -33514,9 +33514,13 @@ The change between two readings, over the time between them, is the CPU used.
 is the sum of their resident memory, which counts a page shared between shards
 once per shard.
 .B memory_bytes
-is what they cost the machine: each shared page is counted by the share of it
-that each process holds (the kernel's Pss).
+is the memory they hold themselves, without the files they map: each shared
+page is counted by the share of it that each process holds (the kernel's
+Pss_Anon and Pss_Shmem).
 So the runtimes' figures add up to the memory they hold between them.
+.B mapped_bytes
+is their share of the files they map (Pss_File): the binary, and a runtime's
+data files read through mmap, pages the kernel drops when it needs the room.
 .B processes
 is how many processes there are, and
 .B cpus
@@ -37567,8 +37571,8 @@ are
 .B socketley_runtime_resident_memory_bytes
 (resident memory, with a shared page counted once per shard) and
 .B socketley_runtime_memory_bytes
-(what the runtime costs the machine, with a shared page counted by the share it
-holds). The daemon's own metrics are
+(what the runtime holds, the files it maps not counted, with a shared page
+counted by the share it holds). The daemon's own metrics are
 .B socketley_daemon_cpu_seconds_total
 and
 .BR socketley_daemon_memory_bytes .
