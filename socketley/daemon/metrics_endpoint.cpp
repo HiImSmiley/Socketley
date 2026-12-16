@@ -621,13 +621,32 @@ struct proportional
     uint64_t mapped{0};
 };
 
+// statm's resident pages less its shared (file and shmem) ones, for a process whose smaps_rollup the daemon may not
+// read: a shield or mesh worker holds CAP_BPF or CAP_NET_ADMIN in effect, which the daemon keeps out of its own.
+static proportional resident_split(pid_t pid)
+{
+    char path[48];
+    std::snprintf(path, sizeof path, "/proc/%d/statm", static_cast<int>(pid));
+    FILE* f = std::fopen(path, "re");
+    if (!f)
+        return {};
+    unsigned long long size = 0, resident = 0, shared = 0;
+    const int got = std::fscanf(f, "%llu %llu %llu", &size, &resident, &shared);
+    std::fclose(f);
+    static const long page = ::sysconf(_SC_PAGESIZE);
+    const uint64_t pg = page > 0 ? static_cast<uint64_t>(page) : 4096;
+    if (got != 3 || shared > resident)
+        return {};
+    return {(resident - shared) * pg, shared * pg};
+}
+
 static proportional proportional_bytes(pid_t pid)
 {
     char path[48];
     std::snprintf(path, sizeof path, "/proc/%d/smaps_rollup", static_cast<int>(pid));
     FILE* f = std::fopen(path, "re");
     if (!f)
-        return {};
+        return resident_split(pid);
     char line[256];
     uint64_t pss = 0, anon = 0, shmem = 0, file = 0;
     bool split = false;
