@@ -146,6 +146,11 @@ has "the edit dialog has the runtime's name to change" "$(cat "$T/page.html")" "
 has "the runtimes table has a memory column" "$(cat "$T/page.html")" "['Memory', "
 has "a stream's group table has a lag column" "$(cat "$T/page.html")" "'Members', 'Generation', 'Lag'"
 has "filled from what the runtime costs, not its shards' resident memory added up" "$(cat "$T/page.html")" "human(r.memory_bytes"
+# The runtimes table has the type in a column of its own, and a click on a header sorts by it.
+has "the runtimes table has a type column" "$(cat "$T/page.html")" "['Type', 96, 'type', 1]"
+has "and sorts by the header clicked, kept for the next visit" "$(cat "$T/page.html")" "localStorage.setItem('skl_sort'"
+# A page left open across an update loads the new one, not the old script against the new daemon.
+has "the page reloads when the daemon's version changes" "$(cat "$T/page.html")" "o.version !== servedVersion) { location.reload()"
 if command -v node >/dev/null 2>&1; then
     python3 -c "import re,sys; open(sys.argv[2],'w').write(re.search(r'<script>(.*)</script>', open(sys.argv[1]).read(), re.S).group(1))" "$T/page.html" "$T/page.js"
     node --check "$T/page.js" 2>"$T/node.err" && ok "its script parses" || bad "its script parses" "$(head -5 "$T/node.err")"

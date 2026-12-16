@@ -45,12 +45,16 @@ constexpr std::string_view dashboard_page = R"HTML(<!doctype html>
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
 .nav .dot{padding:0;margin:0 0 0 auto}
 .dot.running{background:var(--ok);box-shadow:0 0 10px var(--ok)}.dot.stopped,.dot.created{background:var(--dim)}.dot.failed{background:var(--bad);box-shadow:0 0 10px var(--bad)}
-.rt{width:100%;border-collapse:separate;border-spacing:0 8px}
-.rt td{background:var(--panel);padding:12px 12px;font-size:13.5px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
-.rt td:first-child{border-left:1px solid var(--line);border-radius:12px 0 0 12px}.rt td:last-child{border-right:1px solid var(--line);border-radius:0 12px 12px 0;white-space:nowrap;text-align:right}
+/* The widths are the header's alone, so no value moves a column; a window too narrow for them scrolls the table. */
+.rtw{overflow-x:auto}.rt{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0 4px}
+.rt td{background:var(--panel);padding:6px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.rt td:first-child{border-left:1px solid var(--line);border-radius:12px 0 0 12px}.rt td:last-child{border-right:1px solid var(--line);border-radius:0 12px 12px 0;overflow:visible;text-align:right}
 .rt tr{cursor:pointer}.rt tr:hover td{background:var(--hov)}
-.rt th{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;font-weight:600;text-align:left;padding:0 12px}
-.rt .nm{font-weight:600}.rt .ty{font-size:12px;color:var(--mut)}
+.rt th{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;font-weight:600;text-align:left;padding:0 10px;white-space:nowrap}
+/* One line a runtime: its type beside its name, the buttons a size smaller than elsewhere. */
+.rt .nm{font-weight:600;display:inline}.rt .ty2{color:var(--mut)}.rt .ty{font-size:12px;color:var(--mut);display:inline;margin-left:8px}
+.rt .btn.sm{width:28px;height:26px;padding:0;justify-content:center}.rt .btn.sm>span{display:none}.rt .acts{gap:6px;flex-wrap:nowrap}
+.rt th.so{cursor:pointer;user-select:none}.rt th.so:hover,.rt th.on{color:var(--fg)}.rt th .ar{position:absolute;margin-left:4px}
 .num{font-variant-numeric:tabular-nums}
 .types{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
 .ty-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px;cursor:pointer;text-align:left;color:inherit;font:inherit;transition:border-color .15s,transform .15s}
@@ -360,6 +364,8 @@ async function problems() {
   } catch (e) {}
 }
 let me = null, schema = null, view = { at: 'over' }, rts = [], meta = {}, over = null, timer = 0, filterType = '';
+// The daemon's version when this page first asked, so a page left open across an update loads the new one.
+let servedVersion = '';
 // The daemon's rates now, from the last two polls.
 const cur = { msg: 0, bin: 0, bout: 0, cpu: 0 };
 // The daemon's history of the chosen range, by runtime and '' for the daemon, as /api/history gives it.
@@ -466,6 +472,8 @@ async function poll() {
   try {
     const lv = await (await must(await api('GET', '/api/live'))).json();
     const o = lv.overview, r = lv.runtimes;
+    if (servedVersion && o.version && o.version !== servedVersion) { location.reload(); return; }
+    servedVersion = servedVersion || o.version || '';
     alerts = lv.alerts || alerts;
     const now = Date.now() / 1000, dt = prev.t ? now - prev.t : 0;
     if (dt > 0) {
@@ -715,18 +723,36 @@ function rtMenu(r, ev) {
     h && acts.length ? '-' : null, ...acts].filter(Boolean);
   if (list.length) popup({ x: ev.clientX, y: ev.clientY }, list);
 }
+// The column the runtimes are sorted by and its direction, by name (the running ones first) until a header is clicked.
+let rtSort = (() => { try { return JSON.parse(localStorage.getItem('skl_sort')) || { k: 'name', d: 1 }; } catch (e) { return { k: 'name', d: 1 }; } })();
+const typeName = r => (TYPES[r.type] || [r.type, r.type])[1];
+function sorted(list) {
+  const { k, d } = rtSort, byName = (a, b) => a.name.localeCompare(b.name);
+  const val = r => k === 'type' ? typeName(r) : k === 'io' ? (r.in_s || 0) + (r.out_s || 0) : +r[k] || 0;
+  return list.slice().sort(k === 'name' ? (a, b) => (a.state !== 'running') - (b.state !== 'running') || d * byName(a, b)
+    : (a, b) => { const x = val(a), y = val(b); return d * (typeof x === 'string' ? x.localeCompare(y) : x - y) || byName(a, b); });
+}
 function table(list) {
   if (!list.length) return el('div', { class: 'empty' }, el('div', { class: 'big' }, ico('server')), el('h3', { text: 'No runtimes here' }), el('div', { text: 'Make one with New runtime.' }));
   const T = el('table', { class: 'rt' });
-  // Every column but the name's has a width its longest value fits, so a value that grows moves no column.
-  T.append(el('tr', {}, ...[['', 28], ['Runtime', 0], ['Port', 80], ['Connections', 122], ['Messages', 112], ['In / out', 196], ['CPU', 88], ['Memory', 100], ['', '1%']]
-    .map(([t, w]) => el('th', { text: t, style: w ? 'width:' + (typeof w === 'number' ? w + 'px' : w) : '' }))));
-  for (const r of list.slice().sort((a, b) => (a.state !== 'running') - (b.state !== 'running') || a.name.localeCompare(b.name))) {
+  // Every column has a width its longest value fits; the room left over is shared by those widths. A figure sorts biggest first.
+  T.append(el('tr', {}, ...[['', 30], ['Runtime', 160, 'name', 1], ['Type', 96, 'type', 1], ['Port', 66, 'port', 1], ['Connections', 124, 'connections', -1],
+    ['Messages', 100, 'msg_s', -1], ['In / out', 180, 'io', -1], ['CPU', 88, 'cpu_p', -1], ['Memory', 92, 'memory_bytes', -1], ['', 120]]
+    .map(([t, w, k, first]) => !k ? el('th', { text: t, style: 'width:' + w + 'px' })
+      : el('th', { class: 'so' + (rtSort.k === k ? ' on' : ''), style: 'width:' + w + 'px', title: 'Sort by ' + t.toLowerCase(),
+          onclick: () => { rtSort = rtSort.k === k ? { k, d: -rtSort.d } : { k, d: first }; localStorage.setItem('skl_sort', JSON.stringify(rtSort)); render(false); } },
+          t, rtSort.k === k ? el('span', { class: 'ar', text: rtSort.d > 0 ? '↑' : '↓' }) : null))));
+  for (const r of sorted(list)) {
     const m = meta[r.name] || {};
+    const note = [m.group ? '@' + m.group : '', m.owner && m.owner !== '-' ? 'of ' + m.owner : '', r.state !== 'running' ? r.state : '',
+                  m.restarts ? m.restarts + ' restart' + (m.restarts === 1 ? '' : 's') : ''].filter(Boolean).join(' · ');
+    const acts = [openLink(r.name, true), ...controls(r, true)].filter(Boolean);
+    for (const b of acts) if (!b.title) b.title = b.textContent;
     T.append(el('tr', { onclick: () => go('#/runtime/' + encodeURIComponent(r.name)) },
-      el('td', { style: 'width:28px' }, el('span', { class: 'dot ' + r.state, title: r.state })),
-      el('td', {}, el('div', { class: 'nm', text: r.name }), el('div', { class: 'ty', text: (TYPES[r.type] || [r.type, r.type])[1] + (m.group ? ' · @' + m.group : '') + (m.owner && m.owner !== '-' ? ' · of ' + m.owner : '') + (r.state !== 'running' ? ' · ' + r.state : '') + (m.restarts ? ' · ' + m.restarts + ' restart' + (m.restarts === 1 ? '' : 's') : '') }),
+      el('td', {}, el('span', { class: 'dot ' + r.state, title: r.state })),
+      el('td', { title: r.name + (note ? ' · ' + note : '') }, el('div', { class: 'nm', text: r.name }), note ? el('div', { class: 'ty', text: note }) : null,
         r.state === 'failed' && why[r.name] ? el('div', { class: 'why', title: why[r.name].text, text: clean(why[r.name].text) }) : null),
+      el('td', { class: 'ty2', text: typeName(r) }),
       el('td', { class: 'num', text: r.port ? String(r.port) : '—' }),
       el('td', { class: 'num', text: count(r.connections) }),
       el('td', { class: 'num', text: count(r.msg_s || 0) + '/s' }),
@@ -736,9 +762,9 @@ function table(list) {
       el('td', { class: 'num', title: r.state !== 'running' ? '' : [r.mapped_bytes ? '+ ' + human(r.mapped_bytes) + ' of files mapped (the binary, data files), which the kernel drops when it needs the room' : '',
                  r.processes > 1 ? human(r.rss_bytes || 0) + ' resident over ' + r.processes + ' shards' : ''].filter(Boolean).join('\n'),
                  text: r.state === 'running' ? human(r.memory_bytes || 0) : '—' }),
-      el('td', {}, el('div', { class: 'acts', style: 'justify-content:flex-end' }, openLink(r.name, true), ...controls(r, true)))));
+      el('td', {}, el('div', { class: 'acts', style: 'justify-content:flex-end' }, ...acts))));
   }
-  return T;
+  return el('div', { class: 'rtw' }, T);
 }
 
 // ─── one runtime ────────────────────────────────────────────────────────────
