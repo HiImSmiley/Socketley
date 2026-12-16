@@ -5,6 +5,27 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-16
+
+No refusal is new, and no setup needs a change.
+
+### Changed
+
+- the dashboard's runtime table is one line a runtime: the type has a column of its own, the buttons are icons with
+  their name on hover, and a click on a column's header sorts by it (a second turns it round; by name until then, the
+  choice kept for the next visit);
+- a dashboard page left open across an update loads the new page when the daemon's version changes, where it ran the
+  old page's script against the new daemon.
+
+### Fixed
+
+- the dashboard's runtime table keeps its columns at every window width and every figure: the name column no longer
+  takes half of a wide table, and a window narrower than the table scrolls it, where Firefox moved the columns;
+- a shield's or a mesh node's memory reads what it holds, where it read 0: a worker with `CAP_BPF` or `CAP_NET_ADMIN`
+  closes its `smaps_rollup` to the daemon, which now reads `statm` for it;
+- `ls` no longer says "shield X is not running" beside a runtime whose shield runs, when the runtime had been idle
+  since before the shield started.
+
 ## [0.2.3] - 2026-12-16
 
 No refusal is new, and no setup needs a change. One figure reads lower: a runtime's memory.

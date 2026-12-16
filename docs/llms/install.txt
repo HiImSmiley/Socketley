@@ -22,8 +22,8 @@ A release has two packages, for Debian, Ubuntu and any other distribution with g
 
 | Package | Holds |
 |---|---|
-| `socketley_0.2.3_amd64.deb` | The binary, the manual, the interactive help and the systemd service. This is what `install.sh` installs. |
-| `socketley-dev_0.2.3_amd64.deb` | The [SDK](sdk.txt): `libsocketley.so`, `socketley/capi.h` and a pkg-config file. Only for programs that run runtimes themselves. |
+| `socketley_0.2.4_amd64.deb` | The binary, the manual, the interactive help and the systemd service. This is what `install.sh` installs. |
+| `socketley-dev_0.2.4_amd64.deb` | The [SDK](sdk.txt): `libsocketley.so`, `socketley/capi.h` and a pkg-config file. Only for programs that run runtimes themselves. |
 
 ## Updating
 
@@ -86,8 +86,8 @@ Without installing, `./bin/Release/socketley daemon &` starts a development daem
 ## Debian packages of your own
 
 ```
-bash packaging/build-deb.sh 0.2.3
-sudo dpkg -i socketley_0.2.3_amd64.deb
+bash packaging/build-deb.sh 0.2.4
+sudo dpkg -i socketley_0.2.4_amd64.deb
 ```
 
 Run it in a tree prepared as above (`premake5 gmake2`): it builds Release from clean, for this machine's architecture, and writes `socketley-dev` beside it. A package built on a newer distribution can need a newer glibc than an older one has, so build on the oldest one you install to.
