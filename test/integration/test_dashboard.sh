@@ -169,6 +169,13 @@ console.log([c.objects.v, c.buckets.v, c.mesh_links.v, c.max_bytes.v, c.shard_co
 EOF
     expect "the stats panel adds a counter over the shards, takes a whole copy once, folds nothing the tiles show, and groups by part" \
         "$(node "$T/read.js" 2>&1)" "10|3|1|0|3|shard|commits sent|true|false|false|false|2|cpus=max pids=7,8"
+    # A size is three digits in the unit its rounded figure falls in: no 100.0 KB, no 1000 KB, no 1000.0 KB.
+    python3 -c "
+import re,sys; s=open(sys.argv[1]).read()
+print('\n'.join(re.search(r'^const %s = .*$' % n, s, re.M).group(0) for n in ('human', 'exact')))" "$T/page.js" > "$T/human.js"
+    echo "console.log([0, 999, 999.7, 1000, 9999, 99999, 123456, 999999, 1.5e9].map(human).join('|') + ' ' + [999.7, 99999, 999960, 12345].map(exact).join('|'))" >> "$T/human.js"
+    expect "sizes keep three digits in the unit their rounded figure falls in" "$(node "$T/human.js" 2>&1)" \
+        "0 B|999 B|1.00 KB|1.00 KB|10.0 KB|100 KB|123 KB|1.00 MB|1.50 GB 1.00 KB|100.0 KB|1.00 MB|12.35 KB"
     # A stream's group table: each group's lag from the stream's stats, its records summed over topics and shards and
     # its time the longest; none for a group the stats do not name.
     python3 -c "

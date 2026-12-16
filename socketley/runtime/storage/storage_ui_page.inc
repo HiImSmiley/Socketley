@@ -641,7 +641,8 @@ function btn(n, label, fn, cls) { return el('button', { class: 'btn' + (cls ? ' 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const enc = p => p.map(encodeURIComponent).join('/');
 const dav = (segs, dir) => '/~dav/' + enc(segs) + (dir && segs.length ? '/' : '');
-const human = n => { n = +n || 0; if (n < 1000) return n + ' B'; const u = ['KB', 'MB', 'GB', 'TB', 'PB']; let i = -1; do { n /= 1000; i++; } while (n >= 1000 && i < u.length - 1); return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + ' ' + u[i]; };
+// Three digits, the unit chosen by the figure as rounded, so 99999 is 100 KB, not 100.0 KB, and 999999 is 1.00 MB, not 1000 KB.
+const human = n => { n = +n || 0; if (n < 999.5) return Math.round(n) + ' B'; const u = ['KB', 'MB', 'GB', 'TB', 'PB']; let i = -1; do { n /= 1000; i++; } while (n >= 999.5 && i < u.length - 1); return (n >= 1000 ? n.toFixed(0) : n.toPrecision(3)) + ' ' + u[i]; };
 const clock = s => { if (!isFinite(s) || s < 0) s = 0; s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const when = d => { if (!d) return ''; const t = new Date(d), s = (Date.now() - t) / 1000; if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + ' min ago'; if (s < 86400) return Math.floor(s / 3600) + ' h ago'; if (s < 86400 * 7) return Math.floor(s / 86400) + ' d ago'; return t.toLocaleDateString(); };
 const hue = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };

@@ -347,7 +347,8 @@ const fromBytes = b => { b = +b; for (const [u, n] of [['T', 2 ** 40], ['G', 2 *
 // Whole bytes: a rate is two counters' difference over the time between two polls, and its fractions mean nothing.
 const rate = n => human(Math.round(+n || 0)) + '/s';
 // A size to a tenth of its unit past 100, finer than `human`, for the hover over a gauge drawn to a tenth of its value.
-const exact = n => { n = +n || 0; if (n < 1000) return Math.round(n) + ' B'; const u = ['KB', 'MB', 'GB', 'TB', 'PB']; let i = -1; do { n /= 1000; i++; } while (n >= 1000 && i < u.length - 1); return n.toFixed(n >= 100 ? 1 : 2) + ' ' + u[i]; };
+// The decimals and the unit chosen by the figure as rounded, as human does, so 999.96 KB is 1.00 MB, not 1000.0 KB.
+const exact = n => { n = +n || 0; if (n < 999.5) return Math.round(n) + ' B'; const u = ['KB', 'MB', 'GB', 'TB', 'PB']; let i = -1; do { n /= 1000; i++; } while (n >= 999.95 && i < u.length - 1); return n.toFixed(n >= 99.995 ? 1 : 2) + ' ' + u[i]; };
 const count = n => { n = +n || 0; return n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(0) + 'k' : String(Math.round(n)); };
 const ago = s => { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm ' + (s % 60) + 's'; };
 
