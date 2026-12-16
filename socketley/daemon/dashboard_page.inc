@@ -718,7 +718,9 @@ function rtMenu(r, ev) {
 function table(list) {
   if (!list.length) return el('div', { class: 'empty' }, el('div', { class: 'big' }, ico('server')), el('h3', { text: 'No runtimes here' }), el('div', { text: 'Make one with New runtime.' }));
   const T = el('table', { class: 'rt' });
-  T.append(el('tr', {}, ...['', 'Runtime', 'Port', 'Connections', 'Messages', 'In / out', 'CPU', 'Memory', ''].map(t => el('th', { text: t }))));
+  // Every column but the name's has a width its longest value fits, so a value that grows moves no column.
+  T.append(el('tr', {}, ...[['', 28], ['Runtime', 0], ['Port', 80], ['Connections', 122], ['Messages', 112], ['In / out', 196], ['CPU', 88], ['Memory', 100], ['', '1%']]
+    .map(([t, w]) => el('th', { text: t, style: w ? 'width:' + (typeof w === 'number' ? w + 'px' : w) : '' }))));
   for (const r of list.slice().sort((a, b) => (a.state !== 'running') - (b.state !== 'running') || a.name.localeCompare(b.name))) {
     const m = meta[r.name] || {};
     T.append(el('tr', { onclick: () => go('#/runtime/' + encodeURIComponent(r.name)) },
