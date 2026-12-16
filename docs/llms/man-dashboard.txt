@@ -50,7 +50,7 @@ Returns a JSON object with high-level daemon statistics:
 
 ```
 {
-    "version": "0.2.2",
+    "version": "0.2.3",
     "uptime_seconds": 86400,
     "runtimes_total": 5,
     "runtimes_running": 4,

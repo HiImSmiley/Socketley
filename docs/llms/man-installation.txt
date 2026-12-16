@@ -41,8 +41,8 @@ sudo systemctl start socketley
 ## Debian Package
 
 ```
-bash packaging/build-deb.sh 0.2.2
-sudo dpkg -i socketley_0.2.2_amd64.deb
+bash packaging/build-deb.sh 0.2.3
+sudo dpkg -i socketley_0.2.3_amd64.deb
 sudo systemctl start socketley
 ```
 

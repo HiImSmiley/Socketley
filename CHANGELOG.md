@@ -5,6 +5,26 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-16
+
+No refusal is new, and no setup needs a change. One figure reads lower: a runtime's memory.
+
+### Changed
+
+- the dashboard's memory figures and `socketley_runtime_memory_bytes` count what a runtime holds itself (the kernel's
+  `Pss_Anon` and `Pss_Shmem`), no longer the files it maps: a metrics runtime that showed 105 MB holds 9.5 MB, the
+  rest its block files read through `mmap` and the binary, pages the kernel drops when it needs the room. The share of
+  mapped files is `mapped_bytes` in `/api/overview` and `/api/runtimes`, in the memory column's hover and on a
+  runtime's memory tile.
+
+### Fixed
+
+- the dashboard's runtime table keeps its columns in place: a rate in "In / out" that grew shifted every column at the
+  next poll;
+- the packages ship their binaries stripped: 0.2.2's PGO build kept its symbols and the relocations kept for BOLT,
+  136 MB of binary where 79 MB do (the 0.2.2 packages on GitHub were stripped after the build, this one builds so);
+- the manual renders without a groff warning.
+
 ## [0.2.2] - 2026-12-15
 
 Thirty-seven refusals are new, and a setup that relied on what they refuse needs a change:
