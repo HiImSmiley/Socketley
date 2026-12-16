@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.6] - 2026-12-16
+
+No refusal is new, and no setup needs a change.
+
+### Fixed
+
+- a runtime gives back the memory a large block took once it is freed. glibc had raised its bounds to twice the
+  largest block freed, and a background or query thread kept what it freed for good. On a metrics runtime the shown
+  figure came down from 20 MB to under 10 MB; storage holds 3.9 MB after a burst of 8 MB uploads, where it kept 6.5 MB.
+  Every worker now pins the bounds at its read buffer, as `--read-buffer` already did;
+- metrics gives back the buffers a long query grew (a 30-day raw read kept 8 MB) once the query is answered.
+
 ## [0.2.5] - 2026-12-16
 
 No refusal is new, and no setup needs a change.

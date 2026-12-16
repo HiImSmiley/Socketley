@@ -128,8 +128,8 @@ A release has two packages, for Debian, Ubuntu and any other distribution with g
 
 | Package | Holds |
 |---|---|
-| `socketley_0.2.5_amd64.deb` | The binary, the manual, the interactive help and the systemd service. This is what `install.sh` installs. |
-| `socketley-dev_0.2.5_amd64.deb` | The [SDK](sdk.txt): `libsocketley.so`, `socketley/capi.h` and a pkg-config file. Only for programs that run runtimes themselves. |
+| `socketley_0.2.6_amd64.deb` | The binary, the manual, the interactive help and the systemd service. This is what `install.sh` installs. |
+| `socketley-dev_0.2.6_amd64.deb` | The [SDK](sdk.txt): `libsocketley.so`, `socketley/capi.h` and a pkg-config file. Only for programs that run runtimes themselves. |
 
 ## Updating
 
@@ -192,8 +192,8 @@ Without installing, `./bin/Release/socketley daemon &` starts a development daem
 ## Debian packages of your own
 
 ```
-bash packaging/build-deb.sh 0.2.5
-sudo dpkg -i socketley_0.2.5_amd64.deb
+bash packaging/build-deb.sh 0.2.6
+sudo dpkg -i socketley_0.2.6_amd64.deb
 ```
 
 Run it in a tree prepared as above (`premake5 gmake2`): it builds Release from clean, for this machine's architecture, and writes `socketley-dev` beside it. A package built on a newer distribution can need a newer glibc than an older one has, so build on the oldest one you install to.
@@ -1274,7 +1274,7 @@ Every runtime type also runs inside a program of your own, from C, Rust, Node or
 Each release has two packages for amd64: `socketley` is the daemon, `socketley-dev` the SDK. The SDK package holds `libsocketley.so`, the header `socketley/capi.h` and a pkg-config file. It needs no daemon on the machine.
 
 ```
-sudo apt install ./socketley-dev_0.2.5_amd64.deb      # from the release's assets
+sudo apt install ./socketley-dev_0.2.6_amd64.deb      # from the release's assets
 cc app.c $(pkg-config --cflags --libs socketley)
 ```
 
@@ -18766,7 +18766,7 @@ Returns a JSON object with high-level daemon statistics:
 
 ```
 {
-    "version": "0.2.5",
+    "version": "0.2.6",
     "uptime_seconds": 86400,
     "runtimes_total": 5,
     "runtimes_running": 4,
@@ -19611,8 +19611,8 @@ sudo systemctl start socketley
 ## Debian Package
 
 ```
-bash packaging/build-deb.sh 0.2.5
-sudo dpkg -i socketley_0.2.5_amd64.deb
+bash packaging/build-deb.sh 0.2.6
+sudo dpkg -i socketley_0.2.6_amd64.deb
 sudo systemctl start socketley
 ```
 
