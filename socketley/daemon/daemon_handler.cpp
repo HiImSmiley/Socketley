@@ -40,6 +40,7 @@
 #include "../runtime/mesh/mesh_instance.h"
 #include "../runtime/sql/sql_instance.h"
 #include "../runtime/shield/shield_instance.h"
+#include "../shared/net/shield_link.h"
 #include "../shared/ipc/call_markers.h"
 #include "../shared/json/json_doc.h"
 #include "../shared/json/json_escape.h"
@@ -503,7 +504,14 @@ std::string state_column(const runtime_instance* inst)
              at = detail.find("\nnote:", at + 1))
         {
             const size_t from = (detail[at] == '\n' ? at + 1 : at) + 5;
-            s += " (" + detail.substr(from, detail.find('\n', from) - from) + ")";
+            const std::string note = detail.substr(from, detail.find('\n', from) - from);
+            // An idle worker's figures date from its last event, so a shield that started after it is looked at here.
+            struct stat st{};
+            if (const std::string_view sh = inst->get_shield();
+                !sh.empty() && note.starts_with("shield ") && note.ends_with(" is not running, so nothing is refused") &&
+                ::stat(socketley::shield::bans_path(sh).c_str(), &st) == 0)
+                continue;
+            s += " (" + note + ")";
         }
     }
     return inst->is_cluster_owned() ? s + " [cluster]" : s;

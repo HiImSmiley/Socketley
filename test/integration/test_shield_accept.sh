@@ -109,6 +109,22 @@ out=$("$BIN" edit site --no-shield 2>&1); check "--no-shield is taken while runn
 r=""; for _ in $(seq 1 30); do r=$(get 10.77.0.3); [ "$r" = hello ] && break; sleep 0.1; done
 check "and the runtime serves the banned network again" "$r" hello
 
+# ls of an idle runtime looks at its shield's ban file itself: the worker's figures date from its last event, and a
+# shield that came up after it (a daemon's restart brings them up in any order) left the note "not running" standing.
+P2=$((P + 1))
+out=$("$BIN" create shield late -s 2>&1); check "a second shield is made" "$out" ""
+out=$("$BIN" create web idle -p "$P2" --bind 10.77.0.1 --root "$T/site" --shield late -s 2>&1)
+check "a runtime names it" "$out" ""
+for _ in $(seq 1 50); do ss -ltn "sport = :$P2" | grep -q LISTEN && break; sleep 0.1; done
+BF=""; for _ in $(seq 1 30); do BF=$(find "$HOME" -path '*/shield/late/bans' 2>/dev/null | head -1); [ -n "$BF" ] && break; sleep 0.1; done
+has "the shield wrote its ban file" "$BF" "/shield/late/bans$"
+# The file away, the figures published as they stand then, and the file back with no event for the worker.
+sleep 5; mv "$BF" "$BF.away"; sleep 0.3
+has "with its ban file gone the runtime says so" "$("$BIN" stats idle 2>&1)" "note:shield late is not running"
+sleep 3; mv "$BF.away" "$BF"; sleep 3
+check "ls says nothing of a shield whose ban file is there, with no connection to the runtime since" \
+    "$("$BIN" ls 2>&1 | grep -w idle | grep -c 'is not running')" 0
+
 [ "$FAIL" -gt 0 ] && tail -8 "$SOCKETLEY_DLOG" | sed 's/^/    log: /'
 echo "=== Results: $PASS passed, $FAIL failed ==="
 exit "$FAIL"
