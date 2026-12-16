@@ -5,6 +5,15 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.5] - 2026-12-16
+
+No refusal is new, and no setup needs a change.
+
+### Fixed
+
+- the dashboard and the storage interface write a size in three digits in the unit its rounded figure falls in:
+  99,999 bytes read "100.0 KB" and 999,999 bytes "1000 KB", now "100 KB" and "1.00 MB".
+
 ## [0.2.4] - 2026-12-16
 
 No refusal is new, and no setup needs a change.

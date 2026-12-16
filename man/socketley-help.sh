@@ -3713,8 +3713,8 @@ installation_help() {
     echo ""
 
     echo -e "${BOLD}Build Debian Package:${NC}"
-    echo -e "  ${CYAN}bash packaging/build-deb.sh 0.2.4${NC}"
-    echo -e "  ${CYAN}sudo dpkg -i socketley_0.2.4_amd64.deb${NC}"
+    echo -e "  ${CYAN}bash packaging/build-deb.sh 0.2.5${NC}"
+    echo -e "  ${CYAN}sudo dpkg -i socketley_0.2.5_amd64.deb${NC}"
     echo ""
 
     echo -e "${BOLD}Daemon Configuration (config.lua):${NC}"
