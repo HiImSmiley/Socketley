@@ -143,7 +143,7 @@ has "and its dialogs" "$(cat "$T/page.html")" "function modal("
 # The edit dialog renames as import does, the name sent with what else changed.
 has "the edit dialog has the runtime's name to change" "$(cat "$T/page.html")" "d.name = n;"
 # The runtimes table says what each one costs the machine, beside its CPU.
-has "the runtimes table has a memory column" "$(cat "$T/page.html")" "'CPU', 'Memory'"
+has "the runtimes table has a memory column" "$(cat "$T/page.html")" "['Memory', "
 has "a stream's group table has a lag column" "$(cat "$T/page.html")" "'Members', 'Generation', 'Lag'"
 has "filled from what the runtime costs, not its shards' resident memory added up" "$(cat "$T/page.html")" "human(r.memory_bytes"
 if command -v node >/dev/null 2>&1; then
